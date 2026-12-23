@@ -59,16 +59,6 @@ Each rule below lists what it enforces and a diff showing the fix. Run `python u
 
 <!-- BEGIN RULES REFERENCE -->
 
-### TRF001
-
-Checks that <Model>PreTrainedModel's config_class is named <Model>Config. A mismatch can break loading, auto classes and developer expectations.
-
-```diff
-class AcmePreTrainedModel(PreTrainedModel):
--    config_class = WileConfig
-+    config_class = AcmeConfig
-```
-
 ### TRF002
 
 Checks base_model_prefix is a non-empty, whitespace-free string literal. Invalid prefixes can break weight-loading key mapping and base-model access.
@@ -118,7 +108,7 @@ Checks the shape of _no_split_modules when present. Malformed values can break d
 Checks that cache arguments in a forward signature are used in the body. An unused cache argument suggests incomplete caching support and inconsistent API behavior.
 
 ```diff
-def forward(self, x, past_key_values=None, use_cache=False):
+def forward(self, x, cache=None, use_cache=False):
 +    if use_cache:
 +        ...
      return x
@@ -634,18 +624,18 @@ class AcmeAttention(nn.Module):
 
 ### TRF044
 
-Flags a parameter named cache_position on any function in modeling_*.py and modular_*.py. cache_position was removed from all models in v5. Reintroducing it (usually copied from pre-v5 sources) threads a dead argument through every layer; the cache update is past_key_values.update(key_states, value_states, self.layer_idx), with no position threading.
+Flags a parameter named cache_position on any function in modeling_*.py and modular_*.py. cache_position was removed from all models in v5. Reintroducing it (usually copied from pre-v5 sources) threads a dead argument through every layer; the cache update is cache.update(key_states, value_states, self.layer_idx), with no position threading.
 
 ```diff
 def forward(
      self,
      hidden_states,
-     past_key_values=None,
+     cache=None,
 -    cache_position=None,
      **kwargs,
  ):
--    key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx, cache_position)
-+    key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
+-    key_states, value_states = cache.update(key_states, value_states, self.layer_idx, cache_position)
++    key_states, value_states = cache.update(key_states, value_states, self.layer_idx)
 ```
 
 ### TRF045
@@ -776,13 +766,16 @@ if labels is not None:
 
 ### TRF055
 
-Flags `config = SomeConfig` as a class attribute on PreTrainedModel subclasses in modeling_*.py and modular_*.py. `PreTrainedModel.__init_subclass__` derives `config_class` from a `config` **annotation**, via `inspect.get_annotations(cls)`. An assignment creates a stray class attribute that call does not report, so the subclass silently keeps the parent's `config_class`. A bare annotation has no runtime value, creates no attribute, and is picked up correctly.
+Flags `config_class`, a `config = SomeConfig` assignment, a `<Model>PreTrainedModel` without a `config` annotation, and an `__init__` whose `config` argument is unannotated or names another config. A class built from a sub-config (`AcmeTextModel(config.text_config)`) must declare that sub-config. A `modular_*.py` file is checked through the files it generates. `PreTrainedModel` derives `config_class` from the `config` annotation. An assignment or a hand-written `config_class` keeps or drifts from the parent's, and a mismatched `__init__` builds the model from one config while it advertises another.
 
 ```diff
 class Gemma4VisionModel(Gemma4PreTrainedModel):
      """The Gemma 4 Vision Encoder."""
 -    config = Gemma4VisionConfig
 +    config: Gemma4VisionConfig
+
+-    def __init__(self, config):
++    def __init__(self, config: Gemma4VisionConfig):
 ```
 
 ### TRF056
@@ -799,13 +792,13 @@ In modeling_*.py and modular_*.py, flags `.item()` and `.tolist()` calls inside 
 
 ### TRF057
 
-Checks `@auto_docstring` on public `PreTrainedModel` subclasses (`<Model>PreTrainedModel`, `<Model>Model`, `<Model>For<Task>`, backbones), `PreTrainedConfig` subclasses, `ModelOutput` subclasses, image processors and `ProcessorMixin` subclasses, and on their public methods `forward`, `get_image_features`, `get_video_features`, `get_audio_features`, `get_text_features`, `preprocess` and `__call__`. A `modular_*.py` is checked against the files generated from it. Without it a class ships with no intro and no parameter documentation, and a method with no argument documentation, no `Returns` section and no usage example -- all of which then have to be hand-written per model instead of coming from `auto_docstring.py`.
+Checks `@auto_docstring` on public `PreTrainedModel` subclasses (`<Model>PreTrainedModel`, `<Model>Model`, `<Model>For<Task>`, backbones), `PreTrainedConfig` subclasses, `ModelOutput` subclasses, image processors, video processors and `ProcessorMixin` subclasses, and on their public methods `forward`, `get_image_features`, `get_video_features`, `get_audio_features`, `get_text_features`, `preprocess` and `__call__`. A `modular_*.py` is checked against the files generated from it. Without it, the class and its methods ship without parameter, return and example documentation, which then has to be written by hand for each model.
 
 ```diff
 +@auto_docstring
  @dataclass
  class AcmeModelOutputWithPast(ModelOutput):
-     logits: torch.FloatTensor | None = None
+     logits: torch.Tensor | None = None
 
 +@auto_docstring
  class AcmeForConditionalGeneration(AcmePreTrainedModel):
@@ -836,6 +829,215 @@ class AcmeExperts(nn.Module):
 -    def forward(self, hidden_states):
 +    def forward(self, hidden_states, top_k_index, top_k_weights):
          ...
+```
+
+### TRF060
+
+Flags `from transformers... import X` and `import transformers...` under `src/transformers/models/` and suggests the relative form (`from ...modeling_utils import X`). `convert_*.py` scripts are skipped. An absolute import inside the package goes through the lazy top-level `transformers/__init__.py`, which can cause circular imports, and can resolve to another installed copy of transformers.
+
+```diff
+-from transformers.modeling_utils import PreTrainedModel
+-from transformers.models.acme.configuration_acme import AcmeConfig
+-from transformers import initialization as init
++from ...modeling_utils import PreTrainedModel
++from .configuration_acme import AcmeConfig
++from ... import initialization as init
+```
+
+### TRF061
+
+In modular_*.py, flags a class whose base is defined earlier in the same file. Bases imported from another model, `<Model>PreTrainedModel` subclasses and backward-compatibility aliases are not flagged. The converter inlines bases imported from other models but keeps a same-file base, so the generated modeling file keeps the inheritance and its classes can no longer be read one at a time.
+
+```diff
+from ..llama.modeling_llama import LlamaDecoderLayer
+
+
+ class AcmeDecoderLayer(LlamaDecoderLayer):
+     pass
+
+
+-class AcmeSparseDecoderLayer(AcmeDecoderLayer):
++class AcmeSparseDecoderLayer(LlamaDecoderLayer):
+     def __init__(self, config, layer_idx):
+         super().__init__(config, layer_idx)
+         self.mlp = AcmeSparseMoeBlock(config)
+```
+
+### TRF062
+
+Flags in-place `torch.nn.init` initializers (`nn.init.normal_(...)`, however imported) called inside `_init_weights`. Helpers that only compute a value, such as `calculate_gain`, are not flagged. The transformers `init` functions skip tensors already loaded from a checkpoint. `torch.nn.init` relies on a patch applied during `from_pretrained`, which a function imported by name escapes, so a loaded weight can be silently re-initialized.
+
+```diff
+from torch import nn
++
++from ... import initialization as init
+
+
+ def _init_weights(self, module):
+     super()._init_weights(module)
+     if isinstance(module, AcmeLayerScale):
+-        nn.init.constant_(module.lambda1, self.config.layer_scale_init_value)
++        init.constant_(module.lambda1, self.config.layer_scale_init_value)
+```
+
+### TRF063
+
+Follows every relative import a model file runs at import time and flags it when the imported files need a backend the importing file does not declare: through its base requirements, the weakest `@requires` among its `__all__` objects, or an `is_<backend>_available()` guard. A `modular_*.py` file is checked through the files it generates. The lazy module imports a file once its declared backends are installed. If that file imports a sibling that needs more, `from transformers import *` crashes in that environment: a vision-only processor importing a torchvision image processor breaks installs with Pillow but no torch.
+
+```diff
+if is_vision_available():
+-    from .image_processing_acme import AcmeImageProcessorKwargs
++    from .image_processing_pil_acme import AcmeImageProcessorKwargs
+ 
+ @requires(backends=("vision",))
+ class AcmeProcessor(ProcessorMixin):
+```
+
+### TRF064
+
+In processing_*.py and modular_*.py, flags a `ProcessingKwargs` subclass that assigns or re-annotates `_defaults`, `text_kwargs`, `images_kwargs`, `videos_kwargs` or `audio_kwargs`. `ProcessingKwargs._defaults` is deprecated: defaults are class attributes of the processor, inherited and overridden like any other. The modality fields keep their default types, because the available arguments are only known once sub-processors are loaded at runtime.
+
+```diff
+class AcmeProcessorKwargs(ProcessingKwargs, total=False):
+-    images_kwargs: AcmeImagesKwargs
+-    _defaults = {
+-        "text_kwargs": {"padding": False},
+-        "images_kwargs": {"num_crops": 4},
+-    }
++    num_crops: int
+
+
+ class AcmeProcessor(ProcessorMixin):
+     valid_processor_kwargs = AcmeProcessorKwargs
++    text_kwargs = {"padding": False}
++    num_crops: int = 4
+```
+
+### TRF065
+
+In processing_*.py, flags any class extending `ImagesKwargs`, `TextKwargs`, `AudioKwargs` or `VideosKwargs`, directly or through another model's subclass. In modular_*.py, which also holds sub-processors, a subclass is allowed when named `<Model>ImageProcessorKwargs`, `<Model>VideoProcessorKwargs`, `<Model>VideoProcessorInitKwargs` or `<Model>AudioProcessorKwargs`. Modality kwargs belong in the sub-processor files (`image_processing_*.py`, `video_processing_*.py`, ...). In processing_*.py they stay untyped, since sub-processors are loaded dynamically.
+
+```diff
+-class AcmeImagesKwargs(ImagesKwargs, total=False):
+-    num_crops: int
+-
+-
+ class AcmeProcessorKwargs(ProcessingKwargs, total=False):
+-    images_kwargs: AcmeImagesKwargs
++    num_crops: int
+```
+
+### TRF066
+
+Flags backends in `@requires` that repeat the file's implicit requirements or, for a method, its enclosing class's explicit requirements. Also flags `requires_backends(...)` if it could be written as a `@requires` decorator instead, and a `@requires` placed above `@classmethod` or `@staticmethod`. The cutoff exempts older models from everything except the misplaced decorator. Repeating backend requirements obscures which dependencies a method actually adds. An unconditional check at the start of a function belongs in `@requires(backends=...)`, which exposes dependency metadata and performs the check when the function is called. Keep `requires_backends` for conditional requirements. `@requires` wraps a plain function, so above `@classmethod` or `@staticmethod` it wraps the descriptor instead and every call raises `TypeError`: it must sit below them.
+
+```diff
+# image_processing_pil_acme.py already requires vision.
+-@requires(backends=("vision", "torch"))
++@requires(backends=("torch",))
+ class AcmeImageProcessorPil(PilBackend):
+-    @requires(backends=("torch",))
+     def post_process(self, outputs):
+         return outputs
+
++    @requires(backends=("scipy",))
+     def refine(self, outputs):
+-        requires_backends(self, ["scipy"])
+         return outputs
+```
+
+### TRF067
+
+In modeling_*.py and modular_*.py, flags a call that switches on every hidden state (`output_hidden_states=True`, or setting it in `**kwargs`) when the function then only reads `.hidden_states[...]` by index. Code that uses the whole tuple (iterating, slicing, stacking or returning it) and `@filter_output_hidden_states` backbones are exempt. Every layer's hidden state stays alive until the call returns, so peak memory grows with depth. `output_hidden_states` also accepts an index or a list of indices and captures only those: decorate a method that forwards `**kwargs` with `@select_hidden_states`, or pass the index directly.
+
+```diff
++from ...utils.output_capturing import select_hidden_states
+ ...
++    @select_hidden_states("vision_feature_layer")
+     def get_image_features(self, pixel_values, vision_feature_layer=None, **kwargs):
+-        kwargs["output_hidden_states"] = True
+         image_outputs = self.vision_tower(pixel_values, return_dict=True, **kwargs)
+         selected_image_feature = image_outputs.hidden_states[vision_feature_layer]
+ ...
+-        outputs = self.img_processor(img_embeds, output_hidden_states=True)
++        outputs = self.img_processor(img_embeds, output_hidden_states=self.layer_idx)
+         return outputs.hidden_states[self.layer_idx]
+```
+
+### TRF068
+
+Checks each `_no_split_modules` entry against the classes the modeling file defines or imports. A `modular_*.py` file is checked through the files it generates on disk, so regenerate before linting. accelerate matches these names against submodule class names. A name that is not a class never matches, so the layer can be split across devices. It usually comes from a modular file inheriting `_no_split_modules`: the converter renames the prefix, not the class.
+
+```diff
+class Qwen4ExpModel(Qwen3_5MoeModel):
+-    # inherits ["Qwen3_5MoeDecoderLayer"] -> converted to "Qwen4ExpDecoderLayer", which does not exist
++    _no_split_modules = ["Qwen4ExpTextDecoderLayer"]
+```
+
+### TRF069
+
+In processing_*.py and modular_*.py, flags every use of a `_get_num_multimodal_tokens` method's `**kwargs` other than unpacking it into `self._merge_kwargs(...)` or `super()._get_num_multimodal_tokens(...)`: reading it with `kwargs.get(...)` or `kwargs[...]`, handing it to a helper such as `get_number_of_image_patches`, or reassigning it. A counter that never uses its `**kwargs` is not flagged. The counter takes the processor kwargs a caller would pass to the processor call, flat (`size=...`) or nested (`images_kwargs={"size": ...}`), and must return the token count that call would produce. The processor call sorts both forms into per-modality dicts with `_merge_kwargs`, so a counter that reads the raw kwargs ignores nested kwargs and the processor's own defaults, and returns a count the call does not produce. vLLM sizes its multimodal token budget and rejects prompts above `max_model_len` with this count, so a wrong count wastes memory or rejects valid prompts. `_merge_kwargs` only holds the kwargs that were passed and the processor defaults, in the format they were passed: to read an image or video processor kwarg such as `size` or `merge_size` yourself, pass the merged dict through the sub-processor's `_merge_and_standardize_kwargs` to fill in its attributes and standardize them. Sub-processor helpers such as `get_number_of_image_patches` already do this, so the merged dict can be passed to them as is.
+
+```diff
+def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
+-    merge_size = kwargs.get("merge_size") or self.image_processor.merge_size
++    images_kwargs = self.image_processor._merge_and_standardize_kwargs(
++        **self._merge_kwargs(**kwargs)["images_kwargs"]
++    )
++    merge_size = images_kwargs["merge_size"]
+     num_image_patches = [
+-        self.image_processor.get_number_of_image_patches(height, width, kwargs)
++        self.image_processor.get_number_of_image_patches(height, width, images_kwargs)
+         for height, width in image_sizes
+     ]
+```
+
+### TRF070
+
+In modeling_*.py and modular_*.py, flags `.nonzero()`, `.masked_select()`, `.unique()` and `.unique_consecutive()` calls inside any `forward`. These ops produce a tensor whose shape depends on tensor values (an unbacked symint). By default dynamo graph-breaks on them; setting `torch._dynamo.config.capture_dynamic_output_shape_ops = True` traces them instead, but the unbacked symint can still force specialization, guards or recompiles downstream, so they are not free. Off by default on both counts: the capture flag makes the break conditional, and the MoE expert-mask `.nonzero()` pattern is still idiomatic and widespread, so this is opt-in for export-critical models.
+
+```diff
+-        # dynamic-length selection -> unbacked symint, even inside a fixed-size loop
+-        tokens = hidden_states.masked_select(mask.unsqueeze(-1)).view(-1, dim)
+-        pooled = tokens.mean(0)
++        # dense, fixed-shape equivalent: no data-dependent output shape
++        pooled = (hidden_states * mask.unsqueeze(-1)).sum(dim=(0, 1)) / mask.sum().clamp(min=1)
+```
+
+### TRF071
+
+In modeling_*.py and modular_*.py, finds forwards that fuse a non-text modality into a text decoder (they take `input_ids`/`inputs_embeds`, a vision input such as `pixel_values`, and a cache, and no `decoder_input_ids`). The base-model forward must return `MultimodalBaseModelOutputWithPast`; the LM-head forward (a `<Model>For<Task>` class whose forward takes `labels` or `logits_to_keep`) must return `MultimodalCausalLMOutputWithPast`. A base `<Model>Model` that happens to take `labels` is still treated as the base model. The MoE variants are accepted. Also flags per-model output classes that declare an `image_hidden_states`/`video_hidden_states`/`audio_hidden_states` field: return the shared classes and expose `image_outputs`/`video_outputs`/`audio_outputs` instead.
+ A per-model output class gives `image_hidden_states` a new meaning in every model (pooled features, raw hidden states, a list per image), so downstream code cannot rely on it. The shared classes carry the full encoder output in `image_outputs`/`video_outputs`/`audio_outputs`, and `image_hidden_states` survives on them only as a deprecated, warning property for backward compatibility. New models should not depend on it.
+
+
+```diff
+-@dataclass
+-class AcmeModelOutputWithPast(BaseModelOutputWithPast):
+-    image_hidden_states: torch.FloatTensor | None = None
+-
+ class AcmeModel(AcmePreTrainedModel):
+     def forward(self, input_ids=None, pixel_values=None, past_key_values=None, mm_encoder_outputs=None, **kwargs):
+         ...
+-        return AcmeModelOutputWithPast(
++        return MultimodalBaseModelOutputWithPast(
+             last_hidden_state=outputs.last_hidden_state,
+-            image_hidden_states=image_features,
++            image_outputs=mm_encoder_outputs.get("image"),
+         )
+```
+
+### TRF072
+
+In modeling_*.py and modular_*.py, for a head class (`<Model>For...`) that builds exactly one local base-model class (`self.x = <Model>Model(...)`), checks that its resolved `base_model_prefix` names that attribute `x`. `base_model_prefix` is resolved through the class's base chain, so a head overriding it is checked against its own value. Heads that build no local base model, or more than one, are out of scope. `PreTrainedModel.base_model` is `getattr(self, base_model_prefix, self)`, and loading a base checkpoint from a head checkpoint strips/adds `base_model_prefix` from every weight key. A prefix that names no real child silently makes `base_model` return `self` and makes weight loading match nothing. Grandfathered by `cutoff_date` because renaming the prefix on an existing model breaks its checkpoints; enforced only for new models.
+
+```diff
+class AcmeForCausalLM(AcmePreTrainedModel):
+-    base_model_prefix = "transformer"
++    base_model_prefix = "model"
+
+     def __init__(self, config):
+         super().__init__(config)
+         self.model = AcmeModel(config)
 ```
 
 <!-- END RULES REFERENCE -->

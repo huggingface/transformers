@@ -15,12 +15,13 @@ import importlib
 import inspect
 import os
 from collections.abc import Callable
-from functools import partial
+from functools import lru_cache, partial
 from typing import TypedDict
 
 import torch
 import torch.nn.functional as F
 
+from .configuration_utils import PreTrainedConfig
 from .utils import (
     is_flash_attn_2_available,
     is_flash_attn_3_available,
@@ -33,8 +34,8 @@ from .utils import (
     is_torch_xpu_available,
     logging,
 )
-from .utils.generic import split_attention_implementation
-from .utils.import_utils import PACKAGE_DISTRIBUTION_MAPPING, is_tracing
+from .utils.generic import is_flash_attention_requested
+from .utils.import_utils import _make_compile_constant, _package_distribution_mapping, is_tracing
 
 
 logger = logging.get_logger(__name__)
@@ -51,20 +52,76 @@ def flash_attn_supports_top_left_mask():
 
 
 # TODO Deprecate when all models have the attention interface
-def is_flash_attn_available():
+def is_flash_attn_available(kernels_fallback_ok=False):
     return (
-        is_flash_attn_4_available()
-        or is_flash_attn_3_available()
-        or is_flash_attn_2_available()
+        is_flash_attn_4_available(kernels_fallback_ok=kernels_fallback_ok)
+        or is_flash_attn_3_available(kernels_fallback_ok=kernels_fallback_ok)
+        or is_flash_attn_2_available(kernels_fallback_ok=kernels_fallback_ok)
         or is_torch_npu_available()
         or is_torch_xpu_available()
     )
 
 
+@lru_cache
+@_make_compile_constant
+def flash_supports_head_dims(attn_implementation: str, head_dim: int, v_head_dim: int) -> bool:
+    """Returns True if the flash version takes these query and value head dims on the current hardware, mirroring the
+    head dim checks of its kernels in half precision."""
+    same_head_dims = head_dim == v_head_dim
+    major = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
+    # FA3 and FA4 need multiples of 8, FA2 pads to them
+    multiple_of_8 = head_dim % 8 == 0 and v_head_dim % 8 == 0
+
+    if is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=3):
+        if same_head_dims:
+            return multiple_of_8 and head_dim <= 256
+        is_deepseek_shape = 128 < head_dim <= 192 and 96 < v_head_dim <= 128
+        is_latent_shape = head_dim <= 64 and v_head_dim <= 512
+        return multiple_of_8 and major == 9 and (is_deepseek_shape or is_latent_shape)
+
+    if is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=4):
+        if major == 9:
+            return multiple_of_8 and head_dim <= 256 and v_head_dim <= 256
+        if major in (10, 11):
+            is_standard_shape = head_dim <= 128 and v_head_dim <= 128
+            is_dedicated_shape = (head_dim, v_head_dim) in ((192, 128), (256, 256))
+            return multiple_of_8 and (is_standard_shape or is_dedicated_shape)
+
+    # FA2, and FA4 on the GPUs it does not check
+    return same_head_dims and head_dim <= 256
+
+
+def find_head_dims_unsupported_by_flash(attn_implementation: str, config: PreTrainedConfig) -> set[tuple[int, int]]:
+    """Returns the (query, value) head dims of the layers of the given config that the flash implementation cannot run.
+    Like `flash_attention_forward`, the value head dim may be padded up to the query one if the kernel does not take it.
+    """
+    unsupported_head_dims = set()
+    for layer_config in config.per_layer_config if config.is_heterogeneous else [config]:
+        hidden_size = getattr(layer_config, "hidden_size", None)
+        num_attention_heads = getattr(layer_config, "num_attention_heads", None)
+        # MLA layers fall back to their expanded latents when they cannot attend to the latents
+        if getattr(layer_config, "kv_lora_rank", None) is not None:
+            head_dim = layer_config.qk_nope_head_dim + layer_config.qk_rope_head_dim
+        elif getattr(layer_config, "head_dim", None) is not None:
+            head_dim = layer_config.head_dim
+        elif isinstance(hidden_size, int) and isinstance(num_attention_heads, int):
+            head_dim = hidden_size // num_attention_heads
+        else:  # no head dim to check, e.g. on a convolutional config
+            continue
+        v_head_dim = getattr(layer_config, "v_head_dim", None) or head_dim
+        runs_as_is = flash_supports_head_dims(attn_implementation, head_dim, v_head_dim)
+        runs_padded = head_dim > v_head_dim and flash_supports_head_dims(attn_implementation, head_dim, head_dim)
+        if not (runs_as_is or runs_padded):
+            unsupported_head_dims.add((head_dim, v_head_dim))
+    return unsupported_head_dims
+
+
 # Mapping from flash attention implementations to their kernel fallback repositories.
 
 FLASH_ATTN_KERNEL_FALLBACK = {
-    "flash_attention_2": "kernels-community/flash-attn2",
+    "flash_attention_2": (
+        "kernels-community/aiter-flash-attn" if is_rocm_platform() else "kernels-community/flash-attn2"
+    ),
     "flash_attention_3": (
         "kernels-community/aiter-flash-attn" if is_rocm_platform() else "kernels-community/vllm-flash-attn3"
     ),
@@ -72,12 +129,22 @@ FLASH_ATTN_KERNEL_FALLBACK = {
 }
 
 FLASH_ATTN_KERNEL_VERSIONS = {
-    "kernels-community/flash-attn2": 3,
-    "kernels-community/flash-attn3": 1,
+    "kernels-community/flash-attn2": 4,
+    "kernels-community/flash-attn3": 2,
     "kernels-community/vllm-flash-attn3": 1,
     "kernels-community/aiter-flash-attn": 2,
-    "kernels-community/flash-attn4": 0,
-    "kernels-community/metal-flash-sdpa": 1,
+    "kernels-community/flash-attn4": 2,
+    "kernels-community/metal-flash-sdpa": 2,
+}
+
+# Devices each hub flash kernel ships builds for, unlisted kernels are assumed to run everywhere
+FLASH_ATTN_KERNEL_DEVICES = {
+    "kernels-community/flash-attn2": ("cuda", "xpu"),
+    "kernels-community/flash-attn3": ("cuda",),
+    "kernels-community/vllm-flash-attn3": ("cuda",),
+    "kernels-community/aiter-flash-attn": ("rocm",),
+    "kernels-community/flash-attn4": ("cuda",),
+    "kernels-community/metal-flash-sdpa": ("mps",),
 }
 
 # Meta information on each mainline FA compatibility:
@@ -90,7 +157,8 @@ FLASH_ATTENTION_COMPATIBILITY_MATRIX = {
         "general_availability_check": is_flash_attn_2_available,
         "pkg_availability_check": lambda *args, **kwargs: (
             importlib.util.find_spec("flash_attn") is not None
-            and "flash-attn" in [pkg.replace("_", "-") for pkg in PACKAGE_DISTRIBUTION_MAPPING.get("flash_attn", [])]
+            and "flash-attn"
+            in [pkg.replace("_", "-") for pkg in _package_distribution_mapping().get("flash_attn", [])]
         ),
         "supported_devices": (
             (is_torch_cuda_available, "cuda"),
@@ -113,7 +181,7 @@ FLASH_ATTENTION_COMPATIBILITY_MATRIX = {
         "pkg_availability_check": lambda *args, **kwargs: (
             importlib.util.find_spec("flash_attn_interface") is not None
             and "flash-attn-3"
-            in [pkg.replace("_", "-") for pkg in PACKAGE_DISTRIBUTION_MAPPING.get("flash_attn_interface", [])]
+            in [pkg.replace("_", "-") for pkg in _package_distribution_mapping().get("flash_attn_interface", [])]
         ),
         "supported_devices": ((is_torch_cuda_available, "cuda"),),
         "cuda_min_major_version": 8,  # Ampere
@@ -123,7 +191,8 @@ FLASH_ATTENTION_COMPATIBILITY_MATRIX = {
         "general_availability_check": is_flash_attn_4_available,
         "pkg_availability_check": lambda *args, **kwargs: (
             importlib.util.find_spec("flash_attn") is not None
-            and "flash-attn-4" in [pkg.replace("_", "-") for pkg in PACKAGE_DISTRIBUTION_MAPPING.get("flash_attn", [])]
+            and "flash-attn-4"
+            in [pkg.replace("_", "-") for pkg in _package_distribution_mapping().get("flash_attn", [])]
         ),
         "supported_devices": ((is_torch_cuda_available, "cuda"),),
         "cuda_min_major_version": 9,  # Hopper
@@ -141,18 +210,19 @@ _unpad_fn = None
 
 # function that processes kwargs, generalized to handle any supported kwarg within the function
 _process_flash_kwargs_fn = None
+_process_with_kvcache_kwargs_fn = None
 # exceptions where hf API doesn't match the original flash attention API
 _hf_api_to_flash_mapping = {
     "dropout": "dropout_p",
     "sliding_window": "window_size",
 }
 # alternative names within the different flash attention APIs, e.g. for attention sinks
-_flash_api_alternative_names = {"s_aux": "learnable_sink"}
+_flash_api_alternative_names = {"s_aux": "learnable_sink", "block_table": "page_table"}
 
 
 def _lazy_imports(
     implementation: str | None, attention_wrapper: Callable | None = None, allow_all_kernels: bool = False
-):
+) -> tuple[Callable, Callable, Callable, Callable, Callable]:
     """
     Lazy loads the respective flash attention implementations.
 
@@ -160,73 +230,72 @@ def _lazy_imports(
         flash_attn_func: The base flash attention function.
         flash_attn_varlen_func: The flash attention function supporting variable sequence lengths,
                                 e.g. for padding-free training.
+        flash_attn_with_kvcache: The flash attention function supporting block tables, for inference with paged cache
         pad_input: The function to pad inputs into one sequence and returning the respective kwargs.
         unpad_input: The function to unpad outputs based on the kwargs (from pad_input).
     """
     is_fa2 = is_flash_attn_2_available()
     is_fa3 = is_flash_attn_3_available()
     is_fa4 = is_flash_attn_4_available()
+    fa_fallback_version = 0 if implementation is not None else max(2 * int(is_fa2), 3 * int(is_fa3), 4 * int(is_fa4))
 
     pad_input, unpad_input = _pad_input, _unpad_input
 
-    is_paged, implementation = split_attention_implementation(implementation)
-
-    if (implementation == "flash_attention_2" and is_fa2) or (
-        implementation is None and is_fa2 and not is_fa3 and not is_fa4
-    ):
-        from flash_attn import flash_attn_func, flash_attn_varlen_func, flash_attn_with_kvcache
-        from flash_attn.bert_padding import pad_input, unpad_input
-    elif is_torch_npu_available():
+    # If we are on NPU, use the NPU-specific flash functions. No need to check other branches, is_fa is False on NPU
+    if is_torch_npu_available():
         # Package `flash-attn` is unavailable on Ascend NPU, which will cause ImportError
         # Flash-Attention2 related apis for Ascend NPU must be imported from `.integrations.npu_flash_attention` module
         from .integrations.npu_flash_attention import npu_flash_attn_func as flash_attn_func
         from .integrations.npu_flash_attention import npu_flash_attn_varlen_func as flash_attn_varlen_func
         from .integrations.npu_flash_attention import npu_flash_attn_with_kvcache as flash_attn_with_kvcache
+
+    # Then try the flash attention packages, with fallback if the user did not request a specific implementation
+    elif (implementation == "flash_attention_2" and is_fa2) or fa_fallback_version == 2:
+        from flash_attn import flash_attn_func, flash_attn_varlen_func, flash_attn_with_kvcache
+        from flash_attn.bert_padding import pad_input, unpad_input
+
+    elif implementation == "flash_attention_3" or fa_fallback_version == 3:
+        from flash_attn_interface import flash_attn_func, flash_attn_varlen_func, flash_attn_with_kvcache
+
+    elif implementation == "flash_attention_4" or fa_fallback_version == 4:
+        from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
+
+        flash_attn_with_kvcache = None  # not supported yet
+
+    # Otherwise, use the `kernels` package as a fallback
     else:
-        if implementation == "flash_attention_3" or (implementation is None and is_fa3 and not is_fa4):
-            from flash_attn_interface import flash_attn_func, flash_attn_varlen_func, flash_attn_with_kvcache
-        elif implementation == "flash_attention_4" or (implementation is None and is_fa4):
-            from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
+        from .integrations.hub_kernels import load_and_register_attn_kernel
 
-            flash_attn_with_kvcache = None  # not supported yet
-        # Kernels fallback
-        else:
-            from .integrations.hub_kernels import load_and_register_attn_kernel
+        # Map standard attention names to hub kernel repos
+        kernel_repo = FLASH_ATTN_KERNEL_FALLBACK.get(implementation, implementation)
+        kernel = load_and_register_attn_kernel(kernel_repo, attention_wrapper, allow_all_kernels)
 
-            # Map standard attention names to hub kernel repos
-            kernel_repo = FLASH_ATTN_KERNEL_FALLBACK.get(implementation, implementation)
-            # We want to explicitly register the name with `paged|` if found
-            kernel_implementation = f"paged|{implementation}" if is_paged else kernel_repo
-            kernel = load_and_register_attn_kernel(
-                kernel_implementation, attention_wrapper, allow_all_kernels=allow_all_kernels
+        flash_attn_func = getattr(kernel, "flash_attn_func", None)
+        flash_attn_varlen_func = getattr(kernel, "flash_attn_varlen_func", None)
+        flash_attn_with_kvcache = getattr(kernel, "flash_attn_with_kvcache", None)
+        # Some kernels, like the MSA kernel from minimax, ship their own attention entry point rather than a varlen
+        # function, so no need to check if it is None
+        if flash_attn_varlen_func is None and (
+            hasattr(kernel, "sparse_atten_func") or hasattr(kernel, "flash_attn_forward")
+        ):
+            return flash_attn_func, flash_attn_varlen_func, flash_attn_with_kvcache, pad_input, unpad_input
+        if flash_attn_varlen_func is None:
+            raise ValueError(
+                f"Could not find the currently requested flash attention implementation at `{implementation}`."
+                "Make sure that you request a valid kernel from the hub, e.g. `kernels-community/flash-attn2`."
             )
-
-            flash_attn_func = getattr(kernel, "flash_attn_func", None)
-            flash_attn_varlen_func = getattr(kernel, "flash_attn_varlen_func", None)
-            flash_attn_with_kvcache = getattr(kernel, "flash_attn_with_kvcache", None)
-            # Some kernels ship their own attention entry point rather than a varlen function, already
-            # registered into ``ALL_ATTENTION_FUNCTIONS``, so preloading them here is a no-op.
-            if flash_attn_varlen_func is None and (
-                hasattr(kernel, "sparse_atten_func") or hasattr(kernel, "flash_attn_forward")
-            ):
-                return flash_attn_func, flash_attn_varlen_func, flash_attn_with_kvcache, pad_input, unpad_input
-            if flash_attn_varlen_func is None:
-                raise ValueError(
-                    f"Could not find the currently requested flash attention implementation at `{implementation}`."
-                    "Make sure that you request a valid kernel from the hub, e.g. `kernels-community/flash-attn2`."
-                )
-            if flash_attn_func is None:
-                logger.warning(
-                    f"The loaded flash attention implementation at `{implementation}` only supports varlen, i.e. "
-                    "it can only be used with continuous batching and does not support the full functionality for "
-                    "the base transformers generation methods."
-                )
-            if flash_attn_with_kvcache is None:
-                logger.warning(
-                    f"The loaded flash attention implementation at `{implementation}` does not support block tables, so"
-                    " the full performances of continuous batching will not be achieved, only the varlen path will be "
-                    "used."
-                )
+        if flash_attn_func is None:
+            logger.warning(
+                f"The loaded flash attention implementation at `{implementation}` only supports varlen, i.e. "
+                "it can only be used with continuous batching and does not support the full functionality for "
+                "the base transformers generation methods."
+            )
+        if flash_attn_with_kvcache is None:
+            logger.warning(
+                f"The loaded flash attention implementation at `{implementation}` does not support block tables, so"
+                " the full performances of continuous batching will not be achieved, only the varlen path will be "
+                "used."
+            )
 
     return flash_attn_func, flash_attn_varlen_func, flash_attn_with_kvcache, pad_input, unpad_input
 
@@ -257,7 +326,7 @@ def _lazy_define_process_function(flash_function):
 
 def lazy_import_flash_attention(
     implementation: str | None, attention_wrapper: Callable | None = None, allow_all_kernels: bool = False
-):
+) -> tuple[tuple[Callable, Callable, Callable, Callable, Callable], tuple[Callable, Callable]]:
     """
     Lazily import flash attention and return the respective functions + flags.
 
@@ -268,30 +337,33 @@ def lazy_import_flash_attention(
     if implementation is None and _loaded_implementation is None:
         raise ValueError("Could not find any flash attn implementation based on your environment.")
 
-    global _flash_fn, _flash_varlen_fn, _flash_with_kvcache_fn, _pad_fn, _unpad_fn, _process_flash_kwargs_fn
+    global _flash_fn, _flash_varlen_fn, _flash_with_kvcache_fn, _pad_fn, _unpad_fn
+    global _process_flash_kwargs_fn, _process_with_kvcache_kwargs_fn
     if implementation is not None and _loaded_implementation != implementation:
-        _loaded_implementation = implementation
-
         _flash_fn, _flash_varlen_fn, _flash_with_kvcache_fn, _pad_fn, _unpad_fn = _lazy_imports(
             implementation, attention_wrapper, allow_all_kernels=allow_all_kernels
         )
-        # Block-sparse kernels register their own attention interface and expose no varlen fn to introspect;
-        # skip building the kwargs-support map (it is only consumed by the flash varlen path they never take).
-        _process_flash_kwargs_fn = _lazy_define_process_function(_flash_varlen_fn) if _flash_varlen_fn else None
+        # Only mark the implementation as loaded once the import succeeded, so that a failed load is retried
+        _loaded_implementation = implementation
 
-    return (_flash_fn, _flash_varlen_fn, _flash_with_kvcache_fn, _pad_fn, _unpad_fn), _process_flash_kwargs_fn
+        # Paged flash attention is not compatible with torch.compile, so we decorate it here (unless it doesnt exist)
+        if _flash_with_kvcache_fn is not None:
+            _flash_with_kvcache_fn = torch.compiler.disable(_flash_with_kvcache_fn)
 
+        # Some kernels, like the MSA kernel from minimax, have no varlen function. In this case, the varlen path
+        # can never be used, so no need to build a processing function for it, just return a dict builder.
+        _process_flash_kwargs_fn = (
+            _lazy_define_process_function(_flash_varlen_fn) if _flash_varlen_fn is not None else dict
+        )
+        # Similarly, some kernels don't have a kvcache function
+        _process_with_kvcache_kwargs_fn = (
+            _lazy_define_process_function(_flash_with_kvcache_fn) if _flash_with_kvcache_fn is not None else dict
+        )
 
-def lazy_import_paged_flash_attention(implementation: str | None, allow_all_kernels: bool = False):
-    """
-    Same as `lazy_import_flash_attention` but explicitly wrapping it with the paged implementation.
-    """
-    from .integrations.flash_paged import paged_attention_forward
-
-    (_, flash_attn_varlen_func, flash_attn_with_kvcache_fn, _, _), _ = lazy_import_flash_attention(
-        implementation, attention_wrapper=paged_attention_forward, allow_all_kernels=allow_all_kernels
+    return (
+        (_flash_fn, _flash_varlen_fn, _flash_with_kvcache_fn, _pad_fn, _unpad_fn),
+        (_process_flash_kwargs_fn, _process_with_kvcache_kwargs_fn),
     )
-    return flash_attn_varlen_func, flash_attn_with_kvcache_fn
 
 
 def _index_first_axis(tensor, indices):
@@ -393,6 +465,7 @@ def _upad_input(
     attention_mask: torch.Tensor,
     query_length: int,
     unpad_input_func,
+    is_causal: bool = True,
 ):
     """
     Unpads query, key, and values tensors, using a single dimension for all tokens even though they belong to different batches.
@@ -412,6 +485,9 @@ def _upad_input(
             Target length.
         unpad_input_func:
             The function to use for unpadding the input tensors.
+        is_causal (`bool`, *optional*, defaults to `True`):
+            Whether the attention is causal. For non-causal attention whose queries are not the last `query_length`
+            positions of the keys (e.g. cross-attention over padded keys), every query is kept.
 
     Return:
         query_layer (`torch.Tensor`):
@@ -450,6 +526,14 @@ def _upad_input(
         )  # There is a memcpy here, that is very bad.
         indices_q = cu_seqlens_q[:-1]
         query_layer = query_layer.squeeze(1)
+    elif not is_causal:  # encoder-decoder case
+        # Mask does not tell how long queries actually are: so we keep them all
+        query_layer = query_layer.reshape(batch_size * query_length, *query_layer.shape[2:])
+        indices_q = torch.arange(batch_size * query_length, device=query_layer.device)
+        cu_seqlens_q = torch.arange(
+            0, (batch_size + 1) * query_length, query_length, dtype=torch.int32, device=query_layer.device
+        )
+        max_seqlen_in_batch_q = query_length
     else:
         # The -q_len: slice assumes left padding.
         attention_mask = attention_mask[:, -query_length:]
@@ -548,15 +632,18 @@ def _is_packed_sequence(position_ids, batch_size):
     Check the position ids whether packed sequences are indicated or not
         1. Position ids exist
         2. Flattened sequences only are supported
-        3. Compile-friendly `not (torch.diff(position_ids, dim=-1) >= 0).all()`, i.e. we have multiple increasing sequences
+        3. More than one position, as a single position (decode) is a single sequence
+        4. Compile-friendly `not (torch.diff(position_ids, dim=-1) >= 0).all()`, i.e. we have multiple increasing sequences
+
+    1. to 3. only look at shapes, while 4. reads the values and forces a device sync in every layer.
     """
-    if position_ids is None:
+    if position_ids is None or batch_size != 1 or position_ids.shape[-1] == 1:
         return False
 
     increasing_position_sequences = (
         torch.arange(position_ids.shape[1], device=position_ids.device) + position_ids.min()
     )
-    return batch_size == 1 and (increasing_position_sequences - position_ids).abs().sum().bool()
+    return (increasing_position_sequences - position_ids).abs().sum().bool()
 
 
 def fa_peft_integration_check(
@@ -604,7 +691,7 @@ def _process_flash_attention_kwargs(
     is_causal: bool,
     dropout: float = 0.0,
     softmax_scale: float | None = None,
-    sliding_window: int | None = None,
+    sliding_window: int | tuple[int, int] | None = None,
     use_top_left_mask: bool = False,
     softcap: float | None = None,
     deterministic: bool | None = None,
@@ -612,6 +699,9 @@ def _process_flash_attention_kwargs(
     max_seqlen_q: int | torch.IntTensor | None = None,
     max_seqlen_k: int | torch.IntTensor | None = None,
     supports_mapping: dict[str, bool] | None = None,
+    block_table: torch.Tensor | None = None,
+    cache_seqlens: torch.Tensor | None = None,
+    qv: torch.Tensor | None = None,
     **kwargs,
 ):
     """
@@ -631,8 +721,9 @@ def _process_flash_attention_kwargs(
             Attention dropout.
         softmax_scale (`float`, *optional*):
             The scaling of QK^T before applying softmax. Default to `1 / sqrt(head_dim)`.
-        sliding_window (`int`, *optional*):
-            The size of the sliding window, i.e. we look at a max of `sliding_window` tokens back.
+        sliding_window (`int` or `tuple[int, int]`, *optional*):
+            The size of the sliding window, i.e. we look at a max of `sliding_window` tokens back. A tuple sets an
+            asymmetric window as the inclusive `(left, right)` bounds of the flash attention API.
         use_top_left_mask (`bool`):
             Deprecated behavior of older versions of flash attention requiring different masking.
         softcap (`float`, *optional*):
@@ -645,6 +736,13 @@ def _process_flash_attention_kwargs(
             The maximum sequence length in the query tensor during a varlen forward.
         max_seqlen_k (`Union[int, torch.IntTensor]`, *optional*):
             The maximum sequence length in the key/value tensor during a varlen forward.
+        block_table (`torch.Tensor`, *optional*):
+            The block table used by paged flash attention to know where to read and write the KV cache.
+        cache_seqlens (`torch.Tensor`, *optional*):
+            The number of cache tokens per sequence. Used by paged flash to know how much KV cache to read and write.
+        qv (`torch.Tensor`, *optional*):
+            Only used in MLA models when attention is computed on compressed KV latents: `qv` are extra query states
+            with the head dimension of the values, scored against the values and added to the attention scores.
     Return:
         flash_kwargs (`dict`):
             A dict of kwargs that are requested and supported.
@@ -657,26 +755,50 @@ def _process_flash_attention_kwargs(
     if supports_mapping["dropout_p"]:
         flash_kwargs["dropout_p"] = dropout
 
-    if supports_mapping["window_size"] and sliding_window is not None and key_length > sliding_window:
-        # The flash attention API sets inclusive boundaries, i.e. (4, 0) would take 4 tokens to the left
-        # and the current token for a total size of 5. However, we usually define our window sizes by
-        # their total window size (when causal). Encoder models as of now seldom use SWA and when they
-        # do, they must align with this symmetric logic, i.e. for a total of `2*sliding_window + 1`.
-        flash_kwargs["window_size"] = (sliding_window - 1, sliding_window - 1)
+    if supports_mapping["window_size"]:
+        if isinstance(sliding_window, tuple):
+            # Asymmetric windows are passed as is, i.e. as the inclusive (left, right) bounds of the flash
+            # attention API
+            flash_kwargs["window_size"] = sliding_window
+        elif sliding_window is not None and key_length > sliding_window:
+            # The flash attention API sets inclusive boundaries, i.e. (4, 0) would take 4 tokens to the left
+            # and the current token for a total size of 5. However, we usually define our window sizes by
+            # their total window size (when causal). Encoder models as of now seldom use SWA and when they
+            # do, they must align with this symmetric logic, i.e. for a total of `2*sliding_window + 1`.
+            flash_kwargs["window_size"] = (sliding_window - 1, sliding_window - 1)
 
     if supports_mapping["deterministic"]:
         flash_kwargs["deterministic"] = (
             deterministic if deterministic is not None else os.getenv("FLASH_ATTENTION_DETERMINISTIC", "0") == "1"
         )
 
-    if supports_mapping["softcap"] and softcap is not None:
-        flash_kwargs["softcap"] = softcap
-
-    if ((legacy_sink_param := supports_mapping["s_aux"]) or supports_mapping["learnable_sink"]) and s_aux is not None:
-        if legacy_sink_param:
-            flash_kwargs["s_aux"] = s_aux  # e.g. FA3 (vllm)
+    if softcap is not None:
+        if supports_mapping["softcap"]:
+            flash_kwargs["softcap"] = softcap
         else:
+            raise ValueError(
+                "This flash attention implementation does not support `softcap`. Try using `eager` or `flex_attention` instead."
+            )
+
+    if s_aux is not None:
+        if supports_mapping["s_aux"]:
+            flash_kwargs["s_aux"] = s_aux  # e.g. FA3 (vllm)
+        elif supports_mapping["learnable_sink"]:
             flash_kwargs["learnable_sink"] = s_aux  # FA4
+
+    if block_table is not None:
+        if supports_mapping["block_table"]:
+            flash_kwargs["block_table"] = block_table  # FA2, FA3, ...
+        elif supports_mapping["page_table"]:
+            flash_kwargs["page_table"] = block_table  # FA3 (vllm)
+
+    if supports_mapping["cache_seqlens"] and cache_seqlens is not None:
+        flash_kwargs["cache_seqlens"] = cache_seqlens
+
+    if qv is not None:
+        if not supports_mapping["qv"]:
+            raise ValueError("This flash attn implementation does not support `qv`. Expand the MLA latents instead.")
+        flash_kwargs["qv"] = qv
 
     # There is a limitation of the flash attention API, as the function `flash_attn_varlen_func`
     # may require `max_length_q`, `max_length_k` to be passed as `int` and not `torch.Tensor`.
@@ -711,7 +833,7 @@ def _flash_attention_forward(
     dropout: float = 0.0,
     position_ids: torch.Tensor | None = None,
     softmax_scale: float | None = None,
-    sliding_window: int | None = None,
+    sliding_window: int | tuple[int, int] | None = None,
     use_top_left_mask: bool = False,
     softcap: float | None = None,
     deterministic: bool | None = None,
@@ -721,6 +843,10 @@ def _flash_attention_forward(
     max_length_k: int | None = None,
     target_dtype: torch.dtype | None = None,
     attn_implementation: str | None = None,
+    block_table: torch.Tensor | None = None,
+    k_cache: torch.Tensor | None = None,
+    v_cache: torch.Tensor | None = None,
+    qv: torch.Tensor | None = None,
     **kwargs,
 ):
     """
@@ -741,19 +867,33 @@ def _flash_attention_forward(
             position of padding tokens and 1 for the position of non-padding tokens.
         attn_implementation (`str`, *optional*):
             The attention implementation to use. If None, will default to the one based on the environment.
+        qv (`torch.Tensor`, *optional*):
+            Only used in MLA models when attention is computed on compressed KV latents: `qv` are extra query states
+            with the head dimension of the values, scored against the values and added to the attention scores. Not
+            supported with a block table yet.
     """
-    (flash_fn, flash_varlen_fn, _, pad_fn, unpad_fn), process_flash_kwargs_fn = lazy_import_flash_attention(
-        attn_implementation
-    )
+    (
+        (flash_fn, flash_varlen_fn, flash_kvcache_fn, pad_fn, unpad_fn),
+        (process_flash_kwargs_fn, process_paged_kwargs_fn),
+    ) = lazy_import_flash_attention(attn_implementation)
+    batch_size = query_states.size(0)
 
     # PEFT possibly silently casts tensors to fp32, this potentially reconverts to correct dtype or is a no op
     query_states, key_states, value_states = fa_peft_integration_check(
         query_states, key_states, value_states, target_dtype
     )
 
+    # We will use `flash_varlen_fn` to prevent cross-example attention and also allow padding free approach under two cases:
+    # Case 1. If position ids is provided and the position ids indicate packed sequences, see `_is_packed_sequence`.
+    # Case 2. Some models pass directly pre-computed `cu_seqlens` so we don't need to infer it from position ids. It is
+    # safe to use `flash_varlen_fn` knowing we already have all necessary the kwargs.
+    is_fa_with_varlen_kwargs = all(x is not None for x in (cu_seq_lens_q, cu_seq_lens_k, max_length_q, max_length_k))
+    # We can also use `flash_kvcache_fn` to update the paged cache during the call if the kwargs are provided
+    is_fa_with_paged_kwargs = all(x is not None for x in (block_table, cu_seq_lens_k, k_cache, v_cache))
+
     # Extract the flash attention kwargs that have been requested (and are supported by the implementation)
-    flash_kwargs = partial(
-        process_flash_kwargs_fn,
+    flash_kwargs_fn = partial(
+        process_paged_kwargs_fn if is_fa_with_paged_kwargs else process_flash_kwargs_fn,
         query_length=query_length,
         key_length=key_states.size(1),
         is_causal=is_causal,
@@ -766,75 +906,53 @@ def _flash_attention_forward(
         **kwargs,
     )
 
-    # We will use `flash_varlen_fn` to prevent cross-example attention and also allow padding free approach under two cases:
-    # Case 1. If position ids is provided and the position ids indicate packed sequences, see `_is_packed_sequence`.
-    # Case 2. Some models pass directly pre-computed `cu_seqlens` so we don't need to infer it from position ids. It is safe to
-    # use `flash_varlen_fn` knowing we already have all necessary the kwargs.
-    #
-    # NOTE: it is user's responsibility to take care of flattening `position_ids` if that's needed by the model.
-    # See #39121 for more information.
-    is_fa_with_position_ids = _is_packed_sequence(position_ids, batch_size=query_states.size(0))
-    is_fa_with_varlen_kwargs = all(
-        kwarg is not None for kwarg in (cu_seq_lens_q, cu_seq_lens_k, max_length_q, max_length_k)
-    )
+    # There is a block table: we use the paged flash function to compute attention and update the cache
+    if is_fa_with_paged_kwargs:
+        if qv is not None:
+            raise ValueError("`qv` is not supported with a block table: MLA layers must expand their latents.")
+        # Flash paged happens in [seq_len, 1, num_heads, head_dim] format to match the cache
+        q, k, v = (x.reshape(-1, 1, *x.shape[-2:]) for x in (query_states, key_states, value_states))
+        # NOTE: here k.size(0) is the number of sequences because this is decode only (for now)
+        cache_seqlens = cu_seq_lens_k[1 : k.size(0) + 1] - cu_seq_lens_k[: k.size(0)] - 1
+        flash_kwargs = flash_kwargs_fn(
+            max_seqlen_q=max_length_q, max_seqlen_k=max_length_k, block_table=block_table, cache_seqlens=cache_seqlens
+        )
+        out = flash_kvcache_fn(q, k_cache, v_cache, k, v, **flash_kwargs)
+        out = out[0] if isinstance(out, tuple) else out
+        return out.view(batch_size, -1, *out.shape[-2:])
 
-    # Contains at least one padding token in the sequence
+    # Contains at least one padding token in the sequence: unpad compute cu_seqlen and max_length from attention mask
     if attention_mask is not None:
         q, k, v, indices_q, (cu_seq_lens_q, cu_seq_lens_k), (max_length_q, max_length_k) = _upad_input(
-            query_states, key_states, value_states, attention_mask, query_length, unpad_fn
+            query_states, key_states, value_states, attention_mask, query_length, unpad_fn, is_causal=is_causal
         )
+        qv = _index_first_axis(qv, indices_q) if qv is not None else None
+        flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k, qv=qv)
+        out = flash_varlen_fn(q, k, v, cu_seqlens_q=cu_seq_lens_q, cu_seqlens_k=cu_seq_lens_k, **flash_kwargs)
+        out = out[0] if isinstance(out, tuple) else out
+        return pad_fn(out, indices_q, batch_size, query_length)
 
-        # TODO for now this is required to work with
-        # https://huggingface.co/kernels-community/metal-flash-sdpa/blob/main/torch-ext/metal_flash_sdpa/__init__.py
-        if "mps" in str(q.device):
-            cu_seq_lens_k = cu_seq_lens_k.clone()
+    # Padding free (i.e. sequences flattened into one total sequence) and cu_seqlen and max_length are provided
+    if is_fa_with_varlen_kwargs:
+        q, k, v = (x.reshape(-1, *x.shape[-2:]) for x in (query_states, key_states, value_states))
+        qv = qv.reshape(-1, *qv.shape[-2:]) if qv is not None else None
+        flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k, qv=qv)
+        out = flash_varlen_fn(q, k, v, cu_seqlens_q=cu_seq_lens_q, cu_seqlens_k=cu_seq_lens_k, **flash_kwargs)
+        out = out[0] if isinstance(out, tuple) else out
+        return out.view(batch_size, -1, *out.shape[-2:])
 
-        out_unpad = flash_varlen_fn(
-            q,
-            k,
-            v,
-            cu_seqlens_q=cu_seq_lens_q,
-            cu_seqlens_k=cu_seq_lens_k,
-            **flash_kwargs(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k),
+    # Padding free, but cu_seqlens or max_seqlen are not provided: infer them from position_ids if sequence lengths vary
+    if _is_packed_sequence(position_ids, batch_size):  # this check is expensive so not precomputed
+        # NOTE: it's user's responsibility to take care of flattening `position_ids` if that's needed (cf. #39121)
+        q, k, v, (cu_seq_lens_q, cu_seq_lens_k), (max_length_q, max_length_k) = _prepare_from_posids(
+            query_states, key_states, value_states, position_ids
         )
-        if isinstance(out_unpad, tuple):
-            out_unpad = out_unpad[0]
+        qv = qv.reshape(-1, *qv.shape[-2:]) if qv is not None else None
+        flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k, qv=qv)
+        out = flash_varlen_fn(q, k, v, cu_seqlens_q=cu_seq_lens_q, cu_seqlens_k=cu_seq_lens_k, **flash_kwargs)
+        out = out[0] if isinstance(out, tuple) else out
+        return out.view(batch_size, -1, *out.shape[-2:])
 
-        out = pad_fn(out_unpad, indices_q, query_states.size(0), query_length)
-
-    # Padding free, i.e. sequences flattened into one total sequence
-    elif is_fa_with_varlen_kwargs or is_fa_with_position_ids:
-        if cu_seq_lens_q is None or cu_seq_lens_k is None:
-            q, k, v, (cu_seq_lens_q, cu_seq_lens_k), (max_length_q, max_length_k) = _prepare_from_posids(
-                query_states, key_states, value_states, position_ids
-            )
-        else:
-            q = query_states.reshape(-1, query_states.size(-2), query_states.size(-1))
-            k = key_states.reshape(-1, key_states.size(-2), key_states.size(-1))
-            v = value_states.reshape(-1, value_states.size(-2), value_states.size(-1))
-
-        # TODO for now this is required to work with
-        # https://huggingface.co/kernels-community/metal-flash-sdpa/blob/main/torch-ext/metal_flash_sdpa/__init__.py
-        if "mps" in str(q.device):
-            cu_seq_lens_k = cu_seq_lens_k.clone()
-
-        out = flash_varlen_fn(
-            q,
-            k,
-            v,
-            cu_seqlens_q=cu_seq_lens_q,
-            cu_seqlens_k=cu_seq_lens_k,
-            **flash_kwargs(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k),
-        )
-        if isinstance(out, tuple):
-            out = out[0]
-
-        out = out.view(query_states.size(0), -1, out.size(-2), out.size(-1))
-
-    # No padding
-    else:
-        out = flash_fn(query_states, key_states, value_states, **flash_kwargs())
-        if isinstance(out, tuple):
-            out = out[0]
-
-    return out
+    # Padding free and same sequence lengths: we can run flash (no varlen)
+    out = flash_fn(query_states, key_states, value_states, **flash_kwargs_fn(qv=qv))
+    return out[0] if isinstance(out, tuple) else out

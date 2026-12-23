@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
 import json
 import os
 import shutil
@@ -23,7 +24,7 @@ from pathlib import Path
 
 from huggingface_hub.utils import httpx
 
-from transformers import AutoConfig, BertConfig, Florence2Config, GPT2Config
+from transformers import AutoConfig, BertConfig, Florence2Config, GPT2Config, Sam3TrackerConfig, WhisperConfig
 from transformers.configuration_utils import PreTrainedConfig
 from transformers.testing_utils import TOKEN, TemporaryHubRepo, is_staging_test, require_torch
 
@@ -32,7 +33,16 @@ sys.path.append(str(Path(__file__).parent.parent.parent / "utils"))
 
 from test_module.custom_configuration import CustomConfig  # noqa E402
 
-
+classvar_fields = {
+    "base_config_key",
+    "sub_configs",
+    "attribute_map",
+    "base_model_tp_plan",
+    "base_model_fsdp_plan",
+    "base_model_pp_plan",
+    "base_model_ep_plan",
+    "_auto_class",
+}
 config_common_kwargs = {
     "return_dict": False,
     "output_hidden_states": True,
@@ -150,6 +160,7 @@ class ConfigTestUtils(unittest.TestCase):
                 "_output_attentions",
                 "_attn_implementation_internal",
                 "_experts_implementation_internal",
+                "_post_init_done",
             ],
         )
         keys_with_defaults = [key for key, value in config_common_kwargs.items() if value == getattr(base_config, key)]
@@ -167,12 +178,119 @@ class ConfigTestUtils(unittest.TestCase):
         self.assertNotIsInstance(config.text_config, dict)
         self.assertEqual(config.text_config.__class__.__name__, "CLIPTextConfig")
 
+    def test_nested_subconfig_values_are_independent(self):
+        """Check that nested subconfig defaults and caller-provided values do not leak between instances."""
+        vision_config_dict = {"backbone_feature_sizes": [[36, 36], [18, 18], [9, 9]]}
+        for vision_config in (None, vision_config_dict):
+            with self.subTest(vision_config=vision_config):
+                original_vision_config = copy.deepcopy(vision_config)
+                first_sizes = Sam3TrackerConfig(vision_config=vision_config).vision_config.backbone_feature_sizes
+                second_sizes = Sam3TrackerConfig(vision_config=vision_config).vision_config.backbone_feature_sizes
+                expected_sizes = copy.deepcopy(first_sizes)
+                if original_vision_config is not None:
+                    self.assertEqual(first_sizes, original_vision_config["backbone_feature_sizes"])
+
+                first_sizes[0][0] += 1
+                self.assertEqual(second_sizes, expected_sizes)
+                self.assertNotEqual(first_sizes, second_sizes)
+                self.assertEqual(vision_config, original_vision_config)
+
     def test_from_pretrained_subfolder(self):
         config = BertConfig.from_pretrained("hf-internal-testing/tiny-random-bert-subfolder")
         self.assertIsNotNone(config)
 
         config = BertConfig.from_pretrained("hf-internal-testing/tiny-random-bert-subfolder", subfolder="bert")
         self.assertIsNotNone(config)
+
+    def test_saving_with_custom_fields(self):
+        """
+        Verifies that the serialized `json` file contains only keys that are
+        different from the class defaults. Defaults are not serialized!
+        """
+        config = BertConfig(foo=-1)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config.save_pretrained(tmp_dir)
+            loaded_config = BertConfig.from_pretrained(tmp_dir)
+            self.assertTrue(loaded_config.foo, -1)
+
+            # Base fields are not serialized in config unless it has a non-default value
+            json_dict = PreTrainedConfig._dict_from_json_file(f"{tmp_dir}/config.json")
+            for key in config_common_kwargs:
+                self.assertFalse(key in json_dict)
+
+            # ClassVar fields are never saved as they're NOT supposed to be updated dynamically
+            # These field values are static per each model file (eg. TP/EP/PP plan, sub_configs, etc)
+            for key in classvar_fields:
+                self.assertFalse(key in json_dict)
+
+            # It has to always be saved so we can auto-map when loading
+            self.assertTrue("model_type" in json_dict)
+
+        # Change the default value for some common fields and save again
+        config = BertConfig(output_hidden_states=True, output_attentions=True, is_encoder_decoder=True)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config.save_pretrained(tmp_dir)
+            loaded_config = BertConfig.from_pretrained(tmp_dir)
+            self.assertEqual(loaded_config.output_hidden_states, True)
+            self.assertEqual(loaded_config.output_attentions, True)
+            self.assertEqual(loaded_config.is_encoder_decoder, True)
+
+            # Base fields with non-default value should be in JSON file
+            json_dict = PreTrainedConfig._dict_from_json_file(f"{tmp_dir}/config.json")
+            self.assertEqual(json_dict["output_hidden_states"], True)
+            self.assertEqual(json_dict["output_attentions"], True)
+            self.assertEqual(json_dict["is_encoder_decoder"], True)
+
+    def test_saving_with_custom_fields_nested_configs(self):
+        """
+        Verifies that the serialized `json` file contains only keys that are
+        different from the class defaults for nested config and its subconfigs.
+        Defaults are not serialized!
+        """
+        # For nested configs we follow the same rules per each sub-config
+        config = Florence2Config()
+        config.text_config.foo = -1
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config.save_pretrained(tmp_dir)
+            loaded_config = Florence2Config.from_pretrained(tmp_dir)
+            self.assertTrue(loaded_config.text_config.foo, -1)
+
+            # Base fields are not serialized in config unless it has a non-default value
+            json_dict = PreTrainedConfig._dict_from_json_file(f"{tmp_dir}/config.json")
+            for key in config_common_kwargs:
+                self.assertFalse(key in json_dict)
+                self.assertFalse(key in json_dict["text_config"])
+                self.assertFalse(key in json_dict["vision_config"])
+
+            # ClassVar fields are never saved as they're NOT supposed to be updated dynamically
+            # These field values are static per each model file (eg. TP/EP/PP plan, sub_configs, etc)
+            for key in classvar_fields:
+                self.assertFalse(key in json_dict)
+                self.assertFalse(key in json_dict["text_config"])
+                self.assertFalse(key in json_dict["vision_config"])
+
+            # It has to always be saved so we can auto-map when loading
+            self.assertTrue("model_type" in json_dict)
+            self.assertTrue("model_type" in json_dict["text_config"])
+            self.assertTrue("model_type" in json_dict["vision_config"])
+
+        # Change the default value for some common fields and save again
+        text_config = BertConfig(output_hidden_states=True, output_attentions=True, is_encoder_decoder=True)
+        config = Florence2Config(text_config=text_config, is_encoder_decoder=True)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config.save_pretrained(tmp_dir)
+            loaded_config = Florence2Config.from_pretrained(tmp_dir)
+            self.assertEqual(loaded_config.text_config.output_hidden_states, True)
+            self.assertEqual(loaded_config.text_config.output_attentions, True)
+            self.assertEqual(loaded_config.text_config.is_encoder_decoder, True)
+            self.assertEqual(loaded_config.is_encoder_decoder, True)
+
+            # Base fields with non-default value should be in JSON file
+            json_dict = PreTrainedConfig._dict_from_json_file(f"{tmp_dir}/config.json")
+            self.assertEqual(json_dict["text_config"]["output_hidden_states"], True)
+            self.assertEqual(json_dict["text_config"]["output_attentions"], True)
+            self.assertEqual(json_dict["text_config"]["is_encoder_decoder"], True)
+            self.assertEqual(json_dict["is_encoder_decoder"], True)
 
     def test_cached_files_are_used_when_internet_is_down(self):
         # A mock response for an HTTP head request to emulate server down
@@ -253,6 +371,22 @@ class ConfigTestUtils(unittest.TestCase):
         config.min_length = 0
         self.assertTrue(len(config._get_generation_parameters()) > 0)
 
+    def test_get_generation_parameters_with_declared_fields(self):
+        # Checkpoint values for declared fields remain valid even if the field defaults to None.
+        config = WhisperConfig(suppress_tokens=[1, 2], begin_suppress_tokens=[3])
+        self.assertEqual(config._get_generation_parameters(), {})
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config.save_pretrained(tmp_dir)
+            reloaded_config = WhisperConfig.from_pretrained(tmp_dir)
+        self.assertEqual(reloaded_config.suppress_tokens, [1, 2])
+        self.assertEqual(reloaded_config.begin_suppress_tokens, [3])
+        self.assertEqual(reloaded_config._get_generation_parameters(), {})
+
+        # Generation-only attributes added to the model config must still be rejected.
+        config.min_length = 3
+        self.assertEqual(config._get_generation_parameters(), {"min_length": 3})
+
     def test_loading_config_do_not_raise_future_warnings(self):
         """Regression test for https://github.com/huggingface/transformers/issues/31002."""
         # Loading config should not raise a FutureWarning. It was the case before.
@@ -318,6 +452,25 @@ class ConfigTestUtils(unittest.TestCase):
             config = PreTrainedConfig.from_pretrained(tmpdirname, torch_dtype="float32")
             self.assertEqual(config.dtype, "float32")
 
+    def test_serialized_implementation_keys_are_ignored(self):
+        keys = (
+            "_attn_implementation",
+            "_attn_implementation_internal",
+            "_experts_implementation",
+            "_experts_implementation_internal",
+        )
+        for key in keys:
+            with self.subTest(key=key):
+                config = PreTrainedConfig.from_dict({key: "flash_attention_2"})
+                self.assertIsNone(config._attn_implementation)
+                self.assertIsNone(config._experts_implementation)
+
+                config = PreTrainedConfig.from_dict(
+                    {key: "flash_attention_2"}, attn_implementation="sdpa", experts_implementation="eager"
+                )
+                self.assertEqual(config._attn_implementation, "sdpa")
+                self.assertEqual(config._experts_implementation, "eager")
+
     def test_unserializable_json_is_encoded(self):
         class NewConfig(PreTrainedConfig):
             def __init__(
@@ -358,6 +511,33 @@ class ConfigTestUtils(unittest.TestCase):
         self.assertIsInstance(new_config_instance.inf_positive, float)
         self.assertIsInstance(new_config_instance.inf_negative, float)
         self.assertIsInstance(new_config_instance.nan, float)
+
+
+class ConfigTokenPropagationTest(unittest.TestCase):
+    def test_token_kwarg_forwarded_to_get_config_dict(self):
+        """
+        Regression test: `token` is an explicit parameter of `PreTrainedConfig.from_pretrained`
+        but was not forwarded into `kwargs` before calling `get_config_dict`, so it arrived as
+        `None` in `cached_files`. This broke loading from private/gated repos when `token=` was
+        passed as a kwarg and `HF_TOKEN` env var was not set.
+        """
+        captured = {}
+
+        def fake_get_config_dict(cls, pretrained_model_name_or_path, **kwargs):
+            captured["token"] = kwargs.get("token")
+            raise OSError("stop")  # abort early, we only care about kwargs
+
+        with mock.patch.object(BertConfig, "get_config_dict", classmethod(fake_get_config_dict)):
+            try:
+                BertConfig.from_pretrained("dummy-repo", token="my-secret-token")
+            except OSError:
+                pass
+
+        self.assertEqual(
+            captured.get("token"),
+            "my-secret-token",
+            "token kwarg was not forwarded to get_config_dict",
+        )
 
 
 class ConfigSubclassKwOnlyTest(unittest.TestCase):

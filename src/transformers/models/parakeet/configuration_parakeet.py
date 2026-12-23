@@ -30,6 +30,8 @@ class ParakeetEncoderConfig(PreTrainedConfig):
         The factor by which the input sequence is subsampled.
     subsampling_conv_channels (`int`, *optional*, defaults to 256):
         The number of channels in the subsampling convolution layers.
+    subsampler_hidden_act (`str`, *optional*, defaults to `"relu"`):
+        Activation function of the subsampling convolution layers.
     num_mel_bins (`int`, *optional*, defaults to 80):
         Number of mel features.
     subsampling_conv_kernel_size (`int`, *optional*, defaults to 3):
@@ -57,13 +59,13 @@ class ParakeetEncoderConfig(PreTrainedConfig):
     """
 
     model_type = "parakeet_encoder"
-    keys_to_ignore_at_inference = ["past_key_values"]
 
     hidden_size: int = 1024
     num_hidden_layers: int = 24
     num_attention_heads: int = 8
     intermediate_size: int = 4096
     hidden_act: str = "silu"
+    subsampler_hidden_act: str = "relu"
     attention_bias: bool = True
     convolution_bias: bool = True
     conv_kernel_size: int = 9
@@ -114,7 +116,9 @@ class ParakeetCTCConfig(PreTrainedConfig):
     """
 
     model_type = "parakeet_ctc"
-    sub_configs = {"encoder_config": ParakeetEncoderConfig}
+    sub_configs_defaults = {
+        "encoder_config": ParakeetEncoderConfig,
+    }
 
     vocab_size: int = 1025
     ctc_loss_reduction: str = "mean"
@@ -123,12 +127,8 @@ class ParakeetCTCConfig(PreTrainedConfig):
     pad_token_id: int | None = 1024
 
     def __post_init__(self, **kwargs):
-        if isinstance(self.encoder_config, dict):
-            self.encoder_config = ParakeetEncoderConfig(**self.encoder_config)
-        elif self.encoder_config is None:
-            self.encoder_config = ParakeetEncoderConfig()
-        self.initializer_range = self.encoder_config.initializer_range
         super().__post_init__(**kwargs)
+        self.initializer_range = self.encoder_config.initializer_range
 
 
 @auto_docstring(checkpoint="nvidia/parakeet-rnnt-0.6b")
@@ -162,7 +162,7 @@ class ParakeetRNNTConfig(PreTrainedConfig):
     """
 
     model_type = "parakeet_rnnt"
-    sub_configs = {"encoder_config": ParakeetEncoderConfig}
+    sub_configs_defaults = {"encoder_config": ParakeetEncoderConfig}
 
     vocab_size: int = 8193
     decoder_hidden_size: int = 640
@@ -175,12 +175,8 @@ class ParakeetRNNTConfig(PreTrainedConfig):
     is_encoder_decoder: bool = True
 
     def __post_init__(self, **kwargs):
-        if isinstance(self.encoder_config, dict):
-            self.encoder_config = ParakeetEncoderConfig(**self.encoder_config)
-        elif self.encoder_config is None:
-            self.encoder_config = ParakeetEncoderConfig()
-        self.initializer_range = self.encoder_config.initializer_range
         super().__post_init__(**kwargs)
+        self.initializer_range = self.encoder_config.initializer_range
 
 
 @auto_docstring(checkpoint="nvidia/parakeet-tdt-0.6b-v3")

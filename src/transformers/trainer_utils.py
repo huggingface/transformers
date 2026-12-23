@@ -279,6 +279,63 @@ def get_last_checkpoint(folder):
     return os.path.join(folder, max(checkpoints, key=lambda x: int(_re_checkpoint.search(x).groups()[0])))
 
 
+def split_bucket_id(bucket_id: str) -> tuple[str, str]:
+    """Split a bucket id with an optional sub-path into `(bucket, prefix)`.
+
+    Buckets are identified by exactly two path components (`namespace/name`); anything beyond that is a
+    prefix inside the bucket, e.g. `"ns/name/expt-1"` -> `("ns/name", "expt-1")`. The prefix is `""` when
+    the id is a plain bucket.
+    """
+    components = bucket_id.strip("/").split("/")
+    return "/".join(components[:2]), "/".join(components[2:])
+
+
+def download_checkpoint_from_bucket(checkpoint_uri: str, output_dir: str, token: str | None = None) -> str:
+    """Download a specific bucket checkpoint into `output_dir` and return its local path.
+
+    `checkpoint_uri` is a full bucket handle, e.g. `hf://buckets/namespace/name/checkpoint-500` (possibly
+    with a prefix inside the bucket, e.g. `hf://buckets/namespace/name/expt-1/checkpoint-500`). The
+    checkpoint is placed at `output_dir/<last path component>` (e.g. `output_dir/checkpoint-500`) so the
+    step is recovered on resume.
+    """
+    from .utils.hub import hf_api
+
+    dest = os.path.join(output_dir, os.path.basename(checkpoint_uri.rstrip("/")))
+    os.makedirs(dest, exist_ok=True)
+    hf_api().sync_bucket(checkpoint_uri, dest, token=token, quiet=True)
+    return dest
+
+
+def download_latest_checkpoint_from_bucket(bucket_id: str, output_dir: str, token: str | None = None) -> str | None:
+    """Download the latest `checkpoint-<step>` from `bucket_id` into `output_dir`.
+
+    `bucket_id` may include a prefix inside the bucket (e.g. `"ns/name/expt-1"`), in which case the latest
+    checkpoint under that prefix is downloaded. Returns the local checkpoint path (named `checkpoint-<step>`
+    so the step is recovered on resume), or `None` if the bucket holds no checkpoint.
+    """
+    from .utils.hub import hf_api
+
+    bucket, prefix = split_bucket_id(bucket_id)
+    # Scope the listing to the prefix when there is one (trailing "/" so "expt-1" doesn't match "expt-10").
+    list_kwargs = {"prefix": f"{prefix}/", "recursive": True} if prefix else {}
+    steps = set()
+    for item in hf_api().list_bucket_tree(bucket, token=token, **list_kwargs):
+        rel = item.path.strip("/")
+        if prefix:
+            if not rel.startswith(f"{prefix}/"):
+                continue
+            rel = rel[len(prefix) + 1 :]
+        top = rel.split("/", 1)[0]  # first path component under the prefix, e.g. "checkpoint-500"
+        suffix = top[len(PREFIX_CHECKPOINT_DIR) + 1 :]
+        if top.startswith(f"{PREFIX_CHECKPOINT_DIR}-") and suffix.isdigit():
+            steps.add(int(suffix))
+    if not steps:
+        return None
+
+    leaf = f"{PREFIX_CHECKPOINT_DIR}-{max(steps)}"
+    return download_checkpoint_from_bucket(f"hf://buckets/{bucket_id}/{leaf}", output_dir, token=token)
+
+
 def sort_checkpoints(
     output_dir: str,
     checkpoint_prefix: str = PREFIX_CHECKPOINT_DIR,
@@ -1172,28 +1229,41 @@ def compare_trainer_and_checkpoint_args(training_args, trainer_state):
 def _align_special_token(name, tokenizer, config, generation_config, updated_tokens, several=False):
     """
     Aligns one special token id held by the configs with the tokenizer, recording the change in `updated_tokens`. A
-    token the tokenizer does not define is left untouched. With `several`, the generation config keeps the tokens it
-    already holds alongside the tokenizer's one, as a list.
+    token the tokenizer does not define is left untouched. With `several`, the alignment only ever adds an id: the
+    generation config keeps the ids it holds, and so does a config that declares a list of them. Nothing here says
+    whether an id the checkpoint declares has become invalid, so none is removed.
     """
     tokenizer_token_id = getattr(tokenizer, name)
     if tokenizer_token_id is None:
         return
+    config_token_ids = getattr(config, name, None)
+    keep_config_existing_tokens = isinstance(config_token_ids, list)
+    if not keep_config_existing_tokens:
+        config_token_ids = [config_token_ids]
     generation_token_ids = getattr(generation_config, name) if generation_config is not None else None
     if not isinstance(generation_token_ids, list):
         generation_token_ids = [generation_token_ids]
 
-    if tokenizer_token_id == getattr(config, name, None) and (
+    if tokenizer_token_id in config_token_ids and (
         generation_config is None or tokenizer_token_id in generation_token_ids
     ):
         return
 
     updated_tokens[name] = tokenizer_token_id
-    setattr(config, name, tokenizer_token_id)
+    if several and keep_config_existing_tokens:
+        # Collapsing the ids the config declares to a single one would drop stop tokens.
+        setattr(config, name, [tokenizer_token_id, *(t for t in config_token_ids if t != tokenizer_token_id)])
+    else:
+        setattr(config, name, tokenizer_token_id)
     if generation_config is None:
         return
     if several:
         # Any of the tokens listed here will halt generation, so the ones already defined are preserved.
-        setattr(generation_config, name, [tokenizer_token_id, *(t for t in generation_token_ids if t is not None)])
+        setattr(
+            generation_config,
+            name,
+            [tokenizer_token_id, *(t for t in generation_token_ids if t is not None and t != tokenizer_token_id)],
+        )
     else:
         setattr(generation_config, name, tokenizer_token_id)
 

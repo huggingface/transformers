@@ -14,7 +14,6 @@
 """Keeping GGUF weights in their blocks instead of unpacking them at load time."""
 
 from ..utils import is_torch_available, is_torch_mps_available, logging
-from ..utils.import_utils import KERNELS_MAX_VERSION, KERNELS_MIN_VERSION, is_kernels_available
 from ..utils.quantization_config import GgufConfig
 from .base import HfQuantizer
 
@@ -42,7 +41,6 @@ class GgufHfQuantizer(HfQuantizer):
     quantization_config: "GgufConfig"
     header: "GgufHeader"  # set by `read_header`, before any of the loading hooks run
     requires_calibration = False
-    requires_parameters_quantization = False
 
     def __init__(self, quantization_config, **kwargs):
         super().__init__(quantization_config, **kwargs)
@@ -70,15 +68,9 @@ class GgufHfQuantizer(HfQuantizer):
         self.kernel = get_gguf_kernel()
         if not self.kernel:
             self.quantization_config.dequantize = True
-            reason = (
-                f"`kernels` is not installed, or not in [{KERNELS_MIN_VERSION}, {KERNELS_MAX_VERSION}) -- install "
-                f"it with `pip install 'kernels>={KERNELS_MIN_VERSION},<{KERNELS_MAX_VERSION}'`"
-                if not is_kernels_available()
-                else "no GGUF matmul kernel is published for this device"
-            )
             logger.warning(
-                f"Dequantizing the whole model, because {reason}. It will need several times the memory the "
-                f"file does, and load more slowly."
+                "Dequantizing the whole model, because no GGUF matmul kernel could be loaded for this device. It will "
+                "need several times the memory the file does, and load more slowly."
             )
             return
 
@@ -98,7 +90,7 @@ class GgufHfQuantizer(HfQuantizer):
 
     def update_attn_implementation(self, config):
         """Remember whether an attention was asked for. The default itself is set once the weights are loaded."""
-        self.attn_requested = config._attn_implementation is not None
+        self.attn_requested = config._is_attn_implementation_set()
         return config
 
     def read_header(self, gguf_file: str):
@@ -125,6 +117,10 @@ class GgufHfQuantizer(HfQuantizer):
             )
         self.dtype = dtype
         return dtype
+
+    def get_new_dtype(self, converter, param, dtype, source_key=None):
+        # supperted architectures will cast themselves.
+        return None if self.supported else super().get_new_dtype(converter, param, dtype, source_key)
 
     def get_state_dict(self, checkpoint_file: str, model):
         """The file's tensors, quantized ones kept as raw blocks."""
@@ -172,7 +168,7 @@ class GgufHfQuantizer(HfQuantizer):
         model._weight_conversions = None
         return model
 
-    def update_weight_conversions(self, weight_conversions):
+    def update_weight_conversions(self, weight_conversions, model):
         """Swap in this file's conversions, dropping the model's own.
 
         The model's describe a safetensors checkpoint, and match nothing in a GGUF.
