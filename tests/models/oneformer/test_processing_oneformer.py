@@ -183,15 +183,14 @@ class OneFormerProcessorTester:
             masks_queries_logits=torch.randn((self.batch_size, self.num_queries, self.height, self.width)),
         )
 
-    def prepare_images_inputs(self, equal_resolution=False, numpify=False, torchify=False):
+    def prepare_images_inputs(self, equal_resolution=False, return_tensors="pil"):
         return prepare_image_inputs(
             batch_size=self.batch_size,
             num_channels=self.num_channels,
             min_resolution=self.min_resolution,
             max_resolution=self.max_resolution,
             equal_resolution=equal_resolution,
-            numpify=numpify,
-            torchify=torchify,
+            return_tensors=return_tensors,
         )
 
 

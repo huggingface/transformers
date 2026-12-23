@@ -506,8 +506,7 @@ class ProcessorTesterMixin:
         max_resolution: int | None = None,
         num_channels: int = 3,
         size_divisor: int | None = None,
-        numpify: bool = False,
-        torchify: bool = False,
+        return_tensors: str = "pil",
         size: list[int] | None = None,
         nested: bool = True,
     ):
@@ -518,8 +517,7 @@ class ProcessorTesterMixin:
             max_resolution=max_resolution,
             num_channels=num_channels,
             size_divisor=size_divisor,
-            numpify=numpify,
-            torchify=torchify,
+            return_tensors=return_tensors,
             size=size or {"height": 400, "width": 30},
             nested=nested,
         )
