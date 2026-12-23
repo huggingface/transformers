@@ -251,6 +251,38 @@ def guard_torch_init_functions():
 
 
 @contextmanager
+def gather_zero3_params_on_init():
+    """
+    Under DeepSpeed ZeRO-3, a parameter is partitioned across the ranks and is empty until it is gathered. Make the
+    init functions of this file gather such a parameter before writing to it, and partition it again afterwards.
+
+    This is needed when `_init_weights` initializes a parameter of a child module (e.g. `module.q_proj.weight` for
+    an attention module), as only the parameters of the module itself are gathered at that point.
+    """
+    import deepspeed
+    from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
+
+    def gather_before_init(init_fn):
+        def init_fn_with_gather(tensor, *args, **kwargs):
+            is_partitioned = getattr(tensor, "ds_status", None) == ZeroParamStatus.NOT_AVAILABLE
+            if not is_partitioned:
+                return init_fn(tensor, *args, **kwargs)
+            with deepspeed.zero.GatheredParameters(tensor, modifier_rank=0):
+                return init_fn(tensor, *args, **kwargs)
+
+        return init_fn_with_gather
+
+    init_fn_names = [*TORCH_INIT_FUNCTIONS, "copy_", "lecun_normal_", "default_flax_embed_init_"]
+    originals = {name: globals()[name] for name in init_fn_names}
+    try:
+        for name, init_fn in originals.items():
+            globals()[name] = gather_before_init(init_fn)
+        yield
+    finally:
+        globals().update(originals)
+
+
+@contextmanager
 def no_init_weights():
     """
     Disable weight initialization both at the torch-level, and at the transformers-level (`init_weights`).

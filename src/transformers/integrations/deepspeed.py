@@ -297,29 +297,18 @@ def initialize_weights_zero3(model):
     `_initialize_weights`, so initialization operates on full tensors instead of empty shards.
 
     `_init_weights` often initializes the parameters of a child as well (e.g. `module.q_proj.weight` for an
-    attention module). Those are gathered one at a time, when the init function is called on them, so that the
-    model is never gathered as a whole.
+    attention module). Those are gathered one at a time by `gather_zero3_params_on_init`, so that the model is
+    never gathered as a whole.
 
     Every rank runs the init, and the values of rank 0 are kept.
     """
     import deepspeed
     import torch
-    from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
 
-    from .. import initialization
+    from ..initialization import gather_zero3_params_on_init, guard_torch_init_functions
     from ..modeling_utils import PreTrainedModel
 
     is_remote_code = model.is_remote_code()
-
-    def gather_before_init(init_fn):
-        def init_fn_with_gather(tensor, *args, **kwargs):
-            is_partitioned = getattr(tensor, "ds_status", None) == ZeroParamStatus.NOT_AVAILABLE
-            if not is_partitioned:
-                return init_fn(tensor, *args, **kwargs)
-            with deepspeed.zero.GatheredParameters(tensor, modifier_rank=0):
-                return init_fn(tensor, *args, **kwargs)
-
-        return init_fn_with_gather
 
     def _apply_zero3(model_or_module, fn):
         for child in model_or_module.children():
@@ -333,18 +322,9 @@ def initialize_weights_zero3(model):
         with deepspeed.zero.GatheredParameters(params, modifier_rank=0):
             fn(model_or_module, is_remote_code)
 
-    init_fn_names = [*initialization.TORCH_INIT_FUNCTIONS, "copy_", "lecun_normal_", "default_flax_embed_init_"]
-    original_init_fns = {name: getattr(initialization, name) for name in init_fn_names}
-    try:
-        for name, init_fn in original_init_fns.items():
-            setattr(initialization, name, gather_before_init(init_fn))
-        with torch.no_grad():
-            # entered after the init functions are replaced, so that the `torch.nn.init` ones gather as well
-            with initialization.guard_torch_init_functions():
-                _apply_zero3(model, model._initialize_weights)
-    finally:
-        for name, init_fn in original_init_fns.items():
-            setattr(initialization, name, init_fn)
+    # `guard_torch_init_functions` comes second, so that the `torch.nn.init` functions gather as well
+    with torch.no_grad(), gather_zero3_params_on_init(), guard_torch_init_functions():
+        _apply_zero3(model, model._initialize_weights)
 
 
 def _apply_weight_conversions_to_state_dict(model, state_dict, weight_mapping):
