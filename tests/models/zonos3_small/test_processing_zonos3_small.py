@@ -38,20 +38,17 @@ if is_torch_available():
 NUM_CODEBOOKS, AUDIO_EOS, AUDIO_PAD = 10, 16, 17
 
 
-@unittest.skip("TODO: remove at release, `Zyphra/ZONOS3-Small` is not public yet")
 @require_torch
 @require_tokenizers
 class Zonos3SmallProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = Zonos3SmallProcessor
-    audio_input_name = "audio_latents"
+    audio_input_name = "audio_values"
 
-    # TODO: at release, "Zyphra/ZONOS3-Small" without a revision
     checkpoint = "Zyphra/ZONOS3-Small"
-    revision = "refs/pr/1"
 
     @classmethod
     def _setup_tokenizer(cls):
-        return AutoTokenizer.from_pretrained(cls.checkpoint, revision=cls.revision)
+        return AutoTokenizer.from_pretrained(cls.checkpoint)
 
     @classmethod
     def _setup_feature_extractor(cls):
@@ -69,7 +66,7 @@ class Zonos3SmallProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             codec_config.encoder_config.semantic_chunk_length = 2
             ZacModel(codec_config).save_pretrained(cls._audio_tokenizer_dir)
         with open(
-            hf_hub_download(cls.checkpoint, "chat_template.jinja", revision=cls.revision),
+            hf_hub_download(cls.checkpoint, "chat_template.jinja"),
             encoding="utf-8",
         ) as f:
             chat_template = f.read()
@@ -117,7 +114,7 @@ class Zonos3SmallProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         )
 
     def test_model_input_names(self):
-        """Overridden: audio latents returned only with clips, labels only with `output_labels=True`."""
+        """Overridden: audio values returned only with clips, labels only with `output_labels=True`."""
         processor = self.get_processor()
 
         inputs = processor(text="speech")
@@ -220,10 +217,10 @@ class Zonos3SmallProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             ["speech[pause:0.35]music[pause:5]", "[speaker:3]music[backchannel:speaker:16]"],
         )
 
-    def test_context_audio_latents(self):
+    def test_context_audio_values(self):
         """
-        Clips -> right-padded `audio_latents`, stride 2 in the system turn and 8 elsewhere, ceil(n / stride) tokens.
-        Common tests only check that `audio_latents` is returned.
+        Clips -> right-padded `audio_values`, stride 2 in the system turn and 8 elsewhere, one latent frame per
+        `hop_length` samples and ceil(frames / stride) tokens. Common tests only check that `audio_values` is returned.
         """
         processor = self.get_processor()
         system_clip, user_clip = self.prepare_audio_inputs()[0], np.zeros(30000, dtype=np.float32)
@@ -234,14 +231,15 @@ class Zonos3SmallProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         )
         alone = [processor(text="⟨user⟩⟨context_audio⟩", audio=[clip]) for clip in (system_clip, user_clip)]
 
-        lengths = [item["audio_latents"].shape[1] for item in alone]
+        lengths = [item["audio_values"].shape[1] for item in alone]
+        num_frames = [-(-length // processor.feature_extractor.hop_length) for length in lengths]
         self.assertEqual(inputs["audio_latents_stride"].tolist(), [2, 8])
-        self.assertEqual(inputs["audio_latents_mask"].sum(-1).tolist(), lengths)
+        self.assertEqual(inputs["audio_values_mask"].sum(-1).tolist(), lengths)
         for index, (item, length) in enumerate(zip(alone, lengths)):
-            torch.testing.assert_close(inputs["audio_latents"][index, :length], item["audio_latents"][0])
-        self.assertTrue((inputs["audio_latents"][0, lengths[0] :] == 0).all())
+            torch.testing.assert_close(inputs["audio_values"][index, :length], item["audio_values"][0])
+        self.assertTrue((inputs["audio_values"][0, lengths[0] :] == 0).all())
         self.assertEqual(
-            self._tokens(processor, inputs).count("⟨context_audio⟩"), -(-lengths[0] // 2) - (-lengths[1] // 8)
+            self._tokens(processor, inputs).count("⟨context_audio⟩"), -(-num_frames[0] // 2) - (-num_frames[1] // 8)
         )
 
     def test_sanitize_control_tokens(self):
@@ -279,7 +277,8 @@ class Zonos3SmallProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
         inputs = processor.apply_transcription_request(clips, prompt=["quiet voice", None], pauses=True)
 
-        latent_tokens = ["⟨context_audio⟩"] * -(-inputs["audio_latents"].shape[1] // 8)
+        num_frames = -(-inputs["audio_values"].shape[1] // processor.feature_extractor.hop_length)
+        latent_tokens = ["⟨context_audio⟩"] * -(-num_frames // 8)
         instruction = processor.tokenizer.tokenize(" quiet voice")
         self.assertEqual(
             self._tokens(processor, inputs, 0),
@@ -436,8 +435,8 @@ class Zonos3SmallProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         Checkpoint processor, tokenizer and codec token layout == model config: special ids, codebooks, strides, and
         every control token of the chat template and the text marks is a single token.
         """
-        processor = Zonos3SmallProcessor.from_pretrained(self.checkpoint, revision=self.revision)
-        config = AutoConfig.from_pretrained(self.checkpoint, revision=self.revision)
+        processor = Zonos3SmallProcessor.from_pretrained(self.checkpoint)
+        config = AutoConfig.from_pretrained(self.checkpoint)
         tokenizer, codec_config = processor.tokenizer, processor.audio_tokenizer.config
         control_tokens = [
             *("⟨system⟩", "⟨user⟩", "⟨assistant⟩", "⟨audio⟩", "⟨end⟩", "⟨stream⟩", "⟨pauses⟩"),
