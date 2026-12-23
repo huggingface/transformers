@@ -33,15 +33,19 @@ from ...utils import TransformersKwargs, auto_docstring, is_torchdynamo_exportin
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
 from ...utils.output_capturing import OutputRecorder, capture_outputs
-from ..bamba.modeling_bamba import apply_mask_to_padding_states, apply_rotary_pos_emb
 from ..gemma.modeling_gemma import GemmaRMSNorm
-from ..gpt_neox.modeling_gpt_neox import GPTNeoXRotaryEmbedding
+from ..gpt_neox.modeling_gpt_neox import GPTNeoXRotaryEmbedding, apply_rotary_pos_emb
 from ..llama.modeling_llama import (
     LlamaForQuestionAnswering,
     LlamaForSequenceClassification,
     LlamaForTokenClassification,
 )
-from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
+from ..mamba.modeling_mamba import (
+    apply_mask_to_padding_states,
+    causal_conv1d_fn,
+    causal_conv1d_forward,
+    causal_conv1d_update,
+)
 from ..mixtral.modeling_mixtral import MixtralForCausalLM
 from ..qwen2_moe.modeling_qwen2_moe import Qwen2MoeExperts, Qwen2MoeSparseMoeBlock, Qwen2MoeTopKRouter
 from ..qwen3_moe.modeling_qwen3_moe import (
@@ -543,9 +547,6 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             all_outputs.append(chunked_attn_out)
             # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
             intermediate_recurrent_states = []
-            # Keep the state at the chunked/recurrent boundary to allow rolling back all sequential tokens
-            if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
-                intermediate_recurrent_states.append(chunked_last_recurrent_state)
             last_recurrent_state = chunked_last_recurrent_state
             for i in range(num_intermediate_recurrent_states):
                 local_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
@@ -801,7 +802,6 @@ class Qwen3NextForCausalLM(MixtralForCausalLM):
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
-        output_router_logits: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs: Unpack[TransformersKwargs],
     ) -> MoeCausalLMOutputWithPast:
@@ -830,7 +830,6 @@ class Qwen3NextForCausalLM(MixtralForCausalLM):
             inputs_embeds=inputs_embeds,
             labels=labels,
             use_cache=use_cache,
-            output_router_logits=output_router_logits,
             logits_to_keep=logits_to_keep,
             **kwargs,
         )

@@ -69,16 +69,17 @@ class Zamba2RMSNormGated(torch.nn.Module):
         return self.weight * hidden_states.to(input_dtype)
 
 
+@use_kernel_forward_from_hub("RMSNorm")
 class Zamba2RMSNorm(nn.Module):
-    def __init__(self, hidden_size, eps=1e-6):
+    def __init__(self, hidden_size, eps: float = 1e-6) -> None:
         """
-        Zamba2RMSNorm is equivalent to T5LayerNorm and LlamaRMSNorm
+        Zamba2RMSNorm is equivalent to T5LayerNorm
         """
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.variance_epsilon = eps
 
-    def forward(self, hidden_states):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
         hidden_states = hidden_states.to(torch.float32)
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
@@ -86,7 +87,7 @@ class Zamba2RMSNorm(nn.Module):
         return self.weight * hidden_states.to(input_dtype)
 
     def extra_repr(self):
-        return f"{self.weight.shape[0]}, eps={self.variance_epsilon}"
+        return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
 class Zamba2RotaryEmbedding(nn.Module):
@@ -699,6 +700,12 @@ def mamba2_scan_forward(
     batch_size, seq_len, _ = hidden_states.shape
     recurrent_state = cache.get_recurrent_state(module.layer_idx, state_idx=0) if cache is not None else None
     A = -torch.exp(module.A_log.float())
+    dt_bias = module.dt_bias
+    dt_softplus = not module.uses_dt_softplus
+    if not dt_softplus:
+        # The recurrent update kernel has no dt_limit argument.
+        dt = F.softplus(dt.float() + dt_bias.float()).clamp(*module.time_step_limit)
+        dt_bias = module.dt_softplus_bias  # Some kernel versions require a bias tensor.
 
     # Recurrent form
     if recurrent_state is not None and seq_len == 1:
@@ -708,12 +715,12 @@ def mamba2_scan_forward(
         B = B.view(batch_size, module.n_groups, module.ssm_state_size)
         C = C.view(batch_size, module.n_groups, module.ssm_state_size)
         D = module.D[:, None].expand(-1, module.head_dim)
-        dt_bias = module.dt_bias[:, None].expand(-1, module.head_dim)
+        dt_bias = dt_bias[:, None].expand(-1, module.head_dim)
         # We need to clone here because the kernel below updates it in-place, and we want out-of-place for the Cache in case
         # we record the history
         next_state = recurrent_state.clone()
         scan_output = mamba2_selective_state_update(
-            next_state, hidden_states, dt, A, B, C, D, z=None, dt_bias=dt_bias, dt_softplus=True, **kwargs
+            next_state, hidden_states, dt, A, B, C, D, z=None, dt_bias=dt_bias, dt_softplus=dt_softplus, **kwargs
         )
         cache.update_recurrent_state(next_state, module.layer_idx)
         return scan_output.view(batch_size, 1, -1)
@@ -745,8 +752,8 @@ def mamba2_scan_forward(
         D=module.D,
         z=None,
         return_final_states=cache is not None,
-        dt_bias=module.dt_bias,
-        dt_softplus=True,
+        dt_bias=dt_bias,
+        dt_softplus=dt_softplus,
         initial_states=recurrent_state,
         dt_limit=module.time_step_limit,
         **kwargs,
@@ -763,9 +770,6 @@ def mamba2_scan_forward(
     last_recurrent_state = (
         last_scan_recurrent_state if last_scan_recurrent_state is not None else A.new_zeros(B.shape[0], *A.shape)
     )
-    # Keep the state at the scan/recurrent boundary to allow rolling back all sequential tokens
-    if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
-        intermediate_recurrent_states.append(last_recurrent_state.clone())
     for i in range(num_intermediate_recurrent_states):
         local_output = mamba2_selective_state_update(
             last_recurrent_state,
@@ -776,8 +780,8 @@ def mamba2_scan_forward(
             sequential_C[:, i].view(batch_size, module.n_groups, module.ssm_state_size),
             module.D[:, None].expand(-1, module.head_dim),
             z=None,
-            dt_bias=module.dt_bias[:, None].expand(-1, module.head_dim),
-            dt_softplus=True,
+            dt_bias=dt_bias[:, None].expand(-1, module.head_dim),
+            dt_softplus=dt_softplus,
             **kwargs,
         )
         # Combine them
@@ -882,6 +886,12 @@ class Zamba2MambaMixer(nn.Module):
 
         # time step projection (discretization)
         self.dt_bias = nn.Parameter(torch.empty(self.num_heads))
+        self.uses_dt_softplus = self.time_step_limit is not None and (
+            self.time_step_limit[0] > 0.0 or self.time_step_limit[1] < float("inf")
+        )
+        self.dt_softplus_bias = (
+            nn.Buffer(torch.zeros_like(self.dt_bias), persistent=False) if self.uses_dt_softplus else None
+        )
 
         # S4D real initialization. These are not discretized!
         # The core is to load them, compute the discrete states, then write the updated state. Keeps the memory bounded
@@ -1214,6 +1224,8 @@ class Zamba2PreTrainedModel(PreTrainedModel):
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, Zamba2MambaMixer):
+            if module.dt_softplus_bias is not None:
+                init.zeros_(module.dt_softplus_bias)
             dt = torch.exp(
                 torch.rand(self.config.n_mamba_heads)
                 * (math.log(self.config.time_step_max) - math.log(self.config.time_step_min))

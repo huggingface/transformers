@@ -2189,7 +2189,7 @@ class EdgeTamVideoModel(EdgeTamVideoPreTrainedModel):
         )
         return prompt_output
 
-    @torch.inference_mode()
+    @torch.no_grad()
     @auto_docstring(custom_intro="Propagate the objects through a streamed video frame.")
     def forward(
         self,
@@ -3121,7 +3121,7 @@ class EdgeTamVideoModel(EdgeTamVideoPreTrainedModel):
 
         return maskmem_features, maskmem_pos_enc
 
-    @torch.inference_mode()
+    @torch.no_grad()
     @auto_docstring(
         custom_intro="""
         Propagate the objects through the video frames. Used when initializing an inference session with a whole video.

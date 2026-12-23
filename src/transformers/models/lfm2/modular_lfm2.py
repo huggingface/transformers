@@ -37,9 +37,11 @@ from ..llama.modeling_llama import (
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
-from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
-from ..qwen3_next.modeling_qwen3_next import (
+from ..mamba.modeling_mamba import (
     apply_mask_to_padding_states,
+    causal_conv1d_fn,
+    causal_conv1d_forward,
+    causal_conv1d_update,
 )
 from .configuration_lfm2 import Lfm2Config
 

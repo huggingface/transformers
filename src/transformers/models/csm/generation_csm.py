@@ -29,6 +29,7 @@ from ...generation.stopping_criteria import MaxLengthCriteria, StoppingCriteriaL
 from ...generation.utils import GenerateNonBeamOutput
 from ...utils import logging
 from ...utils.deprecation import deprecate_kwarg
+from ...utils.output_capturing import maybe_install_capturing_hooks
 
 
 if TYPE_CHECKING:
@@ -208,6 +209,9 @@ class CsmGenerationMixin(GenerationMixin):
 
         # *************** Csm specific ***************
         model_kwargs.update({"output_hidden_states": True})
+        # Hidden states are always captured here: install the hooks eagerly, the lazy install can't be traced by a
+        # `fullgraph=True` compiled forward
+        maybe_install_capturing_hooks(self)
 
         prefill_consumed = False
         outputs = self._prefill(

@@ -158,6 +158,7 @@ class GraniteSpeech5EncoderAttention(MoonshineStreamingEncoderAttention):
 
     def __init__(self, config: GraniteSpeech5EncoderConfig, layer_idx: int):
         super().__init__(config, layer_idx)
+        del self.sliding_window
         self.context_size = config.context_size
         self.q_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=False)
         self.k_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=False)

@@ -72,7 +72,12 @@ from ..exaone4_5.modeling_exaone4_5 import Exaone4_5_Model
 from ..glm46v.modeling_glm46v import Glm46VForConditionalGeneration
 from ..glm46v.processing_glm46v import Glm46VProcessor
 from ..glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
-from ..glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaAttention, GlmMoeDsaDecoderLayer, GlmMoeDsaIndexer
+from ..glm_moe_dsa.modeling_glm_moe_dsa import (
+    GlmMoeDsaAttention,
+    GlmMoeDsaDecoderLayer,
+    GlmMoeDsaIndexer,
+    GlmMoeDsaIndexerSelector,
+)
 from ..glm_ocr.configuration_glm_ocr import GlmOcrVisionConfig
 from ..glm_ocr.modeling_glm_ocr import (
     GlmOcrVisionBlock,
@@ -84,12 +89,16 @@ from ..glmga.image_processing_glmga import GlmgaImageProcessor, GlmgaImageProces
 from ..glmga.image_processing_pil_glmga import GlmgaImageProcessorPil
 from ..glmga.video_processing_glmga import GlmgaVideoProcessor, GlmgaVideoProcessorInitKwargs
 from ..llama.modeling_llama import LlamaRMSNorm, eager_attention_forward
-from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
+from ..mamba.modeling_mamba import (
+    apply_mask_to_padding_states,
+    causal_conv1d_fn,
+    causal_conv1d_forward,
+    causal_conv1d_update,
+)
 from ..minimax_m3_vl.modeling_minimax_m3_vl import MiniMaxM3VLExperts
 from ..mixtral.modeling_mixtral import load_balancing_loss_func
 from ..qwen2_moe.modeling_qwen2_moe import Qwen2MoeMLP
-from ..qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNormGated
-from ..qwen3_next.modeling_qwen3_next import apply_mask_to_padding_states
+from ..qwen3_next.modeling_qwen3_next import Qwen3NextRMSNormGated
 
 
 logger = logging.get_logger(__name__)
@@ -415,12 +424,12 @@ class Glm5NextTextForgetGate(nn.Module):
 
 
 @use_kernel_forward_from_hub("RMSNormGated")
-class Glm5NextTextRMSNormGated(Qwen3_5RMSNormGated):
+class Glm5NextTextRMSNormGated(Qwen3NextRMSNormGated):
     def __init__(self, hidden_size, eps=1e-6, **kwargs):
         super().__init__(hidden_size, eps, kwargs)
         self.activation = "sigmoid"
 
-    def forward(self, hidden_states, gate=None):
+    def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
 
         # Strict FP32 norm (do not downcast on the weights)
@@ -754,9 +763,6 @@ class Glm5NextTextLinearAttention(nn.Module):
             all_outputs.append(chunked_attn_out)
             # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
             intermediate_recurrent_states = []
-            # Keep the state at the chunked/recurrent boundary to allow rolling back all sequential tokens
-            if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
-                intermediate_recurrent_states.append(chunked_last_recurrent_state)
             last_recurrent_state = chunked_last_recurrent_state
             for i in range(num_intermediate_recurrent_states):
                 local_attn_out, last_recurrent_state = recurrent_kimi_delta_attention(
@@ -800,6 +806,7 @@ def prepare_compression_groups(
     attention_mask: torch.Tensor,
     group_size: int,
     tail: torch.Tensor | None = None,
+    **kwargs: Unpack[TransformersKwargs],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Combine retained history with incoming valid tokens. The attention mask contains
@@ -867,6 +874,7 @@ def select_compression_indices(
     budget: int,
     group_size: int,
     include_tail: bool = True,
+    **kwargs: Unpack[TransformersKwargs],
 ) -> torch.Tensor:
     """
     Select causal groups, excluding incomplete groups from the top-k selection.
@@ -926,14 +934,54 @@ def select_compression_indices(
     )
 
 
+class Glm5NextTextIndexerSelector(GlmMoeDsaIndexerSelector):
+    """
+    Scores the compressed indexer keys against each query and selects the top-k groups, expanded into tokens.
+
+    The scoring logic computes:
+        index_score[b,s,g] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,g,:])))
+    """
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.index_kpool = config.index_kpool
+        self.index_kpool_always_select_tail = config.index_kpool_always_select_tail
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Score groups of tokens: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
+        scores = F.relu(scores * self.softmax_scale)
+
+        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
+        weights = weights * self.n_heads**-0.5
+        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
+
+        return select_compression_indices(
+            scores,
+            attention_mask,
+            self.index_topk,
+            group_size=self.index_kpool,
+            # The tail is not scored but directly taken if true or just dropped if false
+            include_tail=self.index_kpool_always_select_tail,
+            **kwargs,
+        )
+
+
 class Glm5NextTextIndexer(GlmMoeDsaIndexer):
     """GLM DSA indexer with learned key-pool compression."""
 
     def __init__(self, config, layer_idx: int):
         super().__init__(config, layer_idx)
+        self.selector = Glm5NextTextIndexerSelector(config)
 
         self.index_kpool = config.index_kpool
-        self.index_kpool_always_select_tail = config.index_kpool_always_select_tail
         self.index_kpool_compress_ape = nn.Parameter(torch.zeros(self.index_kpool, self.head_dim))
         self.index_kpool_compress_gate = nn.Parameter(torch.zeros(self.head_dim, self.hidden_size))
 
@@ -982,7 +1030,7 @@ class Glm5NextTextIndexer(GlmMoeDsaIndexer):
         states = torch.cat((k, gates), dim=-1)
 
         # Get pools and tails (of keys and gates) of size index_kpool
-        groups, tail = prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail)
+        groups, tail = prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail, **kwargs)
 
         # Compress groups by weighted average
         keys, gates = groups.split(self.head_dim, dim=-1)
@@ -994,22 +1042,7 @@ class Glm5NextTextIndexer(GlmMoeDsaIndexer):
                 k, self.layer_idx, attention_mask, seq_len, group_size=group_size, tail=tail, groups=groups
             )
 
-        # Score groups of tokens
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
-        scores = F.relu(scores * self.softmax_scale)
-
-        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
-        weights = weights * self.n_heads**-0.5
-        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
-
-        return select_compression_indices(
-            scores,
-            attention_mask,
-            self.index_topk,
-            group_size=group_size,
-            # The tail is not scored but directly taken if true or just dropped if false
-            include_tail=self.index_kpool_always_select_tail,
-        )
+        return self.selector(q, k, hidden_states, attention_mask, **kwargs)
 
 
 class Glm5NextTextAttention(GlmMoeDsaAttention):
@@ -1048,7 +1081,7 @@ class Glm5NextTextAttention(GlmMoeDsaAttention):
         if cache is not None:
             k_pass, k_rot = cache.update(k_pass, k_rot, self.layer_idx, kwargs=kwargs)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         if self.indexer is not None:
             topk_indices = self.indexer(
@@ -1406,17 +1439,18 @@ class Glm5NextModel(Exaone4_5_Model, Glm5NextPreTrainedModel):
         Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
         equal to the length of multimodal features. If the lengths are different, an error is raised.
         """
+        device = inputs_embeds.device if inputs_embeds is not None else input_ids.device
         if input_ids is None:
             special_mm_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device)
+                torch.full((), self.config.image_token_id, dtype=torch.long, device=device)
             )
             special_mm_mask = special_mm_mask.all(-1)
             video_start_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.video_start_token_id, dtype=torch.long, device=inputs_embeds.device)
+                torch.full((), self.config.video_start_token_id, dtype=torch.long, device=device)
             )
             video_start_mask = video_start_mask.all(-1)
             video_end_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.video_end_token_id, dtype=torch.long, device=inputs_embeds.device)
+                torch.full((), self.config.video_end_token_id, dtype=torch.long, device=device)
             )
             video_end_mask = video_end_mask.all(-1)
             in_video_span = video_start_mask.cumsum(-1) > video_end_mask.cumsum(-1)
@@ -1431,7 +1465,7 @@ class Glm5NextModel(Exaone4_5_Model, Glm5NextPreTrainedModel):
         special_video_mask = special_mm_mask & in_video_span
 
         n_image_tokens = special_image_mask.sum()
-        special_image_mask = special_image_mask.unsqueeze(-1).to(inputs_embeds.device)
+        special_image_mask = special_image_mask.unsqueeze(-1).to(device)
         if image_features is not None:
             torch_compilable_check(
                 n_image_tokens * inputs_embeds.shape[-1] == image_features.numel(),
@@ -1439,7 +1473,7 @@ class Glm5NextModel(Exaone4_5_Model, Glm5NextPreTrainedModel):
             )
 
         n_video_tokens = special_video_mask.sum()
-        special_video_mask = special_video_mask.unsqueeze(-1).to(inputs_embeds.device)
+        special_video_mask = special_video_mask.unsqueeze(-1).to(device)
         if video_features is not None:
             torch_compilable_check(
                 n_video_tokens * inputs_embeds.shape[-1] == video_features.numel(),
@@ -1551,7 +1585,6 @@ class Glm5NextForConditionalGeneration(Glm46VForConditionalGeneration, Glm5NextP
         pixel_values_videos: torch.Tensor | None = None,
         image_grid_thw: torch.LongTensor | None = None,
         video_grid_thw: torch.LongTensor | None = None,
-        output_router_logits: bool | None = None,
         mm_token_type_ids: torch.IntTensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
@@ -1588,11 +1621,6 @@ class Glm5NextForConditionalGeneration(Glm46VForConditionalGeneration, Glm5NextP
         >>> generated_ids = model.generate(**inputs, max_new_tokens=64)
         ```
         """
-
-        output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.text_config.output_router_logits
-        )
-
         outputs = self.model(
             input_ids=input_ids,
             pixel_values=pixel_values,
@@ -1604,7 +1632,6 @@ class Glm5NextForConditionalGeneration(Glm46VForConditionalGeneration, Glm5NextP
             cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
-            output_router_logits=output_router_logits,
             mm_encoder_outputs=mm_encoder_outputs,
             **kwargs,
         )
@@ -1620,7 +1647,7 @@ class Glm5NextForConditionalGeneration(Glm46VForConditionalGeneration, Glm5NextP
             )
 
         aux_loss = None
-        if output_router_logits:
+        if outputs.router_logits is not None:
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.num_experts,

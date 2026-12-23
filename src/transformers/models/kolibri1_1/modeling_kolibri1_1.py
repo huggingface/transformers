@@ -65,6 +65,7 @@ def select_compression_indices(
     budget: int,
     group_size: int = 1,
     return_groups: bool = False,
+    **kwargs: Unpack[TransformersKwargs],
 ) -> torch.Tensor:
     """
     Select causal groups, allowing incomplete groups to compete within the budget
@@ -124,10 +125,76 @@ def select_compression_indices(
     )
 
 
+class Kolibri1_1IndexerSelector(nn.Module):
+    """
+    Two-stage selection: scores the compressed key groups to select a pool of candidate keys, then scores the individual
+    keys and selects the top-k within that pool. Sink and local tokens are always selected outside the top-k budget.
+    """
+
+    def __init__(self, config: Kolibri1_1Config):
+        super().__init__()
+        self.topk = config.index_topk
+        self.pool_size = config.index_pool_size
+        self.compression = config.index_compression
+        self.num_local_tokens = config.index_num_local_tokens
+        self.num_sink_tokens = config.index_num_sink_tokens
+        self.head_weight = config.head_dim**-0.5 / config.index_num_heads
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        summaries: torch.Tensor | None,
+        attention_mask: torch.Tensor,
+        index_pool: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        kv_length = k.shape[1]
+        group_size = self.compression
+        budget = self.topk + self.num_sink_tokens + self.num_local_tokens
+        positions = torch.arange(kv_length, device=k.device)
+        lengths = attention_mask[:, -q.shape[1] :].unsqueeze(-1)
+
+        if summaries is not None:
+            # Score groups of tokens: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+            scores = torch.einsum("bqhd,bkd->bqhk", q, summaries)
+            scores = scores.relu().sum(dim=-2) * self.head_weight
+
+            # Incomplete groups compete with a zero score
+            blocks = torch.arange(summaries.shape[1], device=k.device)
+            scores = scores.masked_fill(blocks >= lengths // group_size, 0)
+
+            pool_indices = select_compression_indices(
+                scores,
+                attention_mask,
+                self.pool_size // group_size,
+                group_size=group_size,
+                return_groups=True,
+                **kwargs,
+            )
+            index_pool = build_selection_mask(pool_indices, summaries.shape[1])
+
+        # Score individual keys: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q, k)
+        scores = scores.relu().sum(dim=-2) * self.head_weight
+
+        # Restrict selection to the pool, except for short contexts
+        if index_pool is not None:
+            pool = index_pool.repeat_interleave(group_size, dim=-1)[..., :kv_length]
+            scores = scores.masked_fill(~pool & (lengths > budget), float("-inf"))
+
+        # Always select sink and local tokens
+        mandatory = (positions < self.num_sink_tokens) | (positions >= lengths - self.num_local_tokens)
+        scores = scores.masked_fill(mandatory, float("inf"))
+
+        indices = select_compression_indices(scores, attention_mask, budget, **kwargs)
+        return indices, index_pool
+
+
 def nvfp4_fake_quantize(hidden_states: torch.Tensor) -> torch.Tensor:
     """
     Round to NVFP4 and back: E2M1 values with one E4M3 scale per 16 consecutive values of the last dimension, rounded
-    to nearest-even. Kolibri 1.1 was trained with its sparse attention keys and values, and its routing queries and
+    to nearest-even. Bienenelfe 1.1 was trained with its sparse attention keys and values, and its routing queries and
     keys, rounded like this.
     """
     blocks = hidden_states.float().unflatten(-1, (-1, 16))
@@ -156,12 +223,10 @@ class Kolibri1_1Indexer(nn.Module):
         super().__init__()
         self.is_pool_source = layer_idx in config.index_layers
         self.num_heads = config.index_num_heads
-        self.topk = config.index_topk
+        self.budget = config.index_topk + config.index_num_sink_tokens + config.index_num_local_tokens
         self.pool_size = config.index_pool_size
         self.compression = config.index_compression
-        self.num_local_tokens = config.index_num_local_tokens
-        self.num_sink_tokens = config.index_num_sink_tokens
-        self.head_weight = config.head_dim**-0.5 / config.index_num_heads
+        self.selector = Kolibri1_1IndexerSelector(config)
 
     @torch.no_grad()
     def forward(
@@ -174,15 +239,13 @@ class Kolibri1_1Indexer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         seq_length = query_states.shape[-2]
         kv_length = key_states.shape[-2]
-        group_size = self.compression
-        budget = self.topk + self.num_sink_tokens + self.num_local_tokens
         positions = torch.arange(kv_length, device=key_states.device)
-        lengths = attention_mask[:, -seq_length:].unsqueeze(-1)
 
         # Remove left padding, accounting for unused static cache capacity
         start = kv_length + attention_mask[:, :1] - attention_mask[:, -1:]
 
-        if kv_length <= budget:
+        if kv_length <= self.budget:
+            lengths = attention_mask[:, -seq_length:].unsqueeze(-1)
             indices = start.unsqueeze(1) + positions
             return indices.expand(-1, seq_length, -1).masked_fill(positions >= lengths, -1), None
 
@@ -190,44 +253,13 @@ class Kolibri1_1Indexer(nn.Module):
         k = key_states[:, 0]
         k = k.gather(1, (start + positions).clamp_max(kv_length - 1).unsqueeze(-1).expand_as(k))
 
+        summaries = None
         if self.is_pool_source and kv_length > self.pool_size:
             # Mean compression
-            groups = nn.functional.pad(k.float(), (0, 0, 0, (-kv_length) % group_size))
-            summaries = nvfp4_fake_quantize(groups.unflatten(1, (-1, group_size)).mean(dim=2))
+            groups = nn.functional.pad(k.float(), (0, 0, 0, (-kv_length) % self.compression))
+            summaries = nvfp4_fake_quantize(groups.unflatten(1, (-1, self.compression)).mean(dim=2))
 
-            # Score groups of tokens
-            scores = torch.matmul(q, summaries.transpose(-1, -2).unsqueeze(1))
-            scores = scores.relu().sum(dim=-2) * self.head_weight
-
-            # Incomplete groups compete with a zero score
-            blocks = torch.arange(summaries.shape[1], device=k.device)
-            scores = scores.masked_fill(blocks >= lengths // group_size, 0)
-
-            pool_indices = select_compression_indices(
-                scores,
-                attention_mask,
-                self.pool_size // group_size,
-                group_size=group_size,
-                return_groups=True,
-            )
-            index_pool = build_selection_mask(pool_indices, summaries.shape[1])
-
-        # Score individual keys
-        k = nvfp4_fake_quantize(k).float()
-        scores = torch.matmul(q, k.transpose(-1, -2).unsqueeze(1))
-        scores = scores.relu().sum(dim=-2) * self.head_weight
-
-        # Restrict selection to the pool, except for short contexts
-        if index_pool is not None:
-            pool = index_pool.repeat_interleave(group_size, dim=-1)[..., :kv_length]
-            scores = scores.masked_fill(~pool & (lengths > budget), float("-inf"))
-
-        # Always select sink and local tokens
-        mandatory = (positions < self.num_sink_tokens) | (positions >= lengths - self.num_local_tokens)
-        scores = scores.masked_fill(mandatory, float("inf"))
-
-        indices = select_compression_indices(scores, attention_mask, budget)
-        return indices, index_pool
+        return self.selector(q, nvfp4_fake_quantize(k).float(), summaries, attention_mask, index_pool, **kwargs)
 
 
 def rotate_half(x):
@@ -298,6 +330,27 @@ def eager_attention_forward(
     attn_output = attn_output.transpose(1, 2).contiguous()
 
     return attn_output, attn_weights
+
+
+@use_kernel_forward_from_hub("RMSNorm")
+class Kolibri1_1RMSNorm(nn.Module):
+    def __init__(self, hidden_size, eps: float = 1e-6) -> None:
+        """
+        Kolibri1_1RMSNorm is equivalent to T5LayerNorm
+        """
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.variance_epsilon = eps
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+        return self.weight * hidden_states.to(input_dtype)
+
+    def extra_repr(self):
+        return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
 class Kolibri1_1Attention(nn.Module):
@@ -409,27 +462,6 @@ class Kolibri1_1MLP(nn.Module):
     def forward(self, x):
         down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
         return down_proj
-
-
-@use_kernel_forward_from_hub("RMSNorm")
-class Kolibri1_1RMSNorm(nn.Module):
-    def __init__(self, hidden_size, eps: float = 1e-6) -> None:
-        """
-        Kolibri1_1RMSNorm is equivalent to T5LayerNorm
-        """
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(hidden_size))
-        self.variance_epsilon = eps
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.to(torch.float32)
-        variance = hidden_states.pow(2).mean(-1, keepdim=True)
-        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
-        return self.weight * hidden_states.to(input_dtype)
-
-    def extra_repr(self):
-        return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
 @use_experts_implementation
@@ -784,8 +816,8 @@ class Kolibri1_1ForCausalLM(Kolibri1_1PreTrainedModel, GenerationMixin):
         ```python
         >>> from transformers import AutoTokenizer, Kolibri1_1ForCausalLM
 
-        >>> model = Kolibri1_1ForCausalLM.from_pretrained("Aleph-Alpha/Kolibri-1.1")
-        >>> tokenizer = AutoTokenizer.from_pretrained("Aleph-Alpha/Kolibri-1.1")
+        >>> model = Kolibri1_1ForCausalLM.from_pretrained("Aleph-Alpha/Bienenelfe-1.1")
+        >>> tokenizer = AutoTokenizer.from_pretrained("Aleph-Alpha/Bienenelfe-1.1")
 
         >>> prompt = "Hey, are you conscious? Can you talk to me?"
         >>> inputs = tokenizer(prompt, return_tensors="pt")

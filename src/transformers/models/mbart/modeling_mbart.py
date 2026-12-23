@@ -94,9 +94,10 @@ class MBartLearnedPositionalEmbedding(nn.Embedding):
 
         if position_ids is None:
             bsz, seq_len = input_ids.shape[:2]
-            position_ids = torch.arange(
-                cache_length, cache_length + seq_len, dtype=torch.long, device=self.weight.device
-            ).expand(bsz, -1)
+            # Offsetting a fixed-length arange keeps the length static when `cache_length` is data-dependent
+            position_ids = (torch.arange(seq_len, dtype=torch.long, device=self.weight.device) + cache_length).expand(
+                bsz, -1
+            )
         else:
             position_ids = position_ids.unsqueeze(0)
 

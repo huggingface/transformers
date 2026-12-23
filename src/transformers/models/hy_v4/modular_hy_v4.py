@@ -38,7 +38,12 @@ from ..deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4HyperHead,
     DeepseekV4UnweightedRMSNorm,
 )
-from ..deepseek_v32.modeling_deepseek_v32 import DeepseekV32Indexer, prepare_indexer_keys, select_indexer_tokens
+from ..deepseek_v32.modeling_deepseek_v32 import (
+    DeepseekV32Indexer,
+    DeepseekV32IndexerSelector,
+    prepare_indexer_keys,
+    select_indexer_tokens,
+)
 from ..glm4_moe_lite.modeling_glm4_moe_lite import (
     Glm4MoeLiteForCausalLM,
     Glm4MoeLiteMLP,
@@ -202,11 +207,40 @@ class HYV4RotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 
+class HYV4IndexerSelector(DeepseekV32IndexerSelector):
+    def __init__(self, config: HYV4Config):
+        super().__init__(config)
+        self.weights_proj = nn.Linear(config.hidden_size, self.n_heads, bias=False, dtype=torch.float32)
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
+        scores = F.relu(scores)
+
+        # Weight per head and sum across heads: [B, S, 1, H] @ [B, S, H, T] → [B, S, T]
+        # Apply softmax scale later
+        weights = (
+            self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
+            * (self.n_heads**-0.5)
+            * self.softmax_scale
+        )
+        index_scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
+
+        # Convert selection back to its token indices
+        return select_indexer_tokens(index_scores, attention_mask, self.index_topk, **kwargs)
+
+
 class HYV4Indexer(DeepseekV32Indexer):
     def __init__(self, config: HYV4Config, layer_idx: int):
         super().__init__(config, layer_idx)
         self.k_norm = nn.LayerNorm(self.head_dim, eps=config.rms_norm_eps, dtype=torch.float32)
-        self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False, dtype=torch.float32)
 
     @torch.no_grad()
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -237,25 +271,12 @@ class HYV4Indexer(DeepseekV32Indexer):
         k = torch.cat([k_pass, k_rot], dim=-1).squeeze(2)  # [B, S, D]
 
         # Get the raw tokens
-        k = prepare_indexer_keys(k, attention_mask)
+        k = prepare_indexer_keys(k, attention_mask, **kwargs)
 
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
-        scores = F.relu(scores)
-
-        # Weight per head and sum across heads: [B, S, 1, H] @ [B, S, H, T] → [B, S, T]
-        # Apply softmax scale later
-        weights = (
-            self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
-            * (self.n_heads**-0.5)
-            * self.softmax_scale
-        )
-        index_scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
-
-        # Convert selection back to its token indices
-        return select_indexer_tokens(index_scores, attention_mask, self.index_topk)
+        return self.selector(q, k, hidden_states, attention_mask, **kwargs)
 
 
 class HYV4Attention(GlmMoeDsaAttention):
@@ -301,7 +322,7 @@ class HYV4Attention(GlmMoeDsaAttention):
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         # DSA: select this layer's top-k tokens, or reuse the previous full layer's on `"shared"` layers.
         if self.indexer is not None:

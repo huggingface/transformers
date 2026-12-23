@@ -17,14 +17,14 @@ import copy
 import os
 import re
 import sys
-from functools import partial, wraps
+from functools import wraps
 from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
 from safetensors import safe_open
 
-from .cache_utils import Cache
+from .cache_utils import Cache, KVSharingDict
 from .conversion_mapping import get_model_conversion_mapping
 from .core_model_loading import WeightRenaming, convert_and_load_state_dict_in_model
 from .masking_utils import LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING, create_causal_mask
@@ -120,7 +120,11 @@ class ActivationCheckpointingLayer(nn.Module):
                     message = message.rstrip(",") + "."
                     logger.warning_once(message)
 
-                return self._gradient_checkpointing_func(partial(forward, self, **kwargs), *args)
+                kv_before = {k: copy.copy(v) for k, v in kwargs.items() if isinstance(v, KVSharingDict)}
+                try:
+                    return self._gradient_checkpointing_func(lambda *inputs: forward(self, *inputs, **kwargs), *args)
+                finally:
+                    kwargs.update(kv_before)
             return forward(self, *args, **kwargs)
 
         cls.forward = forward_with_checkpointing

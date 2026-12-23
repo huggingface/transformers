@@ -30,8 +30,8 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
 from ..auto import AutoModel
+from ..inkling2.modeling_inkling2 import Inkling2UnweightedRMSNorm
 from ..llama.modeling_llama import eager_attention_forward, rotate_half
-from ..llama4.modeling_llama4 import Llama4TextWeightlessRMSNorm
 from ..phi3.modeling_phi3 import Phi3MLP
 from .configuration_esmfold2 import EsmFold2AtomEncoderConfig, EsmFold2Config, EsmFold2DiffusionModuleConfig
 from .generation_esmfold2 import EsmFold2FoldingMixin
@@ -101,7 +101,7 @@ class EsmFold2LayerNorm(nn.LayerNorm):
         )
 
 
-class EsmFold2RMSNorm(Llama4TextWeightlessRMSNorm):
+class EsmFold2UnweightedRMSNorm(Inkling2UnweightedRMSNorm):
     """Weightless RMSNorm that computes in fp32 and returns its input dtype."""
 
 
@@ -227,8 +227,8 @@ class EsmFold2AtomAttention(nn.Module):
         self.v_proj = nn.Linear(atom_config.hidden_size, atom_config.hidden_size, bias=False)
         self.o_proj = nn.Linear(atom_config.hidden_size, atom_config.hidden_size, bias=False)
         self.gate_proj = nn.Linear(atom_config.hidden_size, atom_config.hidden_size, bias=False)
-        self.q_norm = EsmFold2RMSNorm()
-        self.k_norm = EsmFold2RMSNorm()
+        self.q_norm = EsmFold2UnweightedRMSNorm()
+        self.k_norm = EsmFold2UnweightedRMSNorm()
 
     def forward(
         self,
@@ -281,8 +281,8 @@ class EsmFold2AtomLayer(ActivationCheckpointingLayer):
 
         self.self_attn = EsmFold2AtomAttention(config, atom_config)
         self.mlp = EsmFold2SwiGLU(atom_config.hidden_size, atom_config.intermediate_size)
-        self.input_layernorm = EsmFold2RMSNorm()
-        self.post_attention_layernorm = EsmFold2RMSNorm()
+        self.input_layernorm = EsmFold2UnweightedRMSNorm()
+        self.post_attention_layernorm = EsmFold2UnweightedRMSNorm()
 
     def forward(
         self,

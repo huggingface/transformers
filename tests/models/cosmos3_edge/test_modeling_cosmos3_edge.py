@@ -34,9 +34,11 @@ from transformers.testing_utils import (
 )
 from transformers.video_utils import load_video
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...model_tester_config import ModelTesterConfigMixin
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -102,7 +104,7 @@ class Cosmos3EdgeTextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Cosmos3EdgeTextModelTest(ModelTesterMixin, unittest.TestCase):
+class Cosmos3EdgeTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = Cosmos3EdgeTextModelTester
 
     all_model_classes = (Cosmos3EdgeTextModel,) if is_torch_available() else ()
@@ -192,7 +194,7 @@ class Cosmos3EdgeVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Cosmos3EdgeModelTest(VLMModelTest, unittest.TestCase):
+class Cosmos3EdgeModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Cosmos3EdgeVisionText2TextModelTester
     test_torch_exportable = False  # packed patch spans require data-dependent shape handling
 

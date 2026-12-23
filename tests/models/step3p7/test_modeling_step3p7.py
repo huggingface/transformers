@@ -25,11 +25,13 @@ from transformers.models.step3p7.configuration_step3p7 import (
 from transformers.testing_utils import (
     cleanup,
     require_torch,
+    require_torch_bf16,
     slow,
     torch_device,
 )
 
-from ... import test_modeling_common
+from ... import test_inputs_agnostic_mixin
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -37,6 +39,7 @@ if is_torch_available():
     import torch
 
     from transformers import Step3p7ForConditionalGeneration, Step3p7Model
+    from transformers.models.step3p7.modeling_step3p7 import Step3p7TopKRouter
 
 
 _REAL_CHECKPOINT = "stepfun-ai/Step-3.7-Flash"
@@ -88,7 +91,7 @@ class Step3p7VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Step3p7ModelTest(VLMModelTest, unittest.TestCase):
+class Step3p7ModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Step3p7VisionText2TextModelTester
     # Vision encoder outputs hidden_size*4 channels after the stride-2 conv downsampler,
     # so last_hidden_state.shape[-1] != vision_config.hidden_size
@@ -118,7 +121,7 @@ class Step3p7ModelTest(VLMModelTest, unittest.TestCase):
             ]
 
         with patch.object(
-            test_modeling_common,
+            test_inputs_agnostic_mixin,
             "get_model_conversion_mapping",
             get_model_conversion_mapping_without_fp8_scale,
         ):
@@ -150,6 +153,27 @@ class Step3p7ModelTest(VLMModelTest, unittest.TestCase):
         if model_tester is None:
             model_tester = self.model_tester
         return model_tester.get_config().vision_config.num_hidden_layers
+
+    @require_torch_bf16
+    def test_router_computes_in_float32(self):
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = config.text_config
+        torch.manual_seed(0)
+        router = Step3p7TopKRouter(config)
+        torch.nn.init.normal_(router.weight, std=0.02)
+        router = router.bfloat16().to(torch_device).eval()
+        reference = Step3p7TopKRouter(config).float().to(torch_device).eval()
+        with torch.no_grad():
+            reference.weight.copy_(router.weight)
+            reference.e_score_correction_bias.copy_(router.e_score_correction_bias)
+        hidden_states = torch.randn(1024, config.hidden_size, dtype=torch.bfloat16, device=torch_device)
+
+        with torch.no_grad():
+            actual = router(hidden_states)
+            expected = reference(hidden_states.float())
+        self.assertEqual(actual[0].dtype, torch.float32)
+        for actual_tensor, expected_tensor in zip(actual, expected):
+            torch.testing.assert_close(actual_tensor, expected_tensor, rtol=0, atol=0)
 
 
 @require_torch

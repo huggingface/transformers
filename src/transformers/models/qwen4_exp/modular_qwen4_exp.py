@@ -25,23 +25,28 @@ from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...integrations import use_kernelized_func
+from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_layers import ActivationCheckpointingLayer
-from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, MoeModelOutputWithPast
+from ...modeling_outputs import BaseModelOutputWithPooling, MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
+from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
+from ..gemma.modeling_gemma import GemmaRMSNorm
 from ..glm5_next.modeling_glm5_next import prepare_compression_groups, select_compression_indices
-from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
+from ..mamba.modeling_mamba import (
+    apply_mask_to_padding_states,
+    causal_conv1d_fn,
+    causal_conv1d_forward,
+    causal_conv1d_update,
+)
 from ..qwen3_5.modeling_qwen3_5 import (
     Qwen3_5Attention,
     Qwen3_5GatedDeltaNet,
-    Qwen3_5RMSNorm,
     Qwen3_5TextRotaryEmbedding,
-    apply_mask_to_padding_states,
     eager_attention_forward,
     rotate_half,
     torch_chunk_gated_delta_rule,
@@ -303,19 +308,21 @@ class Qwen4ExpTextRotaryEmbedding(Qwen3_5TextRotaryEmbedding):
     pass
 
 
-@no_inherit_decorator
-class Qwen4ExpTextRMSNorm(Qwen3_5RMSNorm):
+class Qwen4ExpTextRMSNorm(GemmaRMSNorm):
     def __init__(self, hidden_size: int, group_size: int | None = None, eps: float = 1e-6):
         super().__init__(hidden_size, eps=eps)
         self.group_size = group_size
         if group_size is not None and hidden_size % group_size != 0:
             raise ValueError(f"hidden_size ({hidden_size}) must be divisible by group_size ({group_size}).")
 
-    def _norm(self, x: torch.Tensor) -> torch.Tensor:
-        if self.group_size is not None:
-            x = x.reshape(*x.shape[:-1], -1, self.group_size)
-        out = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-        return out.flatten(-2) if self.group_size is not None else out
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        group_size = self.group_size if self.group_size is not None else hidden_states.shape[-1]
+        hidden_states = hidden_states.to(torch.float32).unflatten(-1, (-1, group_size))
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
+        hidden_states = hidden_states.flatten(-2) * (1.0 + self.weight.float())
+        return hidden_states.to(input_dtype)
 
 
 class Qwen4ExpTextRMSNormGated(Qwen3NextRMSNormGated):
@@ -379,6 +386,33 @@ def apply_rotary_pos_emb(q, k=None, cos=None, sin=None, unsqueeze_dim=1):
         return q_rotated
 
 
+class Qwen4ExpTextIndexerSelector(nn.Module):
+    """
+    Scores the compressed key blocks against each query and selects the top blocks, expanded into tokens.
+    """
+
+    def __init__(self, config: Qwen4ExpTextConfig):
+        super().__init__()
+        self.index_head_dim = config.indexer_head_dim
+        self.token_budget = config.indexer_budget
+        self.compress_ratio = config.indexer_compress_ratio
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Score groups of tokens: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
+        scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
+
+        return select_compression_indices(
+            scores, attention_mask, self.token_budget, group_size=self.compress_ratio, **kwargs
+        )
+
+
 class Qwen4ExpTextQSAIndexer(nn.Module):
     """Select QSA token indices from compressed key blocks."""
 
@@ -388,7 +422,6 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         self.index_n_heads = config.indexer_n_heads
         self.index_kv_heads = config.indexer_kv_heads
         self.index_head_dim = config.indexer_head_dim
-        self.token_budget = config.indexer_budget
         self.compress_ratio = config.indexer_compress_ratio
         self.index_qk_proj = nn.Linear(
             config.hidden_size,
@@ -397,6 +430,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         )
         self.q_layernorm = Qwen4ExpTextRMSNorm(self.index_head_dim, eps=config.rms_norm_eps)
         self.k_layernorm = Qwen4ExpTextRMSNorm(self.index_head_dim, eps=config.rms_norm_eps)
+        self.selector = Qwen4ExpTextIndexerSelector(config)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -427,7 +461,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         states = torch.cat((k, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1)
 
         # Get pools and tails (of keys, cos, and sin) of size compress_ratio
-        groups, tail = prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail)
+        groups, tail = prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail, **kwargs)
 
         # Compress pools by mean -> norm -> (grouped) rope
         keys, cos_groups, sin_groups = groups.split([self.index_head_dim, rope_dim, rope_dim], dim=-1)
@@ -442,11 +476,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
                 k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail, groups=groups
             )
 
-        # Score groups of tokens
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
-        scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
-
-        return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size)
+        return self.selector(q, k, attention_mask, **kwargs)
 
 
 class Qwen4ExpTextAttention(Qwen3_5Attention):
@@ -789,6 +819,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
 
         return hidden_states.transpose(1, 2)
 
+    @force_accelerate_hooks("conv1d")
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
@@ -811,7 +842,8 @@ class Qwen4ExpTextPLELayer(nn.Module):
             gated_value = apply_mask_to_padding_states(gated_value, conv_mask)
             gated_value_normed = apply_mask_to_padding_states(gated_value_normed, conv_mask)
         output = gated_value + self._short_conv(gated_value_normed, cache, **kwargs)
-        return output
+        # Under autocast the gate's sum runs in fp32; keep the streams in their own dtype
+        return output.to(hidden_states.dtype)
 
 
 class Qwen4ExpTextDecoderLayer(ActivationCheckpointingLayer):
@@ -966,7 +998,7 @@ class Qwen4ExpTextModel(Qwen3_5MoeTextModel):
         use_cache: bool | None = None,
         ple_input_ids: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPast:
+    ) -> MoeModelOutputWithPast:
         r"""
         ple_input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
             Original token ids used by Per-Layer Embedding (PLE). This is only needed when PLE is enabled and
