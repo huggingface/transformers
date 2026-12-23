@@ -293,9 +293,13 @@ def deepspeed_config():
 def initialize_weights_zero3(model):
     """
     DeepSpeed ZeRO-3 variant of `PreTrainedModel.initialize_weights`. Mirrors the `smart_apply`
-    dispatch logic but gathers each module's partitioned parameters before calling
+    dispatch logic but gathers the partitioned parameters of each module before calling
     `_initialize_weights`, so initialization operates on full tensors instead of empty shards.
     Only rank 0 performs the actual init.
+
+    The parameters of the submodules are gathered as well, because `_init_weights` often initializes the
+    parameters of a child (e.g. `module.q_proj.weight` for an attention module). This means the whole model is
+    gathered when the top-level module is initialized.
     """
     import deepspeed
     import torch
@@ -312,7 +316,7 @@ def initialize_weights_zero3(model):
             else:
                 _apply_zero3(child, fn)
 
-        params = list(model_or_module.parameters(recurse=False))
+        params = list(model_or_module.parameters(recurse=True))
         if params:
             with deepspeed.zero.GatheredParameters(params, modifier_rank=0):
                 if deepspeed.comm.get_rank() == 0:

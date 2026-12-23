@@ -1331,8 +1331,8 @@ class TestNonTrainerIntegrationDeepSpeed(TestCasePlus):
         )
 
     def test_from_config_zero3_composite_model(self):
-        # test that a composite model initializes its sub-models under zero3. Their weights are partitioned into empty
-        # shards, so they have to be gathered before being initialized, exactly like the ones of a single model
+        # test that a composite model is initialized under zero3. The `_init_weights` of its vision tower initializes
+        # the parameters of child modules, which fails on the empty partitioned shards if they are not gathered
         import deepspeed
 
         ds_config = self._get_zero3_ds_config()
@@ -1345,6 +1345,35 @@ class TestNonTrainerIntegrationDeepSpeed(TestCasePlus):
             embeddings = model.get_input_embeddings()
             with deepspeed.zero.GatheredParameters(embeddings.weight, modifier_rank=None):
                 self.assertEqual(embeddings.weight.shape[0], config.get_text_config().vocab_size)
+
+    def test_from_config_zero3_child_parameters_init(self):
+        # `_init_weights` often initializes the parameters of a child module (here `q_proj` of the CLIP attention).
+        # If they are not gathered, the init runs on an empty shard and is silently lost
+        import deepspeed
+
+        from transformers import CLIPTextConfig, CLIPTextModel
+
+        # a large factor, so that the init of the attention is far from the default one of `nn.Linear`
+        config = CLIPTextConfig(
+            vocab_size=100,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            initializer_factor=3.0,
+        )
+        baseline_model = CLIPTextModel._from_config(config)
+        baseline_std = baseline_model.encoder.layers[0].self_attn.q_proj.weight.std().item()
+
+        dschf = HfDeepSpeedConfig(self._get_zero3_ds_config())  # noqa: F841 — prevent GC of weak-ref config
+        with mockenv_context(**self.dist_env_1_gpu):
+            model = CLIPTextModel._from_config(config)
+
+        param = model.encoder.layers[0].self_attn.q_proj.weight
+        with deepspeed.zero.GatheredParameters(param, modifier_rank=None):
+            zero3_std = param.data.float().std().item()
+
+        self.assertAlmostEqual(zero3_std / baseline_std, 1.0, delta=0.3)
 
     def test_init_zero3_missing_params(self):
         # test that zero.Init() for missing parameters works correctly under zero3
