@@ -300,14 +300,22 @@ Recommended practices:
 If you're adding a new decoding loop, you might want to preserve the input preparation present in `generate` (batch expansion, attention masks, logits processors, stopping criteria, etc.). You can also pass a **callable** to `custom_generate` to reuse [`~GenerationMixin.generate`]'s full preparation pipeline while overriding only the decoding loop.
 
 ```py
-def custom_loop(model, input_ids, attention_mask, logits_processor, stopping_criteria, generation_config, **model_kwargs):
-    next_tokens = input_ids
+import torch
+
+def custom_loop(model, input_ids, logits_processor, stopping_criteria, generation_config, **model_kwargs):
+    next_sequence_length = None  # the first forward pass takes the full prompt
     while input_ids.shape[1] < stopping_criteria[0].max_length:
-        logits = model(next_tokens, attention_mask=attention_mask, **model_kwargs).logits
-        next_token_logits = logits_processor(input_ids, logits[:, -1, :])
+        # Select the inputs of this step, then extend the attention mask and position ids for the next one
+        model_inputs = model.prepare_inputs_for_generation(
+            input_ids, next_sequence_length=next_sequence_length, **model_kwargs
+        )
+        outputs = model(**model_inputs)
+        model_kwargs = model._update_model_kwargs_for_generation(outputs, model_kwargs)
+
+        next_token_logits = logits_processor(input_ids, outputs.logits[:, -1, :])
         next_tokens = torch.argmax(next_token_logits, dim=-1)[:, None]
         input_ids = torch.cat((input_ids, next_tokens), dim=-1)
-        attention_mask = torch.cat((attention_mask, torch.ones_like(next_tokens)), dim=-1)
+        next_sequence_length = 1  # the cache holds the previous tokens
     return input_ids
 
 output = model.generate(
