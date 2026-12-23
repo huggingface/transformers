@@ -18,6 +18,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
@@ -31,7 +33,7 @@ from ...utils.type_validators import interval, positive_int_field
 class Zonos3SmallAudioEncoderConfig(PreTrainedConfig):
     r"""
     audio_latent_size (`int`, *optional*, defaults to 1024):
-        Size of the codec latent frames of the context audio.
+        Size of the latent frames of the context audio (the wave encoder's `latent_size`).
     qk_norm_eps (`float`, *optional*, defaults to 1e-06):
         Epsilon of the (unweighted) query and key norms of the attention layers.
 
@@ -72,6 +74,110 @@ class Zonos3SmallAudioEncoderConfig(PreTrainedConfig):
                 f"`hidden_size` ({self.hidden_size}) must be a multiple of `num_attention_heads` "
                 f"({self.num_attention_heads})."
             )
+
+
+def per_stage_to_per_layer_config(config: "Zonos3SmallWaveEncoderConfig") -> dict[int, dict]:
+    """
+    `per_layer_config` of the transformer layers: each layer takes the width, head count, MLP size and sliding window of
+    its stage.
+    """
+    stage_configs = [
+        {
+            "hidden_size": hidden_size,
+            "num_attention_heads": hidden_size // config.head_dim,
+            "num_key_value_heads": hidden_size // config.head_dim,
+            "intermediate_size": hidden_size * config.mlp_ratio,
+            "sliding_window": window,
+        }
+        for hidden_size, window in zip(config.hidden_sizes, config.sliding_windows)
+    ]
+    layer_configs = [stage_config for stage_config, depth in zip(stage_configs, config.depths) for _ in range(depth)]
+    return {layer_idx: dict(layer_config) for layer_idx, layer_config in enumerate(layer_configs)}
+
+
+@auto_docstring(checkpoint="Zyphra/ZONOS3-Small")
+@strict
+class Zonos3SmallWaveEncoderConfig(PreTrainedConfig):
+    r"""
+    patch_sizes (`list[int]`, *optional*, defaults to `[92, 2, 2, 2, 2, 2]`):
+        Downsampling of each stage: it merges `patch_size` consecutive samples (first stage) or tokens into one.
+    hidden_sizes (`list[int]`, *optional*, defaults to `[512, 768, 768, 768, 768, 1280]`):
+        Hidden width of each stage.
+    depths (`list[int]`, *optional*, defaults to `[2, 2, 2, 2, 2, 2]`):
+        Number of layers of each stage.
+    sliding_windows (`list[int]`, *optional*, defaults to `[480, 480, 480, 480, 300, 150]`):
+        Number of tokens each token of a stage attends to, itself and the ones before it.
+    lookahead (`int`, *optional*, defaults to 4):
+        Number of tokens after it each token also attends to.
+    latent_size (`int`, *optional*, defaults to 1024):
+        Width of the latent frames the encoder returns, the audio encoder's `audio_latent_size`.
+    mlp_ratio (`int`, *optional*, defaults to 4):
+        Ratio of the MLP hidden size to the hidden width of a stage.
+    frame_rate (`int`, *optional*, defaults to 15):
+        Number of latent frames per second. With the patch sizes, it sets the rate the encoder runs at internally
+        (`internal_sampling_rate`): the input audio, at `sampling_rate`, is resampled to it.
+    """
+
+    model_type = "zonos3_small_wave_encoder"
+    base_config_key = "wave_encoder_config"
+
+    patch_sizes: list[int] | tuple[int, ...] = (92, 2, 2, 2, 2, 2)
+    hidden_sizes: list[int] | tuple[int, ...] = (512, 768, 768, 768, 768, 1280)
+    depths: list[int] | tuple[int, ...] = (2, 2, 2, 2, 2, 2)
+    sliding_windows: list[int] | tuple[int, ...] = (480, 480, 480, 480, 300, 150)
+    latent_size: int = positive_int_field(default=1024)
+    head_dim: int = positive_int_field(default=64)
+    mlp_ratio: int = positive_int_field(default=4)
+    max_position_embeddings: int = positive_int_field(default=8192)
+    rope_parameters: RopeParameters | dict | None = None
+    hidden_act: str = "gelu"
+    norm_eps: float = interval(min=0.0)(default=1e-5)
+    layer_scale_initial_scale: float = 0.01
+    attention_dropout: float | int = interval(min=0.0, max=1.0)(default=0.0)
+    attention_bias: bool = False
+    sampling_rate: int = positive_int_field(default=44100)
+    frame_rate: int = positive_int_field(default=15)
+    initializer_range: float = interval(min=0.0, max=1.0)(default=0.02)
+    lookahead: int = interval(min=0)(default=4)
+
+    def __post_init__(self, **kwargs):
+        if self.rope_parameters is None:
+            self.rope_parameters = {"rope_type": "default", "rope_theta": 10000.0}
+        # always derived from the per-stage lists, so a saved copy never overrides them
+        kwargs["per_layer_config"] = per_stage_to_per_layer_config(self)
+        super().__post_init__(**kwargs)
+
+    @property
+    def num_hidden_layers(self) -> int:
+        """Number of transformer layers over all the stages."""
+        return sum(self.depths)
+
+    def validate_architecture(self):
+        if not len(self.patch_sizes) == len(self.depths) == len(self.sliding_windows) == len(self.hidden_sizes):
+            raise ValueError("`patch_sizes`, `hidden_sizes`, `depths` and `sliding_windows` need one value per stage.")
+        if any(size % patch_size for size, patch_size in zip(self.hidden_sizes[1:], self.patch_sizes[1:])):
+            raise ValueError("The width of a stage must be a multiple of its patch size.")
+
+    @property
+    def output_sizes(self) -> list[int]:
+        """Output width of each transformer stage: the width the next stage merges, then the latents."""
+        merged = [size // patch_size for size, patch_size in zip(self.hidden_sizes[1:], self.patch_sizes[1:])]
+        return [*merged, self.latent_size]
+
+    @property
+    def input_sizes(self) -> list[int]:
+        """Width of the frames each stage merges, after merging: samples, then the output of the previous stage."""
+        return [self.patch_sizes[0], *self.hidden_sizes[1:]]
+
+    @property
+    def hop_length(self) -> int:
+        """Number of `internal_sampling_rate` samples per latent frame."""
+        return math.prod(self.patch_sizes)
+
+    @property
+    def internal_sampling_rate(self) -> int:
+        """Sampling rate the encoder runs at, after the input audio is resampled from `sampling_rate`."""
+        return self.frame_rate * self.hop_length
 
 
 @auto_docstring(checkpoint="Zyphra/ZONOS3-Small")
@@ -116,7 +222,7 @@ class Zonos3SmallConfig(PreTrainedConfig):
         The id of the `⟨audio⟩` control token that opens every audio span.
     context_audio_token_id (`int`, *optional*, defaults to 41087):
         The id of the context-audio tokens of `input_ids`: each one takes one embedding of the audio the model listens
-        to (see `audio_latents`).
+        to (see `audio_values`).
     context_codebooks (`int`, *optional*, defaults to 2):
         Number of codebooks of a frame that are embedded as input; all `num_codebooks` are predicted.
     attention_residual_block_size (`int`, *optional*, defaults to 8):
@@ -124,7 +230,9 @@ class Zonos3SmallConfig(PreTrainedConfig):
     audio_latents_per_token (`int`, *optional*, defaults to 8):
         Most latent frames one context-audio token holds: the stride of a clip (`audio_latents_stride`) is at most this.
     audio_config (`Union[dict, Zonos3SmallAudioEncoderConfig]`, *optional*):
-        The configuration of the audio encoder, which encodes the codec latent frames of the context audio.
+        The configuration of the audio encoder, which encodes the latent frames of the context audio.
+    wave_encoder_config (`Union[dict, Zonos3SmallWaveEncoderConfig]`, *optional*):
+        The configuration of the wave encoder, which turns the waveform of the context audio into latent frames.
     text_loss_weight (`float`, *optional*, defaults to 12.0):
         Weight of each text target in the training loss, relative to an audio code.
     semantic_codebook_loss_weight (`float`, *optional*, defaults to 3.0):
@@ -140,10 +248,11 @@ class Zonos3SmallConfig(PreTrainedConfig):
     ```
     """
 
-    # config-defaults-check: skip(gated) Checkpoint not public
-
     model_type = "zonos3_small"
-    sub_configs_defaults = {"audio_config": SubConfigSpec(config_class=Zonos3SmallAudioEncoderConfig)}
+    sub_configs_defaults = {
+        "audio_config": SubConfigSpec(config_class=Zonos3SmallAudioEncoderConfig),
+        "wave_encoder_config": SubConfigSpec(config_class=Zonos3SmallWaveEncoderConfig),
+    }
 
     vocab_size: int = 41089
     hidden_size: int = 2560
@@ -189,6 +298,7 @@ class Zonos3SmallConfig(PreTrainedConfig):
     attention_residual_block_size: int = positive_int_field(default=8)
     audio_latents_per_token: int = positive_int_field(default=8)
     audio_config: dict | PreTrainedConfig | None = None
+    wave_encoder_config: dict | PreTrainedConfig | None = None
     text_loss_weight: float = interval(min=0.0)(default=12.0)
     semantic_codebook_loss_weight: float = interval(min=0.0)(default=3.0)
 
@@ -220,6 +330,11 @@ class Zonos3SmallConfig(PreTrainedConfig):
                 f"The audio encoder's heads must have the decoder's head size, `head_dim` ({self.head_dim}): got "
                 f"{audio_head_dim}."
             )
+        if self.wave_encoder_config.latent_size != self.audio_config.audio_latent_size:
+            raise ValueError(
+                f"The wave encoder's `latent_size` ({self.wave_encoder_config.latent_size}) must be the audio "
+                f"encoder's `audio_latent_size` ({self.audio_config.audio_latent_size})."
+            )
 
 
-__all__ = ["Zonos3SmallAudioEncoderConfig", "Zonos3SmallConfig"]
+__all__ = ["Zonos3SmallAudioEncoderConfig", "Zonos3SmallWaveEncoderConfig", "Zonos3SmallConfig"]
