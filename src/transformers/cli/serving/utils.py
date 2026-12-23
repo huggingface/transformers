@@ -1380,7 +1380,7 @@ class BaseHandler:
         kwargs: dict = {"num_frames": 32} if has_video else {}
         kwargs.update(self._chat_template_kwargs(body))
         with tempfile.TemporaryDirectory() if has_video else contextlib.nullcontext() as video_dir:
-            self._secure_media(processor_inputs, video_dir)
+            self._resolve_media(processor_inputs, video_dir)
             return engine.processor.apply_chat_template(
                 processor_inputs,
                 add_generation_prompt=True,
@@ -1428,10 +1428,11 @@ class BaseHandler:
             return media
         return f"data:{media_type}/;base64,{media}"
 
-    def _secure_media(self, processor_inputs: list[dict], video_dir: str | None) -> None:
-        """Makes the media of a request safe to hand to the processor, whose loading helpers download a URL wherever
-        it points and open a bare string as a local file when one exists at that path. A URL is downloaded here, with
-        `fetch_safe_media`: images and audios are passed as `data:` URIs, videos as files in `video_dir`."""
+    def _resolve_media(self, processor_inputs: list[dict], video_dir: str | None) -> None:
+        """Resolves the media of a request to their content, so that the processor's loading helpers don't: they
+        download a URL wherever it points and open a bare string as a local file when one exists at that path. A URL
+        is downloaded here, with `fetch_safe_media`: images and audios are passed as `data:` URIs, videos as files in
+        `video_dir`."""
         from fastapi import HTTPException
 
         for message in processor_inputs:
