@@ -286,18 +286,20 @@ class ZayaQKNorm(nn.Module):
         self.temp = nn.Parameter(torch.zeros(config.num_key_value_heads))
 
     def forward(self, query_states: torch.Tensor, key_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # The norm and rescaling run in fp32: in fp16 the norm can overflow to inf and zero out the states.
+        # The norm and rescaling run in at least fp32: in fp16 the norm can overflow to inf and zero out the states.
+        # float64 inputs keep their precision. eps stays at the input dtype's value, as before.
         input_dtype = query_states.dtype
+        compute_dtype = torch.promote_types(input_dtype, torch.float32)
         norm_eps = torch.finfo(input_dtype).eps
-        query_states = query_states.float()
-        key_states = key_states.float()
+        query_states = query_states.to(compute_dtype)
+        key_states = key_states.to(compute_dtype)
         query_states = query_states * (
             self.head_dim_scale / query_states.norm(p=2, dim=-1, keepdim=True).clamp_min(norm_eps)
         )
         key_states = key_states * (
             self.head_dim_scale / key_states.norm(p=2, dim=-1, keepdim=True).clamp_min(norm_eps)
         )
-        key_states = key_states * self.temp.float()[None, None, :, None]
+        key_states = key_states * self.temp.to(compute_dtype)[None, None, :, None]
         return query_states.to(input_dtype), key_states.to(input_dtype)
 
 

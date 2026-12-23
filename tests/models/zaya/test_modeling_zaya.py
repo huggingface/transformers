@@ -294,6 +294,21 @@ class ZayaQKNormTest(unittest.TestCase):
         torch.testing.assert_close(out_k.float(), ref_k, atol=1e-2, rtol=1e-2)
         self.assertTrue((out_k != 0).all())
 
+    def test_float64_input_keeps_float64_precision(self):
+        config = ZayaConfig(
+            hidden_size=32, num_attention_heads=4, num_key_value_heads=2, head_dim=8, num_hidden_layers=1
+        )
+        qk_norm = ZayaQKNorm(config).double()
+        qk_norm.temp.data.fill_(1.0)
+        query = torch.randn(1, 3, 4, 8, dtype=torch.float64)
+        key = torch.randn(1, 3, 2, 8, dtype=torch.float64)
+        out_q, out_k = qk_norm(query, key)
+        self.assertEqual(out_q.dtype, torch.float64)
+        ref_q = query * (qk_norm.head_dim_scale / query.norm(p=2, dim=-1, keepdim=True))
+        ref_k = key * (qk_norm.head_dim_scale / key.norm(p=2, dim=-1, keepdim=True))
+        torch.testing.assert_close(out_q, ref_q, atol=1e-12, rtol=1e-12)
+        torch.testing.assert_close(out_k, ref_k, atol=1e-12, rtol=1e-12)
+
 
 @require_torch
 class ZayaIntegrationTest(unittest.TestCase):
