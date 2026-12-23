@@ -87,6 +87,18 @@ class SystemOneHandler(BaseHandler):
             raise HTTPException(status_code=422, detail=detail) from error
         return request
 
+    @staticmethod
+    def assets_as_data_urls(assets: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """The assets with their `data_base64` as a data URL. The pipeline loads it with `load_image`, which would
+        fetch or open a bare string that looked like a URL or a path on the server."""
+        data_urls = {}
+        for name, asset in assets.items():
+            data = asset.get("data_base64")
+            if isinstance(data, str) and not data.startswith("data:"):
+                asset = {**asset, "data_base64": f"data:image/{asset.get('format', 'png')};base64,{data}"}
+            data_urls[name] = asset
+        return data_urls
+
     async def handle_request(self, body: dict, request_id: str) -> "JSONResponse":
         """Validate the request, load the model, and answer every question.
 
@@ -101,10 +113,10 @@ class SystemOneHandler(BaseHandler):
         engine = self.model_manager.get_engine(body.get("model"))
         request_logger.info("Request %s: model %s, %d questions", request_id, engine.model_id, len(request.questions))
 
+        pipeline_request = request.model_dump(include={"state", "questions", "assets"})
+        pipeline_request["assets"] = self.assets_as_data_urls(pipeline_request["assets"])
         try:
-            answers, input_tokens = await engine.submit(
-                answer_questions, request.model_dump(include={"state", "questions", "assets"}), self.decision_config
-            )
+            answers, input_tokens = await engine.submit(answer_questions, pipeline_request, self.decision_config)
         except ValueError as error:  # e.g. labels that aren't single tokens, or images for a text model
             raise HTTPException(status_code=400, detail=str(error)) from error
         return JSONResponse(

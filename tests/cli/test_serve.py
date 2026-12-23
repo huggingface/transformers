@@ -268,7 +268,7 @@ class TestProcessorInputsFromMessages(unittest.TestCase):
         self.assertEqual(image_item["url"], base64_url)
 
     @require_serve
-    def test_vlm_remote_image_rejected_by_default(self):
+    def test_vlm_image_outside_allowed_domains_rejected(self):
         from fastapi import HTTPException
 
         messages = [
@@ -277,9 +277,22 @@ class TestProcessorInputsFromMessages(unittest.TestCase):
                 "content": [{"type": "image_url", "image_url": {"url": "http://127.0.0.1/internal"}}],
             }
         ]
+        # Without allowed domains, any host is fetched
+        result = BaseHandler.get_processor_inputs_from_messages(messages, Modality.VLM)
+        self.assertEqual(result[0]["content"][0]["url"], "http://127.0.0.1/internal")
         with self.assertRaises(HTTPException) as ctx:
-            BaseHandler.get_processor_inputs_from_messages(messages, Modality.VLM, frozenset())
+            BaseHandler.get_processor_inputs_from_messages(messages, Modality.VLM, frozenset({"images.example"}))
         self.assertEqual(ctx.exception.status_code, 400)
+
+    @require_serve
+    def test_vlm_local_image_path_rejected(self):
+        from fastapi import HTTPException
+
+        for url in ("/etc/hosts", "file:///etc/hosts"):
+            messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}]
+            with self.assertRaises(HTTPException) as ctx:
+                BaseHandler.get_processor_inputs_from_messages(messages, Modality.VLM)
+            self.assertEqual(ctx.exception.status_code, 400)
 
     def test_vlm_remote_image_accepts_allowed_domain(self):
         messages = [
@@ -290,6 +303,18 @@ class TestProcessorInputsFromMessages(unittest.TestCase):
         ]
         result = BaseHandler.get_processor_inputs_from_messages(messages, Modality.VLM, frozenset({"images.example"}))
         self.assertEqual(result[0]["content"][0]["url"], "https://images.example/img.png")
+
+    @require_serve
+    def test_base64_fields_never_reach_loader_as_url_or_path(self):
+        # `input_audio.data` without a format and a System One asset used to be passed through as is, so a URL or a
+        # path in them was fetched or opened.
+        for data in ("http://127.0.0.1/internal", "/etc/hosts"):
+            messages = [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": data}}]}]
+            result = BaseHandler.get_processor_inputs_from_messages(messages, Modality.MULTIMODAL)
+            self.assertEqual(result[0]["content"][0]["url"], f"data:;base64,{data}")
+
+            assets = SystemOneHandler.assets_as_data_urls({"img-1": {"type": "image", "data_base64": data}})
+            self.assertEqual(assets["img-1"]["data_base64"], f"data:image/png;base64,{data}")
 
     def test_vlm_multi_turn(self):
         """VLM multi-turn: string content should be wrapped in text type."""

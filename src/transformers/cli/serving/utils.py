@@ -229,20 +229,21 @@ X_REQUEST_ID = "x-request-id"
 
 
 def _validate_media_url(url: str, allowed_media_domains: frozenset[str]) -> None:
-    """Reject server-side media fetches unless the destination was explicitly allowed."""
+    """Media a request points to must be a data URL or an http(s) URL, never a path on the server. With
+    `allowed_media_domains` (`--allowed-media-domain`), an http(s) URL must also be on one of these hosts."""
     if url.startswith("data:"):
         return
 
-    parsed = urlsplit(url)
-    hostname = parsed.hostname.rstrip(".").lower() if parsed.hostname else None
-    if parsed.scheme not in ("http", "https") or hostname not in allowed_media_domains:
-        from fastapi import HTTPException
+    from fastapi import HTTPException
 
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https"):
+        raise HTTPException(status_code=400, detail="The media URL must be an http(s) URL or a data URL.")
+    hostname = parsed.hostname.rstrip(".").lower() if parsed.hostname else None
+    if allowed_media_domains and hostname not in allowed_media_domains:
         raise HTTPException(
             status_code=400,
-            detail=(
-                "Remote media URL is not allowed. Use a data URL or configure --allowed-media-domain for its host."
-            ),
+            detail=f"The media URL must be on one of the allowed domains (--allowed-media-domain), not {hostname}.",
         )
 
 
@@ -1523,7 +1524,9 @@ class BaseHandler:
     def render_messages(self, engine: "EngineClient", messages: list[dict], body: dict) -> dict:
         """OpenAI messages → the model's inputs: the processor's messages, with the request's tools, through the chat
         template, tokenized. Token ids as lists for continuous batching, as tensors otherwise."""
-        processor_inputs = self.get_processor_inputs_from_messages(messages, engine.modality, self.allowed_media_domains)
+        processor_inputs = self.get_processor_inputs_from_messages(
+            messages, engine.modality, self.allowed_media_domains
+        )
         has_video = any(
             part.get("type") == "video"
             for message in processor_inputs
@@ -1560,7 +1563,7 @@ class BaseHandler:
     def get_processor_inputs_from_messages(
         messages: list[dict],
         modality: Modality,
-        allowed_media_domains: frozenset[str] | None = None,
+        allowed_media_domains: frozenset[str] = frozenset(),
     ) -> list[dict]:
         """Convert OpenAI-format messages to the format expected by HF processors.
 
@@ -1613,8 +1616,7 @@ class BaseHandler:
                     url = content["image_url"]
                     if isinstance(url, dict):
                         url = url["url"]
-                    if allowed_media_domains is not None:
-                        _validate_media_url(url, allowed_media_domains)
+                    _validate_media_url(url, allowed_media_domains)
                     parsed["content"].append({"type": "image", "url": url})
                 # Audio: OpenAI's input_audio is {"data": <base64>, "format": "wav"|"mp3"}, enabling URI for load_audio
                 # If format is missing, we can just hand over raw base64 and let load_audio sniff the format from the bytes.
@@ -1623,20 +1625,20 @@ class BaseHandler:
                     if isinstance(input_audio, dict):
                         audio_b64 = input_audio["data"]
                         fmt = input_audio.get("format")
-                        url = f"data:audio/{fmt};base64,{audio_b64}" if fmt else audio_b64
+                        # Always a data URI: a bare string would be fetched or opened if it looked like a URL or a path.
+                        url = f"data:audio/{fmt};base64,{audio_b64}" if fmt else f"data:;base64,{audio_b64}"
                     else:
                         url = input_audio
+                        _validate_media_url(url, allowed_media_domains)
                     parsed["content"].append({"type": "audio", "url": url})
                 # Extensions (not part of the OpenAI API standard)
                 elif content_type == "video_url" and modality in (Modality.VLM, Modality.MULTIMODAL):
                     url = content["video_url"]["url"]
-                    if allowed_media_domains is not None:
-                        _validate_media_url(url, allowed_media_domains)
+                    _validate_media_url(url, allowed_media_domains)
                     parsed["content"].append({"type": "video", "url": url})
                 elif content_type == "audio_url" and modality == Modality.MULTIMODAL:
                     url = content["audio_url"]["url"]
-                    if allowed_media_domains is not None:
-                        _validate_media_url(url, allowed_media_domains)
+                    _validate_media_url(url, allowed_media_domains)
                     parsed["content"].append({"type": "audio", "url": url})
 
             # LLMs expect plain text, not a list of content parts

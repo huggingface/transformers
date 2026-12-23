@@ -135,7 +135,7 @@ class Serve:
             list[str] | None,
             typer.Option(
                 "--allowed-media-domain",
-                help="Domain allowed for remote image, video, and audio URLs. May be repeated.",
+                help="Only fetch image, video and audio URLs from this domain. May be repeated. All domains if unset.",
             ),
         ] = None,
         api_server_count: Annotated[
