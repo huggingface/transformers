@@ -533,7 +533,18 @@ class Trainer:
         ) is ForCausalLMLoss and not getattr(getattr(model_to_inspect, "config", None), "is_encoder_decoder", False)
 
         if self.args.label_smoothing_factor != 0:
-            self.label_smoother = LabelSmoother(epsilon=self.args.label_smoothing_factor)
+            problem_type = getattr(getattr(self.model, "config", None), "problem_type", None)
+            if problem_type == "regression":
+                # Regression targets with several values have the shape of multi-label targets, so
+                # `LabelSmoother` would smooth them and apply a classification loss.
+                warnings.warn(
+                    "Label smoothing is not compatible with regression. "
+                    "Disabling label smoothing for this training run.",
+                    UserWarning,
+                )
+                self.label_smoother = None
+            else:
+                self.label_smoother = LabelSmoother(epsilon=self.args.label_smoothing_factor)
         else:
             self.label_smoother = None
 

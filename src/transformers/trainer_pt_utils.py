@@ -473,7 +473,8 @@ class LabelSmoother:
                 denominator = num_items_in_batch.to(loss.device)
             else:
                 denominator = num_items_in_batch
-            return loss.masked_fill(~valid_mask, 0.0).sum() / denominator
+            # sum in fp32: with fp16 logits the sum over all labels overflows to inf
+            return loss.masked_fill(~valid_mask, 0.0).sum(dtype=torch.float32) / denominator
 
         log_probs = -nn.functional.log_softmax(logits, dim=-1)
         if labels.dim() == log_probs.dim() - 1:

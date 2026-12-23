@@ -339,9 +339,15 @@ class TrainerLabelSmoothingTest(unittest.TestCase):
             warnings.simplefilter("always")
             trainer = Trainer(model=model, args=training_args)
 
-            self.assertEqual(len(w), 0)
+            self.assertFalse(any("Label smoothing" in str(warning.message) for warning in w))
             self.assertIsNotNone(trainer.label_smoother)
             self.assertEqual(trainer.label_smoother.epsilon, 0.1)
+
+        # Regression targets cannot be smoothed: Trainer warns and disables label smoothing
+        model.config.problem_type = "regression"
+        with self.assertWarnsRegex(UserWarning, "Label smoothing is not compatible with regression"):
+            trainer = Trainer(model=model, args=training_args)
+        self.assertIsNone(trainer.label_smoother)
 
     def test_label_smoothing_multi_label_math(self):
         """Test mathematical properties and loss values for multi-label label smoothing"""
@@ -379,11 +385,24 @@ class TrainerLabelSmoothingTest(unittest.TestCase):
         actual_loss = smoother(SequenceClassifierOutput(logits=logits), labels)
         torch.testing.assert_close(actual_loss, expected_loss)
 
-        # Verify masked labels with ignore_index = -100
+        # A label set to ignore_index = -100 is left out: the first row is smoothed over its 3 remaining labels
         labels_masked = labels.clone()
         labels_masked[0, 1] = -100.0
         actual_loss_masked = smoother(SequenceClassifierOutput(logits=logits), labels_masked)
-        self.assertFalse(torch.isnan(actual_loss_masked))
+        first_row_labels = torch.tensor([1.0, 0.0, 1.0]) * (1.0 - epsilon) + (epsilon * 2) / 3
+        first_row_loss = nn.functional.binary_cross_entropy_with_logits(
+            logits[0, [0, 2, 3]], first_row_labels, reduction="sum"
+        )
+        other_rows_loss = nn.functional.binary_cross_entropy_with_logits(
+            logits[1:], expected_smoothed_labels[1:], reduction="sum"
+        )
+        torch.testing.assert_close(actual_loss_masked, (first_row_loss + other_rows_loss) / 11)
+
+        # fp16 logits with many labels: the loss stays finite
+        many_logits = torch.zeros(64, 20000, dtype=torch.float16)
+        many_labels = torch.zeros(64, 20000)
+        loss_fp16 = smoother(SequenceClassifierOutput(logits=many_logits), many_labels)
+        self.assertTrue(torch.isfinite(loss_fp16))
 
 
 # ---------------------------------------------------------------------------
