@@ -223,7 +223,7 @@ class ImageProcessingTester:
         size_divisor=None,
         equal_resolution=False,
         return_tensors="pil",
-        nested=False,
+        nested=None,
     ):
         return prepare_image_inputs(
             batch_size=self.batch_size if batch_size is None else batch_size,

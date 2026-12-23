@@ -103,7 +103,7 @@ class Qwen2VLImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             # create random PIL images
             image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True)
             for image in image_inputs:
-                self.assertIsInstance(image[0], Image.Image)
+                self.assertIsInstance(image, Image.Image)
 
             # Test not batched input
             process_out = image_processing(image_inputs[0], return_tensors="pt")

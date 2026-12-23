@@ -1933,7 +1933,7 @@ class ProcessorTesterMixin:
             batch_size=4,
             min_resolution=30,
             max_resolution=500,
-            numpify=True,
+            return_tensors="np",
         )
         image_sizes = [
             image.shape[:2] if not isinstance(image, list) else image[0].shape[:2] for image in image_inputs
