@@ -130,10 +130,13 @@ from .trainer_utils import (
     TrainerMemoryTracker,
     TrainOutput,
     _is_peft_model,
+    _re_checkpoint,
     align_special_tokens,
     compare_trainer_and_checkpoint_args,
     default_compute_objective,
     denumpify_detensorize,
+    download_checkpoint_from_bucket,
+    download_latest_checkpoint_from_bucket,
     enable_full_determinism,
     find_executable_batch_size,
     get_last_checkpoint,
@@ -145,6 +148,7 @@ from .trainer_utils import (
     set_seed,
     sort_checkpoints,
     speed_metrics,
+    split_bucket_id,
     suppress_progress_bars,
     unwrap_peft_model,
     validate_quantization_for_training,
@@ -545,9 +549,12 @@ class Trainer:
         ) is ForCausalLMLoss and not getattr(getattr(model_to_inspect, "config", None), "is_encoder_decoder", False)
 
         if self.args.label_smoothing_factor != 0:
-            if getattr(self.model.config, "problem_type", None) == "multi_label_classification":
+            problem_type = getattr(getattr(self.model, "config", None), "problem_type", None)
+            if problem_type == "regression":
+                # Regression targets with several values have the shape of multi-label targets, so
+                # `LabelSmoother` would smooth them and apply a classification loss.
                 warnings.warn(
-                    "Label smoothing is not compatible with multi-label classification. "
+                    "Label smoothing is not compatible with regression. "
                     "Disabling label smoothing for this training run.",
                     UserWarning,
                 )
@@ -600,8 +607,20 @@ class Trainer:
 
         # ---- 9. Hub & output ---------------------------------------------------------
         self.hub_model_id = None  # Set by init_hf_repo() when push_to_hub is enabled
+        self._bucket_id = None  # Canonical id of the checkpoint bucket when push_to_bucket is enabled
+        self._bucket_prefix = ""  # Optional sub-path inside the bucket (from `args.bucket_id` extra components)
+        self.push_in_progress = None  # Tracks the in-flight push (repo and/or bucket)
         if self.args.push_to_hub:
             self.init_hf_repo()
+        if self.args.push_to_bucket and self.is_world_process_zero():
+            # `bucket_id` may carry a sub-path ("ns/name/expt-1"): the bucket is the first two components,
+            # the rest is a prefix the checkpoints are sync'd under (several runs can share one bucket).
+            bucket, self._bucket_prefix = split_bucket_id(self.args.bucket_id)
+            self._bucket_id = (
+                hf_api()
+                .create_bucket(bucket, token=self.args.hub_token, private=self.args.hub_private_repo, exist_ok=True)
+                .bucket_id
+            )
         if self.args.should_save:
             os.makedirs(self.args.output_dir, exist_ok=True)
 
@@ -932,6 +951,21 @@ class Trainer:
             sampler_fn=self._get_train_sampler,
             is_training=True,
         )
+
+    def get_resumed_dataloader(self, dataloader: DataLoader, num_batches: int) -> DataLoader:
+        """
+        Returns a dataloader that skips the first `num_batches` batches when resuming from a checkpoint mid-epoch.
+
+        By default uses accelerate's `skip_first_batches`. Subclass and override this method if you want to customize
+        the behavior, e.g. for stateful or streaming dataloaders that cannot be skipped this way.
+
+        Args:
+            dataloader (`torch.utils.data.DataLoader`):
+                The training dataloader to skip batches from.
+            num_batches (`int`):
+                The number of batches to skip.
+        """
+        return skip_first_batches(dataloader, num_batches)
 
     def get_eval_dataloader(self, eval_dataset: str | Dataset | None = None) -> DataLoader:
         """
@@ -1458,9 +1492,14 @@ class Trainer:
 
         Args:
             resume_from_checkpoint (`str` or `bool`, *optional*):
-                If a `str`, local path to a saved checkpoint as saved by a previous instance of [`Trainer`]. If a
-                `bool` and equals `True`, load the last checkpoint in *args.output_dir* as saved by a previous instance
-                of [`Trainer`]. If present, training will resume from the model/optimizer/scheduler states loaded here.
+                If a `str`, local path to a saved checkpoint as saved by a previous instance of [`Trainer`]. A bucket
+                handle resumes from a [bucket](https://huggingface.co/docs/huggingface_hub/guides/buckets) instead:
+                `"hf://buckets/namespace/name"` downloads the latest checkpoint in that bucket, and
+                `"hf://buckets/namespace/name/checkpoint-500"` downloads that specific one. Both forms accept a
+                sub-path inside the bucket (e.g. `"hf://buckets/namespace/name/expt-1"` for the latest checkpoint
+                synced with `bucket_id="namespace/name/expt-1"`). If a `bool` and equals
+                `True`, load the last checkpoint in *args.output_dir* as saved by a previous instance of [`Trainer`].
+                If present, training will resume from the model/optimizer/scheduler states loaded here.
             trial (`optuna.Trial` or `dict[str, Any]`, *optional*):
                 The trial run or the hyperparameter dictionary for hyperparameter search.
             ignore_keys_for_eval (`list[str]`, *optional*)
@@ -1496,7 +1535,17 @@ class Trainer:
 
         # When fp16/bf16 full eval is enabled, __init__ skips device placement so that
         # evaluation_loop can cast dtype and move in one step. Move the model now for training.
-        if (args.fp16_full_eval or args.bf16_full_eval) and not self.is_model_parallel and self.model_init is None:
+        # Distributed backends (model parallel, DeepSpeed, FSDP, SageMaker MP, sharded loading) place the model
+        # themselves.
+        backend_places_model = (
+            self.is_model_parallel
+            or self.is_deepspeed_enabled
+            or self.is_fsdp_xla_enabled
+            or self.is_fsdp_enabled
+            or is_sagemaker_mp_enabled()
+            or self.is_distributed_loading_by_transformers
+        )
+        if (args.fp16_full_eval or args.bf16_full_eval) and not backend_places_model and self.model_init is None:
             self._move_model_to_device(self.model, args.device)
 
         # Activate activation checkpointing if needed
@@ -1550,8 +1599,28 @@ class Trainer:
             else:
                 DebugUnderflowOverflow(self.model)
 
-        # Load potential model checkpoint
-        if isinstance(resume_from_checkpoint, bool) and resume_from_checkpoint:
+        # Load potential model checkpoint. Resume from a bucket via its handle:
+        #   - "hf://buckets/<ns>/<name>[/<prefix>]"                   -> latest checkpoint under that path
+        #   - "hf://buckets/<ns>/<name>[/<prefix>]/checkpoint-<step>" -> that specific checkpoint
+        # Only the main process downloads (ranks share the filesystem); the others wait at the barrier.
+        if isinstance(resume_from_checkpoint, str) and resume_from_checkpoint.startswith("hf://buckets/"):
+            body = resume_from_checkpoint.removeprefix("hf://buckets/").rstrip("/")
+            # A specific checkpoint ends in "checkpoint-<step>"; anything else is a bucket(/prefix) handle.
+            is_specific = _re_checkpoint.search(body.rsplit("/", 1)[-1]) is not None
+            if self.is_world_process_zero():
+                if is_specific:
+                    download_checkpoint_from_bucket(resume_from_checkpoint, args.output_dir, token=args.hub_token)
+                else:
+                    download_latest_checkpoint_from_bucket(body, args.output_dir, token=args.hub_token)
+            self.accelerator.wait_for_everyone()
+            resume_from_checkpoint = (
+                os.path.join(args.output_dir, os.path.basename(body))
+                if is_specific
+                else get_last_checkpoint(args.output_dir)
+            )
+            if resume_from_checkpoint is None:
+                raise ValueError(f"No checkpoint found in bucket {body}.")
+        elif isinstance(resume_from_checkpoint, bool) and resume_from_checkpoint:
             resume_from_checkpoint = get_last_checkpoint(args.output_dir)
             if resume_from_checkpoint is None:
                 raise ValueError(f"No valid checkpoint found in output directory ({args.output_dir})")
@@ -1730,6 +1799,14 @@ class Trainer:
             self.optimizer, self.lr_scheduler = deepspeed_init(self, num_training_steps=max_steps)
 
         if not delay_optimizer_creation:
+            if self.is_fsdp_enabled or self.is_distributed_loading_by_transformers:
+                from torch.distributed.fsdp import FSDPModule
+
+                # A forward before training (e.g. `evaluate`) leaves the FSDP2 modules with `reshard_after_forward=False`
+                # holding their unsharded parameters, and the optimizer must get the sharded ones
+                for module in self.model.modules():
+                    if isinstance(module, FSDPModule):
+                        module.reshard()
             self.create_optimizer()
 
         # Pass `self.model_wrapped` so that `_wrap_model` can detect if the model is already
@@ -1797,6 +1874,28 @@ class Trainer:
         if pc is not None and pc.sp_backend == "deepspeed" and pc.sp_enabled:
             train_dataloader = self.accelerator.deepspeed_ulysses_dl_adapter(train_dataloader, model)
 
+            # `deepspeed_sp_compute_loss` relies on DeepSpeed scaling gradients over the SP group, which ZeRO-3 does
+            # since deepspeedai/DeepSpeed#8854 (it averaged them before), so the loss rescales for older versions.
+            # But the rescale only covers the average path: with `reduce_scatter: false` and
+            # `contiguous_gradients: true`, parameters in different buckets take different reduction paths
+            # (e.g. the weight and bias of the same layer) and the ones skipping the average are over-scaled.
+            if self.accelerator.state.deepspeed_plugin.zero_stage == 3:
+                import deepspeed
+
+                zero3_config = self.accelerator.state.deepspeed_plugin.hf_ds_config.config["zero_optimization"]
+                reduce_scatter = zero3_config.get("reduce_scatter", True)
+                contiguous_gradients = zero3_config.get("contiguous_gradients", True)
+                if (
+                    not reduce_scatter
+                    and contiguous_gradients
+                    and version.parse(deepspeed.__version__) < version.parse("0.20.2")
+                ):
+                    raise ImportError(
+                        "DeepSpeed sequence parallelism with ZeRO-3 requires `reduce_scatter: true` (the default) "
+                        "on `deepspeed<0.20.2`: with `reduce_scatter: false` and `contiguous_gradients: true`, "
+                        "some gradients are left scaled by sp_size. Alternatively, upgrade to `deepspeed>=0.20.2`."
+                    )
+
         # load checkpoint
         if resume_from_checkpoint is not None:
             if self.is_deepspeed_enabled:
@@ -1841,7 +1940,7 @@ class Trainer:
         num_update_steps_trained = 0
         if epoch == epochs_trained and resume_from_checkpoint is not None:
             if steps_trained_in_current_epoch > 0 and not self.args.ignore_data_skip:
-                train_dataloader = skip_first_batches(train_dataloader, steps_trained_in_current_epoch)
+                train_dataloader = self.get_resumed_dataloader(train_dataloader, steps_trained_in_current_epoch)
                 step = steps_trained_in_current_epoch - 1
                 num_update_steps_trained = steps_trained_in_current_epoch // self.args.gradient_accumulation_steps
                 rng_to_sync = True
@@ -1887,6 +1986,10 @@ class Trainer:
             for i, inputs in enumerate(batch_samples):
                 step += 1
                 do_sync_step = (step + 1) % self.args.gradient_accumulation_steps == 0 or (step + 1) == steps_in_epoch
+                # A dataloader without a length can run out in the middle of an accumulation window. Step on
+                # the last batch of every window so the leftover gradients are not carried over into the next epoch.
+                if i == len(batch_samples) - 1:
+                    do_sync_step = True
                 # Since we perform prefetching, we need to manually set sync_gradients
                 self.accelerator.gradient_state._set_sync_gradients(do_sync_step)
 
@@ -2204,7 +2307,7 @@ class Trainer:
             # TP ranks (and the expert-parallel ranks sharing their batch) see replicated batches; `num_processes`
             # over-counts them by `tp_size`. Mirror the divisor used in `_get_num_items_in_batch`.
             loss_scale = self.accelerator.num_processes // self.get_tp_size()
-            loss *= loss_scale if self.args.n_gpu <= 1 else self.args.n_gpu
+            loss = loss * (loss_scale if self.args.n_gpu <= 1 else self.args.n_gpu)
 
         return (loss, outputs) if return_outputs else loss
 
@@ -2669,6 +2772,13 @@ class Trainer:
             and not getattr(model, "is_loaded_in_8bit", False)
             and not getattr(model, "is_loaded_in_4bit", False)
         ):
+            # A kernel is bound to the layer it was set on, so the replicas would all run the layers of the first device
+            if getattr(model, "use_kernels", False):
+                logger.warning_once(
+                    "Kernels are not supported with `nn.DataParallel`, disabling them. To use them on several GPUs, "
+                    "launch the training with `torchrun` or `accelerate launch`."
+                )
+                model.use_kernels = False
             model = nn.DataParallel(model)
 
         # Note: in torch.distributed mode, there's no point in wrapping the model
@@ -3408,8 +3518,14 @@ class Trainer:
                     self.state.stateful_callbacks[cb_name] = cb_state
             self.state.save_to_json(os.path.join(output_dir, TRAINER_STATE_NAME))
 
-        if self.args.push_to_hub:
+        if self.args.push_to_hub or self.args.push_to_bucket:
             self._push_from_checkpoint(output_dir)
+
+        # Rotation deletes local checkpoints. Let the running bucket sync finish first, so that no checkpoint
+        # is removed while it uploads or before it reached the bucket.
+        save_total_limit = self.args.save_total_limit
+        if self.args.push_to_bucket and save_total_limit is not None and save_total_limit > 0:
+            self._finish_current_push()
 
         # Maybe delete some older checkpoints.
         if self.args.should_save:
@@ -4421,15 +4537,28 @@ class Trainer:
         )
 
     def _push_from_checkpoint(self, checkpoint_folder: str) -> None:
-        """Push model and checkpoint files to the Hub from a checkpoint folder."""
-        if not self.is_world_process_zero() or self.args.hub_strategy == HubStrategy.END:
+        """Push model files to the repo and/or sync the checkpoint to the bucket, from a checkpoint folder."""
+        if not self.is_world_process_zero():
             return
+        # With a bucket, the last save is always pushed: nothing else uploads the final checkpoint.
+        is_last_bucket_save = self.args.push_to_bucket and self.control.should_training_stop
         # If we haven't finished the last push, we don't do this one unless args.hub_always_push=True.
-        if not self.args.hub_always_push and self.push_in_progress is not None and not self.push_in_progress.is_done():
+        push_is_running = self.push_in_progress is not None and not self.push_in_progress.is_done()
+        if push_is_running and not self.args.hub_always_push and not is_last_bucket_save:
+            return
+
+        push_to_repo = self.args.push_to_hub and self.args.hub_strategy != HubStrategy.END
+        # The bucket holds the checkpoints, so with a bucket the repo still gets the final checkpoint
+        # even when `hub_strategy="end"`.
+        if self.args.push_to_hub and is_last_bucket_save:
+            push_to_repo = True
+        if not push_to_repo and not self.args.push_to_bucket:
             return
 
         self.callback_handler.on_push_begin(self.args, self.state, self.control)
-        output_dir = self.args.output_dir
+        push_jobs = []
+
+        # ---- Prepare the loadable model snapshot at output_dir root (for the repo and/or the bucket) ----
         # To avoid a new synchronization of all model weights, we just copy the file from the checkpoint folder
         modeling_files = [CONFIG_NAME, GENERATION_CONFIG_NAME, WEIGHTS_NAME, SAFE_WEIGHTS_NAME]
         #  Add sharded checkpoints if we have an index
@@ -4445,45 +4574,75 @@ class Trainer:
             modeling_files.extend([ADAPTER_CONFIG_NAME, ADAPTER_WEIGHTS_NAME, ADAPTER_SAFE_WEIGHTS_NAME])
         for modeling_file in modeling_files:
             if os.path.isfile(os.path.join(checkpoint_folder, modeling_file)):
-                shutil.copy(os.path.join(checkpoint_folder, modeling_file), os.path.join(output_dir, modeling_file))
+                shutil.copy(
+                    os.path.join(checkpoint_folder, modeling_file), os.path.join(self.args.output_dir, modeling_file)
+                )
         # Saving the processing class is fast and we don't know how many files it may have spawned, so we resave it to be sure.
         if self.processing_class is not None:
-            self.processing_class.save_pretrained(output_dir)
+            self.processing_class.save_pretrained(self.args.output_dir)
         # Same for the training arguments
-        torch.save(self.args, os.path.join(output_dir, TRAINING_ARGS_NAME))
+        torch.save(self.args, os.path.join(self.args.output_dir, TRAINING_ARGS_NAME))
 
-        if self.args.save_strategy == SaveStrategy.STEPS:
-            commit_message = f"Training in progress, step {self.state.global_step}"
-        else:
-            commit_message = f"Training in progress, epoch {int(self.state.epoch)}"
+        def warn_on_upload_failure(folder, job):
+            if not job.cancelled() and (error := job.exception()) is not None:
+                logger.warning(f"Failed to upload '{folder}' to the Hub: {error}")
 
-        model_push_job = hf_api().upload_folder(
-            repo_id=self.hub_model_id,
-            folder_path=output_dir,
-            commit_message=commit_message,
-            token=self.args.hub_token,
-            run_as_future=True,
-            ignore_patterns=["_*", f"{PREFIX_CHECKPOINT_DIR}-*"],
-            revision=self.args.hub_revision,
-        )
+        if push_to_repo:
+            if self.args.save_strategy == SaveStrategy.STEPS:
+                commit_message = f"Training in progress, step {self.state.global_step}"
+            else:
+                commit_message = f"Training in progress, epoch {int(self.state.epoch)}"
 
-        push_jobs = [model_push_job]
-
-        if self.args.hub_strategy in [HubStrategy.CHECKPOINT, HubStrategy.ALL_CHECKPOINTS]:
-            path_in_repo = (
-                "last-checkpoint" if self.args.hub_strategy == HubStrategy.CHECKPOINT else Path(checkpoint_folder).name
-            )
-            checkpoint_push = hf_api().upload_folder(
+            # Model snapshot
+            model_push_job = hf_api().upload_folder(
                 repo_id=self.hub_model_id,
-                folder_path=checkpoint_folder,
-                path_in_repo=path_in_repo,
-                commit_message=commit_message + ", checkpoint",
+                folder_path=self.args.output_dir,
+                commit_message=commit_message,
                 token=self.args.hub_token,
                 run_as_future=True,
+                ignore_patterns=["_*", f"{PREFIX_CHECKPOINT_DIR}-*"],
                 revision=self.args.hub_revision,
             )
-            push_jobs.append(checkpoint_push)
+            model_push_job.add_done_callback(partial(warn_on_upload_failure, self.args.output_dir))
+            push_jobs.append(model_push_job)
 
+            # Full checkpoint
+            if self.args.hub_strategy in [HubStrategy.CHECKPOINT, HubStrategy.ALL_CHECKPOINTS]:
+                repo_leaf = (
+                    "last-checkpoint"
+                    if self.args.hub_strategy == HubStrategy.CHECKPOINT
+                    else Path(checkpoint_folder).name
+                )
+                checkpoint_push_job = hf_api().upload_folder(
+                    repo_id=self.hub_model_id,
+                    folder_path=checkpoint_folder,
+                    path_in_repo=repo_leaf,
+                    commit_message=commit_message + ", checkpoint",
+                    token=self.args.hub_token,
+                    run_as_future=True,
+                    revision=self.args.hub_revision,
+                )
+                checkpoint_push_job.add_done_callback(partial(warn_on_upload_failure, checkpoint_folder))
+                push_jobs.append(checkpoint_push_job)
+
+        # Sync output_dir (model snapshot + checkpoints), under the bucket prefix when one was given
+        if self.args.push_to_bucket:
+            bucket_dest = f"hf://buckets/{self._bucket_id}"
+            if self._bucket_prefix:
+                bucket_dest = f"{bucket_dest}/{self._bucket_prefix}"
+            bucket_sync_job = hf_api().run_as_future(
+                hf_api().sync_bucket,
+                self.args.output_dir,
+                bucket_dest,
+                delete=False,
+                token=self.args.hub_token,
+                quiet=True,
+            )
+            bucket_sync_job.add_done_callback(partial(warn_on_upload_failure, self.args.output_dir))
+            push_jobs.append(bucket_sync_job)
+
+        if not push_jobs:
+            return
         if self.push_in_progress is None or self.push_in_progress.is_done():
             self.push_in_progress = PushInProgress(push_jobs)
         else:
@@ -4617,8 +4776,8 @@ class Trainer:
                 )
                 continue
             old_attr = getattr(self.args, key, None)
-            # Casting value to the proper type
-            if old_attr is not None:
+            # Casting value to the proper type, unless it already has it (e.g. a `GenerationConfig`)
+            if old_attr is not None and not isinstance(value, type(old_attr)):
                 value = type(old_attr)(value)
 
             setattr(self.args, key, value)

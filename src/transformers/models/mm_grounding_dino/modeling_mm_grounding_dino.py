@@ -497,7 +497,6 @@ class MMGroundingDinoPreTrainedModel(PreTrainedModel):
     main_input_name = "pixel_values"
     input_modalities = ("image", "text")
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, MMGroundingDinoLearnedPositionEmbedding):
@@ -642,12 +641,6 @@ class MMGroundingDinoConvEncoder(nn.Module):
             replace_batch_norm(backbone)
         self.model = backbone
         self.intermediate_channel_sizes = self.model.channels
-
-        backbone_model_type = config.backbone_config.model_type
-        if "resnet" in backbone_model_type:
-            for name, parameter in self.model.named_parameters():
-                if "stage.1" not in name and "stage.2" not in name and "stage.3" not in name:
-                    parameter.requires_grad_(False)
 
     def forward(self, pixel_values: torch.Tensor, pixel_mask: torch.Tensor):
         # send pixel_values through the model to get list of feature maps

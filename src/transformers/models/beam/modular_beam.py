@@ -33,6 +33,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_lo
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
 from ...utils.deprecation import deprecate_kwarg
+from ...utils.generic import no_inherit_decorator
 from ...utils.output_capturing import OutputRecorder
 from ..deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3ForCausalLM,
@@ -41,7 +42,8 @@ from ..deepseek_v3.modeling_deepseek_v3 import (
 )
 from ..deepseek_v4.modeling_deepseek_v4 import DeepseekV4Experts
 from ..deepseek_v32.modeling_deepseek_v32 import DeepseekV32DecoderLayer
-from ..olmo3.modeling_olmo3 import Olmo3RMSNorm, Olmo3RotaryEmbedding, apply_rotary_pos_emb
+from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
+from ..olmo3.modeling_olmo3 import Olmo3RotaryEmbedding, apply_rotary_pos_emb
 from ..qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
 from ..qwen3_moe.modeling_qwen3_moe import (
     Qwen3MoeAttention,
@@ -84,9 +86,6 @@ class BeamConfig(Qwen3MoeConfig):
         "layers.*.self_attn.gate_bias": "colwise",
         "layers.*.self_attn.o_proj": "rowwise",
         "layers.*.self_attn": "local_params",
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
         "layers.*.mlp.gate_proj": "colwise",
         "layers.*.mlp.up_proj": "colwise",
         "layers.*.mlp.down_proj": "rowwise",
@@ -161,7 +160,7 @@ def depth_scaled_residual_add(
     return hidden_states * hidden_states_scale + residual * residual_scale
 
 
-class BeamRMSNorm(Olmo3RMSNorm):
+class BeamRMSNorm(Olmo2RMSNorm):
     pass
 
 
@@ -174,6 +173,7 @@ def compute_attention_scaling(position_ids: torch.LongTensor) -> torch.Tensor:
     return torch.exp(0.1 * torch.log1p((position_ids.float() + 1) / 2048))[:, None, :, None]
 
 
+@no_inherit_decorator
 class BeamAttention(Qwen3MoeAttention):
     def __init__(self, config: BeamConfig, layer_idx: int):
         super().__init__(config, layer_idx)
@@ -353,7 +353,6 @@ class BeamPreTrainedModel(DeepseekV3PreTrainedModel):
     # DeepseekV3 uses this to drop its MTP layer, which Beam does not have.
     _keys_to_ignore_on_load_unexpected = AttributeError()
 
-    @torch.no_grad()
     def _init_weights(self, module):
         PreTrainedModel._init_weights(self, module)
         if isinstance(module, BeamTopKRouter):

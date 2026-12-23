@@ -1,4 +1,4 @@
-"""Run pinned Model Integration Contract (MIC) fixtures against this checkout.
+"""Run Model Integration Contract (MIC) fixtures against this checkout, with the baselines CI uses for it.
 
 Usage (see "Run Model Integration Contracts locally" in the testing guide):
 
@@ -6,6 +6,7 @@ Usage (see "Run Model Integration Contracts locally" in the testing guide):
     make run-mic MODEL=bert     # only the contracts whose fixtures are a models/bert model
     make run-mic ALL=1          # every contract in the fleet
     make run-mic FLEET=control  # the control fleet instead of the default prototypes fleet
+    make run-mic FLEET_REVISION=<sha>  # a past fleet revision, e.g. to reproduce a CI run
 """
 
 import ast
@@ -36,12 +37,18 @@ CHECKER_CONFIG = {
 }
 
 ROOT = Path(__file__).resolve().parents[1]
+FLEET_REPOSITORY = "huggingface-mic/transformers-fleet"
 FLEETS = ("prototypes", "control")
 # The variants CI checks for each fleet: running others locally compares against baselines CI never uses.
 FLEET_VARIANTS = {"prototypes": ("bfloat16",), "control": ("default", "bfloat16")}
 # Baselines are recorded (and checked in CI) with this many CPU threads; fewer or more can shift numerics.
 BASELINE_THREADS = 4
-INSTALL_HINT = 'transformers-mic>=0.1.2 or hf-doc-builder is not installed: python -m pip install -e ".[testing]"'
+# The oldest transformers-mic this checkout supports (0.1.5: fixture files in a subfolder; 0.1.4: fleet history and
+# record-mic overlays, fixtures in the checkpoint's dtypes); keep it in step with setup.py.
+MIN_MIC_VERSION = "0.1.5"
+INSTALL_HINT = (
+    f'transformers-mic>={MIN_MIC_VERSION} or hf-doc-builder is not installed: python -m pip install -e ".[testing]"'
+)
 STATUS = {
     "pass": "✓",
     "fail": "✗",
@@ -84,12 +91,65 @@ def use_local_source(root):
         sys.path.insert(0, str(root / "src"))
 
 
-def fleet_contracts(root, fleet_name):
-    """The contracts of the fleet pinned in `tests/contracts.lock`."""
-    from transformers_mic import fleet
+def head_is_descendant(root):
+    """is_ancestor(sha) for this checkout's HEAD, from local git: unpushed commits work, no GitHub calls.
 
-    lock, _ = fleet.download(fleet_name, fleet.read_pin(root / "tests/contracts.lock"))
-    return json.loads(Path(lock).read_text(encoding="utf-8"))["contracts"]
+    A commit missing from the object database is not an ancestor, except in a shallow clone, where it
+    may be: there the runner's GitHub lookup decides (None).
+    """
+    if git(root, "rev-parse", "--is-shallow-repository") == "true":
+        return None
+
+    def is_ancestor(sha):
+        return subprocess.run(["git", "merge-base", "--is-ancestor", sha, "HEAD"], cwd=root).returncode == 0
+
+    return is_ancestor
+
+
+FLEET_LOCKS = {}
+NETWORK_REQUIRED = (
+    "make run-mic needs network access to resolve the fleet (huggingface-mic/transformers-fleet on the Hub)"
+)
+
+
+def is_network_error(error):
+    """Offline mode, an unreachable host or a timeout, from huggingface_hub's HTTP client (httpx or httpx2)."""
+    return isinstance(error, OSError) or any(cls.__name__ == "TransportError" for cls in type(error).__mro__)
+
+
+def fleet_lock(root, fleet_name):
+    """The fleet lock this checkout is checked against, resolved as CI resolves it: (path, revision).
+
+    The fleet dataset's `main` (or FLEET_REVISION), with each contract at the expected values whose
+    `since_transformers` commit HEAD contains (fleet history and merged record-mic overlays), so a
+    branch meets the values CI gives it. Resolved once per run, then passed to the runner as a lock.
+    """
+    if fleet_name not in FLEET_LOCKS:
+        from huggingface_hub.constants import HF_HUB_OFFLINE
+        from transformers_mic import fleet
+
+        if HF_HUB_OFFLINE:
+            raise SystemExit(f"{NETWORK_REQUIRED}; unset HF_HUB_OFFLINE.")
+        try:
+            revision = fleet.resolve(os.environ.get("FLEET_REVISION") or "main")
+            path, revision, _ = fleet.download_for_run(
+                fleet_name,
+                revision,
+                code_revision=git(root, "rev-parse", "HEAD"),
+                is_ancestor=head_is_descendant(root),
+            )
+        except Exception as error:
+            if not is_network_error(error):
+                raise
+            raise SystemExit(f"{NETWORK_REQUIRED}: {error}") from None
+        FLEET_LOCKS[fleet_name] = (Path(path), revision)
+    return FLEET_LOCKS[fleet_name]
+
+
+def fleet_contracts(root, fleet_name):
+    """The contracts of the fleet this checkout is checked against (`fleet_lock`)."""
+    lock, _ = fleet_lock(root, fleet_name)
+    return json.loads(lock.read_text(encoding="utf-8"))["contracts"]
 
 
 def fixture_configs(contracts):
@@ -467,13 +527,15 @@ class Progress:
         self.bar_on_screen = True
 
 
-def stream(commands, env, fleet_name, on_record, announce=True, total=None, excuse=None):
+def stream(commands, env, fleet_name, on_record, announce=True, total=None, excuse=None, fleet=None):
     """Run MIC runner processes concurrently, print their fleet/selection messages once and hand each
     result record to `on_record(record, progress)`, which shows it with `progress.report`.
 
     Returns the first non-zero exit code (else 0) and the last non-JSON lines the runners printed
     (tracebacks, warnings), from the failing runner when there is one. With `excuse(record)`, a
     runner's non-zero exit is ignored when it reported such a record (a failure handled by a re-run).
+    `fleet=(repository, revision)` announces the fleet up front, for runners given a resolved `--lock`
+    (they do not report one).
     """
     lock = threading.Lock()
     announced = not announce
@@ -497,13 +559,7 @@ def stream(commands, env, fleet_name, on_record, announce=True, total=None, excu
                 elif "fleet_revision" in message:
                     if not announced:
                         announced = True
-                        repository, revision = message["fleet_repository"], message["fleet_revision"][:10]
-                        print(f"Fleet {fleet_name} ({repository}@{revision})", flush=True)
-                        # The runner reports a contract only once it has finished; say so instead of going quiet.
-                        what = f"{total} contract{'s' if total != 1 else ''}" if total else "the selected contracts"
-                        runners = f" in {len(commands)} parallel runners" if len(commands) > 1 else ""
-                        shown = "failures print" if progress.bar else "results print as each one finishes"
-                        print(f"Running {what}{runners}, {shown}...", flush=True)
+                        announce_fleet(message["fleet_repository"], message["fleet_revision"])
                 elif "selection" in message:
                     print("\n".join(format_selection(message["selection"])), flush=True)
                 elif "status" in message and "target" in message:
@@ -512,7 +568,18 @@ def stream(commands, env, fleet_name, on_record, announce=True, total=None, excu
         returncode = process.wait()
         results.append((0 if excused else returncode, tail))
 
+    def announce_fleet(repository, revision):
+        print(f"Fleet {fleet_name} ({repository}@{revision[:10]})", flush=True)
+        # The runner reports a contract only once it has finished; say so instead of going quiet.
+        what = f"{total} contract{'s' if total != 1 else ''}" if total else "the selected contracts"
+        runners = f" in {len(commands)} parallel runners" if len(commands) > 1 else ""
+        shown = "failures print" if progress.bar else "results print as each one finishes"
+        print(f"Running {what}{runners}, {shown}...", flush=True)
+
     progress = Progress(total)
+    if fleet and not announced:
+        announced = True
+        announce_fleet(*fleet)
     threads = [threading.Thread(target=follow, args=(command,)) for command in commands]
     for thread in threads:
         thread.start()
@@ -571,14 +638,14 @@ def without_selection(command):
     return kept
 
 
-def run(command, env, fleet_name="prototypes", total=None, jobs=1):
+def run(command, env, fleet_name="prototypes", total=None, jobs=1, fleet=None):
     """Run the selected fixtures and print a readable digest. Returns the exit code for the checker.
 
     Fixtures without a reviewed baseline for this platform are run without comparison (in one pass
     with `--allow-missing-baseline` when MIC supports it, else re-run with `--no-baseline`): they
     are reported as "ran without a baseline" (the usage path executes, outputs are not compared)
     instead of failing the check. Any other failure fails it. `jobs` > 1 splits the contracts over
-    that many runner processes.
+    that many runner processes. `fleet=(repository, revision)` is announced up front (see `stream`).
     """
     env = runner_env(env)
     counts = {}
@@ -616,7 +683,9 @@ def run(command, env, fleet_name="prototypes", total=None, jobs=1):
 
     # A runner that only failed on missing baselines is covered by the re-run below; any other
     # runner failure (e.g. a crash) must still fail the command.
-    returncode, tail = stream(shard(command, jobs), env, fleet_name, first_pass, total=total, excuse=missing_baseline)
+    returncode, tail = stream(
+        shard(command, jobs), env, fleet_name, first_pass, total=total, excuse=missing_baseline, fleet=fleet
+    )
     if missing:
         names = sorted({r.get("contract_name", r["contract"]) for r in missing})
         platform = missing[0].get("platform", "this platform")
@@ -651,12 +720,12 @@ def installed_mic_version():
 
 
 def missing_requirements():
-    """Check if mic (0.1.2 or newer: its runtime extra pulls num2words) and hf-doc-builder are installed"""
+    """Check if mic (MIN_MIC_VERSION or newer) and hf-doc-builder are installed"""
     if importlib.util.find_spec("transformers_mic") is None:
         return True
     from packaging.version import Version
 
-    if Version(installed_mic_version()) < Version("0.1.2"):
+    if Version(installed_mic_version()) < Version(MIN_MIC_VERSION):
         return True
     try:
         from doc_builder.testing import DocIntegrationTest  # noqa: F401
@@ -720,13 +789,13 @@ def main():
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT / "src") + os.pathsep + env.get("PYTHONPATH", "")
     env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
-    command = [sys.executable, "-m", "transformers_mic.cli", "check", "--fleet", fleet_name, "--fixtures-only"]
+    command = [sys.executable, "-m", "transformers_mic.cli", "check", "--fixtures-only"]
     if supports_allow_missing_baseline(env):
         command.append("--allow-missing-baseline")
     if model:
         names = model_contracts(ROOT, model_dirs, fleet_name)
         if not names:
-            print(f"No MIC contract has a models/{model} fixture in the pinned {fleet_name} fleet; nothing to run.")
+            print(f"No MIC contract has a models/{model} fixture in the {fleet_name} fleet; nothing to run.")
             return 0
         print(f"Selected for models/{model}: {', '.join(names)}", flush=True)
         contracts = fleet_contracts(ROOT, fleet_name)
@@ -750,6 +819,8 @@ def main():
         if not selection:
             return 0
         names = sorted(selection)
+    lock, revision = fleet_lock(ROOT, fleet_name)
+    command[4:4] = ["--lock", str(lock)]
     download_fixtures(contracts, names)
     # Everything the runner reads is now in the Hub cache (fleet lock, contracts, fixtures): run offline.
     env.setdefault("HF_HUB_OFFLINE", "1")
@@ -761,7 +832,14 @@ def main():
     for variant in variants:
         if len(variants) > 1:
             print(f"Variant {variant}:", flush=True)
-        code = run([*command, "--variant", variant], env, fleet_name, total=len(names), jobs=jobs)
+        code = run(
+            [*command, "--variant", variant],
+            env,
+            fleet_name,
+            total=len(names),
+            jobs=jobs,
+            fleet=(FLEET_REPOSITORY, revision),
+        )
         if code:
             rerun = format_command([*command, "--variant", variant], env, run_all=all_fixtures == "1")
             print(f"\nTo rerun from the checkout root:\n  {rerun}", flush=True)

@@ -356,7 +356,6 @@ class NemotronAsrStreamingEncoderRelPositionalEncoding(nn.Module):
         inv_freq = 1.0 / (base ** (torch.arange(0, config.hidden_size, 2, dtype=torch.float) / config.hidden_size))
         return inv_freq
 
-    @torch.no_grad()
     def forward(self, hidden_states: torch.Tensor, cached_frames: int | None = None):
         # `cached_frames` is the number of cached left-context frames (0 offline). This Transformer-XL
         # style relative encoding spans the full key length `L = current chunk + cached_frames`, with
@@ -694,7 +693,7 @@ class NemotronAsrStreamingEncoderSubsamplingConv2D(nn.Module):
         self.layers = nn.ModuleList(
             NemotronAsrStreamingEncoderSubsamplingLayer(config, layer_idx=i) for i in range(1, num_layers)
         )
-        self.act_fn = nn.ReLU()
+        self.act_fn = ACT2FN[config.subsampler_hidden_act]
         self.linear = nn.Linear(config.subsampling_out_hidden_size, config.hidden_size, bias=True)
 
     def forward(
@@ -814,7 +813,6 @@ class NemotronAsrStreamingPreTrainedModel(PreTrainedModel):
         "attentions": NemotronAsrStreamingEncoderAttention,
     }
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         std = getattr(self.config, "initializer_range", 0.02)

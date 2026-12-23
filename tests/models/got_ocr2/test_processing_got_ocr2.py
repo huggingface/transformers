@@ -42,9 +42,13 @@ class GotOcr2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         image_processor_class = cls._get_component_class_from_processor("image_processor")
         return image_processor_class()
 
+    def prepare_images_inputs(self, *args, nested: bool = False, **kwargs):
+        # Nested images are only supported with `multi_page` set to `True` which is False by default
+        return super().prepare_images_inputs(*args, **kwargs, nested=nested)
+
     def test_ocr_queries(self):
         processor = self.get_processor()
-        image_input = self.prepare_images_inputs()
+        image_input = self.prepare_images_inputs()[0]
         inputs = processor(image_input, return_tensors="pt")
         self.assertEqual(inputs["input_ids"].shape, (1, 324))
         self.assertEqual(inputs["pixel_values"].shape, (1, 3, 384, 384))
@@ -68,6 +72,21 @@ class GotOcr2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         inputs = processor(image_input, return_tensors="pt", crop_to_patches=True, max_patches=6)
         self.assertEqual(inputs["input_ids"].shape, (1, 1872))
         self.assertEqual(inputs["pixel_values"].shape, (7, 3, 384, 384))
+
+    def test_box_normalization(self):
+        """Check that the box normalization works for different image types.
+
+        Regression test for https://github.com/huggingface/transformers/issues/49902
+        """
+        processor = self.get_processor()
+        pil_image = self.prepare_images_inputs()
+        numpy_image = self.prepare_images_inputs(numpify=True)
+        torch_image = self.prepare_images_inputs(torchify=True)
+        for image in [pil_image, numpy_image, torch_image]:
+            with self.subTest(image_type=type(image).__name__):
+                inputs = processor(image, return_tensors="pt", box=[0, 0, 100, 10])
+                prompt = processor.decode(inputs["input_ids"][0])
+                self.assertIn("[0, 0, 250, 333] OCR", prompt)
 
     def test_processor_text_has_no_visual(self):
         # Overwritten: requires `multi_page` kwarg to process nested vision inputs
@@ -95,6 +114,10 @@ class GotOcr2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     @unittest.skip("Multipage setting in model doesn't allow validation")
     def test_if_input_has_mismatching_tokens_and_mm_data(self):
+        pass
+
+    @unittest.skip("GotOcr2Processor requires images and can't be called with text only")
+    def test_processor_single_text_same_as_batched(self):
         pass
 
     def test_subprocessor_defaults_1_images(self):

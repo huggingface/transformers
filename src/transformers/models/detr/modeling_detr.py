@@ -261,21 +261,9 @@ class DetrConvEncoder(nn.Module):
 
         # We used to load with timm library directly instead of the AutoBackbone API
         # so we need to unwrap the `backbone._backbone` module to load weights without mismatch
-        is_timm_model = False
         if hasattr(backbone, "_backbone"):
             backbone = backbone._backbone
-            is_timm_model = True
         self.model = backbone
-
-        backbone_model_type = config.backbone_config.model_type
-        if "resnet" in backbone_model_type:
-            for name, parameter in self.model.named_parameters():
-                if is_timm_model:
-                    if "layer2" not in name and "layer3" not in name and "layer4" not in name:
-                        parameter.requires_grad_(False)
-                else:
-                    if "stage.1" not in name and "stage.2" not in name and "stage.3" not in name:
-                        parameter.requires_grad_(False)
 
     def forward(self, pixel_values: torch.Tensor, pixel_mask: torch.Tensor):
         # send pixel_values through the model to get list of feature maps
@@ -908,7 +896,6 @@ class DetrPreTrainedModel(PreTrainedModel):
         r"detr\.model\.backbone\.model\.layer\d+\.0\.downsample\.1\.num_batches_tracked"
     ]
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         xavier_std = self.config.init_xavier_std
@@ -944,7 +931,6 @@ class DetrEncoder(DetrPreTrainedModel):
     def __init__(self, config: DetrConfig):
         super().__init__(config)
 
-        self.dropout = config.dropout
         self.layers = nn.ModuleList([DetrEncoderLayer(config) for _ in range(config.encoder_layers)])
 
         # Initialize weights and apply final processing
@@ -974,7 +960,6 @@ class DetrEncoder(DetrPreTrainedModel):
                 Spatial position embeddings (2D positional encodings) that are added to the queries and keys in each self-attention layer.
         """
         hidden_states = inputs_embeds
-        hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
 
         attention_mask = create_bidirectional_mask(
             config=self.config,

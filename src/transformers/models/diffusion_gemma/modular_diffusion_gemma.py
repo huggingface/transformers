@@ -26,6 +26,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...masking_utils import (
     ALL_MASK_ATTENTION_FUNCTIONS,
+    and_masks,
     bidirectional_mask_function,
     create_causal_mask,
     create_masks_for_generate,
@@ -38,6 +39,7 @@ from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
     CausalLMOutputWithPast,
+    MultimodalMoeBaseModelOutputWithPast,
 )
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -53,12 +55,12 @@ from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..auto import AutoConfig, AutoModel
+from ..gemma3n.modeling_gemma3n import Gemma3nRMSNorm
 from ..gemma4.configuration_gemma4 import Gemma4Config, Gemma4TextConfig
 from ..gemma4.modeling_gemma4 import (
     Gemma4ClippableLinear,
     Gemma4Model,
     Gemma4MultimodalEmbedder,
-    Gemma4RMSNorm,
     Gemma4TextDecoderLayer,
     Gemma4TextExperts,
     Gemma4TextMLP,
@@ -175,7 +177,7 @@ class DiffusionGemmaConfig(Gemma4Config):
 class DiffusionGemmaTextRotaryEmbedding(Gemma4TextRotaryEmbedding):
     @staticmethod
     def compute_default_rope_parameters(
-        config: DiffusionGemmaTextConfig, device=None, layer_type: str | None = None, **kwargs
+        config: DiffusionGemmaTextConfig, layer_type: str | None = None, **kwargs
     ) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
@@ -199,10 +201,10 @@ class DiffusionGemmaTextRotaryEmbedding(Gemma4TextRotaryEmbedding):
         attention_factor = 1.0  # Unused in this type of RoPE
         # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
 
-class DiffusionGemmaRMSNorm(Gemma4RMSNorm):
+class DiffusionGemmaRMSNorm(Gemma3nRMSNorm):
     pass
 
 
@@ -254,9 +256,9 @@ class DiffusionGemmaEncoderTextAttention(nn.Module):
             config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
         )
 
-        self.q_norm = DiffusionGemmaRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps)
-        self.k_norm = DiffusionGemmaRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps)
-        self.v_norm = DiffusionGemmaRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps, with_scale=False)
+        self.q_norm = DiffusionGemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = DiffusionGemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.v_norm = DiffusionGemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps, with_scale=False)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -357,9 +359,9 @@ class DiffusionGemmaDecoderTextAttention(nn.Module):
             config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
         )
 
-        self.q_norm = DiffusionGemmaRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps)
-        self.k_norm = DiffusionGemmaRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps)
-        self.v_norm = DiffusionGemmaRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps, with_scale=False)
+        self.q_norm = DiffusionGemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = DiffusionGemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.v_norm = DiffusionGemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps, with_scale=False)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -428,6 +430,12 @@ class DiffusionGemmaDecoderTextAttention(nn.Module):
         if not cache.is_compileable:
             keys = torch.cat([cache_layer.keys, key_states], dim=-2)
             values = torch.cat([cache_layer.values, value_states], dim=-2)
+        elif cache_layer.is_sliding:
+            # As in `StaticSlidingWindowLayer.update`: the new states follow the window, unless it is empty
+            if cache_layer.is_empty:
+                return key_states, value_states
+            keys = torch.cat([cache_layer.in_order(cache_layer.keys), key_states], dim=-2)
+            values = torch.cat([cache_layer.in_order(cache_layer.values), value_states], dim=-2)
         else:
             batch, num_heads, max_len, dim = cache_layer.keys.shape
             new_length = key_states.shape[-2]
@@ -678,10 +686,9 @@ class DiffusionGemmaPreTrainedModel(T5Gemma2PreTrainedModel):
     ]
     supports_gradient_checkpointing = True
     _can_record_outputs = None  # override
-    _supports_flash_attn = True
+    _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over image tokens
     _supports_flex_attn = True
 
-    @torch.no_grad()
     def _init_weights(self, module):
         PreTrainedModel._init_weights(module)
         if isinstance(module, DiffusionGemmaTextRotaryEmbedding):
@@ -834,6 +841,7 @@ class DiffusionGemmaEncoderTextModel(DiffusionGemmaPreTrainedModel):
     """
 )
 class DiffusionGemmaEncoderModel(DiffusionGemmaPreTrainedModel, Gemma4Model):
+    _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over image tokens
     _can_record_outputs = {
         "router_logits": OutputRecorder(DiffusionGemmaTextRouter, index=0),
         "hidden_states": DiffusionGemmaEncoderTextLayer,
@@ -850,6 +858,9 @@ class DiffusionGemmaEncoderModel(DiffusionGemmaPreTrainedModel, Gemma4Model):
 
         # Initialize weights and apply final processing
         self.post_init()
+
+    def _check_and_adjust_attn_implementation(self):
+        raise AttributeError("Flash Attention is turned off for every config")
 
     def get_image_features(
         self,
@@ -907,7 +918,7 @@ class DiffusionGemmaEncoderModel(DiffusionGemmaPreTrainedModel, Gemma4Model):
         image_position_ids: torch.LongTensor | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPast:
+    ) -> MultimodalMoeBaseModelOutputWithPast:
         r"""
         image_position_ids (`torch.LongTensor` of shape `(batch_size, max_patches, 2)`, *optional*):
             2D patch position coordinates from the image processor, with `(-1, -1)` indicating padding.
@@ -945,7 +956,7 @@ class DiffusionGemmaEncoderModel(DiffusionGemmaPreTrainedModel, Gemma4Model):
             position_ids = position_ids.unsqueeze(0)
 
         if not isinstance(causal_mask_mapping := attention_mask, dict):
-            self.create_masks_for_generate(
+            causal_mask_mapping = self.create_masks_for_generate(
                 config=self.config.get_text_config(),
                 inputs_embeds=inputs_embeds,
                 attention_mask=attention_mask,
@@ -963,12 +974,7 @@ class DiffusionGemmaEncoderModel(DiffusionGemmaPreTrainedModel, Gemma4Model):
             **kwargs,
         )
 
-        return BaseModelOutputWithPast(
-            last_hidden_state=outputs.last_hidden_state,
-            cache=outputs.cache,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-        )
+        return MultimodalMoeBaseModelOutputWithPast(**outputs, image_outputs=mm_encoder_outputs.get("image"))
 
     def get_audio_features(self, *args, **kwargs):
         raise NotImplementedError("DiffusionGemma does not support audio inputs.")
@@ -998,12 +1004,13 @@ class DiffusionGemmaEncoderModel(DiffusionGemmaPreTrainedModel, Gemma4Model):
 
         # Larger Gemma 4 models use Gemma 3's bidirectional attention mask for vision inputs
         # Smaller Gemma models use a conventional casual attention mask
-        if getattr(config.get_text_config(), "use_bidirectional_attention", None) == "vision":
-            block_sequence_ids = torch.full([*inputs_embeds.size()[:-1]], -1, device=inputs_embeds.device)
-            if mm_token_type_ids is not None:
-                block_sequence_ids = get_block_sequence_ids_for_mask(mm_token_type_ids, device=inputs_embeds.device)
-
-            mask_kwargs["block_sequence_ids"] = block_sequence_ids
+        if (
+            getattr(config.get_text_config(), "use_bidirectional_attention", None) == "vision"
+            and mm_token_type_ids is not None
+        ):
+            mask_kwargs["block_sequence_ids"] = get_block_sequence_ids_for_mask(
+                mm_token_type_ids, device=inputs_embeds.device
+            )
 
         return create_masks_for_generate(**mask_kwargs)
 
@@ -1224,14 +1231,14 @@ class DiffusionGemmaDecoderModel(DiffusionGemmaPreTrainedModel):
                 layer_idx = cache.is_sliding.index(False)
 
             kv_length, kv_offset = cache.get_mask_sizes(q_length, layer_idx)
-            kv_length += additional_kv_length  # Add current canvas length
-
-            # StaticSlidingLayers cannot go beyond sliding window, even with `additional_kv_length`!
+            mask_function = bidirectional_mask_function
             if layer_pattern == "sliding_attention" and cache.is_compileable:
-                layer_idx = cache.is_sliding.index(True)
-                sliding_layer = cache.layers[layer_idx]
-                if kv_length >= sliding_layer.get_max_length() + additional_kv_length:
-                    kv_length = sliding_layer.get_max_length() + additional_kv_length
+                # The static window already counts the canvas, and holds one more past state than a dynamic one
+                mask_function = and_masks(
+                    mask_function, lambda b, h, q_idx, kv_idx: kv_idx > q_offset - text_config.sliding_window
+                )
+            else:
+                kv_length += additional_kv_length  # Add current canvas length
 
             mask_interface = ALL_MASK_ATTENTION_FUNCTIONS[config._attn_implementation]
             attention_mask = mask_interface(
@@ -1240,7 +1247,7 @@ class DiffusionGemmaDecoderModel(DiffusionGemmaPreTrainedModel):
                 kv_length=kv_length,
                 q_offset=q_offset,
                 kv_offset=kv_offset,
-                mask_function=bidirectional_mask_function,
+                mask_function=mask_function,
                 attention_mask=decoder_attention_mask,
                 allow_is_causal_skip=False,
                 allow_is_bidirectional_skip=True,

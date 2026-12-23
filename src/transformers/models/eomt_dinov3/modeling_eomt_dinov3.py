@@ -540,7 +540,7 @@ def pair_wise_sigmoid_cross_entropy_loss(inputs: torch.Tensor, labels: torch.Ten
     return loss
 
 
-# Adapted from https://github.com/facebookresearch/EomtDinov3/blob/main/eomt_dinov3/modeling/matcher.py
+# Adapted from https://github.com/facebookresearch/Mask2Former/blob/main/mask2former/modeling/matcher.py
 class EomtDinov3HungarianMatcher(nn.Module):
     """This class computes an assignment between the labels and the predictions of the network.
 
@@ -702,7 +702,7 @@ def sigmoid_cross_entropy_loss(inputs: torch.Tensor, labels: torch.Tensor, num_m
     return loss
 
 
-# Adapted from https://github.com/facebookresearch/EomtDinov3/blob/main/eomt_dinov3/modeling/criterion.py
+# Adapted from https://github.com/facebookresearch/Mask2Former/blob/main/mask2former/modeling/criterion.py
 class EomtDinov3Loss(nn.Module):
     def __init__(self, config: EomtDinov3Config, weight_dict: dict[str, float]):
         """
@@ -1076,7 +1076,6 @@ class EomtDinov3PreTrainedModel(PreTrainedModel):
         "attentions": EomtDinov3Attention,
     }
 
-    @torch.no_grad()
     def _init_weights(self, module: nn.Module) -> None:
         super()._init_weights(module)
         std = self.config.initializer_range
@@ -1197,7 +1196,7 @@ class EomtDinov3ForUniversalSegmentation(EomtDinov3PreTrainedModel):
         self.dropout = nn.Dropout(config.hidden_dropout_prob)
         self.embeddings.register_parameter("mask_token", None)
 
-        self.rope_embeddings = EomtDinov3RotaryEmbedding(config)
+        self.rotary_emb = EomtDinov3RotaryEmbedding(config)
 
         self.post_init()
 
@@ -1251,7 +1250,7 @@ class EomtDinov3ForUniversalSegmentation(EomtDinov3PreTrainedModel):
         masks_queries_logits_per_layer, class_queries_logits_per_layer = (), ()
 
         hidden_states = self.dropout(self.embeddings(pixel_values))
-        position_embeddings = self.rope_embeddings(pixel_values.to(hidden_states.dtype))
+        position_embeddings = self.rotary_emb(pixel_values.to(hidden_states.dtype))
         attention_mask = None
 
         for idx, layer_module in enumerate(self.layers):

@@ -42,9 +42,11 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 from ..encodec.test_modeling_encodec import EncodecModelTester
 
 
@@ -508,7 +510,7 @@ class BarkModelTester:
 
 
 @require_torch
-class BarkSemanticModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class BarkSemanticModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     all_model_classes = (BarkSemanticModel,) if is_torch_available() else ()
     # `BarkSemanticModel` inherits from `BarkCausalModel`, but requires an advanced generation config.
     # `BarkCausalModel` does not, so we run generation tests there.
@@ -556,7 +558,7 @@ class BarkSemanticModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.Te
 
 
 @require_torch
-class BarkCoarseModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class BarkCoarseModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     all_model_classes = (BarkCoarseModel,) if is_torch_available() else ()
     # `BarkCoarseModel` inherits from `BarkCausalModel`, but requires an advanced generation config.
     # `BarkCausalModel` does not, so we run generation tests there.
@@ -604,7 +606,7 @@ class BarkCoarseModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.Test
 
 
 @require_torch
-class BarkFineModelTest(ModelTesterMixin, unittest.TestCase):
+class BarkFineModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (BarkFineModel,) if is_torch_available() else ()
 
     is_encoder_decoder = False

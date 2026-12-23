@@ -451,7 +451,7 @@ class BeitPreTrainedModel(PreTrainedModel):
     main_input_name = "pixel_values"
     input_modalities = ("image",)
     supports_gradient_checkpointing = True
-    _no_split_modules = ["BeitLayer"]
+    _no_split_modules = ["BeitLayer", "BeitUperHead", "BeitFCNHead"]
     _supports_sdpa = True
     _supports_flash_attn = False
     _supports_flex_attn = False
@@ -464,7 +464,6 @@ class BeitPreTrainedModel(PreTrainedModel):
     _input_embed_layer = "patch_embeddings"
     _keys_to_ignore_on_load_unexpected = [r".*relative_position_index.*"]
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         super()._init_weights(module)

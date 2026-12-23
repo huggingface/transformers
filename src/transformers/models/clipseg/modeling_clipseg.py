@@ -415,7 +415,12 @@ class CLIPSegPreTrainedModel(PreTrainedModel):
     config: CLIPSegConfig
     base_model_prefix = "clip"
     input_modalities = ("image", "text")
-    _no_split_modules = ["CLIPSegTextEmbeddings", "CLIPSegEncoderLayer", "CLIPSegVisionEmbeddings"]
+    _no_split_modules = [
+        "CLIPSegTextEmbeddings",
+        "CLIPSegEncoderLayer",
+        "CLIPSegVisionEmbeddings",
+        "CLIPSegDecoderLayer",
+    ]
 
     supports_gradient_checkpointing = True
     _supports_sdpa = True
@@ -427,7 +432,6 @@ class CLIPSegPreTrainedModel(PreTrainedModel):
         "attentions": CLIPSegAttention,
     }
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         super()._init_weights(module)
@@ -757,7 +761,7 @@ class CLIPSegVisionModel(CLIPSegPreTrainedModel):
 
 
 # contrastive loss function, adapted from
-# https://sachinruk.github.io/blog/2021-03-07-clipseg.html
+# https://sachinruk.github.io/blog/2021-03-07-clip.html
 def contrastive_loss(logits: torch.Tensor) -> torch.Tensor:
     return nn.functional.cross_entropy(logits, torch.arange(len(logits), device=logits.device))
 
