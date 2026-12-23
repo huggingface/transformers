@@ -558,7 +558,7 @@ class ContinuousBatchingIOs:
         with stream_context(self.multimodal_stream):
             # A prompt without image has no positions of its own and no layer features, even if its model has some
             for _, multimodal, _ in self.multimodal_slices:
-                encoded = multimodal.encoded
+                encoded = multimodal.get_encoded()
                 if self.multimodal_embeds is None or self.multimodal_mask is None:
                     self.multimodal_embeds = torch.zeros_like(encoded.embeds[:1]).repeat(max_batch_tokens, 1)
                     self.multimodal_mask = torch.zeros(max_batch_tokens, dtype=torch.bool, device=self.device)
@@ -578,7 +578,7 @@ class ContinuousBatchingIOs:
             if self.multimodal_layer_embeds is not None:
                 self.multimodal_layer_embeds[:, :q_size] = 0
             for batch_offset, multimodal, encoded_slice in self.multimodal_slices:
-                encoded = multimodal.encoded
+                encoded = multimodal.get_encoded()
                 batch_slice = slice(batch_offset, batch_offset + encoded_slice.stop - encoded_slice.start)
                 self.multimodal_embeds[batch_slice] = encoded.embeds[encoded_slice]
                 self.multimodal_mask[batch_slice] = True

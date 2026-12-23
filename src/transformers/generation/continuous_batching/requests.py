@@ -177,11 +177,18 @@ class MultimodalPrompt:
         self.encoded = encoded
         self.inputs = {}
 
+    def get_encoded(self) -> EncodedMedia:
+        """Returns what the model computed for the images, videos or audios of the prompt."""
+        if self.encoded is None:
+            raise RuntimeError("The prompt is not encoded yet.")
+        return self.encoded
+
     def get_text_positions(self, start: int, end: int) -> list[int]:
         """Returns the positions of the tokens of index `start` to `end`, assuming they are text tokens: their index,
         shifted for the ones after the media tokens."""
-        media_end = self.media_start + len(self.encoded.tokens)
-        return [index if index < media_end else index + self.encoded.position_delta for index in range(start, end)]
+        encoded = self.get_encoded()
+        media_end = self.media_start + len(encoded.tokens)
+        return [index if index < media_end else index + encoded.position_delta for index in range(start, end)]
 
 
 @dataclass
