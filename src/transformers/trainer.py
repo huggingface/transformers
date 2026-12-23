@@ -3080,13 +3080,19 @@ class Trainer:
 
         # Will be useful when we have an iterable dataset so don't know its length.
         observed_num_examples = 0
+        dp_world_size = args.world_size // self.get_tp_size() // self.get_cp_size() // self.get_sp_size()
 
         # Main evaluation loop
         for step, inputs in enumerate(dataloader):
             # Update the observed num examples
             observed_batch_size = find_batch_size(inputs)
             if observed_batch_size is not None:
-                observed_num_examples += observed_batch_size
+                # Accelerate records the global size of the last batch before padding it across ranks.
+                state = self.accelerator.gradient_state
+                if dp_world_size > 1 and state.end_of_dataloader and state.remainder > 0:
+                    observed_num_examples += state.remainder
+                else:
+                    observed_num_examples += observed_batch_size * dp_world_size
                 # For batch samplers, batch_size is not known by the dataloader in advance.
                 if batch_size is None:
                     batch_size = observed_batch_size
