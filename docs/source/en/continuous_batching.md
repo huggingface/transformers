@@ -158,6 +158,32 @@ manager.add_request(input_ids=inputs_b, temperature=0.1, top_k=10)
 
 Each parameter in [`GenerationConfig`] must be a non-default value in order to create the associated logits processor at runtime. For example, set `temperature` to a value other than `None` or `1` to support per-request temperature control. Requests with temperatures of `1` can still be created afterwards.
 
+### Images, videos and audio
+
+Models that take images, videos or audio next to text, like vision language models or speech recognition models, also run with continuous batching. Process each prompt on its own, then pass its token ids as `input_ids` and the rest of the processor's outputs as `multimodal_inputs`.
+
+```py
+messages = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "image", "url": "https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/pipeline-cat-chonk.jpeg"},
+            {"type": "text", "text": "Describe this image."},
+        ],
+    }
+]
+inputs = processor.apply_chat_template(
+    messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
+)
+manager.add_request(input_ids=inputs["input_ids"][0].tolist(), multimodal_inputs=dict(inputs), max_new_tokens=64)
+```
+
+[`~ContinuousMixin.generate_batch`] takes a list in `multimodal_inputs`, with one entry per prompt, and `None` for a text-only prompt.
+
+The manager encodes the images, videos or audio of a request once, when the request comes in, and requests with and without them share the same batches. Two prompts share their [prefix cache](#prefix-caching) up to their first image, video or audio, and beyond it only when these inputs are the same.
+
+Only text is generated.
+
 ### Retrieving results
 
 Iterate over the manager to receive results as they arrive.

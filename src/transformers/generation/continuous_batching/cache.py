@@ -31,7 +31,7 @@ from .cache_allocators import (
     MLACacheAllocator,
     SlidingAttentionCacheAllocator,
 )
-from .requests import RequestState, RequestStatus
+from .requests import MultimodalPrompt, RequestState, RequestStatus
 from .utils import logger, synchronize_device
 
 
@@ -393,17 +393,21 @@ class PagedAttentionCache:
             if clear_ledgers:
                 allocator.ledger.reset()
 
-    def search_prefix_match(self, request_id: str, prompt_ids: list[int]) -> int:
+    def search_prefix_match(
+        self, request_id: str, prompt_ids: list[int], multimodal: MultimodalPrompt | None = None
+    ) -> int:
         """Searches the prompt for a prefix whose blocks are already in the cache. Matched blocks are shared with the
-        request instead of being recomputed, and the number of matched tokens is returned."""
+        request instead of being recomputed, and the number of matched tokens is returned. From its first image, video
+        or audio token, a multimodal prompt only matches the blocks of prompts that have the same inputs."""
         if not self.use_prefix_sharing:
             return 0
+        media_hashes = None if multimodal is None else multimodal.prefix_hashes
 
         # Loop over all allocators to find the longest prefix match by all
         prefix_len = 2**32 - 1  # ~inf
         all_matched_blocks = {}
         for name, allocator in self.cache_allocators.items():
-            matched_blocks = allocator.match_prefix_blocks(prompt_ids, self.hash_root)
+            matched_blocks = allocator.match_prefix_blocks(prompt_ids, self.hash_root, media_hashes)
             # Stop if there was no prefill match
             if not matched_blocks:
                 prefix_len = 0
@@ -441,8 +445,11 @@ class PagedAttentionCache:
         if not self.allow_block_sharing or not complete_blocks or state.status == RequestStatus.FINISHED:
             return
         token_ids = state.initial_tokens + state.generated_tokens
+        media_hashes = None if state.multimodal is None else state.multimodal.prefix_hashes
         for name, num_blocks in complete_blocks.items():
-            self.cache_allocators[name].mark_complete_blocks(state.request_id, token_ids, num_blocks, state._hash_root)
+            self.cache_allocators[name].mark_complete_blocks(
+                state.request_id, token_ids, num_blocks, state._hash_root, media_hashes
+            )
 
     def evict_cached_blocks(self) -> bool:
         """Evicts all the blocks kept cached for de-duplication, returning them to the pool. Returns True if any block

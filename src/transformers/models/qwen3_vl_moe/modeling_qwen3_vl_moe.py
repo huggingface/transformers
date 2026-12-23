@@ -952,10 +952,13 @@ class Qwen3VLMoeTextModel(Qwen3VLMoePreTrainedModel):
         )
 
     def _deepstack_process(
-        self, hidden_states: torch.Tensor, visual_pos_masks: torch.Tensor, visual_embeds: torch.Tensor
+        self, hidden_states: torch.Tensor, visual_pos_masks: torch.Tensor | None, visual_embeds: torch.Tensor
     ):
-        visual_pos_masks = visual_pos_masks.to(hidden_states.device)
         visual_embeds = visual_embeds.to(hidden_states.device, hidden_states.dtype)
+        if visual_pos_masks is None:
+            # The embeddings have a row for every position
+            return hidden_states + visual_embeds
+        visual_pos_masks = visual_pos_masks.to(hidden_states.device)
         hidden_states = hidden_states.clone()
         local_this = hidden_states[visual_pos_masks, :] + visual_embeds
         hidden_states[visual_pos_masks, :] = local_this
@@ -1264,6 +1267,14 @@ class Qwen3VLMoeModel(Qwen3VLMoePreTrainedModel):
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Qwen3VLMoeBaseModelOutputWithPast:
+        r"""
+        visual_pos_masks (`torch.Tensor` of shape `(batch_size, seqlen)`, *optional*):
+            The mask of the visual positions, for `deepstack_visual_embeds` that are already computed. If `None`,
+            they have a row for every position. Ignored when images or videos are given.
+        deepstack_visual_embeds (`list[torch.Tensor]`, *optional*):
+            Deepstack visual embeddings that are already computed, which the text decoder adds to the outputs of its
+            first layers. Ignored when images or videos are given: they are computed from them.
+        """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
