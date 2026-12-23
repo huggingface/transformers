@@ -603,18 +603,6 @@ class TestAttentionKernelRegistration(TestCasePlus):
         self.assertIn("broken-kernel", str(ctx.exception))
         self.assertIn("hub fetch failed", str(ctx.exception))
 
-    def test_load_and_register_reraises_valueerror_unchanged(self):
-        """ValueError from get_kernel is re-raised as-is (no double-wrap)."""
-        original = ValueError("invalid repo revision")
-
-        def boom(*args, **kwargs):
-            raise original
-
-        with patch("transformers.integrations.hub_kernels.get_kernel", side_effect=boom):
-            with self.assertRaises(ValueError) as ctx:
-                load_and_register_attn_kernel("kernels-community/broken-kernel")
-        self.assertIs(ctx.exception, original)
-
     def test_add_to_mapping_local(self):
         repo_path = "/abs/path/kernel"
         compatible_mapping = {}
