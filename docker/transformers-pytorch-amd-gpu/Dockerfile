@@ -52,9 +52,7 @@ RUN python3 -m pip install --no-cache-dir "torchcodec==0.13.0"
 
 # Install pre-built flash-attention wheel from AMD's mirror. Wheel is pinned
 # to the (ROCm, Ubuntu, Python, torch) ABI of the base image above; bumping
-# the base image generally requires a matching wheel from AMD. This one is
-# built against torch 2.15 (its file name does not say so) and does not
-# import on another torch minor.
+# the base image generally requires a matching wheel from AMD.
 RUN python3 -m pip install --no-cache-dir \
     https://rocm.frameworks.amd.com/whl-multi-arch/flash-attn/flash_attn-2.8.4%2Brocm10.2.0.3f94643-cp314-cp314-manylinux_2_28_x86_64.whl
 
