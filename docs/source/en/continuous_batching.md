@@ -180,7 +180,17 @@ manager.add_request(input_ids=inputs["input_ids"][0].tolist(), multimodal_inputs
 
 [`~ContinuousMixin.generate_batch`] takes a list in `multimodal_inputs`, with one entry per prompt, and `None` for a text-only prompt.
 
-The manager encodes the images, videos or audio of a request once, when the request comes in, and requests with and without them share the same batches. Two prompts share their [prefix cache](#prefix-caching) up to their first image, video or audio, and beyond it only when these inputs are the same.
+The manager encodes the images, videos or audio of a request when it schedules the request, unless the cache already holds them, and requests with and without them share the same batches. Two prompts share their [prefix cache](#prefix-caching) up to their first image, video or audio, and beyond it only when these inputs are the same.
+
+In a chat that gains images turn after turn, pass `media_ids` with one id per image, video or audio, in the order of the prompt, like a hash of each file. A new turn then reuses the cache of the previous ones, images included. The same id must always come with the same image.
+
+```py
+manager.add_request(
+    input_ids=inputs["input_ids"][0].tolist(),
+    multimodal_inputs=dict(inputs),
+    media_ids=["cat-chonk.jpeg", "second-image.png"],
+)
+```
 
 Only text is generated.
 

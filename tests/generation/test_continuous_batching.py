@@ -40,6 +40,9 @@ from transformers import (
     DeepseekV3ForCausalLM,
     GenerationConfig,
     GenerationMixin,
+    Qwen2_5_VLForConditionalGeneration,
+    Qwen2AudioForConditionalGeneration,
+    Qwen3VLForConditionalGeneration,
     StaticCache,
 )
 from transformers.generation.continuous_batching.cache import (
@@ -96,6 +99,9 @@ from transformers.utils.generic import is_flash_attention_requested
 
 from ..distributed_testing_utils import run_distributed
 from ..models.deepseek_v3.test_modeling_deepseek_v3 import DeepseekV3ModelTester
+from ..models.qwen2_5_vl.test_modeling_qwen2_5_vl import Qwen2_5_VLVisionText2TextModelTester
+from ..models.qwen2_audio.test_modeling_qwen2_audio import Qwen2AudioModelTester
+from ..models.qwen3_vl.test_modeling_qwen3_vl import Qwen3VLVisionText2TextModelTester
 
 
 # Constants for tests
@@ -1052,6 +1058,99 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
             generated = torch.tensor(output.generated_tokens, device=torch_device)
             expected = logprobs[len(output.prompt_ids) - 1 : -1].gather(-1, generated[:, None])[:, 0]
             torch.testing.assert_close(torch.tensor(output.logprobs, device=torch_device), expected, rtol=0, atol=1e-4)
+
+    @parameterized.expand(
+        [
+            ("qwen2_5_vl", Qwen2_5_VLVisionText2TextModelTester, Qwen2_5_VLForConditionalGeneration),
+            # Adds visual features to the outputs of its first layers
+            ("qwen3_vl", Qwen3VLVisionText2TextModelTester, Qwen3VLForConditionalGeneration),
+            ("qwen2_audio", Qwen2AudioModelTester, Qwen2AudioForConditionalGeneration),
+        ]
+    )
+    def test_continuous_batching_multimodal(self, _, tester_class: type, model_class: type) -> None:
+        """Test continuous batching on prompts with images or audios, next to a text-only prompt."""
+        torch.manual_seed(0)
+        config, inputs = tester_class(self).prepare_config_and_inputs_for_common()
+        model = model_class(config).to(torch_device).eval()
+        input_ids = inputs.pop("input_ids").tolist()
+        inputs.pop("attention_mask")
+        multimodal_inputs = [{name: value[i : i + 1] for name, value in inputs.items()} for i in range(len(input_ids))]
+        # The end of a prompt is text
+        input_ids.append(input_ids[0][-5:])
+        multimodal_inputs.append(None)
+        # Without an end-of-sequence token, every answer has max_new_tokens tokens
+        generation_config = GenerationConfig(max_new_tokens=8, do_sample=False, pad_token_id=0, eos_token_id=-1)
+
+        # Prompts are longer than max_batch_tokens, so their prefill is split
+        continuous_batching_config = ContinuousBatchingConfig(
+            auto_switch_to_flash=False, page_size=8, num_blocks=128, max_batch_tokens=16
+        )
+        outputs = model.generate_batch(
+            inputs=input_ids,
+            multimodal_inputs=multimodal_inputs,
+            generation_config=generation_config,
+            continuous_batching_config=continuous_batching_config,
+        )
+
+        for i, (prompt, prompt_inputs) in enumerate(zip(input_ids, multimodal_inputs)):
+            self.assertIsNone(outputs[f"req_{i}"].error)
+            expected = model.generate(
+                input_ids=torch.tensor([prompt], device=torch_device),
+                attention_mask=torch.ones((1, len(prompt)), dtype=torch.long, device=torch_device),
+                **(prompt_inputs or {}),
+                generation_config=generation_config,
+            )
+            self.assertEqual(outputs[f"req_{i}"].generated_tokens, expected[0, len(prompt) :].tolist())
+
+    def test_multimodal_prefix_sharing_follows_the_images(self) -> None:
+        """Test that a chat that gains an image reuses the cache of its previous turn, image included, and that a chat
+        with the same tokens and other images only reuses the text before its first image."""
+        torch.manual_seed(0)
+        config, inputs = Qwen2_5_VLVisionText2TextModelTester(self).prepare_config_and_inputs_for_common()
+        model = Qwen2_5_VLForConditionalGeneration(config).to(torch_device).eval()
+        turn = inputs["input_ids"][0].tolist()
+        first_image_token = turn.index(config.image_token_id)
+        # Without an end-of-sequence token, every answer has max_new_tokens tokens
+        generation_config = GenerationConfig(max_new_tokens=8, do_sample=False, pad_token_id=0, eos_token_id=-1)
+        continuous_batching_config = ContinuousBatchingConfig(auto_switch_to_flash=False, page_size=4, num_blocks=128)
+
+        # The number of prompt tokens each request takes from the cache
+        num_matched_tokens = []
+        search_prefix_match = PagedAttentionCache.search_prefix_match
+
+        def record_prefix_match(cache, *args, **kwargs):
+            num_matched_tokens.append(search_prefix_match(cache, *args, **kwargs))
+            return num_matched_tokens[-1]
+
+        with (
+            patch.object(PagedAttentionCache, "search_prefix_match", record_prefix_match),
+            model.continuous_batching_context_manager(
+                generation_config=generation_config, continuous_batching_config=continuous_batching_config
+            ) as manager,
+        ):
+            # One turn per image: the first turn of a chat, its second turn, and a chat with the images swapped
+            for images in ([0], [0, 1], [1, 0]):
+                input_ids = turn * len(images)
+                multimodal_inputs = {
+                    "pixel_values": inputs["pixel_values"][images],
+                    "image_grid_thw": inputs["image_grid_thw"][images],
+                    "mm_token_type_ids": inputs["mm_token_type_ids"][:1].repeat(1, len(images)),
+                }
+                media_ids = [f"image-{image}" for image in images]
+                manager.add_request(input_ids, multimodal_inputs=multimodal_inputs, media_ids=media_ids)
+                output = manager.get_result(timeout=60)
+                self.assertIsNone(output.error)
+                expected = model.generate(
+                    input_ids=torch.tensor([input_ids], device=torch_device),
+                    attention_mask=torch.ones((1, len(input_ids)), dtype=torch.long, device=torch_device),
+                    **multimodal_inputs,
+                    generation_config=generation_config,
+                )
+                self.assertEqual(output.generated_tokens, expected[0, len(input_ids) :].tolist())
+
+        self.assertEqual(num_matched_tokens[0], 0)
+        self.assertGreater(num_matched_tokens[1], first_image_token)
+        self.assertEqual(num_matched_tokens[2], first_image_token)
 
     def test_output_router_deliver_to_queue(self):
         """Test that OutputRouter.deliver places outputs on the queue when no handler is registered."""
