@@ -29,6 +29,7 @@ from transformers.testing_utils import (
     is_kernels_available,
     is_torch_xpu_available,
     require_flash_attn,
+    require_flex_attention,
     require_large_cpu_ram,
     require_torch,
     require_torch_accelerator,
@@ -139,6 +140,7 @@ class Gemma2IntegrationTest(unittest.TestCase):
 
     # TODO: run_test_using_subprocess was added because of an issue in torch 2.9, which is already fixed in nightly
     # We can remove this once we upgrade to torch 2.10
+    @require_flex_attention
     @run_test_using_subprocess
     def test_model_2b_pipeline_bf16_flex_attention(self):
         # See https://github.com/huggingface/transformers/pull/31747 -- pipeline was broken for Gemma2 before this PR
@@ -221,6 +223,9 @@ class Gemma2IntegrationTest(unittest.TestCase):
                     "Hello I am doing a project for my school and I need to know how to make a program that will take a number"
                 ],
                 ("rocm", (9, 5)): [
+                    "Hello I am doing a project for my school and I need to know how to make a program that will take a number"
+                ],
+                ("tpu", None): [
                     "Hello I am doing a project for my school and I need to know how to make a program that will take a number"
                 ],
             }

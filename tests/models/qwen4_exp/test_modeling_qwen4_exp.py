@@ -241,6 +241,17 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, UnittestCompatMixin):
             torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
 
     @require_torch_accelerator
+    def test_ple_keeps_hidden_states_dtype_under_autocast(self):
+        # The PLE gate's sum runs in fp32 under autocast; its output must not turn the bf16 streams into fp32
+        torch.manual_seed(0)
+        config = self.model_tester.get_config()
+        model = Qwen4ExpForCausalLM(config).to(torch_device, dtype=torch.bfloat16)
+        input_ids = torch.tensor([[5, 6, 7, 8]], device=torch_device)
+        with torch.autocast(device_type=torch.device(torch_device).type, dtype=torch.bfloat16):
+            hidden_states = model(input_ids, use_cache=False, output_hidden_states=True).hidden_states
+        self.assertEqual({h.dtype for h in hidden_states}, {torch.bfloat16})
+
+    @require_torch_accelerator
     @require_kernels
     def test_padding_free_matches_padded(self):
         torch.manual_seed(0)
@@ -485,7 +496,7 @@ class Qwen4ExpVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Qwen4ExpVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
+class Qwen4ExpVisionText2TextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen4ExpVisionText2TextModelTester
     model_split_percents = [0.5, 0.8, 0.9]
     test_all_params_have_gradient = False

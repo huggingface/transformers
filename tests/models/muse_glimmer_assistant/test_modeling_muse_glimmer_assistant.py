@@ -27,6 +27,7 @@ from transformers.utils import is_torch_available
 from ..._helpers import random_attention_mask
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -122,7 +123,7 @@ class MuseGlimmerAssistantModelTester:
 
 @require_torch
 @unittest.skip("Need some test work, as it needs different inputs (dflash speculator model)")
-class MuseGlimmerAssistantModelTest(ModelTesterMixin, unittest.TestCase):
+class MuseGlimmerAssistantModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (MuseGlimmerAssistantModel,) if is_torch_available() else ()
     additional_model_inputs = ["context_hidden_states"]
 
@@ -208,6 +209,7 @@ class MuseGlimmerAssistantIntegrationTest(MemoryCleanupMixin, unittest.TestCase)
         expected = Expectations(
             {
                 ("cuda", None): " to find your gift. The purpose of life is to give it away.\n\nThe meaning of life is to find your gift",
+                ("xpu", 5): " to find your gift. The purpose of life is to give it away.\n\nThe meaning of life is to find your gift",
             }
         )
         # fmt: on

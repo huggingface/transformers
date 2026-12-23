@@ -21,6 +21,7 @@ from transformers.testing_utils import is_fsdp_test, require_torch, require_torc
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...distributed_testing_utils import _get_rank_device, run_distributed
+from ...test_fsdp_mixin import BF16_GRAD_RTOL
 from ...unittest_compat import UnittestCompatMixin
 
 
@@ -54,9 +55,12 @@ def _test_fsdp2_mixed_dtype_training(rank, checkpoint_dir, input_ids):
     for name, parameter in model.named_parameters():
         expected_parameter = reference_parameters[name]
         assert parameter.dtype == expected_parameter.dtype, name
-        torch.testing.assert_close(
-            parameter.grad.full_tensor(), expected_parameter.grad, rtol=2e-2, atol=1e-5, msg=name
-        )
+        # FSDP2 adds up some gradients in a different order than the reference, so a few BF16 values can round
+        # differently. Compare each whole gradient instead of each element
+        actual_grad = parameter.grad.full_tensor().float()
+        expected_grad = expected_parameter.grad.float()
+        relative_error = (actual_grad - expected_grad).norm() / expected_grad.norm()
+        assert relative_error <= BF16_GRAD_RTOL, f"{name}: relative error {relative_error}"
 
 
 class ErgoModelTester(CausalLMModelTester):

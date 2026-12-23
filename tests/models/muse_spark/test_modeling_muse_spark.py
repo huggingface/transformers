@@ -43,6 +43,7 @@ from transformers.testing_utils import (
 from ..._helpers import floats_tensor
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -108,7 +109,7 @@ class MuseSparkVision2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class MuseSparkVision2TextModelTest(VLMModelTest, unittest.TestCase):
+class MuseSparkVision2TextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = MuseSparkVision2TextModelTester
     # the common inputs are image-only, so the audio tower gets no gradient
     test_all_params_have_gradient = False
