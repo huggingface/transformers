@@ -294,6 +294,22 @@ class ZayaQKNormTest(unittest.TestCase):
         torch.testing.assert_close(out_k.float(), ref_k, atol=1e-2, rtol=1e-2)
         self.assertTrue((out_k != 0).all())
 
+    def test_fp16_norm_backward_is_finite(self):
+        config = ZayaConfig(
+            hidden_size=32, num_attention_heads=4, num_key_value_heads=2, head_dim=8, num_hidden_layers=1
+        )
+        qk_norm = ZayaQKNorm(config).half()
+        qk_norm.temp.data.copy_(torch.tensor([0.75, -1.25]))
+        head = torch.tensor([60000, -55000, 50000, -42000, 20000, -34000, 47000, -61000], dtype=torch.float32)
+        query = head.expand(1, 3, 4, 8).to(torch.float16).requires_grad_()
+        key = (-0.75 * head).expand(1, 3, 2, 8).to(torch.float16).requires_grad_()
+        weight = torch.tensor([1, -0.25, 0.5, 0.75, -0.5, 0.3, -0.7, -1], dtype=torch.float16)
+        out_q, out_k = qk_norm(query, key)
+        ((out_q.float() * weight.float()).sum() + (out_k.float() * weight.float()).sum()).backward()
+        self.assertTrue(torch.isfinite(query.grad).all())
+        self.assertTrue(torch.isfinite(key.grad).all())
+        self.assertTrue(torch.isfinite(qk_norm.temp.grad).all())
+
     def test_float64_input_keeps_float64_precision(self):
         config = ZayaConfig(
             hidden_size=32, num_attention_heads=4, num_key_value_heads=2, head_dim=8, num_hidden_layers=1
