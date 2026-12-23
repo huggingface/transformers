@@ -27,6 +27,7 @@ import math
 import multiprocessing
 import os
 import queue
+import re
 import secrets
 import signal
 import threading
@@ -1326,6 +1327,12 @@ class GenerationState:
 
 
 # What the handlers share
+_TOOL_CALL_MARKUP_RE = re.compile(
+    r"\s*(?:<tool_call>.*?</tool_call>|<\|tool_call>.*?<tool_call\|>)\s*",
+    re.DOTALL,
+)
+
+
 class BaseHandler:
     """What the endpoint handlers share: model resolution, generation settings, tokenizing and SSE formatting.
 
@@ -1571,9 +1578,8 @@ class BaseHandler:
             if "tool_call_id" in message:
                 parsed["tool_call_id"] = message["tool_call_id"]
 
-            # When tool_calls are present, ignore content — it's either empty or contains
-            # raw tool call markup that would confuse the chat template if rendered.
-            raw_content = [] if message.get("tool_calls") else (message.get("content") or [])
+            has_tool_calls = bool(message.get("tool_calls"))
+            raw_content = message.get("content") or []
             if isinstance(raw_content, str):
                 raw_content = [{"type": "text", "text": raw_content}]
 
@@ -1581,7 +1587,14 @@ class BaseHandler:
                 content_type = content["type"]
                 # Text: chat completions ("text") and Responses API ("input_text")
                 if content_type in ("text", "input_text", "output_text"):
-                    parsed["content"].append({"type": "text", "text": content["text"]})
+                    text = content["text"]
+                    if has_tool_calls:
+                        # Strip raw tool-call markup so a duplicated call isn't rendered twice,
+                        # while preserving any ordinary assistant text alongside tool_calls.
+                        text = _TOOL_CALL_MARKUP_RE.sub(" ", text).strip()
+                        if not text:
+                            continue
+                    parsed["content"].append({"type": "text", "text": text})
                 # Image: chat completions ("image_url") and Responses API ("input_image")
                 elif content_type in ("image_url", "input_image") and modality in (Modality.VLM, Modality.MULTIMODAL):
                     # chat completions: {"image_url": {"url": "..."}}, Responses API: {"image_url": "..."}
