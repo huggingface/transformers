@@ -2126,8 +2126,8 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         matched_tokens: list[int] = []
         original_search = PagedAttentionCache.search_prefix_match
 
-        def spy_search(cache_self, request_id, prompt_ids):
-            matched = original_search(cache_self, request_id, prompt_ids)
+        def spy_search(cache_self, request_id, prompt_ids, multimodal=None):
+            matched = original_search(cache_self, request_id, prompt_ids, multimodal)
             matched_tokens.append(matched)
             return matched
 
