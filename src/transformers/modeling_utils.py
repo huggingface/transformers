@@ -88,6 +88,7 @@ from .modeling_flash_attention_utils import (
     FLASH_ATTENTION_COMPATIBILITY_MATRIX,
     FLASH_ATTN_KERNEL_DEVICES,
     FLASH_ATTN_KERNEL_FALLBACK,
+    find_head_dims_unsupported_by_flash,
     lazy_import_flash_attention,
 )
 from .modeling_rope_utils import ROPE_INIT_FUNCTIONS
@@ -1839,6 +1840,17 @@ class PreTrainedModel(
             if is_flash_attention_requested(requested_attention_implementation=applicable_attn_implementation):
                 lazy_import_flash_attention(applicable_attn_implementation)
 
+        # Flash kernels error out on head dims they do not take: warn at load rather than fail at the first forward.
+        # Each submodel (text model, vision tower, ...) runs this check on its own config
+        if is_flash_attention_requested(requested_attention_implementation=applicable_attn_implementation):
+            unsupported_head_dims = find_head_dims_unsupported_by_flash(applicable_attn_implementation, self.config)
+            if unsupported_head_dims:
+                logger.warning_once(
+                    f"{applicable_attn_implementation} does not take the (query, value) head dims "
+                    f"{sorted(unsupported_head_dims)} of {self.__class__.__name__} on this hardware, so its forward "
+                    'may fail. In that case, load the model with `attn_implementation="sdpa"`.'
+                )
+
         return applicable_attn_implementation
 
     def _check_and_adjust_experts_implementation(self, experts_implementation: str | None) -> str:
@@ -2156,8 +2168,12 @@ class PreTrainedModel(
         """
 
         def make_inputs_require_grads(module, input, output):
-            output.requires_grad_(True)
+            if torch.is_grad_enabled() and not output.requires_grad:
+                output.requires_grad_(True)
 
+        # remove existing hooks before registering new ones to prevent redundant
+        # execution and incomplete cleanup when enable is called multiple times.
+        self.disable_input_require_grads()
         hooks = []
         seen_modules = set()
         found_embeddings = False
@@ -3284,7 +3300,7 @@ class PreTrainedModel(
                 )
                 self.apply(partial(self._set_gradient_checkpointing, value=False))
 
-        if getattr(self, "_hf_peft_config_loaded", False):
+        if self.main_input_name == "input_ids" or getattr(self, "_hf_peft_config_loaded", False):
             self.disable_input_require_grads()
 
     def gradient_checkpointing_disable(self):

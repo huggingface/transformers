@@ -552,7 +552,7 @@ class UdopEncoderOnlyModelTester:
         self.parent.assertFalse(torch.isnan(output).any().item())
 
 
-class UdopEncoderOnlyModelTest(ModelTesterMixin, unittest.TestCase):
+class UdopEncoderOnlyModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (UdopEncoderModel,) if is_torch_available() else ()
 
     test_resize_embeddings = False

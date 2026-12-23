@@ -1117,6 +1117,21 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
             expected_mapping = {"xpu": {Mode.TRAINING: expected_xpu_repo}}
             self.assertEqual(use_mapping.call_args.args[0]["RMSNorm"], expected_mapping)
 
+    @parameterized.expand([("D:/kernels/local",), (r"D:\kernels\local",)])
+    def test_windows_local_kernel_path(self, path):
+        backend = get_device_type("cuda")
+        config = KernelConfig({"RMSNorm": {backend: f"{path}:LlamaRMSNorm"}}, use_local_kernel=True)
+        expected_repo = LocalLayerRepository(repo_path=Path(path), layer_name="LlamaRMSNorm")
+        with patch.object(LocalLayerRepository, "load", autospec=True, return_value=torch.nn.Identity) as load:
+            config = hub_kernels_pkg.register_kernel_replacements_and_fusions(
+                type(self.model), self.model.config, config, device_map={"": "cuda"}
+            )
+
+        load.assert_called_once_with(expected_repo)
+        config = config.sanitize_kernel_mapping(self.model)
+        mapping = config.create_compatible_mapping(backend, Mode.INFERENCE)
+        self.assertEqual(mapping["RMSNorm"][backend][Mode.INFERENCE], expected_repo)
+
 
 @require_kernels
 class TestKernelMappingDeviceFiltering(TestCasePlus):

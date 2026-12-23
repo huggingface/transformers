@@ -24,6 +24,7 @@ from tests._helpers import floats_tensor, ids_tensor
 from tests.model_tester_config import ModelTesterConfigMixin
 from tests.test_configuration_common import ConfigTester
 from tests.test_modeling_common import ModelTesterMixin
+from tests.unittest_compat import UnittestCompatMixin
 from transformers import BitsAndBytesConfig, is_torch_available
 from transformers.models.colqwen2.configuration_colqwen2 import ColQwen2Config
 from transformers.models.colqwen2.modeling_colqwen2 import ColQwen2ForRetrieval, ColQwen2ForRetrievalOutput
@@ -187,7 +188,7 @@ class ColQwen2ForRetrievalModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class ColQwen2ForRetrievalModelTest(ModelTesterMixin, unittest.TestCase):
+class ColQwen2ForRetrievalModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Model tester for `ColQwen2ForRetrieval`.
     """
@@ -356,6 +357,7 @@ class ColQwen2ModelIntegrationTest(unittest.TestCase):
                     [12.3125, 17.7500, 12.9375],
                     [15.5625, 13.9375, 22.6250],
                 ],
+                ("tpu", None): [[17.1250, 11.7500, 16.0000], [12.5625, 17.6250, 12.8125], [15.6875, 14.0000, 22.5000]],
             }
         )
         expected_scores = torch.tensor(expectations.get_expectation(), dtype=scores.dtype)

@@ -533,6 +533,7 @@ class Mamba2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {
                 ("xpu", 3): """<s>[INST]Write a hello world program in C++.[/INST] Sure, here is a simple "Hello, World!" program written in C++:\n\n```cpp\n#include <iostream>\n""",
                 ("cuda", 7): """<s>[INST]Write a hello world program in C++.[/INST] Sure, here is a simple "Hello, World!" program in C++:\n\n```cpp\n#include <iostream>\n\n""",
+                ("tpu", None): """<s>[INST]Write a hello world program in C++.[/INST] Sure, here is a simple "Hello, World!" program in C++:\n\n```cpp\n#include <iostream>\n\n""",
             }
         )  # fmt: skip
         ground_truth_sentence = ground_truth_sentences.get_expectation()

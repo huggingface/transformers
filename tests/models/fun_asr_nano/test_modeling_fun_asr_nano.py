@@ -20,6 +20,7 @@ from transformers.testing_utils import require_torch, require_torch_accelerator,
 from ..._helpers import floats_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...test_modeling_common import is_torch_available, torch_device
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -80,7 +81,7 @@ class FunAsrNanoModelTester(ALMModelTester):
 
 
 @require_torch
-class FunAsrNanoForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class FunAsrNanoForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     """Model tester for `FunAsrNanoForConditionalGeneration`."""
 
     model_tester_class = FunAsrNanoModelTester
