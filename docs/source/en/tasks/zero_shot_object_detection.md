@@ -128,7 +128,7 @@ Let's visualize the predictions:
 
 Now that you've seen how to use the zero-shot object detection pipeline, let's replicate the same result manually.
 
-Start by loading the model and associated processor from a [checkpoint on the Hugging Face Hub](https://huggingface.co/iSEE-Laboratory/llmdet_large).
+Start by loading the model and associated processor from a [checkpoint on the Hugging Face Hub](https://hf.co/iSEE-Laboratory/llmdet_large).
 Here we'll use the same checkpoint as before:
 
 ```py
@@ -262,10 +262,10 @@ as a query:
 
 ```py
 >>> url = "http://images.cocodataset.org/val2017/000000039769.jpg"
->>> image_target = Image.open(requests.get(url, stream=True).raw)
+>>> image_target = load_image(url)
 
 >>> query_url = "http://images.cocodataset.org/val2017/000000524280.jpg"
->>> query_image = Image.open(requests.get(query_url, stream=True).raw)
+>>> query_image = load_image(query_url)
 ```
 
 Let's take a quick look at the images:

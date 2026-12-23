@@ -97,7 +97,7 @@ class JanusProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                         {
                             "type": "image",
                             "url": url_to_local_path(
-                                "https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/transformers/tasks/australia.jpg"
+                                "https://huggingface.co/datasets/hf-internal-testing/fixtures_image_utils/resolve/main/australia.jpg"
                             ),
                         },
                     ],
@@ -222,7 +222,7 @@ class JanusProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                         {
                             "type": "image",
                             "url": url_to_local_path(
-                                "https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/transformers/tasks/australia.jpg"
+                                "https://huggingface.co/datasets/hf-internal-testing/fixtures_image_utils/resolve/main/australia.jpg"
                             ),
                         },
                     ],
@@ -235,7 +235,9 @@ class JanusProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                         {"type": "text", "text": "What is shown in this image?"},
                         {
                             "type": "image",
-                            "url": url_to_local_path("http://images.cocodataset.org/val2017/000000039769.jpg"),
+                            "url": url_to_local_path(
+                                "https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000039769.jpg"
+                            ),
                         },
                     ],
                 },
@@ -399,7 +401,7 @@ class JanusProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             {
                 "type": "image",
                 "url": url_to_local_path(
-                    "https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/transformers/tasks/australia.jpg"
+                    "https://huggingface.co/datasets/hf-internal-testing/fixtures_image_utils/resolve/main/australia.jpg"
                 ),
             }
         )
@@ -419,13 +421,13 @@ class JanusProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         processor_components = self.prepare_components()
         processor = self.processor_class(**processor_components)
 
-        input_str = "lower newer"
-        orig_image_input = self.prepare_image_inputs()
-        orig_image = np.array(orig_image_input).transpose(2, 0, 1)
+        input_str = f"lower newer {self.image_token}"
+        orig_image = self.prepare_images_inputs(numpify=True)
 
         inputs = processor(text=input_str, images=orig_image, do_resize=False, do_pad=False, return_tensors="pt")
         normalized_image_input = inputs.pixel_values
         unnormalized_images = processor.postprocess(normalized_image_input, return_tensors="pt")["pixel_values"]
+        unnormalized_images_np = unnormalized_images.numpy().transpose(0, 2, 3, 1)[None, ...]
 
         # For an image where pixels go from 0 to 255 the diff can be 1 due to some numerical precision errors when scaling and unscaling
-        self.assertTrue(np.abs(orig_image - unnormalized_images.numpy()).max() >= 1)
+        self.assertTrue(np.abs(orig_image - unnormalized_images_np).max() >= 1)

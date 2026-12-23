@@ -14,60 +14,51 @@
 
 import unittest
 
+import numpy as np
+
+from transformers import is_torch_available, is_vision_available
 from transformers.testing_utils import require_torch, require_vision
 
 from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin
 
 
-class PPDocLayoutV2ImageProcessingTester(ImageProcessingTester):
-    def __init__(
-        self,
-        parent,
-        batch_size=7,
-        num_channels=3,
-        min_resolution=30,
-        max_resolution=400,
-        do_resize=True,
-        size=None,
-        do_normalize=True,
-        image_mean=[0.0, 0.0, 0.0],
-        image_std=[1.0, 1.0, 1.0],
-    ):
-        size = size if size is not None else {"height": 40, "width": 40}
-        self.parent = parent
-        self.batch_size = batch_size
-        self.num_channels = num_channels
-        self.min_resolution = min_resolution
-        self.max_resolution = max_resolution
-        self.do_resize = do_resize
-        self.size = size
-        self.do_normalize = do_normalize
-        self.image_mean = image_mean
-        self.image_std = image_std
+if is_torch_available():
+    import torch
 
-    def prepare_image_processor_dict(self):
-        return {
-            "do_resize": self.do_resize,
-            "size": self.size,
-            "do_normalize": self.do_normalize,
-            "image_mean": self.image_mean,
-            "image_std": self.image_std,
-        }
+if is_vision_available():
+    from PIL import Image
+
+
+class PPDocLayoutV2ImageProcessingTester(ImageProcessingTester):
+    def __init__(self, **kwargs):
+        # Image processor init kwargs
+        kwargs.setdefault("size", {"height": 40, "width": 40})
+
+        super().__init__(**kwargs)
 
 
 @require_torch
 @require_vision
 class PPDocLayoutV2ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
-    def setUp(self):
-        super().setUp()
-        self.image_processor_tester = PPDocLayoutV2ImageProcessingTester(self)
-
-    @property
-    def image_processor_dict(self):
-        return self.image_processor_tester.prepare_image_processor_dict()
+    image_processor_tester_class = PPDocLayoutV2ImageProcessingTester
 
     @unittest.skip(
         reason="PPDocLayoutV2 uses antialias=False which is not supported for 4-channel images consistently"
     )
     def test_call_numpy_4_channels(self):
         pass
+
+    def test_non_rgb_images_are_converted_to_rgb_by_default(self):
+        """
+        Non-RGB PIL images ("1", "P", "LA", "RGBA", "CMYK") are converted to RGB by default, as the Hub preprocessor
+        configs leave `do_convert_rgb` unset. See https://github.com/huggingface/transformers/pull/51958
+        """
+        image = Image.fromarray(np.random.default_rng(0).integers(0, 256, (30, 20, 3), dtype=np.uint8))
+        for image_processing_class in self.image_processing_classes.values():
+            image_processor = image_processing_class(**self.image_processor_dict)
+            for mode in ("1", "P", "LA", "RGBA", "CMYK"):
+                converted = image.convert(mode)
+                torch.testing.assert_close(
+                    image_processor(converted, return_tensors="pt").pixel_values,
+                    image_processor(converted.convert("RGB"), return_tensors="pt").pixel_values,
+                )

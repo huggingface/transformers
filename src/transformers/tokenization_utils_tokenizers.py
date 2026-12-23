@@ -36,9 +36,7 @@ from tokenizers.trainers import BpeTrainer, UnigramTrainer, WordLevelTrainer, Wo
 from transformers.utils.hub import cached_file
 
 from .convert_slow_tokenizer import SpmConverter
-from .integrations.ggml import convert_gguf_tokenizer
 from .integrations.mistral.constants import is_tekken_vocab_filename
-from .modeling_gguf_pytorch_utils import load_gguf_checkpoint
 from .tokenization_utils_base import (
     INIT_TOKENIZER_DOCSTRING,
     BatchEncoding,
@@ -49,6 +47,7 @@ from .tokenization_utils_base import (
     generate_merges,
 )
 from .utils import PaddingStrategy, add_end_docstrings, hf_api, logging
+from .utils.chat_template_utils import encode_marked_chat
 
 
 logger = logging.get_logger(__name__)
@@ -61,6 +60,9 @@ TIKTOKEN_VOCAB_FILE = "tokenizer.model"
 
 # Slow tokenizers have an additional added tokens files
 ADDED_TOKENS_FILE = "added_tokens.json"
+
+# Some repos use a tiktoken-style tokenizer with an obvious name
+TIKTOKEN_LEGACY_NAME = "tiktoken.model"
 
 INIT_TOKENIZER_DOCSTRING += """
         tokenizer_object ([`tokenizers.Tokenizer`]):
@@ -114,7 +116,8 @@ class TokenizersBackend(PreTrainedTokenizerBase):
             and os.path.isfile(fast_tokenizer_file)
             and (cls is TokenizersBackend or "__init__" not in cls.__dict__ or trust_remote_code)
         ):
-            local_kwargs["tokenizer_object"] = TokenizerFast.from_file(fast_tokenizer_file)
+            # Let `__init__` load the file: passing a `tokenizer_object` would make it deepcopy the whole backend
+            local_kwargs["tokenizer_file"] = fast_tokenizer_file
             return local_kwargs
         elif fast_tokenizer_file is not None and os.path.isfile(fast_tokenizer_file):
             # we extract vocab/merges and pass decoder/pre_tokenizer/post_processor
@@ -210,77 +213,26 @@ class TokenizersBackend(PreTrainedTokenizerBase):
 
         # SentencePiece model (with TikToken fallback)
         if isinstance(vocab_file, str) and os.path.isfile(vocab_file) and vocab_file.endswith(".model"):
-            try:
-                from .convert_slow_tokenizer import SentencePieceExtractor
-
-                # 1. Extract vocab, merges, and spm_precompiled from the .model proto
-                extractor = SentencePieceExtractor(vocab_file)
-                local_kwargs = extractor.extract(cls.model, **local_kwargs)
-
-                # 2. If a model-specific converter exists, use it.
+            # Unless the name is a known Tiktoken pattern, try to use SentencePiece
+            sentencepiece_error = None
+            if os.path.basename(vocab_file) != TIKTOKEN_LEGACY_NAME:
                 try:
-                    from .convert_slow_tokenizer import SLOW_TO_FAST_CONVERTERS
-
-                    converter_class = SLOW_TO_FAST_CONVERTERS.get(cls.__name__)
-                    if converter_class is not None and hasattr(converter_class, "convert_from_spm"):
-                        local_kwargs = converter_class.convert_from_spm(**local_kwargs)
-                except Exception as e:
+                    local_kwargs = cls._convert_from_sentencepiece(vocab_file, local_kwargs)
+                    return local_kwargs
+                except Exception as e:  # TODO only catch deserialization error here!
+                    sentencepiece_error = e
                     logger.warning(
-                        f"Could not reorder vocab using converter for {cls.__name__} due to {e}. Falling back to raw SentencePiece extraction."
+                        f"Could not extract SentencePiece model from {vocab_file} using sentencepiece library due to"
+                        f" {e}. Falling back to TikToken extractor."
                     )
-                if hasattr(cls, "convert_from_spm_model"):
-                    local_kwargs = cls.convert_from_spm_model(**local_kwargs)
-
-                # 3. For non-model specific tokenizers (e.g. TokenizersBackend used
-                #    for MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS), build a _tokenizer
-                #    from the proto so normalizer/decoder are configured correctly.
-                if "tokenizer_object" not in local_kwargs and (
-                    cls is TokenizersBackend or "__init__" not in cls.__dict__
-                ):
-                    vocab = local_kwargs.pop("vocab", None)
-                    merges = local_kwargs.pop("merges", None)
-
-                    # Replace placeholder tokens as specified in added_tokens_decoder
-                    added_tokens_decoder = local_kwargs.get("added_tokens_decoder") or {}
-                    if vocab is not None and added_tokens_decoder:
-                        id_to_token = {token_id: token for token, token_id in vocab.items()}
-                        for token_id, new_token in added_tokens_decoder.items():
-                            token_id = int(token_id)
-                            new_token = str(new_token)
-                            current_token = id_to_token.get(token_id)
-                            if current_token and current_token != new_token and new_token not in vocab:
-                                vocab[new_token] = vocab.pop(current_token)
-                                id_to_token[token_id] = new_token
-
-                    tokenizer_object = SpmConverter.build_tokenizer_from_spm_proto(
-                        proto=extractor.proto,
-                        vocab=vocab,
-                        merges=merges,
-                    )
-                    if tokenizer_object is not None:
-                        local_kwargs["tokenizer_object"] = tokenizer_object
-                        # Set bos/eos tokens from proto spec if available. This is needed when
-                        # building a tokenizer_object directly from a .model file because the
-                        # tokenizer_object does not have bos/eos set.
-                        proto_spec = extractor.proto.trainer_spec
-                        if proto_spec.bos_id >= 0:
-                            local_kwargs.setdefault("bos_token", proto_spec.bos_piece or "<s>")
-                        if proto_spec.eos_id >= 0:
-                            local_kwargs.setdefault("eos_token", proto_spec.eos_piece or "</s>")
-                        if proto_spec.unk_id >= 0:
-                            local_kwargs.setdefault("unk_token", proto_spec.unk_piece or "<unk>")
-
-            except Exception as e:  # TODO only catch deserialization error here!
-                logger.warning(
-                    f"Could not extract SentencePiece model from {vocab_file} using sentencepiece library due to {e}. "
-                    "Falling back to TikToken extractor."
-                )
-                from .convert_slow_tokenizer import TikTokenConverter
-
-                converter = TikTokenConverter(
-                    vocab_file=vocab_file, extra_special_tokens=local_kwargs.get("extra_special_tokens")
-                )
-                local_kwargs["tokenizer_object"] = converter.converted()
+            # If the name is a known Tiktoken pattern or the SentencePiece extraction failed, use TikToken
+            try:
+                local_kwargs = cls._convert_from_tiktoken(vocab_file, local_kwargs)
+            except Exception as tiktoken_error:
+                # The file was most likely a SentencePiece model, so its error is the useful one
+                if sentencepiece_error is not None:
+                    raise sentencepiece_error from tiktoken_error
+                raise
             return local_kwargs
 
         # Fallback to standard vocab/merges files if they existed!
@@ -325,6 +277,110 @@ class TokenizersBackend(PreTrainedTokenizerBase):
             local_kwargs["merges"] = merges
         return local_kwargs
 
+    @classmethod
+    def _convert_from_tiktoken(cls, vocab_file: str, local_kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Path to a vocab file and a list of extra special tokens."""
+        from .convert_slow_tokenizer import TikTokenConverter
+
+        # `added_tokens_decoder` is a (token_id -> token) dict of tokens that may not be contiguous
+        added_tokens_decoder: dict[int, str] = {
+            int(token_id): token["content"] if isinstance(token, dict) else str(token)
+            for token_id, token in (local_kwargs.get("added_tokens_decoder") or {}).items()
+        }
+        # `extra_special_tokens` is a list of tokens to append to the base vocabulary
+        extra_special_tokens: list[str] = local_kwargs.get("extra_special_tokens") or []
+        if isinstance(extra_special_tokens, dict):
+            extra_special_tokens = list(extra_special_tokens.keys())
+
+        # Retrieve the vocab size from the vocab file
+        base_vocab_size = len(TikTokenConverter.load_tiktoken_bpe(vocab_file))
+
+        # If any of the tokens in `added_tokens_decoder` are not in the base vocabulary, they need to be added. To do so
+        # we bake them in the `extra_special_tokens` list, with placeholder if `added_tokens_decoder` is not contiguous
+        max_added_token_id = max(added_tokens_decoder.keys()) if added_tokens_decoder else 0
+        if max_added_token_id >= base_vocab_size:
+            new_extras = [
+                added_tokens_decoder.get(index, f"<|reserved_token_{index}|>")
+                for index in range(base_vocab_size, max_added_token_id + 1)
+            ]
+            set_new_extras = set(new_extras)
+            for special_token in extra_special_tokens:
+                if special_token not in set_new_extras:
+                    new_extras.append(special_token)
+            extra_special_tokens = new_extras
+
+        converter = TikTokenConverter(vocab_file=vocab_file, extra_special_tokens=extra_special_tokens)
+        local_kwargs["tokenizer_object"] = converter.converted()
+        return local_kwargs
+
+    @classmethod
+    def _convert_from_sentencepiece(cls, vocab_file: str, local_kwargs: dict[str, Any]) -> dict[str, Any]:
+        from .convert_slow_tokenizer import SLOW_TO_FAST_CONVERTERS, SentencePieceExtractor
+
+        converter_class = SLOW_TO_FAST_CONVERTERS.get(cls.__name__)
+
+        # 1. Extract vocab, merges, and spm_precompiled from the .model proto
+        extractor = SentencePieceExtractor(vocab_file)
+        local_kwargs = extractor.extract(cls.model, **local_kwargs)
+
+        # 2. If a model-specific converter exists, use it.
+        try:
+            if converter_class is not None and hasattr(converter_class, "convert_from_spm"):
+                local_kwargs = converter_class.convert_from_spm(**local_kwargs)
+        except Exception as e:
+            logger.warning(
+                f"Could not reorder vocab using converter for {cls.__name__} due to {e}. Falling back to raw SentencePiece extraction."
+            )
+        if hasattr(cls, "convert_from_spm_model"):
+            local_kwargs = cls.convert_from_spm_model(**local_kwargs)
+
+        # 3. For non-model specific tokenizers (e.g. TokenizersBackend used
+        #    for MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS), build a _tokenizer
+        #    from the proto so normalizer/decoder are configured correctly.
+        if "tokenizer_object" not in local_kwargs and (cls is TokenizersBackend or "__init__" not in cls.__dict__):
+            vocab = local_kwargs.pop("vocab", None)
+            # Regenerated from the piece scores by `build_tokenizer_from_spm_proto`
+            local_kwargs.pop("merges", None)
+
+            # Replace placeholder tokens as specified in added_tokens_decoder
+            added_tokens_decoder = local_kwargs.get("added_tokens_decoder") or {}
+            if isinstance(vocab, dict) and added_tokens_decoder:
+                names = {int(token_id): str(token) for token_id, token in added_tokens_decoder.items()}
+                # Skip a rename onto a piece that keeps its own id (two pieces may swap names)
+                kept = {token for token, token_id in vocab.items() if token_id not in names}
+                vocab = {(names[i] if i in names and names[i] not in kept else token): i for token, i in vocab.items()}
+
+            # User-defined pieces are handled by the backend tokenizer, not as special tokens
+            user_defined = {piece.piece for piece in extractor.proto.pieces if piece.type == 4}
+            if user_defined and local_kwargs.get("additional_special_tokens"):
+                local_kwargs["additional_special_tokens"] = [
+                    token for token in local_kwargs["additional_special_tokens"] if str(token) not in user_defined
+                ]
+
+            # Match added tokens on the raw text, so each chunk between them gets its own dummy prefix
+            if extractor.proto.normalizer_spec.add_dummy_prefix and added_tokens_decoder:
+                local_kwargs["added_tokens_decoder"] = {
+                    i: AddedToken(**{**t.__getstate__(), "normalized": False}) if isinstance(t, AddedToken) else t
+                    for i, t in added_tokens_decoder.items()
+                }
+
+            tokenizer_object = SpmConverter.build_tokenizer_from_spm_proto(
+                proto=extractor.proto, vocab=vocab, legacy=local_kwargs.get("legacy", True)
+            )
+            if tokenizer_object is not None:
+                local_kwargs["tokenizer_object"] = tokenizer_object
+                # Set bos/eos tokens from proto spec if available. This is needed when
+                # building a tokenizer_object directly from a .model file because the
+                # tokenizer_object does not have bos/eos set.
+                proto_spec = extractor.proto.trainer_spec
+                if proto_spec.bos_id >= 0:
+                    local_kwargs.setdefault("bos_token", proto_spec.bos_piece or "<s>")
+                if proto_spec.eos_id >= 0:
+                    local_kwargs.setdefault("eos_token", proto_spec.eos_piece or "</s>")
+                if proto_spec.unk_id >= 0:
+                    local_kwargs.setdefault("unk_token", proto_spec.unk_piece or "<unk>")
+        return local_kwargs
+
     def __init__(self, *args, **kwargs):
         # Truncation/padding dicts extracted from tokenizer.json by convert_to_native_format
         # when a class with a custom __init__ rebuilds the backend tokenizer from scratch.
@@ -353,12 +409,10 @@ class TokenizersBackend(PreTrainedTokenizerBase):
             # We have a serialization from tokenizers which let us directly build the backend
             fast_tokenizer = TokenizerFast.from_file(fast_tokenizer_file)
         elif gguf_file is not None:
-            # We need to convert a slow tokenizer to build the backend
+            from .integrations.gguf import convert_gguf_tokenizer, get_gguf_tokenizer
+
             gguf_path = cached_file(kwargs.get("name_or_path", ""), gguf_file, **kwargs)
-            gguf_param = load_gguf_checkpoint(gguf_path)
-            architecture = gguf_param["config"]["model_type"]
-            tokenizer_dict = gguf_param["tokenizer"]
-            tokenizer_config = gguf_param["tokenizer_config"]
+            architecture, tokenizer_dict, tokenizer_config = get_gguf_tokenizer(gguf_path)
             fast_tokenizer, additional_kwargs = convert_gguf_tokenizer(architecture, tokenizer_dict)
             kwargs.update(tokenizer_config)
             if len(additional_kwargs) > 0:
@@ -415,10 +469,12 @@ class TokenizersBackend(PreTrainedTokenizerBase):
             kwargs["backend"] = "tokenizers"
 
         explicit_bos_eos_in_kwargs = "add_bos_token" in kwargs or "add_eos_token" in kwargs
-        self._add_bos_token = kwargs.get("add_bos_token", False)
-        self._add_eos_token = kwargs.get("add_eos_token", False)
         if post_processor := kwargs.pop("post_processor", None):  # most reliable way to get the post-processor
             self._tokenizer.post_processor = post_processor
+        # Flags that aren't passed default to what the loaded post-processor already does
+        adds_bos, adds_eos = self._post_processor_adds_bos_eos(kwargs.get("bos_token"), kwargs.get("eos_token"))
+        self._add_bos_token = kwargs.get("add_bos_token", adds_bos)
+        self._add_eos_token = kwargs.get("add_eos_token", adds_eos)
         self._should_update_post_processor = explicit_bos_eos_in_kwargs or self._tokenizer.post_processor is None
         # We call this after having initialized the backend tokenizer because we update it.
         super().__init__(**kwargs)
@@ -586,6 +642,28 @@ class TokenizersBackend(PreTrainedTokenizerBase):
             push_to_hub=push_to_hub,
             **kwargs,
         )
+
+    def _post_processor_adds_bos_eos(self, bos_token, eos_token) -> tuple[bool, bool]:
+        """
+        Returns whether the `TemplateProcessing` post-processor adds `bos_token` at the start and `eos_token` at the
+        end of a single sequence. For example, `"<s> $A </s>"` adds both, and `"$A </s>"` only adds `eos_token`.
+        """
+        if self._tokenizer.post_processor is None:
+            return False, False
+
+        state = json.loads(self._tokenizer.post_processor.__getstate__())
+        processors = state["processors"] if state["type"] == "Sequence" else [state]
+
+        for processor in processors:
+            if processor["type"] != "TemplateProcessing":
+                continue
+            # Each piece is `{"SpecialToken": {"id": "<s>", ...}}` or `{"Sequence": {"id": "A", ...}}`
+            first_piece, last_piece = processor["single"][0], processor["single"][-1]
+            adds_bos = bos_token is not None and first_piece.get("SpecialToken", {}).get("id") == str(bos_token)
+            adds_eos = eos_token is not None and last_piece.get("SpecialToken", {}).get("id") == str(eos_token)
+            return adds_bos, adds_eos
+
+        return False, False
 
     def update_post_processor(self):
         """
@@ -847,6 +925,15 @@ class TokenizersBackend(PreTrainedTokenizerBase):
     def tokenize(self, text: str, pair: str | None = None, add_special_tokens: bool = False, **kwargs) -> list[str]:
         return self._encode_plus(text=text, text_pair=pair, add_special_tokens=add_special_tokens, **kwargs).tokens()
 
+    def _encode_without_added_tokens(self, text: str) -> list[int]:
+        # `split_special_tokens` only skips special tokens here, so run the backend's pipeline without its added tokens
+        if self._tokenizer.normalizer is not None:
+            text = self._tokenizer.normalizer.normalize_str(text)
+        splits = [text]
+        if self._tokenizer.pre_tokenizer is not None:
+            splits = [split for split, _ in self._tokenizer.pre_tokenizer.pre_tokenize_str(text)]
+        return [token.id for split in splits for token in self._tokenizer.model.tokenize(split)]
+
     def set_truncation_and_padding(
         self,
         padding_strategy: PaddingStrategy,
@@ -1023,6 +1110,23 @@ class TokenizersBackend(PreTrainedTokenizerBase):
         if self._tokenizer.encode_special_tokens != split_special_tokens:
             self._tokenizer.encode_special_tokens = split_special_tokens
 
+        if kwargs.get("sanitize_control_tokens"):  # marked by `mark_control_tokens`, see `apply_chat_template`
+            post_processor = self._tokenizer.post_processor
+            if add_special_tokens and post_processor is not None and post_processor.num_special_tokens_to_add(False):
+                raise NotImplementedError("`sanitize_control_tokens=True` needs a template that writes special tokens")
+            input_ids = [encode_marked_chat(self, chat) for chat in batch_text_or_text_pairs]
+            if truncation_strategy != TruncationStrategy.DO_NOT_TRUNCATE and max_length is not None:
+                side = self.truncation_side
+                input_ids = [ids[:max_length] if side == "right" else ids[-max_length:] for ids in input_ids]
+            return self.pad(
+                {"input_ids": input_ids if is_batched or return_tensors else input_ids[0]},
+                padding=padding_strategy,
+                max_length=max_length,
+                pad_to_multiple_of=pad_to_multiple_of,
+                padding_side=padding_side,
+                return_attention_mask=return_attention_mask,
+                return_tensors=return_tensors,
+            )
         # Direct rust backend call
         encodings = self._tokenizer.encode_batch(
             batch_text_or_text_pairs,
@@ -1340,6 +1444,44 @@ class TokenizersBackend(PreTrainedTokenizerBase):
                 # Some other TypeError, re-raise it
                 raise
 
+    @staticmethod
+    def _tokenizer_json_has_byte_level(
+        pretrained_model_name_or_path: str | os.PathLike[str],
+        cache_dir: str | os.PathLike[str] | None = None,
+        force_download: bool = False,
+        proxies: dict[str, str] | None = None,
+        token: bool | str | None = None,
+        revision: str | None = None,
+        local_files_only: bool = False,
+        subfolder: str = "",
+        **kwargs,
+    ) -> bool:
+        """Return whether `tokenizer.json` declares a ByteLevel pre_tokenizer or decoder.
+
+        Used when Hub `tokenizer_class` is `LlamaTokenizer` but the serialized tokenizer is
+        byte-level, so AutoTokenizer loads with `TokenizersBackend` instead.
+        """
+        resolved_file = cached_file(
+            pretrained_model_name_or_path,
+            TOKENIZER_FILE,
+            cache_dir=cache_dir,
+            force_download=force_download,
+            proxies=proxies,
+            token=token,
+            revision=revision,
+            local_files_only=local_files_only,
+            subfolder=subfolder,
+            _raise_exceptions_for_gated_repo=False,
+            _raise_exceptions_for_missing_entries=False,
+            _raise_exceptions_for_connection_errors=False,
+            _commit_hash=kwargs.get("_commit_hash"),
+        )
+        if resolved_file is None:
+            return False
+
+        with open(resolved_file, encoding="utf-8") as reader:
+            return '"ByteLevel"' in reader.read()
+
     @classmethod
     def _patch_mistral_regex(
         cls,
@@ -1348,7 +1490,7 @@ class TokenizersBackend(PreTrainedTokenizerBase):
         token=None,
         cache_dir=None,
         local_files_only=False,
-        _commit_hash=None,
+        revision=None,
         is_local=False,
         init_kwargs=None,
         fix_mistral_regex=None,
@@ -1392,9 +1534,9 @@ class TokenizersBackend(PreTrainedTokenizerBase):
                 cache_dir=cache_dir,
                 token=token,
                 local_files_only=local_files_only,
+                revision=revision,
                 _raise_exceptions_for_missing_entries=False,
                 _raise_exceptions_for_connection_errors=False,
-                _commit_hash=_commit_hash,
             )
 
             # Detected using a (local) mistral tokenizer
@@ -1408,7 +1550,7 @@ class TokenizersBackend(PreTrainedTokenizerBase):
                 # Detect if we can skip the mistral fix by
                 #   a) having a non-mistral tokenizer
                 #   b) fixed version of transformers
-                if transformers_version and version.parse(transformers_version) < version.parse("5.0.0"):
+                if not transformers_version or version.parse(transformers_version) < version.parse("5.0.0"):
                     if (
                         is_local
                         and transformers_model_type is not None
@@ -1422,7 +1564,7 @@ class TokenizersBackend(PreTrainedTokenizerBase):
                         ]
                     ):
                         return tokenizer
-                elif transformers_version and version.parse(transformers_version) >= version.parse("5.0.0"):
+                else:
                     return tokenizer
 
                 mistral_config_detected = True

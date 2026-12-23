@@ -17,19 +17,15 @@ from transformers import PeAudioConfig, PeAudioEncoderConfig
 from transformers.audio_utils import load_audio
 from transformers.testing_utils import (
     require_torch,
-    require_torch_gpu,
     slow,
     torch_device,
 )
 from transformers.utils import is_torch_available
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -131,7 +127,7 @@ class PeAudioEncoderTester:
 
 
 @require_torch
-class PeAudioEncoderTest(ModelTesterMixin, unittest.TestCase):
+class PeAudioEncoderTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (PeAudioEncoder,)
     test_resize_embeddings = False
     _is_composite = True
@@ -278,7 +274,7 @@ class PeAudioModelTester:
 
 
 @require_torch
-class PeAudioModelTest(ModelTesterMixin, unittest.TestCase):
+class PeAudioModelTest(ModelTesterMixin, UnittestCompatMixin):
     # TODO: add PipelineTesterMixin
     all_model_classes = (PeAudioModel,)
     additional_model_inputs = ["input_values", "padding_mask"]
@@ -327,10 +323,6 @@ class PeAudioModelTest(ModelTesterMixin, unittest.TestCase):
     def test_can_init_all_missing_weights(self):
         pass
 
-    @require_torch_gpu  # pe-audio contains triton code which cannot run on CPU, so we only test on GPU
-    def test_all_tensors_are_parameter_or_buffer(self):
-        super().test_all_tensors_are_parameter_or_buffer()
-
 
 @require_torch
 class PeAudioIntegrationTest(unittest.TestCase):
@@ -343,7 +335,7 @@ class PeAudioIntegrationTest(unittest.TestCase):
     def test_inference(self):
         checkpoint_name = "/raid/eustache/sam-audio/pe-av-small"
         descriptions = ["glass breaking", "somebody speaking"]
-        audio_file = "https://huggingface.co/datasets/eustlb/dummy-audio-samples-higgs/resolve/main/glass_breaking.mp3"
+        audio_file = "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/audio/glass_breaking.mp3"
 
         # processor = PeAudioProcessor.from_pretrained(checkpoint_name)
         model = PeAudioModel.from_pretrained(checkpoint_name, dtype=self.dtype, device_map=torch_device)
@@ -362,7 +354,7 @@ class PeAudioIntegrationTest(unittest.TestCase):
     def test_inference_frame_level(self):
         checkpoint_name = "/raid/eustache/sam-audio/pe-a-frame-small"
         descriptions = ["glass breaking", "somebody speaking"]
-        audio_file = "https://huggingface.co/datasets/eustlb/dummy-audio-samples-higgs/resolve/main/glass_breaking.mp3"
+        audio_file = "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/audio/glass_breaking.mp3"
 
         # processor = PeAudioProcessor.from_pretrained(checkpoint_name)
         model = PeAudioFrameLevelModel.from_pretrained(checkpoint_name, dtype=self.dtype, device_map=torch_device)

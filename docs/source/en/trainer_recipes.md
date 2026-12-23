@@ -23,16 +23,20 @@ Each recipe below demonstrates a specific [`Trainer`] feature: custom loss funct
 
 ## Custom loss function
 
-Pass [`~Trainer#compute_loss_func`] to [`Trainer`] to replace the default loss function. The function runs *after* the forward pass and only defines how loss is computed from the outputs. To modify the forward pass itself, [subclass](./trainer_customize#compute_loss) [`~Trainer.compute_loss`] instead.
+Pass [`~Trainer#compute_loss_func`] to [`Trainer`] to replace the default loss function. The function runs *after* the forward pass and only defines how loss is computed from the outputs. To modify the forward pass itself, [subclass](./trainer_customize#compute-loss) [`~Trainer.compute_loss`] instead.
 
-The custom loss function must have the following signature:
+The custom loss function must accept `outputs`, `labels`, and `num_items_in_batch`. The example below computes the loss for a causal language model.
 
 ```py
 import torch.nn.functional as F
 
 def my_loss_fn(outputs, labels, num_items_in_batch):
-    logits = outputs["logits"]
-    loss = F.cross_entropy(logits, labels, reduction="sum")
+    # the logits at position i predict the token at position i + 1
+    shift_logits = outputs["logits"][..., :-1, :].float()
+    shift_labels = labels[..., 1:]
+    loss = F.cross_entropy(
+        shift_logits.reshape(-1, shift_logits.size(-1)), shift_labels.reshape(-1), reduction="sum"
+    )
     return loss / num_items_in_batch
 ```
 
@@ -51,7 +55,7 @@ trainer.train()
 ```
 
 > [!NOTE]
-> See the [subclassing guide](./trainer_customize#compute_loss) for more examples of overriding [`~Trainer.compute_loss`].
+> See the [subclassing guide](./trainer_customize#compute-loss) for more examples of overriding [`~Trainer.compute_loss`].
 
 ## Evaluating on start
 
@@ -96,6 +100,7 @@ trainer = Trainer(
         eval_strategy="epoch",
         eval_accumulation_steps=16,   # move predictions to CPU every 16 batches
     ),
+    train_dataset=train_dataset,
     eval_dataset=eval_dataset,
     compute_metrics=compute_metrics,
 )
@@ -130,6 +135,7 @@ trainer = Trainer(
         eval_strategy="epoch",
         eval_accumulation_steps=16,
     ),
+    train_dataset=train_dataset,
     eval_dataset=eval_dataset,
     compute_metrics=compute_metrics,
     preprocess_logits_for_metrics=preprocess_logits_for_metrics,
@@ -156,6 +162,57 @@ args = TrainingArguments(
     dataloader_prefetch_factor=2,        # each worker preloads 2 batches ahead
 )
 ```
+
+## Group samples by length
+
+Use `train_sampling_strategy="group_by_length"` to batch examples with similar lengths and reduce padding. When you
+don't provide precomputed lengths, [`Trainer`] infers them from the first model input in each dataset item. This also
+works when processor-based multimodal datasets return [`BatchFeature`] objects, because they are mapping-like feature
+containers.
+
+```py
+from transformers import TrainingArguments
+
+training_args = TrainingArguments(
+    output_dir="qwen3-vl-finetuned",
+    train_sampling_strategy="group_by_length",
+)
+```
+
+If a [`~datasets.Dataset`] already has a precomputed length column, [`Trainer`] uses that column instead. The default
+column name is `length`. Set `length_column_name` when your dataset uses another name. This strategy requires a
+dataset with a known length and is ignored for [`~datasets.IterableDataset`].
+
+## Batch rebalance sampling
+
+On variable-length datasets, imbalance within a micro-batch and across devices causes devices to waste time on padding and to idle at gradient synchronization steps.
+
+Set `train_sampling_strategy="batch_rebalance"` in [`TrainingArguments`] to reduce both effects. For each optimizer step, the sampler:
+
+1. Sorts the batch's samples by length.
+2. Shards the sorted batch across devices so that the padded-token cost of each micro-batch is balanced. Micro-batches with long samples get fewer samples, and micro-batches with short samples get more.
+
+This reduces padding within each micro-batch, and each device finishes a micro-batch at roughly the same time, which reduces idle time at synchronization and keeps peak memory lower than `"group_by_length"`. This strategy is only supported for data-parallel training for now (tensor parallelism is not yet supported).
+
+```py
+from transformers import Trainer, TrainingArguments
+
+trainer = Trainer(
+    model=model,
+    args=TrainingArguments(
+        output_dir="out",
+        train_sampling_strategy="batch_rebalance",  # balance padding cost across devices
+        per_device_train_batch_size=8,              # average samples per micro-batch
+        length_column_name="length",                # optional: dataset column with precomputed lengths
+    ),
+    train_dataset=train_dataset,
+)
+trainer.train()
+```
+
+`per_device_train_batch_size` is an average here rather than an exact per-step count: some micro-batches have fewer samples and some have more, but the total number of samples trained per step stays the same as with a normal distributed sampling strategy.
+
+The sampler needs the length of every sample to sort and balance batches. By default, the [`Trainer`] scans the full dataset once at the start of training to compute these lengths. To skip this scan, precompute the lengths into a dataset column (during preprocessing, for example) and pass its name as `length_column_name` (`"length"` by default).
 
 ## NEFTune
 
@@ -247,6 +304,41 @@ trainer.train(resume_from_checkpoint="out/checkpoint-1000")
 When resuming, [`Trainer`] restores the optimizer state, scheduler state, and RNG state.
 
 Checkpoint resuming requires optimizer and scheduler state files in the checkpoint directory. If those files are missing (for example, when `save_only_model=True`), the optimizer restarts from scratch.
+
+### Checkpointing to a bucket
+
+Set `push_to_bucket=True` to sync checkpoints to a [Hugging Face bucket](https://huggingface.co/docs/huggingface_hub/guides/buckets). Checkpoints still save to local disk, but the bucket receives a copy of each one. A bucket is mutable, Xet-backed object storage with no git history. Buckets suit intermediate checkpoints better than a model repository, since checkpoints rotate constantly and are meant to be thrown away. Each save transfers only the changed files, and only the changed chunks within them.
+
+```py
+from transformers import Trainer, TrainingArguments
+
+trainer = Trainer(
+    model=model,
+    args=TrainingArguments(
+        push_to_bucket=True,
+        bucket_id="my-org/my-run",   # optional, see below
+        ...
+    ),
+    train_dataset=train_dataset,
+)
+trainer.train()
+```
+
+`bucket_id` is optional. When it isn't set, it defaults to `hub_model_id` if you provided one, otherwise to the `output_dir` name under your namespace (the same name [`Trainer`] would give the model repository).
+
+Several runs can share one bucket: extra path components in `bucket_id` become a prefix inside the bucket. With `bucket_id="my-org/my-runs/expt-1"`, checkpoints sync under `expt-1/` in the `my-org/my-runs` bucket, so each experiment keeps its own subfolder.
+
+[`Trainer`] uploads each checkpoint to the bucket under its own `checkpoint-<step>/` prefix and keeps it there even after [`~TrainingArguments.save_total_limit`] rotates it off local disk. The bucket accumulates every checkpoint. Uploads run asynchronously, so they don't block training. The exception is `save_total_limit`: before it deletes a local checkpoint, [`Trainer`] waits for the running upload to finish. The last save is always uploaded, even when an earlier upload is still running.
+
+`push_to_bucket` is independent of `push_to_hub`. Use it on its own to store checkpoints without creating a model repository, or together with `push_to_hub` to also publish the model.
+
+To resume from a bucket, pass its handle to `resume_from_checkpoint`. [`Trainer`] downloads the checkpoint into `output_dir` and continues from it. This helps when resuming on a fresh machine where nothing is on local disk yet. Pass the bucket root to resume from its latest checkpoint, or a full checkpoint handle to resume from a specific one:
+
+```py
+trainer.train(resume_from_checkpoint="hf://buckets/my-org/my-run")                 # latest in that bucket
+trainer.train(resume_from_checkpoint="hf://buckets/my-org/my-run/checkpoint-500")  # a specific checkpoint
+trainer.train(resume_from_checkpoint="hf://buckets/my-org/my-runs/expt-1")         # latest under a prefix
+```
 
 ### JIT checkpointing
 

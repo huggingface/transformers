@@ -36,16 +36,12 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available, is_vision_available
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -155,7 +151,7 @@ class Blip2VisionModelTester:
 
 
 @require_torch
-class Blip2VisionModelTest(ModelTesterMixin, unittest.TestCase):
+class Blip2VisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as BLIP-2's vision encoder does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -459,7 +455,7 @@ class Blip2ForConditionalGenerationDecoderOnlyModelTester:
 
 
 @require_torch
-class Blip2ForConditionalGenerationDecoderOnlyTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class Blip2ForConditionalGenerationDecoderOnlyTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     all_model_classes = (Blip2ForConditionalGeneration,) if is_torch_available() else ()
     additional_model_inputs = ["input_ids"]
 
@@ -473,6 +469,18 @@ class Blip2ForConditionalGenerationDecoderOnlyTest(ModelTesterMixin, GenerationT
         self.config_tester = ConfigTester(
             self, config_class=Blip2Config, has_text_modality=False, common_properties=common_properties
         )
+
+    def prepare_config_and_inputs_for_generate(self, batch_size=2):
+        # override - old testers that is composed of separate classes for vision/text
+        try:
+            original_batch_size = self.model_tester.batch_size
+            self.model_tester.text_model_tester.batch_size = batch_size
+            self.model_tester.vision_model_tester.batch_size = batch_size
+            config, inputs_dict = super().prepare_config_and_inputs_for_generate(batch_size=batch_size)
+        finally:
+            self.model_tester.text_model_tester.batch_size = original_batch_size
+            self.model_tester.vision_model_tester.batch_size = original_batch_size
+        return config, inputs_dict
 
     @staticmethod
     def _prepare_config_headdim(config, requested_dim):
@@ -810,7 +818,7 @@ class Blip2ModelTester:
 
 
 @require_torch
-class Blip2ModelTest(ModelTesterMixin, PipelineTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class Blip2ModelTest(ModelTesterMixin, PipelineTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     all_model_classes = (Blip2ForConditionalGeneration, Blip2Model) if is_torch_available() else ()
     additional_model_inputs = ["input_ids", "decoder_input_ids"]
     pipeline_model_mapping = (
@@ -850,6 +858,18 @@ class Blip2ModelTest(ModelTesterMixin, PipelineTesterMixin, GenerationTesterMixi
         self.config_tester = ConfigTester(
             self, config_class=Blip2Config, has_text_modality=False, common_properties=common_properties
         )
+
+    def prepare_config_and_inputs_for_generate(self, batch_size=2):
+        # override - old testers that is composed of separate classes for vision/text
+        try:
+            original_batch_size = self.model_tester.batch_size
+            self.model_tester.text_model_tester.batch_size = batch_size
+            self.model_tester.vision_model_tester.batch_size = batch_size
+            config, inputs_dict = super().prepare_config_and_inputs_for_generate(batch_size=batch_size)
+        finally:
+            self.model_tester.text_model_tester.batch_size = original_batch_size
+            self.model_tester.vision_model_tester.batch_size = original_batch_size
+        return config, inputs_dict
 
     def test_config(self):
         self.config_tester.run_common_tests()
@@ -1108,7 +1128,7 @@ class Blip2TextModelWithProjectionTester:
 
 
 @require_torch
-class Blip2TextModelWithProjectionTest(ModelTesterMixin, unittest.TestCase):
+class Blip2TextModelWithProjectionTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (Blip2TextModelWithProjection,) if is_torch_available() else ()
 
     test_resize_embeddings = True
@@ -1266,7 +1286,7 @@ class Blip2VisionModelWithProjectionTester:
 
 
 @require_torch
-class Blip2VisionModelWithProjectionTest(ModelTesterMixin, unittest.TestCase):
+class Blip2VisionModelWithProjectionTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (Blip2VisionModelWithProjection,) if is_torch_available() else ()
 
     test_resize_embeddings = False
@@ -1422,7 +1442,7 @@ class Blip2TextRetrievalModelTester:
 
 
 @require_torch
-class Blip2TextRetrievalModelTest(ModelTesterMixin, unittest.TestCase):
+class Blip2TextRetrievalModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (Blip2ForImageTextRetrieval,) if is_torch_available() else ()
     additional_model_inputs = ["input_ids"]
 

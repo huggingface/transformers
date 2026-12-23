@@ -15,6 +15,7 @@
 import tempfile
 import unittest
 
+import numpy as np
 from parameterized import parameterized
 
 from transformers import (
@@ -22,6 +23,7 @@ from transformers import (
     AutoTokenizer,
     Qwen2TokenizerFast,
     Qwen3ASRFeatureExtractor,
+    WhisperFeatureExtractor,
 )
 from transformers.models.qwen3_asr.processing_qwen3_asr import Qwen3ASRProcessor
 from transformers.testing_utils import require_torch
@@ -72,7 +74,7 @@ class Qwen3ASRProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 "content": [
                     {
                         "type": "audio",
-                        "path": "https://huggingface.co/datasets/bezzam/audio_samples/resolve/main/librispeech_mr_quilter.wav",
+                        "path": "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/librispeech_mr_quilter.wav",
                     },
                 ],
             },
@@ -84,7 +86,7 @@ class Qwen3ASRProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def test_apply_transcription_request_with_language(self):
         processor = AutoProcessor.from_pretrained(self.tmpdirname)
 
-        audio_url = "https://huggingface.co/datasets/bezzam/audio_samples/resolve/main/librispeech_mr_quilter.wav"
+        audio_url = "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/librispeech_mr_quilter.wav"
         outputs = processor.apply_transcription_request(audio=audio_url, language="English")
 
         for key in ("input_ids", "attention_mask", "input_features", "input_features_mask"):
@@ -98,7 +100,7 @@ class Qwen3ASRProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def test_apply_transcription_request_with_prompt(self):
         processor = AutoProcessor.from_pretrained(self.tmpdirname)
 
-        audio_url = "https://huggingface.co/datasets/bezzam/audio_samples/resolve/main/librispeech_mr_quilter.wav"
+        audio_url = "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/librispeech_mr_quilter.wav"
         context = "Vocabulary: Quilter, apostle, gospel."
         outputs = processor.apply_transcription_request(audio=audio_url, prompt=context, language="English")
 
@@ -112,7 +114,7 @@ class Qwen3ASRProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         """Mixed batch: forced-language samples get the prefill, auto-detect samples a bare generation prompt."""
         processor = AutoProcessor.from_pretrained(self.tmpdirname)
 
-        audio_url = "https://huggingface.co/datasets/bezzam/audio_samples/resolve/main/librispeech_mr_quilter.wav"
+        audio_url = "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/librispeech_mr_quilter.wav"
         outputs = processor.apply_transcription_request(audio=[audio_url, audio_url], language=[None, "zh"])
 
         decoded_auto = processor.tokenizer.decode(outputs["input_ids"][0], skip_special_tokens=False)
@@ -139,12 +141,27 @@ class Qwen3ASRProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         transcription = processor.extract_transcription(raw_text)
         self.assertEqual(transcription, "Mr. Quilter is the apostle of the middle classes.")
 
+    @require_torch
+    def test_audio_longer_than_chunk_length_is_not_truncated(self):
+        # Original checkpoints use `WhisperFeatureExtractor`, which truncates by default
+        tokenizer = AutoTokenizer.from_pretrained(self.tmpdirname)
+        feature_extractor = WhisperFeatureExtractor(feature_size=128, chunk_length=1)
+        processor = Qwen3ASRProcessor(tokenizer=tokenizer, feature_extractor=feature_extractor)
+        audio = np.zeros(2 * feature_extractor.n_samples, dtype=np.float32)
+
+        inputs = processor(text="<|audio_start|><|audio_pad|><|audio_end|>", audio=audio, return_tensors="pt")
+
+        self.assertEqual(inputs["input_features"].shape[-1], 2 * feature_extractor.nb_max_frames)
+
     @parameterized.expand([(1, "np"), (1, "pt"), (2, "np"), (2, "pt")])
     def test_apply_chat_template_audio(self, batch_size: int, return_tensors: str):
         self.skipTest("Qwen3ASR processor requires audio; not compatible with text-only chat template tests.")
 
     def test_apply_chat_template_assistant_mask(self):
         self.skipTest("Qwen3ASR processor requires audio; not compatible with text-only chat template tests.")
+
+    def test_processor_single_text_same_as_batched(self):
+        self.skipTest("Qwen3ASR processor has a required `audio` argument; not compatible with a text-only call.")
 
     @require_torch
     def test_output_labels(self):

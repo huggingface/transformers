@@ -24,6 +24,7 @@ from transformers.testing_utils import (
     is_pipeline_test,
     require_deterministic_for_xpu,
     require_torch,
+    require_torchvision,
     require_vision,
     slow,
 )
@@ -46,6 +47,239 @@ else:
 @require_vision
 class ImageTextToTextPipelineTests(unittest.TestCase):
     model_mapping = MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING
+
+    @require_torch
+    @require_torchvision
+    def test_mixed_text_image_batch_real_photo(self):
+        import torch
+
+        pipe = pipeline("image-text-to-text", model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration")
+        photo = Image.open("./tests/fixtures/tests_samples/COCO/000000039769.png").convert("RGB")
+        visual = [
+            {
+                "role": "user",
+                "content": [{"type": "image", "image": photo}, {"type": "text", "text": "Describe the photograph."}],
+            }
+        ]
+        textual = [{"role": "user", "content": [{"type": "text", "text": "Say hello."}]}]
+        options = {"max_new_tokens": 1, "return_tensors": True, "generate_kwargs": {"do_sample": False}}
+        for chats in ((visual, textual), (textual, visual)):
+            individual = [
+                torch.as_tensor(pipe(text=chat, **options)[0]["generated_token_ids"])[-1].item() for chat in chats
+            ]
+            batched = pipe(text=list(chats), batch_size=2, **options)
+            self.assertEqual(
+                [torch.as_tensor(result[0]["generated_token_ids"])[-1].item() for result in batched], individual
+            )
+
+    @require_torch
+    @require_torchvision
+    def test_native_chat_batching_variable_image_counts(self):
+        import torch
+
+        pipe = pipeline(
+            "image-text-to-text",
+            model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+        )
+        image = Image.new("RGB", (64, 64), color="red")
+
+        def make_chat(count):
+            return [
+                {
+                    "role": "user",
+                    "content": (
+                        [{"type": "image", "image": image} for _ in range(count)]
+                        + [{"type": "text", "text": "Describe."}]
+                    ),
+                }
+            ]
+
+        chats = [make_chat(1), make_chat(2)]
+
+        options = {
+            "max_new_tokens": 1,
+            "return_tensors": True,
+            "generate_kwargs": {"do_sample": False},
+        }
+
+        individual = [
+            torch.as_tensor(pipe(text=chat, **options)[0]["generated_token_ids"])[-1].item() for chat in chats
+        ]
+
+        for order in ((0, 1), (1, 0)):
+            ordered = [chats[i] for i in order]
+
+            outputs = pipe(text=ordered, batch_size=2, **options)
+            self.assertEqual(len(outputs), 2)
+            self.assertEqual(
+                [result[0]["input_text"] for result in outputs],
+                ordered,
+            )
+            self.assertEqual(
+                [torch.as_tensor(result[0]["generated_token_ids"])[-1].item() for result in outputs],
+                [individual[i] for i in order],
+            )
+
+    @require_torch
+    @require_torchvision
+    def test_native_chat_batching_prefill_and_last_batch(self):
+        pipe = pipeline(
+            "image-text-to-text",
+            model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+        )
+
+        image = Image.new("RGB", (64, 64), color="red")
+        visual = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": image},
+                    {"type": "text", "text": "Describe."},
+                ],
+            }
+        ]
+        textual = [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "Hello."}],
+            }
+        ]
+        prefilled = textual + [{"role": "assistant", "content": "My answer is"}]
+
+        options = {
+            "max_new_tokens": 1,
+            "return_full_text": True,
+            "generate_kwargs": {"do_sample": False},
+        }
+
+        chats = [visual, textual, prefilled, textual, visual]
+        individual = [pipe(text=chat, **options) for chat in chats]
+
+        outputs = pipe(text=chats, batch_size=3, **options)
+
+        self.assertEqual(outputs, individual)
+
+        # Verify the original batch_size=1 behavior remains unchanged.
+        self.assertEqual(
+            pipe(text=chats, batch_size=1, **options),
+            individual,
+        )
+
+    @require_torch
+    def test_string_assistant_prefill_full_text(self):
+        import copy
+
+        pipe = pipeline(
+            "image-text-to-text",
+            model="hf-internal-testing/tiny-random-Qwen2VLForConditionalGeneration",
+        )
+        messages = [
+            {"role": "user", "content": [{"type": "text", "text": "Hello!"}]},
+            {"role": "assistant", "content": "My answer is"},
+        ]
+        original = copy.deepcopy(messages)
+
+        new_text = pipe(
+            text=messages,
+            return_full_text=False,
+            continue_final_message=True,
+            generate_kwargs={"max_new_tokens": 2, "do_sample": False},
+        )[0]["generated_text"]
+
+        full_text = pipe(
+            text=messages,
+            return_full_text=True,
+            continue_final_message=True,
+            generate_kwargs={"max_new_tokens": 2, "do_sample": False},
+        )[0]["generated_text"]
+
+        self.assertEqual(full_text[-1]["role"], "assistant")
+        self.assertEqual(full_text[-1]["content"], "My answer is" + new_text)
+        self.assertEqual(messages, original)
+
+    @require_torch
+    def test_multiple_candidates_tiny_model(self):
+        pipe = pipeline(
+            "image-text-to-text",
+            model="trl-internal-testing/tiny-LlavaForConditionalGeneration",
+            max_new_tokens=2,
+        )
+        kwargs = {"num_beams": 2, "num_return_sequences": 2, "do_sample": False}
+
+        single = pipe(text="Hello", generate_kwargs=kwargs)
+        batched = pipe(text=["Hello", "World"], batch_size=2, generate_kwargs=kwargs)
+
+        self.assertEqual(len(single), 2)
+        self.assertEqual([len(group) for group in batched], [2, 2])
+
+    @require_torch
+    @require_torchvision
+    def test_batched_generation_left_pads_decoder_only_model(self):
+        # The Qwen2.5-VL tokenizer pads on the right by default, which breaks batched decoder-only generation
+        pipe = pipeline("image-text-to-text", model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration")
+        image = Image.new("RGB", (64, 64), color=(120, 30, 200))
+        messages = [
+            [{"role": "user", "content": [{"type": "image", "image": image}, {"type": "text", "text": text}]}]
+            for text in ("Describe.", "Describe the colors, the shapes and the overall layout of this picture.")
+        ]
+        kwargs = {"max_new_tokens": 6, "do_sample": False}
+
+        single = [pipe(text=chat, generate_kwargs=kwargs, return_full_text=False) for chat in messages]
+        batched = pipe(text=messages, batch_size=2, generate_kwargs=kwargs, return_full_text=False)
+        self.assertEqual(batched, single)
+
+    @require_torch
+    @require_torchvision
+    def test_batched_generation_tokenizer_and_feature_extractor_on_different_sides(self):
+        # The Gemma 4 tokenizer pads on the left and its audio feature extractor on the right
+        pipe = pipeline("image-text-to-text", model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration")
+        image = Image.new("RGB", (64, 64), color=(120, 30, 200))
+        messages = [
+            [{"role": "user", "content": [{"type": "image", "image": image}, {"type": "text", "text": text}]}]
+            for text in ("Describe.", "Describe the colors, the shapes and the overall layout of this picture.")
+        ]
+        kwargs = {"max_new_tokens": 6, "do_sample": False}
+
+        single = [pipe(text=chat, generate_kwargs=kwargs, return_full_text=False) for chat in messages]
+        batched = pipe(text=messages, batch_size=2, generate_kwargs=kwargs, return_full_text=False)
+        self.assertEqual(batched, single)
+
+    @require_torch
+    def test_return_tensors_with_chat_input(self):
+        pipe = pipeline(
+            "image-text-to-text",
+            model="trl-internal-testing/tiny-LlavaForConditionalGeneration",
+            max_new_tokens=2,
+        )
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "url": "./tests/fixtures/tests_samples/COCO/000000039769.png"},
+                    {"type": "text", "text": "What is this?"},
+                ],
+            }
+        ]
+
+        outputs = pipe(text=messages, return_tensors=True)
+
+        self.assertEqual(outputs[0]["input_text"], messages)
+
+    def test_generate_kwargs_not_mutated_tiny_llava(self):
+        pipe = pipeline(
+            "image-text-to-text",
+            model="trl-internal-testing/tiny-LlavaForConditionalGeneration",
+        )
+        generate_kwargs = {"do_sample": False}
+
+        # Reuse the exact same caller-owned dictionary across calls.
+        for max_new_tokens in (2, 3):
+            pipe(
+                text="Hello",
+                generate_kwargs=generate_kwargs,
+                max_new_tokens=max_new_tokens,
+            )
+            self.assertEqual(generate_kwargs, {"do_sample": False})
 
     def get_test_pipeline(self, model, tokenizer, processor, image_processor, dtype="float32"):
         pipe = ImageTextToTextPipeline(model=model, processor=processor, dtype=dtype, max_new_tokens=10)
@@ -292,7 +526,7 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
             "defaults": {"role": "assistant"},
             "start_anchor": "<|im_start|>assistant\n",
             "fields": {
-                "thinking": {"open": "<think>", "close": "</think>", "content": "text"},
+                "reasoning_content": {"open": "<think>", "close": "</think>", "content": "text"},
                 "content": {"close": "<|im_end|>", "content": "text"},
             },
         }
@@ -303,7 +537,7 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
                     {"type": "text", "text": "What's in this image?"},
                     {
                         "type": "image",
-                        "url": "https://cdn.britannica.com/61/93061-050-99147DCE/Statue-of-Liberty-Island-New-York-Bay.jpg",
+                        "url": "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/statue_of_liberty.jpg",
                     },
                 ],
             }
@@ -311,21 +545,21 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
         outputs = pipe(text=messages, do_sample=False, max_new_tokens=10)
         parsed_message = outputs[0]["generated_text"][-1]
         # The model never emits </think> here, so everything it generates stays inside the
-        # `thinking` region opened by the chat template in the prompt. Without `prefix=`,
+        # `reasoning_content` region opened by the chat template in the prompt. Without `prefix=`,
         # the parser would never see the opening <think> and would mis-route the generated
         # text into `content` instead.
         self.assertEqual(parsed_message["role"], "assistant")
-        self.assertIn("thinking", parsed_message)
+        self.assertIn("reasoning_content", parsed_message)
         self.assertNotIn("content", parsed_message)
-        self.assertIsInstance(parsed_message["thinking"], str)
-        self.assertGreater(len(parsed_message["thinking"]), 0)
+        self.assertIsInstance(parsed_message["reasoning_content"], str)
+        self.assertGreater(len(parsed_message["reasoning_content"]), 0)
 
     @slow
     @require_torch
     def test_model_pt_chat_template(self):
         pipe = pipeline("image-text-to-text", model="llava-hf/llava-interleave-qwen-0.5b-hf")
-        image_ny = "https://cdn.britannica.com/61/93061-050-99147DCE/Statue-of-Liberty-Island-New-York-Bay.jpg"
-        image_chicago = "https://cdn.britannica.com/59/94459-050-DBA42467/Skyline-Chicago.jpg"
+        image_ny = "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/statue_of_liberty.jpg"
+        image_chicago = "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/skyline_chicago.jpg"
         messages = [
             {
                 "role": "user",
@@ -353,9 +587,7 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
         outputs = pipe(text=messages, return_full_text=True, max_new_tokens=10)
         EXPECTED_CONTENT = Expectations(
             {
-                ("rocm", (9, 4)): "The first image shows a statue of the Statue of",
-                ("cuda", 8): "The first image shows a statue of Liberty in the",
-                ("xpu", 3): "The first image shows a statue of Liberty in the",
+                (None, None): "The first image shows a statue of the Statue of",
             }
         ).get_expectation()
 
@@ -370,11 +602,11 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
                                 {"type": "text", "text": "What’s the difference between these two images?"},
                                 {
                                     "type": "image",
-                                    "url": "https://cdn.britannica.com/61/93061-050-99147DCE/Statue-of-Liberty-Island-New-York-Bay.jpg",
+                                    "url": "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/statue_of_liberty.jpg",
                                 },
                                 {
                                     "type": "image",
-                                    "url": "https://cdn.britannica.com/59/94459-050-DBA42467/Skyline-Chicago.jpg",
+                                    "url": "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/skyline_chicago.jpg",
                                 },
                             ],
                         }
@@ -386,11 +618,11 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
                                 {"type": "text", "text": "What’s the difference between these two images?"},
                                 {
                                     "type": "image",
-                                    "url": "https://cdn.britannica.com/61/93061-050-99147DCE/Statue-of-Liberty-Island-New-York-Bay.jpg",
+                                    "url": "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/statue_of_liberty.jpg",
                                 },
                                 {
                                     "type": "image",
-                                    "url": "https://cdn.britannica.com/59/94459-050-DBA42467/Skyline-Chicago.jpg",
+                                    "url": "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/skyline_chicago.jpg",
                                 },
                             ],
                         },
@@ -413,7 +645,7 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
                 "content": [
                     {
                         "type": "image",
-                        "image": "https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen-VL/assets/demo.jpeg",
+                        "image": "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/qwen_vl_demo.jpeg",
                     },
                     {"type": "text", "text": "Describe this image."},
                 ],
@@ -436,7 +668,7 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
                             "content": [
                                 {
                                     "type": "image",
-                                    "image": "https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen-VL/assets/demo.jpeg",
+                                    "image": "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/qwen_vl_demo.jpeg",
                                 },
                                 {"type": "text", "text": "Describe this image."},
                             ],
@@ -449,7 +681,7 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
                             "content": [
                                 {
                                     "type": "image",
-                                    "image": "https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen-VL/assets/demo.jpeg",
+                                    "image": "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/qwen_vl_demo.jpeg",
                                 },
                                 {"type": "text", "text": "Describe this image."},
                             ],
@@ -457,14 +689,11 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
                         {
                             "role": "assistant",
                             "content": [
-                                {
-                                    "type": "text",
-                                    "text": "There is a dog and a person in the image. The dog is sitting",
-                                }
+                                {"type": "text", "text": "There is a dog and a cat in the image. The dog is located"}
                             ],
                         },
                     ],
-                }
+                },
             ],
         )
 
@@ -478,7 +707,7 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
                 "content": [
                     {
                         "type": "image",
-                        "image": "https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen-VL/assets/demo.jpeg",
+                        "image": "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/qwen_vl_demo.jpeg",
                     },
                     {"type": "text", "text": "Describe this image."},
                 ],
@@ -495,14 +724,14 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
                             "content": [
                                 {
                                     "type": "image",
-                                    "image": "https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen-VL/assets/demo.jpeg",
+                                    "image": "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/qwen_vl_demo.jpeg",
                                 },
                                 {"type": "text", "text": "Describe this image."},
                             ],
                         }
                     ],
-                    "generated_text": "In the image, a woman is sitting on the",
-                }
+                    "generated_text": "The image presents a vibrant and dynamic scene. Domin",
+                },
             ],
         )
 
@@ -517,7 +746,7 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
                     {
                         "type": "image_url",
                         "image_url": {
-                            "url": "https://cdn.britannica.com/61/93061-050-99147DCE/Statue-of-Liberty-Island-New-York-Bay.jpg"
+                            "url": "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/statue_of_liberty.jpg"
                         },
                     },
                     {"type": "text", "text": "Describe this image in one sentence."},
@@ -525,7 +754,7 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
             }
         ]
         outputs = pipe(text=messages, return_full_text=False, max_new_tokens=10)[0]["generated_text"]
-        self.assertEqual(outputs, "A statue of liberty in the foreground of a city")
+        self.assertEqual(outputs, "A statue of liberty in the foreground next to a")
 
     @slow
     @require_torch

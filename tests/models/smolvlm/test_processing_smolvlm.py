@@ -18,7 +18,7 @@ import numpy as np
 
 from transformers import SmolVLMProcessor
 from transformers.image_utils import load_image
-from transformers.testing_utils import require_av, require_torch, require_vision
+from transformers.testing_utils import require_torch, require_vision
 
 from ...test_processing_common import ProcessorTesterMixin, url_to_local_path
 
@@ -82,23 +82,29 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             "chat_template": "<|im_start|>{% for message in messages %}{{message['role'] | capitalize}}{% if message['content'][0]['type'] == 'image' %}{{':'}}{% else %}{{': '}}{% endif %}{% for line in message['content'] %}{% if line['type'] == 'text' %}{{line['text']}}{% elif line['type'] == 'image' %}{{ '<image>' }}{% endif %}{% endfor %}<end_of_utterance>\n{% endfor %}{% if add_generation_prompt %}{{ 'Assistant:' }}{% endif %}",
         }
 
-    # Override as SmolVLM needs images/video to be an explicitly nested batch
-    def prepare_image_inputs(self, batch_size: int | None = None):
-        """This function prepares a list of PIL images for testing"""
-        images = super().prepare_image_inputs(batch_size)
-        if isinstance(images, (list, tuple)):
-            images = [[image] for image in images]
-        return images
+    @property
+    def video_sampling_expectations(self):
+        return [
+            {"num_frames": 3, "fps": None, "expected_dim": 1, "output_length": 1},
+            {"num_frames": None, "fps": 18, "expected_dim": 1, "output_length": 7},
+            {"do_sample_frames": False, "fps": 2, "expected_dim": 1, "output_length": 11},
+            {"do_sample_frames": False, "expected_dim": 1, "output_length": 11},
+            {"expected_dim": 1, "output_length": 1},
+        ]
 
-    def prepare_video_inputs(self, batch_size: int | None = None):
-        """This function prepares a list of numpy videos."""
+    def prepare_videos_inputs(self, *args, num_frames: int = 8, **kwargs):
         # 2 frames instead of 8: with 8 frames the expanded video token sequence exceeds the max_length
         # used in truncation tests, truncation cuts through video tokens, and _check_special_mm_tokens
         # raises a mismatch error.
-        video_input = [np.random.randint(255, size=(3, 30, 400), dtype=np.uint8)] * 2
-        if batch_size is None:
-            return [[video_input]]
-        return [[video_input]] * batch_size
+        return super().prepare_videos_inputs(*args, **kwargs, num_frames=2)
+
+    def _count_embed_tokens(self, processor, inputs, modality):
+        if modality != "video":
+            return super()._count_embed_tokens(processor, inputs, modality)
+        # The fixture's `image_seq_len=2` defeats the most-repeated-token heuristic, so count `<image>` directly
+        entries = [entry for row in inputs["text_replacement_offsets"] for entry in row if entry["type"] == modality]
+        replacement_ids = [processor.tokenizer.encode(e["replacement"], add_special_tokens=False) for e in entries]
+        return [ids.count(processor.image_token_id) for ids in replacement_ids]
 
     def get_split_image_expected_tokens(self, processor, image_rows, image_cols):
         text_split_images = []
@@ -120,6 +126,24 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             + [self.fake_image_token_id]
         )
         return text_split_images
+
+    def test_video_prompt_frame_counts(self):
+        """Check that each prompt uses its video's frame count in a mixed-length batch."""
+        processor = self.get_processor()
+        videos = [np.zeros((num_frames, 16, 16, 3), dtype=np.uint8) for num_frames in (2, 4)]
+
+        inputs = processor(
+            text=[f"{self.video_token}Describe this clip."] * 2,
+            videos=videos,
+            do_sample_frames=False,
+            padding=True,
+            return_tensors="pt",
+        )
+        prompts = processor.batch_decode(inputs["input_ids"])
+        for prompt, frame_count in zip(prompts, ("two", "four")):
+            self.assertIn(f"series of {frame_count} frames", prompt)
+        for prompt, num_frames in zip(prompts, (2, 4)):
+            self.assertEqual(prompt.count("Frame from "), num_frames)
 
     def test_process_interleaved_images_prompts_no_image_splitting(self):
         processor_components = self.prepare_components()
@@ -371,63 +395,6 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         )
         self.assertEqual(rendered, expected_rendered)
 
-    @require_av
-    @require_torch
-    def test_apply_chat_template_video_frame_sampling(self):
-        # overridden because SmolVLM has special preprocessing for videos
-        processor = self.get_processor()
-        if processor.chat_template is None:
-            self.skipTest("Processor has no chat template")
-
-        messages = [
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "video",
-                            "url": url_to_local_path(
-                                "https://huggingface.co/datasets/hf-internal-testing/test-videos/resolve/main/tiny_video_320x240.mp4"
-                            ),
-                        },
-                        {"type": "text", "text": "What is shown in this video?"},
-                    ],
-                },
-            ]
-        ]
-
-        num_frames = 3
-        out_dict_with_video = processor.apply_chat_template(
-            messages,
-            add_generation_prompt=True,
-            tokenize=True,
-            return_dict=True,
-            num_frames=num_frames,
-            return_tensors="pt",
-        )
-        self.assertTrue(self.videos_input_name in out_dict_with_video)
-        self.assertEqual(len(out_dict_with_video[self.videos_input_name]), 1)
-        # SmolVLM doesn't sample `num_frames` exactly, by uses other sampling method
-        self.assertEqual(len(out_dict_with_video[self.videos_input_name][0]), 1)
-
-        # Load with `fps` arg
-        fps = 10
-        out_dict_with_video = processor.apply_chat_template(
-            messages,
-            add_generation_prompt=True,
-            tokenize=True,
-            return_dict=True,
-            fps=fps,
-            return_tensors="pt",
-        )
-        self.assertTrue(self.videos_input_name in out_dict_with_video)
-        self.assertEqual(len(out_dict_with_video[self.videos_input_name]), 1)
-        # SmolVLM doesn't sample 1 frame per second exactly, by uses other sampling method
-        self.assertEqual(len(out_dict_with_video[self.videos_input_name][0]), 4)
-
-        # NOTE: the last assert checks are removed
-        # Loading video as a list of frames (i.e. images) is not supported in SmolVLM
-
     @require_torch
     @require_vision
     def test_unstructured_kwargs_batched(self):
@@ -441,10 +408,9 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         processor = self.processor_class(
             tokenizer=tokenizer, image_processor=image_processor, video_processor=video_processor, **processor_kwargs
         )
-        self.skip_processor_without_typed_kwargs(processor)
 
         input_str = self.prepare_text_inputs(batch_size=2, modalities="image")
-        image_input = self.prepare_image_inputs(batch_size=2)
+        image_input = self.prepare_images_inputs(batch_size=2)
         inputs = processor(
             text=input_str,
             images=image_input,
@@ -467,10 +433,9 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         processor_components = self.prepare_components()
         processor_kwargs = self.prepare_processor_dict()
         processor = self.processor_class(**processor_components, **processor_kwargs)
-        self.skip_processor_without_typed_kwargs(processor)
 
         input_str = self.prepare_text_inputs(batch_size=2, modalities="video")
-        video_input = self.prepare_video_inputs(batch_size=2)
+        video_input = self.prepare_videos_inputs(batch_size=2)
         inputs = processor(
             text=input_str,
             videos=video_input,
@@ -529,43 +494,13 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             self.assertEqual(batch_inputs["input_ids"], [expected_1, padded_expected_2])
             self.assertEqual(batch_inputs["attention_mask"], [[1] * len(expected_1), expected_attention_2])
 
-    @require_torch
-    @require_vision
-    def test_missing_images_error(self):
-        """Test that appropriate error is raised when images are referenced but not provided."""
-        processor = self.get_processor()
-
-        # Test single text with image token but no image
-        text = "Let me show you this image: <image> What do you think?"
-        with self.assertRaises(ValueError) as context:
-            processor(text=text)
-        self.assertTrue("tokens in the text but no images/videos were passed" in str(context.exception))
-
-        # Test batch with image tokens but no images
-        texts = [
-            "First text with <image> token.",
-            "Second text <image> with token.",
-        ]
-        with self.assertRaises(ValueError) as context:
-            processor(text=texts)
-        self.assertTrue("tokens in the text but no images/videos were passed" in str(context.exception))
-
-        # Test with None as Images
-        with self.assertRaises(ValueError) as context:
-            processor(text=text, images=None)
-        self.assertTrue("tokens in the text but no images/videos were passed" in str(context.exception))
-
-        with self.assertRaises(ValueError) as context:
-            processor(text=texts, images=None)
-        self.assertTrue("tokens in the text but no images/videos were passed" in str(context.exception))
-
     def test_special_mm_token_truncation(self):
         """Tests that special vision tokens do not get truncated when `truncation=True` is set."""
 
         processor = self.get_processor()
 
         input_str = self.prepare_text_inputs(batch_size=2, modalities="image")
-        image_input = self.prepare_image_inputs(batch_size=2)
+        image_input = self.prepare_images_inputs(batch_size=2)
         _ = processor(
             text=input_str,
             images=image_input,
@@ -583,9 +518,3 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 padding=True,
                 max_length=20,
             )
-
-    @unittest.skip(
-        "SmolVLM cannot accept list of decoded video frames, because it needs to know video fps and duration"
-    )
-    def test_apply_chat_template_decoded_video_0(self):
-        pass

@@ -21,14 +21,10 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-    require_torch_gpu,
-)
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -131,7 +127,7 @@ class PeVideoEncoderTester:
 
 
 @require_torch
-class PeVideoEncoderTest(ModelTesterMixin, unittest.TestCase):
+class PeVideoEncoderTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (PeVideoEncoder,)
     test_resize_embeddings = False
     _is_composite = True
@@ -313,7 +309,7 @@ class PeVideoModelTester:
 
 
 @require_torch
-class PeVideoModelTest(ModelTesterMixin, unittest.TestCase):
+class PeVideoModelTest(ModelTesterMixin, UnittestCompatMixin):
     # TODO: add PipelineTesterMixin
     all_model_classes = (PeVideoModel,)
     additional_model_inputs = ["pixel_values_videos", "padding_mask_videos"]
@@ -371,10 +367,6 @@ class PeVideoModelTest(ModelTesterMixin, unittest.TestCase):
     @unittest.skip(reason="@eustlb this is not really expected")
     def test_can_init_all_missing_weights(self):
         pass
-
-    @require_torch_gpu  # pe-video contains triton code which cannot run on CPU, so we only test on GPU
-    def test_all_tensors_are_parameter_or_buffer(self):
-        super().test_all_tensors_are_parameter_or_buffer()
 
 
 @require_torch

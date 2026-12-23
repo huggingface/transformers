@@ -30,12 +30,8 @@ _MSA_KERNEL = None
 
 
 def load_and_register_msa_kernel(attn_implementation: str):
-    """Load the MSA hub kernel once and verify the expected callables are present.
-
-    The ``attn_implementation`` string may carry a ``paged|`` prefix and/or an ``@<revision>`` pin
-    (e.g. ``kernels-staging/msa@v0``); the build currently lives on the repo's ``v0`` branch. The
-    loaded module is cached in a module-level global so registration happens once, not per call.
-    """
+    """Loads the MSA kernel from the hub and verifies it provides the necessary functions. This happens only once
+    because the kernel is then cached in a module-level global."""
     global _MSA_KERNEL
     if _MSA_KERNEL is not None:
         return _MSA_KERNEL
@@ -43,7 +39,7 @@ def load_and_register_msa_kernel(attn_implementation: str):
     from .hub_kernels import get_kernel
 
     repo_id = attn_implementation.split("|")[-1]
-    repo_id, _, rev = repo_id.partition("@")
+    repo_id, _, rev = repo_id.partition("@")  # repo_id can have a "@(revision)" suffix
     kernel = get_kernel(repo_id, revision=rev or None, version=None if rev else 0, allow_all_kernels=True)
 
     for fn_name in ("sparse_atten_func", "build_k2q_csr"):
@@ -152,11 +148,11 @@ def _validate_msa_init(module, query: torch.Tensor, dropout: float) -> None:
         )
     if query.shape[-1] != MSA_SUPPORTED_HEAD_DIM:
         raise ValueError(f"MSA block-sparse attention only supports head_dim {MSA_SUPPORTED_HEAD_DIM}.")
-    if module.indexer.block_size != MSA_SUPPORTED_BLOCK_SIZE:
+    if module.indexer.selector.block_size != MSA_SUPPORTED_BLOCK_SIZE:
         raise ValueError(f"MSA block-sparse attention only supports block_size {MSA_SUPPORTED_BLOCK_SIZE}.")
     if dropout != 0.0:
         raise ValueError("MSA block-sparse attention does not support attention dropout; set `attention_dropout=0`.")
-    topk = module.indexer.topk_blocks
+    topk = module.indexer.selector.topk_blocks
     if topk not in MSA_SUPPORTED_TOPK:
         raise ValueError(
             f"MSA block-sparse attention only supports topk in {MSA_SUPPORTED_TOPK}, got `{topk}`. "
@@ -256,7 +252,7 @@ def msa_attention_forward(
         _validate_msa_init(module, query, dropout)
         module._msa_validated = True
 
-    block_size = module.indexer.block_size
+    block_size = module.indexer.selector.block_size
     cache_position = kwargs.get("cache_position")
     attn_output = _sparse_attention(module, query, key, value, scaling, block_indices, block_size, cache_position)
     return attn_output, None

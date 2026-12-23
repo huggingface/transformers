@@ -25,8 +25,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import ids_tensor
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -42,20 +43,20 @@ class OlmoHybridModelTester(CausalLMModelTester):
         base_model_class = OlmoHybridModel
         causal_lm_class = OlmoHybridForCausalLM
 
-    def __init__(self, parent):
-        super().__init__(parent=parent)
-        self.layer_types = ["linear_attention", "full_attention"]
-        self.linear_num_key_heads = 4
-        self.linear_num_value_heads = 4
-        self.linear_key_head_dim = 8
-        self.linear_value_head_dim = 8
-        self.linear_conv_kernel_dim = 4
-        self.linear_allow_neg_eigval = False
-        self.hidden_act = "silu"
+    small_config_overrides = {
+        "layer_types": ["linear_attention", "full_attention"],
+        "linear_num_key_heads": 4,
+        "linear_num_value_heads": 4,
+        "linear_key_head_dim": 8,
+        "linear_value_head_dim": 8,
+        "linear_conv_kernel_dim": 4,
+        "linear_allow_neg_eigval": False,
+        "hidden_act": "silu",
+    }
 
 
 @require_torch
-class OlmoHybridModelTest(CausalLMModelTest, unittest.TestCase):
+class OlmoHybridModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = OlmoHybridModelTester
     rotary_embedding_layer = OlmoHybridRotaryEmbedding if is_torch_available() else None
 
@@ -92,16 +93,16 @@ class OlmoHybridModelTest(CausalLMModelTest, unittest.TestCase):
 
         cache_single = DynamicCache(config=config)
         with torch.no_grad():
-            model(input_ids=prompt, past_key_values=cache_single, use_cache=True)
-            single_out = model(input_ids=next_token, past_key_values=cache_single, use_cache=True)
+            model(input_ids=prompt, cache=cache_single, use_cache=True)
+            single_out = model(input_ids=next_token, cache=cache_single, use_cache=True)
         ref_first = single_out.last_hidden_state[:, 0, :]
 
         distractors = ids_tensor((1, 7), config.vocab_size).to(torch_device)
         multi_input = torch.cat([next_token, distractors], dim=1)
         cache_multi = DynamicCache(config=config)
         with torch.no_grad():
-            model(input_ids=prompt, past_key_values=cache_multi, use_cache=True)
-            multi_out = model(input_ids=multi_input, past_key_values=cache_multi, use_cache=True)
+            model(input_ids=prompt, cache=cache_multi, use_cache=True)
+            multi_out = model(input_ids=multi_input, cache=cache_multi, use_cache=True)
         under_test_first = multi_out.last_hidden_state[:, 0, :]
 
         torch.testing.assert_close(under_test_first, ref_first, rtol=1e-4, atol=1e-4)
@@ -154,10 +155,6 @@ class OlmoHybridModelTest(CausalLMModelTest, unittest.TestCase):
             self.assertEqual(len(self_attentions), sum(layer == "full_attention" for layer in config.layer_types))
             self.assertListEqual(list(self_attentions[0].shape[-3:]), [config.num_attention_heads, seq_len, seq_len])
 
-    @unittest.skip("The specific cache format cannot be instantiated from dp/ddp data.")
-    def test_multi_gpu_data_parallel_forward(self):
-        pass
-
 
 @require_torch
 class OlmoHybridIntegrationTest(unittest.TestCase):
@@ -202,6 +199,18 @@ class OlmoHybridIntegrationTest(unittest.TestCase):
                         -4.018356552886963,
                         -4.717680773925781,
                         -3.985853338623047,
+                    ]
+                ],
+                ("tpu", None): [
+                    [
+                        -3.819033145904541,
+                        -3.795485734939575,
+                        -2.975806951522827,
+                        -2.7940011024475098,
+                        -3.548236131668091,
+                        -4.012556552886963,
+                        -4.722480773925781,
+                        -4.015453338623047,
                     ]
                 ],
             }
@@ -275,6 +284,38 @@ class OlmoHybridIntegrationTest(unittest.TestCase):
                     1.2344,
                     -1.1250,
                 ],
+                ("tpu", None): [
+                    3.828125,
+                    -0.546875,
+                    -1.7578125,
+                    -2.203125,
+                    -2.25,
+                    -2.890625,
+                    -0.87109375,
+                    -1.21875,
+                    -1.65625,
+                    -2.78125,
+                    -1.2890625,
+                    0.8359375,
+                    -2.578125,
+                    0.8125,
+                    -2.1875,
+                    2.921875,
+                    3.671875,
+                    3.5625,
+                    3.109375,
+                    2.78125,
+                    2.703125,
+                    1.7578125,
+                    1.890625,
+                    2.21875,
+                    1.8984375,
+                    -2.5,
+                    -2.03125,
+                    -4.03125,
+                    1.2421875,
+                    -1.1328125,
+                ],
             }
         )
         EXPECTED_SLICE = torch.tensor(expectations.get_expectation(), device=torch_device)
@@ -292,6 +333,9 @@ class OlmoHybridIntegrationTest(unittest.TestCase):
                     "xpu",
                     3,
                 ): "Simply put, the theory of relativity states that \xa0the laws of physics are the same for all non-accelerating observers. This means that the laws of physics are the same for all observers, regardless of their relative motion or the strength of the gravitational field they are in. This theory was first proposed by Albert Einstein in 1905 and has since been confirmed",
+                ("tpu", None): (
+                    "Simply put, the theory of relativity states that \xa0the laws of physics are the same for all non-accelerating observers. This means that the laws of physics are the same for all observers, regardless of their relative motion or the strength of the gravitational field they are in. This theory was first proposed by Albert Einstein in 1905 and has since been confirmed"
+                ),
             }
         )
         EXPECTED_TEXT_COMPLETION = expectations.get_expectation()

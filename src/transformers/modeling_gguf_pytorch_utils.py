@@ -22,9 +22,9 @@ from tqdm.auto import tqdm
 from .integrations import (
     GGUF_CONFIG_DEFAULTS_MAPPING,
     GGUF_CONFIG_MAPPING,
-    GGUF_TOKENIZER_MAPPING,
     _gguf_parse_value,
 )
+from .integrations.gguf import GGUF_TOKENIZER_MAPPING
 from .utils import is_torch_available
 from .utils.import_utils import is_gguf_available
 from .utils.logging import get_logger
@@ -389,17 +389,6 @@ class Gemma2TensorProcessor(TensorProcessor):
         return GGUFTensor(weights, name, {})
 
 
-class Lfm2TensorProcessor(TensorProcessor):
-    def __init__(self, config=None):
-        super().__init__(config=config)
-
-    def process(self, weights, name, **kwargs):
-        if "shortconv.conv.weight" in name:
-            ## GGUF shape is [hidden_dim, L_cache], HF expects [hidden_dim, 1, L_cache]
-            weights = np.expand_dims(weights, axis=1)  ## equivalent to unsqueeze(1)
-        return GGUFTensor(weights, name, {})
-
-
 class MiniMaxM2TensorProcessor(TensorProcessor):
     HF_EXPERT_RENAME_PATTERN = re.compile(r"mlp\.experts\.\d+\.")
     HF_MOE_W13_PATTERN = re.compile(r"(?:model\.)?layers\.(?P<bid>\d+)\.mlp\.experts\.gate_up_proj")
@@ -466,7 +455,6 @@ TENSOR_PROCESSORS = {
     "nemotron": NemotronTensorProcessor,
     "gemma2": Gemma2TensorProcessor,
     "gemma3": Gemma2TensorProcessor,
-    "lfm2": Lfm2TensorProcessor,
     "minimax-m2": MiniMaxM2TensorProcessor,
 }
 
@@ -711,19 +699,6 @@ def load_gguf_checkpoint(gguf_checkpoint_path, return_tensors=False, model_to_lo
         _scoring = parsed_parameters["config"].get("scoring_func")
         if isinstance(_scoring, int):
             parsed_parameters["config"]["scoring_func"] = _gating_func_map.get(_scoring, "softmax")
-
-    if parsed_parameters["config"]["model_type"] == "lfm2":
-        gguf_num_key_value_heads = parsed_parameters["config"]["num_key_value_heads"]
-        # LFM2 GGUF checkpoint defines num_key_value_heads as a list of integers .e.g [0, 0, 8, 0, 0, 8, 0, 0, 8, 0, 8, 0, 8, 0, 8, 0] but we need to set it to the max value for HF
-        parsed_parameters["config"]["num_key_value_heads"] = max(gguf_num_key_value_heads)
-        ## we already read the correct intermediate_size from the GGUF checkpoint so we need to set block_auto_adjust_ff_dim to False
-        parsed_parameters["config"]["block_auto_adjust_ff_dim"] = False
-
-        ## llama.cpp defines the layers that are full-attention by looking at num_key_value_heads
-        ## we need to set the full_attn_idxs to the layers that are full-attention
-        parsed_parameters["config"]["full_attn_idxs"] = [
-            i for i, num_kv_heads in enumerate(gguf_num_key_value_heads) if num_kv_heads > 0
-        ]
 
     if updated_architecture == "gpt_oss":
         # Helper to read keys with the correct prefix

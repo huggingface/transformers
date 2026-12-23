@@ -276,6 +276,9 @@ class TrainingArguments:
             Label smoothing factor to prevent overconfidence. Replaces hard 0/1 targets with soft
             targets: 0 becomes `ε/num_labels` and 1 becomes `1 - ε + ε/num_labels`, where
             ε = `label_smoothing_factor`. Zero means no smoothing. Typical range: 0.0 to 0.1.
+            For multi-label classification (labels with the same shape as the logits), the smoothing
+            keeps the sum of each row of targets: with `n` active labels, 0 becomes `ε * n / num_labels`
+            and 1 becomes `1 - ε + ε * n / num_labels`. Not supported for regression.
 
         > Mixed Precision Training
 
@@ -297,16 +300,22 @@ class TrainingArguments:
             negligible accuracy loss. Default depends on PyTorch version. See
             [TF32 docs](https://huggingface.co/docs/transformers/perf_train_gpu_one#tf32).
 
-        > Gradient Checkpointing
+        > Activation Checkpointing
 
-        gradient_checkpointing (`bool`, *optional*, defaults to `False`):
-            Enable gradient checkpointing to trade compute for memory. Reduces memory usage by
+        activation_checkpointing (`bool`, *optional*, defaults to `False`):
+            Enable activation checkpointing to trade compute for memory. Reduces memory usage by
             clearing activations during forward pass and recomputing them during backward pass.
             Enables training larger models or batch sizes at the cost of ~20% slower training.
-        gradient_checkpointing_kwargs (`dict`, *optional*, defaults to `None`):
-            Keyword arguments passed to `gradient_checkpointing_enable()`. `every_n_layers` checkpoints only every
+        activation_checkpointing_kwargs (`dict`, *optional*, defaults to `None`):
+            Keyword arguments passed to `activation_checkpointing_enable()`. `every_n_layers` checkpoints only every
             n-th decoder layer instead of all of them; `1` is the usual all-or-nothing behavior, and larger values
-            give some memory back to speed. Any other key is forwarded to `torch.utils.checkpoint.checkpoint`.
+            give some memory back to speed. `offload` holds the saved activations in pinned host memory, which
+            frees `layers x sequence x hidden` bytes of device memory and makes the step slower. Any other key is
+            forwarded to `torch.utils.checkpoint.checkpoint`.
+        gradient_checkpointing (`bool`, *optional*):
+            Deprecated alias of `activation_checkpointing`, will be removed in v6.
+        gradient_checkpointing_kwargs (`dict`, *optional*):
+            Deprecated alias of `activation_checkpointing_kwargs`, will be removed in v6.
 
         > Compilation
 
@@ -337,7 +346,7 @@ class TrainingArguments:
         > Additional Optimizations
 
         use_cache (`bool`, *optional*, defaults to `False`):
-            Whether or not to enable cache for the model. For training, this is usually not needed apart from some PEFT methods that uses `past_key_values`.
+            Whether or not to enable cache for the model. For training, this is usually not needed apart from some PEFT methods that uses `cache`.
         neftune_noise_alpha (`Optional[float]`):
             If not `None`, this will activate NEFTune noise embeddings. This can drastically improve model performance
             for instruction fine-tuning. Check out the [original paper](https://huggingface.co/papers/2310.05914) and the
@@ -347,8 +356,8 @@ class TrainingArguments:
             Number of steps to wait before calling `torch.<device>.empty_cache()`. If left unset or set to None, cache will not be emptied.
             This can help avoid CUDA out-of-memory errors by lowering peak VRAM usage at a cost of about [10% slower performance](https://github.com/huggingface/transformers/issues/31372).
         auto_find_batch_size (`bool`, *optional*, defaults to `False`)
-            Whether to find a batch size that will fit into memory automatically through exponential decay, avoiding
-            CUDA Out-of-Memory errors.
+            Whether to find a training batch size that will fit into memory automatically through exponential decay,
+            avoiding CUDA Out-of-Memory errors. The evaluation batch size is not adjusted.
 
         > Logging & Monitoring Training
 
@@ -366,8 +375,9 @@ class TrainingArguments:
             In multinode distributed training, whether to log using `log_level` once per node, or only on the main
             node.
         logging_nan_inf_filter (`bool`, *optional*, defaults to `True`):
-             Filter out NaN and Inf losses when logging. If `True`, replaces NaN/Inf losses with the
-            average of recent valid losses. Does not affect gradient computation, only logging.
+            Filter out NaN and Inf losses when logging. If `True`, replaces NaN/Inf training losses with the
+            average of recent valid losses, and leaves NaN/Inf batches (e.g. batches without label tokens) out of the
+            evaluation loss. Does not affect gradient computation, only logging.
         include_num_input_tokens_seen (`Optional[Union[str, bool]]`, *optional*, defaults to "no"):
             Whether to track the number of input tokens seen. Must be one of ["all", "non_padding", "no"] or a boolean value which map to "all" or "no".
             May be slower in distributed training as gather operations must be called.
@@ -635,12 +645,16 @@ class TrainingArguments:
                 - `"sequential"`: Uses `SequentialSampler`.
                 - `"group_by_length"`: Uses `LengthGroupedSampler` to group samples of roughly the same length
                   together (to minimize padding and be more efficient).
+                - `"batch_rebalance"`: Uses `BatchRebalanceSampler` to balance padded-token cost across devices
+                  and gradient-accumulation steps within each effective batch, reducing padding waste and peak
+                  memory vs `"group_by_length"`. Currently only supported for data-parallel training
+                  (tensor parallelism is not yet supported).
 
             Note: When using an `IterableDataset`, this argument is ignored.
         length_column_name (`str`, *optional*, defaults to `"length"`):
             Column name for precomputed lengths. If the column exists, grouping by length will use these values rather
-            than computing them on train startup. Ignored unless `train_sampling_strategy` is `"group_by_length"` and the dataset
-            is an instance of `Dataset`.
+            than computing them on train startup. Ignored unless `train_sampling_strategy` is `"group_by_length"`or
+            `"batch_rebalance"` and the dataset is an instance of `Dataset`.
 
         > DDP (DistributedDataParallel)
 
@@ -679,9 +693,9 @@ class TrainingArguments:
                 - cpu_offload (`bool`, *optional*, defaults to `False`):
                     Offload parameters and gradients to CPU when not in use to save GPU memory.
                 - activation_checkpointing (`bool`, *optional*, defaults to `False`):
-                    Set to `True` to reduce memory by recomputing activations during the backward pass. Prefer
-                    `activation_checkpointing` over `gradient_checkpointing` when using FSDP. `gradient_checkpointing`
-                    introduces a redundant all-gather in the backward pass.
+                    Set to `True` to reduce memory by recomputing activations during the backward pass. When using
+                    FSDP, prefer this over the `activation_checkpointing` training argument, which introduces a
+                    redundant all-gather in the backward pass.
                 - cpu_ram_efficient_loading (`bool`, *optional*, defaults to `False`):
                     Set to `True` to load the pretrained checkpoint on the first process only. Other processes start
                     with empty weights and receive the weights by broadcast.
@@ -732,21 +746,17 @@ class TrainingArguments:
 
         do_train (`bool`, *optional*, defaults to `False`):
             Whether to run training or not. This argument is not directly used by [`Trainer`], it's intended to be used
-            by your training/evaluation scripts instead. See the [example
-            scripts](https://github.com/huggingface/transformers/tree/main/examples) for more details.
+            by your training/evaluation scripts instead.
         do_eval (`bool`, *optional*):
             Whether to run evaluation on the validation set or not. Will be set to `True` if `eval_strategy` is
             different from `"no"`. This argument is not directly used by [`Trainer`], it's intended to be used by your
-            training/evaluation scripts instead. See the [example
-            scripts](https://github.com/huggingface/transformers/tree/main/examples) for more details.
+            training/evaluation scripts instead.
         do_predict (`bool`, *optional*, defaults to `False`):
             Whether to run predictions on the test set or not. This argument is not directly used by [`Trainer`], it's
-            intended to be used by your training/evaluation scripts instead. See the [example
-            scripts](https://github.com/huggingface/transformers/tree/main/examples) for more details.
+            intended to be used by your training/evaluation scripts instead.
         resume_from_checkpoint (`str`, *optional*):
             The path to a folder with a valid checkpoint for your model. This argument is not directly used by
-            [`Trainer`], it's intended to be used by your training/evaluation scripts instead. See the [example
-            scripts](https://github.com/huggingface/transformers/tree/main/examples) for more details.
+            [`Trainer`], it's intended to be used by your training/evaluation scripts instead.
     """
 
     # Fields that accept dict values via CLI as JSON strings (e.g., '{"key": "value"}').
@@ -755,6 +765,7 @@ class TrainingArguments:
         "accelerator_config",
         "fsdp_config",
         "deepspeed",
+        "activation_checkpointing_kwargs",
         "gradient_checkpointing_kwargs",
         "lr_scheduler_kwargs",
     ]
@@ -894,21 +905,38 @@ class TrainingArguments:
         },
     )
 
-    # --- Gradient Checkpointing ---
-    gradient_checkpointing: bool = field(
-        default=False,
+    # --- Activation Checkpointing ---
+    # `bool | None` so a copy of the args can tell an unset value from `False`, and `nargs="?"` / `const=True` so a bare
+    # `--activation_checkpointing` means True
+    activation_checkpointing: bool | None = field(
+        default=None,
         metadata={
-            "help": "Enable gradient checkpointing to trade compute for memory. Reduces memory at the cost of ~20%% slower training."
+            "help": "Enable activation checkpointing to trade compute for memory. Reduces memory at the cost of ~20%% slower training.",
+            "nargs": "?",
+            "const": True,
+        },
+    )
+    activation_checkpointing_kwargs: dict[str, Any] | str | None = field(
+        default=None,
+        metadata={
+            "help": "Keyword arguments passed to `activation_checkpointing_enable()`. `every_n_layers` checkpoints "
+            "only every n-th decoder layer instead of all of them; `1` is the usual all-or-nothing behavior, and "
+            "larger values give some memory back to speed. `offload` holds the saved activations in pinned host "
+            "memory, which frees device memory and makes the step slower. Any other key is forwarded to "
+            "`torch.utils.checkpoint.checkpoint`."
+        },
+    )
+    gradient_checkpointing: bool | None = field(
+        default=None,
+        metadata={
+            "help": "Deprecated alias of `activation_checkpointing`, will be removed in v6.",
+            "nargs": "?",
+            "const": True,
         },
     )
     gradient_checkpointing_kwargs: dict[str, Any] | str | None = field(
         default=None,
-        metadata={
-            "help": "Keyword arguments passed to `gradient_checkpointing_enable()`. `every_n_layers` checkpoints "
-            "only every n-th decoder layer instead of all of them; `1` is the usual all-or-nothing behavior, and "
-            "larger values give some memory back to speed. Any other key is forwarded to "
-            "`torch.utils.checkpoint.checkpoint`."
-        },
+        metadata={"help": "Deprecated alias of `activation_checkpointing_kwargs`, will be removed in v6."},
     )
 
     # --- Compilation ---
@@ -946,7 +974,7 @@ class TrainingArguments:
     use_cache: bool = field(
         default=False,
         metadata={
-            "help": "Whether or not to use cache for the model For training, this is usually not needed apart from some PEFT methods that uses `past_key_values`."
+            "help": "Whether or not to use cache for the model For training, this is usually not needed apart from some PEFT methods that uses `cache`."
         },
     )
     neftune_noise_alpha: float | None = field(
@@ -964,7 +992,7 @@ class TrainingArguments:
     auto_find_batch_size: bool = field(
         default=False,
         metadata={
-            "help": "Whether to find a batch size that will fit into memory automatically through exponential decay, avoiding CUDA Out-of-Memory errors."
+            "help": "Whether to find a training batch size that will fit into memory automatically through exponential decay, avoiding CUDA Out-of-Memory errors. The evaluation batch size is not adjusted."
         },
     )
 
@@ -997,7 +1025,7 @@ class TrainingArguments:
     logging_nan_inf_filter: bool = field(
         default=True,
         metadata={
-            "help": "Filter out NaN and Inf losses when logging. Does not affect gradient computation, only logging."
+            "help": "Filter out NaN and Inf training and evaluation losses when logging. Does not affect gradient computation, only logging."
         },
     )
     include_num_input_tokens_seen: str | bool = field(
@@ -1224,6 +1252,25 @@ class TrainingArguments:
             "help": "The revision to use when pushing to the Hub. Can be a branch name, a tag, or a commit hash."
         },
     )
+    push_to_bucket: bool = field(
+        default=False,
+        metadata={
+            "help": "Whether to sync intermediate checkpoints to a Hub bucket (mutable object storage, no git "
+            "history, chunk-level xet dedup) instead of committing them to the model repo. Independent of "
+            "`push_to_hub`; if both are set to `True`, the final checkpoint is also committed to the repo at the end of "
+            "training, even with `hub_strategy='end'`."
+        },
+    )
+    bucket_id: str | None = field(
+        default=None,
+        metadata={
+            "help": "Bucket id ('namespace/name') used when `push_to_bucket=True`. Defaults to `hub_model_id` if set, "
+            "otherwise the `output_dir` name under your namespace. Extra path components form a prefix inside the "
+            "bucket ('namespace/name/expt-1' syncs checkpoints under 'expt-1/'), so several runs can share one "
+            "bucket. Resume with `resume_from_checkpoint='hf://buckets/<bucket_id>'` (latest checkpoint) or "
+            "`'hf://buckets/<bucket_id>/checkpoint-<step>'`."
+        },
+    )
 
     # --- Best Model Tracking ---
     load_best_model_at_end: bool = field(
@@ -1355,14 +1402,14 @@ class TrainingArguments:
     train_sampling_strategy: str = field(
         default="random",
         metadata={
-            "help": "Sampler for training: 'random' (default), 'sequential', or 'group_by_length'.",
-            "choices": ["random", "sequential", "group_by_length"],
+            "help": "Sampler for training: 'random' (default), 'sequential', 'group_by_length', or 'batch_rebalance'.",
+            "choices": ["random", "sequential", "group_by_length", "batch_rebalance"],
         },
     )
     length_column_name: str = field(
         default="length",
         metadata={
-            "help": "Column name for precomputed lengths. Ignored unless `train_sampling_strategy` is 'group_by_length'."
+            "help": "Column name for precomputed lengths. Ignored unless `train_sampling_strategy` is 'group_by_length' or 'batch_rebalance'."
         },
     )
 
@@ -1505,9 +1552,27 @@ class TrainingArguments:
                 loaded_dict = _convert_str_dict(loaded_dict)
                 setattr(self, valid_field, loaded_dict)
 
+        # `gradient_checkpointing*` are deprecated aliases of `activation_checkpointing*`, used only when the new name is
+        # not set. Once resolved, the old names mirror the new ones, so code that reads them keeps working, and a copy
+        # of the args (`dataclasses.replace`, a `to_dict()` rebuild) that changes the new name takes effect silently.
+        for old, new in (
+            ("gradient_checkpointing", "activation_checkpointing"),
+            ("gradient_checkpointing_kwargs", "activation_checkpointing_kwargs"),
+        ):
+            if getattr(self, new) is None and getattr(self, old) is not None:
+                warnings.warn(f"`{old}` is deprecated and will be removed in v6. Use `{new}` instead.", FutureWarning)
+                setattr(self, new, getattr(self, old))
+            setattr(self, old, getattr(self, new))
+        if self.activation_checkpointing is None:
+            self.activation_checkpointing = self.gradient_checkpointing = False
+
         # Expand ~ in paths so os.makedirs works correctly (#10628)
         if self.output_dir is not None:
             self.output_dir = os.path.expanduser(self.output_dir)
+
+        # Default the checkpoint bucket to the model repo id, else the output_dir name.
+        if self.push_to_bucket and self.bucket_id is None:
+            self.bucket_id = self.hub_model_id or os.path.basename(self.output_dir.rstrip("/"))
 
         if self.disable_tqdm is None:
             self.disable_tqdm = logger.getEffectiveLevel() > logging.WARN
@@ -1759,7 +1824,7 @@ class TrainingArguments:
                 raise ValueError("lr_scheduler_type greedy requires an eval strategy")
 
         if self.warmup_steps < 0:
-            raise ValueError("warmup_steps must be an integer or a float")
+            raise ValueError(f"Got warmup_steps = {self.warmup_steps}, Expected value warmup_steps >= 0")
 
         if self.dataloader_num_workers == 0 and self.dataloader_prefetch_factor is not None:
             raise ValueError(
@@ -1900,7 +1965,7 @@ class TrainingArguments:
                 torch.neuron.set_device(device)
             elif is_torch_tpu_available():
                 device = torch.device("tpu:0")
-                torch.tpu.set_device(device)
+                torch.accelerator.set_device_index(device)
             else:
                 # Default to cuda:0 (respects CUDA_VISIBLE_DEVICES); nn.DataParallel handles n_gpu > 1
                 device = torch.device(
@@ -2192,7 +2257,8 @@ class TrainingArguments:
         max_steps: int = -1,
         gradient_accumulation_steps: int = 1,
         seed: int = 42,
-        gradient_checkpointing: bool = False,
+        activation_checkpointing: bool = False,
+        gradient_checkpointing: bool | None = None,
     ):
         """
         A method that regroups all basic arguments linked to the training.
@@ -2211,7 +2277,7 @@ class TrainingArguments:
             weight_decay (`float`, *optional*, defaults to 0):
                 The weight decay to apply (if not zero) to all layers except all bias and LayerNorm weights in the
                 optimizer.
-            num_train_epochs(`float`, *optional*, defaults to 3.0):
+            num_epochs (`float`, *optional*, defaults to 3.0):
                 Total number of training epochs to perform (if not an integer, will perform the decimal part percents
                 of the last epoch before stopping training).
             max_steps (`int`, *optional*, defaults to -1):
@@ -2235,8 +2301,10 @@ class TrainingArguments:
                 Random seed that will be set at the beginning of training. To ensure reproducibility across runs, use
                 the [`~Trainer.model_init`] function to instantiate the model if it has some randomly initialized
                 parameters.
-            gradient_checkpointing (`bool`, *optional*, defaults to `False`):
-                If True, use gradient checkpointing to save memory at the expense of slower backward pass.
+            activation_checkpointing (`bool`, *optional*, defaults to `False`):
+                If True, use activation checkpointing to save memory at the expense of slower backward pass.
+            gradient_checkpointing (`bool`, *optional*):
+                Deprecated alias of `activation_checkpointing`, will be removed in v6.
 
         Example:
 
@@ -2257,7 +2325,13 @@ class TrainingArguments:
         self.max_steps = max_steps
         self.gradient_accumulation_steps = gradient_accumulation_steps
         self.seed = seed
-        self.gradient_checkpointing = gradient_checkpointing
+        if gradient_checkpointing is not None:
+            warnings.warn(
+                "`gradient_checkpointing` is deprecated and will be removed in v6. Use `activation_checkpointing` instead.",
+                FutureWarning,
+            )
+            activation_checkpointing = gradient_checkpointing
+        self.activation_checkpointing = self.gradient_checkpointing = activation_checkpointing
         return self
 
     def set_evaluate(
@@ -2744,10 +2818,11 @@ class TrainingArguments:
             self._apply_legacy_fsdp_to_config(self.fsdp, self.fsdp_config)
         self.fsdp = True
 
-        if self.gradient_checkpointing:
+        if self.activation_checkpointing:
             logger.warning(
-                "When using FSDP, prefer `activation_checkpointing` in `fsdp_config` over "
-                "`gradient_checkpointing`; the latter introduces a redundant AllGather in the backward pass. "
+                "When using FSDP, prefer `fsdp_config['activation_checkpointing']` (FSDP's own activation "
+                "checkpointing) over the `activation_checkpointing` training argument; the latter introduces a "
+                "redundant AllGather in the backward pass. "
                 "Reference: https://github.com/huggingface/transformers/issues/30404"
             )
 

@@ -22,6 +22,8 @@ The video processor extends the functionality of image processors by allowing th
 
 Use [`~BaseVideoProcessor.from_pretrained`] to load a video processors configuration (image size, whether to normalize and rescale, etc.) from a video model on the Hugging Face [Hub](https://hf.co) or local directory. The configuration for each pretrained model should be saved in a [video_preprocessor_config.json] file but older models might have the config saved in [preprocessor_config.json](https://huggingface.co/llava-hf/llava-onevision-qwen2-0.5b-ov-hf/blob/main/preprocessor_config.json) file. Note that the latter is less preferred and will be removed in the future.
 
+When a video processor is part of a multimodal processor, its configuration is nested in `processor_config.json` instead. See [Save and load a processor](./processors#save-and-load-a-processor) for details.
+
 ## Usage Example
 
 Here's an example of how to load a video processor with [`llava-hf/llava-onevision-qwen2-0.5b-ov-hf`](https://huggingface.co/llava-hf/llava-onevision-qwen2-0.5b-ov-hf) model:
@@ -36,6 +38,8 @@ Currently, if using base image processor for videos, it processes video data by 
 
 Fast video processors are available for all models and are loaded by default when an `AutoVideoProcessor` is initialized. When using a fast video processor, you can also set the `device` argument to specify the device on which the processing should be done. By default, the processing is done on the same device as the inputs if the inputs are tensors, or on the CPU otherwise. For even more speed improvement, we can compile the processor when using an accelerator as device.
 
+Install PyAV (`pip install av`) to decode the video with `load_video` in the following example.
+
 ```python
 import torch
 from transformers.video_utils import load_video
@@ -43,10 +47,10 @@ from transformers import AutoVideoProcessor
 
 device = torch.accelerator.current_accelerator().type if torch.accelerator.is_available() else "cpu"
 
-video = load_video("video.mp4")
+video, metadata = load_video("video.mp4")
 processor = AutoVideoProcessor.from_pretrained("llava-hf/llava-onevision-qwen2-0.5b-ov-hf", device=device)
 processor = torch.compile(processor)
-processed_video = processor(video, return_tensors="pt")
+processed_video = processor(video, video_metadata=metadata, return_tensors="pt")
 ```
 
 ## Frame sampling

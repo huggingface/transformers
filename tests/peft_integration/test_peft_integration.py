@@ -40,7 +40,6 @@ from transformers.testing_utils import (
     CaptureLogger,
     require_bitsandbytes,
     require_peft,
-    require_peft_greater_or_equal,
     require_torch,
     require_torch_accelerator,
     slow,
@@ -211,7 +210,6 @@ class PeftIntegrationTester(unittest.TestCase, PeftTesterMixin):
                     model_from_pretrained = transformers_class.from_pretrained(tmpdirname).to(torch_device)
                     self.assertTrue(self._check_lora_correctly_converted(model_from_pretrained))
 
-    @require_peft_greater_or_equal("0.20.0")
     def test_peft_save_reload_preserves_adapter_weights(self):
         """
         Regression test: after save_pretrained + from_pretrained roundtrip, the reloaded model's LoRA
@@ -381,6 +379,46 @@ class PeftIntegrationTester(unittest.TestCase, PeftTesterMixin):
                     if param.requires_grad:
                         self.assertTrue(param.grad is not None)
 
+    def test_peft_from_pretrained_restores_modules_to_save(self):
+        from peft import LoraConfig
+
+        cases = [
+            # A model with no classification head, ...
+            (AutoModel, "hf-internal-testing/tiny-random-BertModel"),
+            # ..., and another model with a classification head.
+            (
+                AutoModelForSequenceClassification,
+                "hf-internal-testing/tiny-random-BertForSequenceClassification",
+            ),
+        ]
+        sentinel = 0.1234
+
+        for auto_class, model_id in cases:
+            with self.subTest(model=model_id):
+                with tempfile.TemporaryDirectory() as base_model_dir, tempfile.TemporaryDirectory() as adapter_dir:
+                    auto_class.from_pretrained(model_id).save_pretrained(base_model_dir)
+                    model = AutoModelForSequenceClassification.from_pretrained(base_model_dir)
+                    model.add_adapter(
+                        LoraConfig(
+                            init_lora_weights=False,
+                            r=4,
+                            modules_to_save=["classifier"],
+                            task_type="SEQ_CLS",
+                        )
+                    )
+                    with torch.no_grad():
+                        model.classifier.modules_to_save.default.weight.fill_(sentinel)
+
+                    model.save_pretrained(adapter_dir)
+                    reloaded = AutoModelForSequenceClassification.from_pretrained(adapter_dir).to(torch_device)
+
+                self.assertTrue(
+                    torch.allclose(
+                        reloaded.classifier.modules_to_save.default.weight,
+                        torch.full_like(reloaded.classifier.modules_to_save.default.weight, sentinel),
+                    )
+                )
+
     def test_peft_add_adapter_training_gradient_checkpointing(self):
         """
         Simple test that tests if `add_adapter` works as expected when training with
@@ -404,7 +442,7 @@ class PeftIntegrationTester(unittest.TestCase, PeftTesterMixin):
                 frozen_output = model.get_input_embeddings()(dummy_input)
                 self.assertTrue(frozen_output.requires_grad is False)
 
-                model.gradient_checkpointing_enable()
+                model.activation_checkpointing_enable()
 
                 # Since here we attached the hook, the input should have requires_grad to set
                 # properly
@@ -903,6 +941,35 @@ class PeftIntegrationTester(unittest.TestCase, PeftTesterMixin):
                 msg = f"{key} | MISSING |"
                 self.assertIn(msg, cl.out)
 
+    def test_peft_load_second_adapter_no_missing_keys(self):
+        """
+        Test that loading a second adapter does not report the first adapter's weights as missing, also when its name
+        is a substring of the first one's.
+        """
+        for model_id, peft_model_id in zip(self.transformers_test_model_ids, self.peft_test_model_ids):
+            for transformers_class in self.transformers_test_model_classes:
+                model = transformers_class.from_pretrained(model_id).to(torch_device)
+                model.load_adapter(peft_model_id, adapter_name="adapter_10")
+                loading_info = model.load_adapter(peft_model_id, adapter_name="adapter_1")
+                self.assertEqual(loading_info.missing_keys, set())
+
+    def test_peft_load_adapter_tied_trainable_tokens_no_missing_keys(self):
+        """
+        Test that loading an adapter with trainable tokens on a model with tied embeddings does not report the
+        `lm_head` side as missing, as it shares its weight with the embedding side.
+        """
+        from peft import LoraConfig
+
+        for model_id in self.transformers_test_model_ids:
+            for transformers_class in self.transformers_test_model_classes:
+                model = transformers_class.from_pretrained(model_id).to(torch_device)
+                model.add_adapter(LoraConfig(target_modules=["q_proj", "v_proj"], trainable_token_indices=[0, 1]))
+                with tempfile.TemporaryDirectory() as tmpdirname:
+                    model.save_pretrained(tmpdirname)
+                    model = transformers_class.from_pretrained(model_id).to(torch_device)
+                    loading_info = model.load_adapter(tmpdirname)
+                self.assertEqual(loading_info.missing_keys, set())
+
     def test_peft_load_adapter_training_inference_mode_true(self):
         """
         By default, when loading an adapter, the whole model should be in eval mode and no parameter should have
@@ -1115,7 +1182,6 @@ class PeftIntegrationTester(unittest.TestCase, PeftTesterMixin):
                 # should be different
                 assert not torch.allclose(output_base, output_peft, atol=atol, rtol=rtol)
 
-    @require_peft_greater_or_equal("0.20.0")
     def test_mixtral_lora_conversion(self):
         inputs = torch.arange(10).view(1, -1).to(torch_device)
         model_name = "hf-internal-testing/Mixtral-tiny"
@@ -1365,10 +1431,10 @@ class PeftHotswapIntegrationTest(unittest.TestCase):
             # Overwrite the base_model_name_or_path to an invalid value that
             # would cause the load to fail later
             adapter_config_path = tmp_dir / ADAPTER_CONFIG_NAME
-            with open(adapter_config_path, "r") as handle:
+            with open(adapter_config_path, "r", encoding="utf-8") as handle:
                 adapter_config = json.load(handle)
             adapter_config["base_model_name_or_path"] = "some/model/that/does/not/exist"
-            with open(adapter_config_path, "w") as handle:
+            with open(adapter_config_path, "w", encoding="utf-8") as handle:
                 json.dump(adapter_config, handle)
 
             # Load from the saved path and make sure it actually loads despite

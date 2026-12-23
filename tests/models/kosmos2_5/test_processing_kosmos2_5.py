@@ -17,7 +17,6 @@ import unittest
 from tempfile import TemporaryDirectory
 
 import numpy as np
-import pytest
 
 from transformers.image_utils import load_image
 from transformers.testing_utils import (
@@ -47,8 +46,28 @@ class Kosmos2_5ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     # Tiny processor created with make_tiny_processor.py from "microsoft/kosmos-2.5"
     tiny_model_id = "hf-internal-testing/tiny-processor-kosmos2_5"
 
+    def prepare_text_inputs(self, batch_size: int | None = None, modalities: str | list | None = None):
+        # dont add special tokens in input text!
+        if batch_size is None:
+            return "lower newer"
+
+        if batch_size < 1:
+            raise ValueError("batch_size must be greater than 0")
+
+        if batch_size == 1:
+            return ["lower newer"]
+        return ["lower newer", "upper older longer string"] + ["lower newer"] * (batch_size - 2)
+
+    @staticmethod
+    def prepare_processor_dict():
+        return {"num_image_tokens": 5}
+
     @unittest.skip("Kosmos2_5Processor removes 'rows' and 'cols' from the output")
-    def test_image_processor_defaults(self):
+    def test_subprocessor_defaults_1_images(self):
+        pass
+
+    @unittest.skip("Kosmos2_5Processor requires images and can't be called with text only")
+    def test_processor_single_text_same_as_batched(self):
         pass
 
     def test_image_procesor_load_save_reload(self):
@@ -65,181 +84,17 @@ class Kosmos2_5ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         tokenizer = AutoTokenizer.from_pretrained(self.tmpdirname)
         self.assertEqual(processor.tokenizer.__class__, tokenizer.__class__)
 
-    @require_torch
-    def test_model_input_names(self):
-        image_processor = self.get_component("image_processor")
-        tokenizer = self.get_component("tokenizer")
-
-        processor = Kosmos2_5Processor(tokenizer=tokenizer, image_processor=image_processor)
-
-        input_str = "This is a test"
-        image_input = self.prepare_image_inputs()
-
-        # both image and text
-        inputs = processor(text=input_str, images=image_input)
-        self.assertListEqual(
-            list(inputs.keys()),
-            [
-                "flattened_patches",
-                "attention_mask",
-                "width",
-                "height",
-                "input_ids",
-                "image_embeds_position_mask",
-            ],
-        )
-        # test if it raises when no input is passed
-        with pytest.raises(ValueError):
-            processor()
-
-    @require_torch
-    @require_vision
-    def test_image_processor_defaults_preserved_by_image_kwargs(self):
-        # Rewrite as KOSMOS-2.5 processor return "flattened_patches" and not "pixel_values"
-        if "image_processor" not in self.processor_class.get_attributes():
-            self.skipTest(f"image_processor attribute not present in {self.processor_class}")
-        image_processor = self.get_component("image_processor", max_patches=1024, patch_size={"height": 8, "width": 8})
-        tokenizer = self.get_component("tokenizer", max_length=117, padding="max_length")
-
-        processor = self.processor_class(tokenizer=tokenizer, image_processor=image_processor)
-        self.skip_processor_without_typed_kwargs(processor)
-
-        input_str = self.prepare_text_inputs()
-        image_input = self.prepare_image_inputs()
-
-        inputs = processor(text=input_str, images=image_input)
-        self.assertEqual(len(inputs["flattened_patches"][0][0]), 194)
-
-    @require_torch
-    @require_vision
-    def test_kwargs_overrides_default_image_processor_kwargs(self):
-        # Rewrite as KOSMOS-2.5 processor return "flattened_patches" and not "pixel_values"
-        if "image_processor" not in self.processor_class.get_attributes():
-            self.skipTest(f"image_processor attribute not present in {self.processor_class}")
-        image_processor = self.get_component("image_processor", max_patches=4096)
-        tokenizer = self.get_component("tokenizer", max_length=117, padding="max_length")
-
-        processor = self.processor_class(tokenizer=tokenizer, image_processor=image_processor)
-        self.skip_processor_without_typed_kwargs(processor)
-
-        input_str = self.prepare_text_inputs()
-        image_input = self.prepare_image_inputs()
-
-        inputs = processor(text=input_str, images=image_input, max_patches=1024)
-        self.assertEqual(len(inputs["flattened_patches"][0]), 1024)
-
-    @require_torch
-    @require_vision
-    def test_unstructured_kwargs(self):
-        # Rewrite as KOSMOS-2.5 processor doesn't use `rescale_factor`
-        if "image_processor" not in self.processor_class.get_attributes():
-            self.skipTest(f"image_processor attribute not present in {self.processor_class}")
-        image_processor = self.get_component("image_processor")
-        tokenizer = self.get_component("tokenizer")
-
-        processor = self.processor_class(tokenizer=tokenizer, image_processor=image_processor)
-        self.skip_processor_without_typed_kwargs(processor)
-
-        input_str = self.prepare_text_inputs()
-        image_input = self.prepare_image_inputs()
-        inputs = processor(
-            text=input_str,
-            images=image_input,
-            return_tensors="pt",
-            max_patches=1024,
-            padding="max_length",
-            max_length=76,
-        )
-
-        self.assertEqual(inputs["flattened_patches"].shape[1], 1024)
-        self.assertEqual(len(inputs["input_ids"][0]), 76)
-
-    @require_torch
-    @require_vision
-    def test_unstructured_kwargs_batched(self):
-        # Rewrite as KOSMOS-2.5 processor doesn't use `rescale_factor`
-        if "image_processor" not in self.processor_class.get_attributes():
-            self.skipTest(f"image_processor attribute not present in {self.processor_class}")
-        image_processor = self.get_component("image_processor")
-        tokenizer = self.get_component("tokenizer")
-
-        processor = self.processor_class(tokenizer=tokenizer, image_processor=image_processor)
-        self.skip_processor_without_typed_kwargs(processor)
-
-        input_str = self.prepare_text_inputs(batch_size=2)
-        image_input = self.prepare_image_inputs(batch_size=2)
-        inputs = processor(
-            text=input_str,
-            images=image_input,
-            return_tensors="pt",
-            max_patches=1024,
-            padding="longest",
-            max_length=76,
-        )
-
-        self.assertEqual(inputs["flattened_patches"].shape[1], 1024)
-
-        self.assertEqual(len(inputs["input_ids"][0]), 76)
-
-    @require_torch
-    @require_vision
-    def test_structured_kwargs_nested(self):
-        # Rewrite as KOSMOS-2.5 processor doesn't use `rescale_factor`
-        if "image_processor" not in self.processor_class.get_attributes():
-            self.skipTest(f"image_processor attribute not present in {self.processor_class}")
-        image_processor = self.get_component("image_processor")
-        tokenizer = self.get_component("tokenizer")
-
-        processor = self.processor_class(tokenizer=tokenizer, image_processor=image_processor)
-        self.skip_processor_without_typed_kwargs(processor)
-
-        input_str = self.prepare_text_inputs()
-        image_input = self.prepare_image_inputs()
-
-        # Define the kwargs for each modality
-        all_kwargs = {
-            "common_kwargs": {"return_tensors": "pt"},
-            "images_kwargs": {"max_patches": 1024},
-            "text_kwargs": {"padding": "max_length", "max_length": 76},
-        }
-
-        inputs = processor(text=input_str, images=image_input, **all_kwargs)
-        self.skip_processor_without_typed_kwargs(processor)
-
-        self.assertEqual(inputs["flattened_patches"].shape[1], 1024)
-
-        self.assertEqual(len(inputs["input_ids"][0]), 76)
-
-    @require_torch
-    @require_vision
-    def test_structured_kwargs_nested_from_dict(self):
-        # Rewrite as KOSMOS-2.5 processor doesn't use `rescale_factor`
-        if "image_processor" not in self.processor_class.get_attributes():
-            self.skipTest(f"image_processor attribute not present in {self.processor_class}")
-
-        image_processor = self.get_component("image_processor")
-        tokenizer = self.get_component("tokenizer")
-
-        processor = self.processor_class(tokenizer=tokenizer, image_processor=image_processor)
-        self.skip_processor_without_typed_kwargs(processor)
-        input_str = self.prepare_text_inputs()
-        image_input = self.prepare_image_inputs()
-
-        # Define the kwargs for each modality
-        all_kwargs = {
-            "common_kwargs": {"return_tensors": "pt"},
-            "images_kwargs": {"max_patches": 1024},
-            "text_kwargs": {"padding": "max_length", "max_length": 76},
-        }
-
-        inputs = processor(text=input_str, images=image_input, **all_kwargs)
-        self.assertEqual(inputs["flattened_patches"].shape[1], 1024)
-
-        self.assertEqual(len(inputs["input_ids"][0]), 76)
+    # Rewrite as KOSMOS-2.5 processor applies custom normalization and we can't check `out.mean()`
+    def _check_modality_outputs(self, inputs: dict, modality: str):
+        input_key = getattr(self, f"{modality}_input_name")
+        if modality in ["image"]:
+            self.assertEqual(len(inputs[input_key][0]), 4096)
 
     @require_torch
     def test_full_processor(self):
-        url = url_to_local_path("https://huggingface.co/microsoft/kosmos-2.5/resolve/main/receipt_00008.png")
+        url = url_to_local_path(
+            "https://huggingface.co/datasets/hf-internal-testing/fixtures_image_utils/resolve/main/receipt_00008.png"
+        )
         processor = AutoProcessor.from_pretrained("microsoft/kosmos-2.5")
         texts = ["<md>", "<ocr>"]
         expected_input_ids = [

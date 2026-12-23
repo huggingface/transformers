@@ -35,7 +35,6 @@ from ..utils import is_torch_flex_attn_available, logging
 from ..utils.import_utils import (
     get_torch_version,
     is_torch_greater_or_equal,
-    is_torch_less_or_equal,
     is_torchdynamo_compiling,
 )
 
@@ -78,12 +77,10 @@ class WrappedFlexAttention:
         """
         if not self._is_flex_compiled or training != self.training:
             self.training = training
-            if is_torch_less_or_equal("2.5.1"):
-                self._compiled_flex_attention = torch.compile(flex_attention, dynamic=False)
             # In PyTorch 2.6.0, there's a known issue with flex attention compilation which may
             # cause errors. The suggested fix is to compile with "max-autotune-no-cudagraphs"
             # see https://github.com/pytorch/pytorch/issues/146260 for training
-            elif version.parse(get_torch_version()).base_version == "2.6.0" and training:
+            if version.parse(get_torch_version()).base_version == "2.6.0" and training:
                 self._compiled_flex_attention = torch.compile(
                     flex_attention, dynamic=False, mode="max-autotune-no-cudagraphs"
                 )
@@ -235,15 +232,14 @@ def make_flex_block_causal_mask(
     else:
         mask_mod = mask_mod_maybe_combined
 
-    return create_block_mask(
+    block_mask_fn = create_block_mask if is_torchdynamo_compiling() else torch.compile(create_block_mask)
+    return block_mask_fn(
         mask_mod=mask_mod,
         B=batch_size,
         H=None,  # attention head
         Q_LEN=query_length,
         KV_LEN=key_length,
         device=device,
-        # compiling the mask is not BC with older torch
-        _compile=not is_torch_less_or_equal("2.5.1"),
     )
 
 
@@ -309,6 +305,17 @@ def flex_attention_forward(
         enable_gqa = False
 
     kernel_options = kwargs.get("kernel_options")
+    # The default block sizes fault at head_dim 512 on B300 (pytorch/pytorch#200348) and are 1.7x slower than 32-row
+    # blocks on H100 (e.g. Gemma 4 global layers). In half precision, 32-row blocks need about as much shared memory as
+    # the default ones. In fp32 they need more than consumer GPUs have, so fp32 keeps the default blocks
+    if (
+        kernel_options is None
+        and query.shape[-1] > 256
+        and query.dtype in (torch.float16, torch.bfloat16)
+        and query.device.type == "cuda"
+        and torch.version.hip is None
+    ):
+        kernel_options = {"BLOCK_M": 32, "BLOCK_N": 32, "num_stages": 2, "num_warps": 4}
     # On CPU we must skip returning LSE due to a runtime issue; elsewhere, follow PyTorch API and return it
     return_lse = query.device.type != "cpu"
 

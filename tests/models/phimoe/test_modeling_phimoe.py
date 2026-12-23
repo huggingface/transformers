@@ -19,17 +19,19 @@ import unittest
 
 from parameterized import parameterized
 
-from transformers import StaticCache, is_torch_available
+from transformers import PhimoeConfig, StaticCache, is_torch_available, logging
 from transformers.testing_utils import (
+    CaptureLogger,
     backend_device_count,
-    cap_psutil_cpu_memory,
-    cleanup,
+    get_cpu_ram_total_gib,
     require_torch,
     slow,
     torch_device,
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -52,12 +54,12 @@ if is_torch_available():
         def forward(
             self,
             input_ids: torch.LongTensor = None,
-        ) -> torch.FloatTensor:
+        ) -> torch.Tensor:
             return self.model.forward(
                 input_ids=input_ids,
                 use_cache=True,
                 return_dict=True,
-                past_key_values=self.cache,
+                cache=self.cache,
             ).logits
 
         @torch.no_grad()
@@ -92,8 +94,7 @@ class PhimoeModelTester(CausalLMModelTester):
 
 
 @require_torch
-class PhimoeModelTest(CausalLMModelTest, unittest.TestCase):
-    test_all_params_have_gradient = False
+class PhimoeModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = PhimoeModelTester
 
     # TODO (ydshieh): Check this. See https://app.circleci.com/pipelines/github/huggingface/transformers/79292/workflows/fa2ba644-8953-44a6-8f67-ccd69ca6a476/jobs/1012905
@@ -101,6 +102,19 @@ class PhimoeModelTest(CausalLMModelTest, unittest.TestCase):
         self, pipeline_test_casse_name, config_class, model_architecture, tokenizer_name, processor_name
     ):
         return True
+
+    def test_longrope_mscale_keys_are_recognized(self):
+        rope_parameters = {
+            "rope_type": "longrope",
+            "short_factor": [1.0] * 4,
+            "long_factor": [2.0] * 4,
+            "short_mscale": 1.25,
+            "long_mscale": 1.25,
+            "original_max_position_embeddings": 4096,
+        }
+        with CaptureLogger(logging.get_logger("transformers.modeling_rope_utils")) as cl:
+            PhimoeConfig(hidden_size=32, num_attention_heads=4, rope_parameters=rope_parameters)
+        self.assertNotIn("Unrecognized keys", cl.out)
 
     @unittest.skip("PhiMoE's RoPE has custom parameterization")
     def test_model_rope_scaling_frequencies(self):
@@ -114,40 +128,50 @@ class PhimoeModelTest(CausalLMModelTest, unittest.TestCase):
 
 @slow
 @require_torch
-class PhimoeIntegrationTest(unittest.TestCase):
-    model = None
-    offload_dir = None
+class PhimoeIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # Assigned here rather than in the class body: `MemoryCleanupMixin` snapshots the class body and
+        # protects it from teardown, so a checkpoint parked on a class-body `model` is never released.
+        cls.model = None
+        cls.offload_dir = None
 
     @classmethod
     def get_model(cls):
         if cls.model is None:
             cls.offload_dir = tempfile.TemporaryDirectory()
-            # Cap psutil CPU memory to 60 GiB × num_accelerators so device_map="auto" offloads some
-            # layers to disk, preventing GPU OOM at inference time. See #48290 for full rationale.
-            num_accelerators = max(1, backend_device_count(torch_device)) if torch_device is not None else 1
-            with cap_psutil_cpu_memory(int(60 * num_accelerators * 1024**3)):
-                cls.model = PhimoeForCausalLM.from_pretrained(
-                    "microsoft/Phi-3.5-MoE-instruct",
-                    experts_implementation="eager",
-                    dtype="auto",
-                    device_map="auto",
-                    offload_folder=cls.offload_dir.name,
+            # `device_map="auto"` budgets each device to its full capacity when more
+            # than one is visible, leaving nothing for the ~1.6 GiB temporary the
+            # expert gate/up merge allocates while loading.
+            n = backend_device_count(torch_device)
+            if n > 0 and torch_device != "cpu":
+                torch_accel = getattr(torch, torch_device)
+                per_device = int(
+                    min(torch_accel.get_device_properties(i).total_memory for i in range(n)) * 0.70 / 1024**3
                 )
+                # A 70% per-GPU max_memory cap, mostly for A10 multi-GPU runner issue, will cause some weights
+                # to be offloaded to disk on A10 single-GPU runner even with full CPU used, which achieves the same effect of #46539
+                # and #48290. (fewer GPU + full CPU vs. full GPU + fewer CPU)
+                max_memory = dict.fromkeys(range(n), f"{per_device}GiB")
+                max_memory["cpu"] = f"{int(get_cpu_ram_total_gib())}GiB"
+            else:
+                max_memory = None
+            cls.model = PhimoeForCausalLM.from_pretrained(
+                "microsoft/Phi-3.5-MoE-instruct",
+                experts_implementation="eager",
+                dtype="auto",
+                device_map="auto",
+                max_memory=max_memory,
+                offload_folder=cls.offload_dir.name,
+            )
         return cls.model
 
     @classmethod
     def tearDownClass(cls):
-        del cls.model
         if cls.offload_dir is not None:
             cls.offload_dir.cleanup()
-            cls.offload_dir = None
-        cleanup(torch_device, gc_collect=True)
-
-    def setUp(self):
-        cleanup(torch_device, gc_collect=True)
-
-    def tearDown(self):
-        cleanup(torch_device, gc_collect=True)
+        super().tearDownClass()
 
     def test_model_phimoe_instruct_logits(self):
         input_ids = {"input_ids": torch.tensor([[1212, 318, 281, 1672]], dtype=torch.long, device=torch_device)}
