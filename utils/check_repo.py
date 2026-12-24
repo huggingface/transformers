@@ -148,6 +148,7 @@ PRIVATE_MODELS = [
     "VoxtralRealtimeTextModel",
     "VoxtralRealtimeTextForCausalLM",
     "VoxtralRealtimeTextPreTrainedModel",
+    "Qwen3TTSTokenizerDecoderTransformerModel",
     "PI05ActionExpertModel",
 ]
 
@@ -462,6 +463,8 @@ IGNORE_NON_AUTO_CONFIGURED = (
         "Qwen3OmniMoeTalkerForConditionalGeneration",  # Building part of a bigger model
         "Qwen3OmniMoeTalkerModel",  # Building part of a bigger model
         "Qwen3OmniMoeThinkerTextModel",  # Building part of a bigger model
+        "Qwen3TTSCodePredictorModel",  # Building part of a bigger model
+        "Qwen3TTSCodePredictorForConditionalGeneration",  # Building part of a bigger model
         "HunYuanVLTextModel",  # Building part of bigger (tested) model.
         "Ernie4_5_VLMoeTextModel",  # Building part of a bigger model
         "PeAudioFrameLevelModel",
@@ -502,6 +505,7 @@ MODEL_TYPE_TO_DOC_MAPPING = OrderedDict(
         ("inkling2_vision", "inkling2"),
         ("inkling2_loop_text", "inkling2_loop"),
         ("nemo_speechlm", "nemotron3_5_transcribe"),
+        ("qwen3_tts_tokenizer_12hz", "qwen3_tts_tokenizer"),
         ("yue2_vae", "yue2_acoustic_tokenizer"),
     ]
 )
