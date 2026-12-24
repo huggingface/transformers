@@ -42,6 +42,7 @@ if is_torch_available():
         VisionTextDualEncoderModel,
         ViTModel,
     )
+    from transformers.modeling_layers import GradientCheckpointingLayer
 
 
 if is_vision_available():
@@ -183,6 +184,28 @@ class VisionTextDualEncoderMixin:
     def test_vision_text_output_attention(self):
         inputs_dict = self.prepare_config_and_inputs()
         self.check_vision_text_output_attention(**inputs_dict)
+
+    def test_training_gradient_checkpointing(self):
+        inputs_dict = self.prepare_config_and_inputs()
+        vision_model, text_model = self.get_vision_text_model(inputs_dict["vision_config"], inputs_dict["text_config"])
+        model = VisionTextDualEncoderModel(vision_model=vision_model, text_model=text_model)
+        model.to(torch_device)
+        model.train()
+        model.activation_checkpointing_enable()
+
+        batch_size = min(inputs_dict["input_ids"].shape[0], inputs_dict["pixel_values"].shape[0])
+        outputs = model(
+            input_ids=inputs_dict["input_ids"][:batch_size],
+            pixel_values=inputs_dict["pixel_values"][:batch_size],
+            attention_mask=inputs_dict["attention_mask"][:batch_size],
+            return_loss=True,
+        )
+        outputs.loss.backward()
+
+        vision_layers = [m for m in model.vision_model.modules() if isinstance(m, GradientCheckpointingLayer)]
+        text_layers = [m for m in model.text_model.modules() if isinstance(m, GradientCheckpointingLayer)]
+        self.assertTrue(all(layer.gradient_checkpointing for layer in vision_layers))
+        self.assertTrue(all(layer.gradient_checkpointing for layer in text_layers))
 
     @slow
     def test_real_model_save_load_from_pretrained(self):
