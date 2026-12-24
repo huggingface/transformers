@@ -265,6 +265,10 @@ class Deimv2ModelTester:
         result = model(pixel_values)
 
         self.parent.assertEqual(result.last_hidden_state.shape, (self.batch_size, self.num_queries, self.d_model))
+        self.parent.assertEqual(
+            result.intermediate_hidden_states.shape,
+            (self.batch_size, self.decoder_layers, self.num_queries, self.d_model),
+        )
 
     def create_and_check_deimv2_object_detection_head_model(self, config, pixel_values, pixel_mask, labels):
         model = Deimv2ForObjectDetection(config=config)
@@ -842,6 +846,10 @@ class Deimv2LiteEncoderModelTester:
         result = model(pixel_values)
 
         self.parent.assertEqual(result.last_hidden_state.shape, (self.batch_size, self.num_queries, self.d_model))
+        self.parent.assertEqual(
+            result.intermediate_hidden_states.shape,
+            (self.batch_size, self.decoder_layers, self.num_queries, self.d_model),
+        )
 
     def create_and_check_deimv2_object_detection_head_model(self, config, pixel_values, pixel_mask, labels):
         model = Deimv2ForObjectDetection(config=config)
@@ -1180,6 +1188,10 @@ class Deimv2DINOv3ModelTester:
         result = model(pixel_values)
 
         self.parent.assertEqual(result.last_hidden_state.shape, (self.batch_size, self.num_queries, self.d_model))
+        self.parent.assertEqual(
+            result.intermediate_hidden_states.shape,
+            (self.batch_size, self.decoder_layers, self.num_queries, self.d_model),
+        )
 
     def create_and_check_deimv2_object_detection_head_model(self, config, pixel_values, pixel_mask, labels):
         model = Deimv2ForObjectDetection(config=config)
