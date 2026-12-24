@@ -96,6 +96,9 @@ class Scheduler(ABC):
             for request_id in self._requests_to_cancel:
                 state_a = self.active_requests.pop(request_id, None)
                 state_w = self.waiting_requests.pop(request_id, None)
+                # After offloading, no normal completion can reopen admission if the last active request is cancelled.
+                if state_a is not None and not self.active_requests:
+                    self.block_new_requests = False
                 # Invariant: a request is never in both queues; state_a or state_w picks the one it was in
                 state = state_a or state_w
                 if state is not None:
