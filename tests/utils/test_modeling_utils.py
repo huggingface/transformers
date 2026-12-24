@@ -481,6 +481,21 @@ class TestLegacyCheckpointConversion:
             assert self.resolve() == ["shard"]
             assert shards.call_args.kwargs["revision"] == "converted"
 
+    @pytest.mark.parametrize("initial", [None, "main"])
+    def test_resolved_main_revision(self, initial):
+        from huggingface_hub import ResolvedRevision
+
+        revision = ResolvedRevision("a" * 40, initial=initial)
+        assert self.resolve(download_kwargs={"revision": revision}) == ["model.safetensors"]
+        self.convert.assert_called_once()
+
+    def test_resolved_pinned_revision(self):
+        from huggingface_hub import ResolvedRevision
+
+        revision = ResolvedRevision("a" * 40, initial="refs/pr/1")
+        assert self.resolve(download_kwargs={"revision": revision}) == [self.checkpoint]
+        self.convert.assert_not_called()
+
     @pytest.mark.parametrize("error", [None, OSError("Hub unavailable")])
     def test_unavailable_conversion(self, error):
         self.convert.return_value = (None, None, False)

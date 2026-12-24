@@ -722,7 +722,8 @@ def _get_resolved_checkpoint_files(
                     safe_weights_name = SAFE_WEIGHTS_INDEX_NAME if is_sharded else SAFE_WEIGHTS_NAME
                     # PyTorch 2.16+ rejects legacy non-ZIP weights. Look up an existing conversion only;
                     # never wait for a new conversion or relax weights_only on the caller's behalf.
-                    if (
+                    # Note: a resolved `revision` still compares equal to the requested one ("main" when None).
+                    should_use_existing_conversion = (
                         can_auto_convert
                         and filename == WEIGHTS_NAME
                         and not is_sharded
@@ -732,7 +733,8 @@ def _get_resolved_checkpoint_files(
                         and variant is None
                         and is_torch_greater_or_equal("2.16", accept_dev=True)
                         and not is_zipfile(resolved_archive_file)
-                    ):
+                    )
+                    if should_use_existing_conversion:
                         try:
                             converted, sha, sharded = auto_conversion(
                                 pretrained_model_name_or_path, existing_only=True, **cached_file_kwargs
