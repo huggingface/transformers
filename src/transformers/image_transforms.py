@@ -118,6 +118,21 @@ def rescale(
     if not isinstance(image, np.ndarray):
         raise TypeError(f"Input image must be of type np.ndarray, got {type(image)}")
 
+    if (
+        type(image) is np.ndarray
+        and image.dtype == np.uint8
+        and dtype is np.float32
+        and type(scale) is float
+        and scale == 1 / 255
+    ):
+        # Dividing in float32 agrees with the float64 reference at all 256 byte
+        # values. Multiplying by the rounded float32 reciprocal does not.
+        if data_format is not None:
+            image = to_channel_dimension_format(image, data_format, input_data_format)
+        rescaled_image = image.astype(np.float32)
+        rescaled_image /= 255
+        return rescaled_image
+
     rescaled_image = image.astype(np.float64) * scale  # Numpy type promotion has changed, so always upcast first
     if data_format is not None:
         rescaled_image = to_channel_dimension_format(rescaled_image, data_format, input_data_format)
