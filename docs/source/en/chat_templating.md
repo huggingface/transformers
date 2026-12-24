@@ -182,7 +182,9 @@ chat = [
     {"role": "assistant", "content": '{"name": "'},
 ]
 
-formatted_chat = tokenizer.apply_chat_template(chat, tokenize=True, return_dict=True, continue_final_message=True)
+formatted_chat = tokenizer.apply_chat_template(
+    chat, tokenize=True, return_dict=True, continue_final_message=True, return_tensors="pt"
+).to(model.device)
 model.generate(**formatted_chat)
 ```
 
