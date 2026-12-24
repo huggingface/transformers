@@ -856,6 +856,42 @@ def _build_checkpoint_conversion_mapping():
                 operations=[MergeModulelist(dim=0)],
             ),
         ],
+        "glm_loop": [
+            WeightRenaming(
+                source_patterns=r"^loop_region_gate_1_(\d+)\.",
+                target_patterns=r"model.language_model.loop_damp_gates.\1.",
+            ),
+            WeightRenaming(
+                source_patterns=r"\.self_attn\.indexers_proj",
+                target_patterns=r".self_attn.indexer.weights_proj",
+            ),
+            WeightConverter(
+                source_patterns=["mlp.experts.*.gate_proj.weight", "mlp.experts.*.up_proj.weight"],
+                target_patterns="mlp.experts.gate_up_proj",
+                operations=[MergeModulelist(dim=0), Concatenate(dim=1)],
+            ),
+            WeightConverter(
+                source_patterns="mlp.experts.*.down_proj.weight",
+                target_patterns="mlp.experts.down_proj",
+                operations=[MergeModulelist(dim=0)],
+            ),
+        ],
+        "glm_loop_text": [
+            WeightRenaming(
+                source_patterns=r"\.self_attn\.indexers_proj",
+                target_patterns=r".self_attn.indexer.weights_proj",
+            ),
+            WeightConverter(
+                source_patterns=["mlp.experts.*.gate_proj.weight", "mlp.experts.*.up_proj.weight"],
+                target_patterns="mlp.experts.gate_up_proj",
+                operations=[MergeModulelist(dim=0), Concatenate(dim=1)],
+            ),
+            WeightConverter(
+                source_patterns="mlp.experts.*.down_proj.weight",
+                target_patterns="mlp.experts.down_proj",
+                operations=[MergeModulelist(dim=0)],
+            ),
+        ],
         "glm5_next": [
             # The indexer's head weights live in its selector
             WeightRenaming(source_patterns=r"indexer\.weights_proj", target_patterns="indexer.selector.weights_proj"),

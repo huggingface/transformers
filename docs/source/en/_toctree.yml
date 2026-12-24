@@ -1447,6 +1447,8 @@
         title: GIT
       - local: model_doc/glm5_next
         title: GLM-5.3-Flash
+      - local: model_doc/glm_loop
+        title: GLM-5.4
       - local: model_doc/glm46v
         title: Glm46V
       - local: model_doc/glm4v
