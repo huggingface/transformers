@@ -57,10 +57,15 @@ class Wav2Vec2BertRotaryEmbedding(nn.Module):
     def forward(self, hidden_states):
         sequence_length = hidden_states.shape[1]
 
-        if sequence_length == self.cached_sequence_length and self.cached_rotary_positional_embedding is not None:
+        # Under torch.compile the cached tensor would be a graph output, which CUDA graphs overwrite on the next replay
+        use_cache = not is_torchdynamo_compiling()
+        if (
+            use_cache
+            and sequence_length == self.cached_sequence_length
+            and self.cached_rotary_positional_embedding is not None
+        ):
             return self.cached_rotary_positional_embedding
 
-        self.cached_sequence_length = sequence_length
         # Embeddings are computed in the dtype of the inv_freq constant
         time_stamps = torch.arange(sequence_length).type_as(self.inv_freq)
         freqs = time_stamps[:, None] * self.inv_freq
@@ -69,8 +74,11 @@ class Wav2Vec2BertRotaryEmbedding(nn.Module):
         cos_embeddings = embeddings.cos()[:, None, None, :]
         sin_embeddings = embeddings.sin()[:, None, None, :]
         # Computed embeddings are cast to the dtype of the hidden state inputs
-        self.cached_rotary_positional_embedding = torch.stack([cos_embeddings, sin_embeddings]).type_as(hidden_states)
-        return self.cached_rotary_positional_embedding
+        rotary_positional_embedding = torch.stack([cos_embeddings, sin_embeddings]).type_as(hidden_states)
+        if use_cache:
+            self.cached_sequence_length = sequence_length
+            self.cached_rotary_positional_embedding = rotary_positional_embedding
+        return rotary_positional_embedding
 
 
 class Wav2Vec2BertRelPositionalEmbedding(nn.Module):

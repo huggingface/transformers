@@ -35,6 +35,7 @@ from ...utils import (
     ModelOutput,
     TransformersKwargs,
     auto_docstring,
+    is_torchdynamo_compiling,
     logging,
     torch_compilable_check,
 )
@@ -1028,6 +1029,10 @@ class OmDetTurboPreTrainedModel(PreTrainedModel):
         return cache_key
 
     def get_cached_class_embeddings(self, classes_input_ids, classes_attention_mask):
+        # Under torch.compile the cached tensors would be graph outputs, which CUDA graphs overwrite on the next replay
+        if is_torchdynamo_compiling():
+            return self.language_backbone(classes_input_ids, encode_type="class").to(self.device)
+
         not_cached_index = []
         not_cached_classes = []
         total_embeddings = []
@@ -1052,6 +1057,10 @@ class OmDetTurboPreTrainedModel(PreTrainedModel):
         return total_class_embs
 
     def get_cached_task_embeddings(self, tasks_input_ids, tasks_attention_mask):
+        if is_torchdynamo_compiling():
+            embeddings, masks = self.language_backbone(tasks_input_ids, mask=tasks_attention_mask, encode_type="task")
+            return embeddings.to(self.device), masks.to(self.device)
+
         not_cached_index = []
         not_cached_tasks = []
         total_task_features = []

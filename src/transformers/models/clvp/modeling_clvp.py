@@ -41,6 +41,7 @@ from ...utils import (
     TransformersKwargs,
     auto_docstring,
     can_return_tuple,
+    is_torchdynamo_compiling,
     logging,
 )
 from ...utils.deprecation import deprecate_kwarg
@@ -262,16 +263,24 @@ class ClvpRotaryPositionalEmbedding(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         sequence_length = hidden_states.shape[1]
 
-        if sequence_length == self.cached_sequence_length and self.cached_rotary_positional_embedding is not None:
+        # Under torch.compile the cached tensor would be a graph output, which CUDA graphs overwrite on the next replay
+        use_cache = not is_torchdynamo_compiling()
+        if (
+            use_cache
+            and sequence_length == self.cached_sequence_length
+            and self.cached_rotary_positional_embedding is not None
+        ):
             return self.cached_rotary_positional_embedding
 
-        self.cached_sequence_length = sequence_length
         time_stamps = torch.arange(sequence_length, device=hidden_states.device).type_as(self.inv_freq)
         freqs = time_stamps[:, None] * self.inv_freq
         embeddings = torch.cat((freqs, freqs), dim=-1)
 
-        self.cached_rotary_positional_embedding = embeddings.unsqueeze(0)
-        return self.cached_rotary_positional_embedding
+        rotary_positional_embedding = embeddings.unsqueeze(0)
+        if use_cache:
+            self.cached_sequence_length = sequence_length
+            self.cached_rotary_positional_embedding = rotary_positional_embedding
+        return rotary_positional_embedding
 
 
 class ClvpSelfAttention(nn.Module):
