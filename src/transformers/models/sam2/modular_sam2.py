@@ -46,10 +46,10 @@ from ...utils.generic import (
 )
 from ...utils.output_capturing import capture_outputs
 from ..auto import AutoModel
+from ..convnext.modeling_convnext import ConvNextLayerNorm
 from ..detr.modeling_detr import DetrSinePositionEmbedding
 from ..sam.image_processing_sam import SamImageProcessor
 from ..sam.modeling_sam import (
-    SamLayerNorm,
     SamMaskDecoder,
     SamMaskEmbedding,
     SamModel,
@@ -446,9 +446,6 @@ class Sam2MultiScaleAttention(nn.Module):
         qkv = self.qkv(hidden_states).reshape(batch_size, height * width, 3, self.num_attention_heads, -1)
         # q, k, v with shape (B, H * W, nheads, C)
         query, key, value = torch.unbind(qkv, 2)
-
-        attn_weights = (query * self.scale) @ key.transpose(-2, -1)
-        attn_weights = torch.nn.functional.softmax(attn_weights, dtype=torch.float32, dim=-1).to(query.dtype)
 
         # Q pooling (for downsample at stage changes)
         if self.query_stride:
@@ -957,7 +954,7 @@ class Sam2TwoWayTransformer(SamTwoWayTransformer):
     pass
 
 
-class Sam2LayerNorm(SamLayerNorm):
+class Sam2LayerNorm(ConvNextLayerNorm):
     pass
 
 

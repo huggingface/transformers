@@ -398,6 +398,12 @@ class AnyToAnyPipelineTests(unittest.TestCase):
                         "generated_text": "What is the capital of France? Assistant: The capital of France is Paris.\n",
                     }
                 ],
+                ("tpu", None): [
+                    {
+                        "input_text": "What is the capital of France? Assistant:",
+                        "generated_text": "What is the capital of France? Assistant: The capital of France is Paris.\n",
+                    }
+                ],
             }
         ).get_expectation()
         self.assertEqual(outputs, EXPECTED_OUTPUT)
@@ -479,6 +485,45 @@ class AnyToAnyPipelineTests(unittest.TestCase):
                                 {
                                     "role": "assistant",
                                     "content": "A digital embrace, a friendly face,\nHugging Face, a vibrant space.\nWhere models bloom and knowledge flows,\nAnd AI's potential brightly glows.\n\nFrom transformers deep, a powerful core,\nTo datasets vast, and so much more.\nA community thrives, a helping hand,\nSharing insights across the land.\n\nPipelines built with elegant ease,\nFor NLP tasks, designed to please.\nFine-tuning models, a joyful art,\nTo tailor AI to play its part.\n\nSpaces open wide, for demos bright,\nShowcasing wonders, day and night.\nFrom text to image, code to sound,\nInnovation's fertile ground.\n\nA platform built on open grace,\nDemocratizing AI's embrace.\nFor researchers, builders, and all who seek,\nTo unlock the future, bold and sleek.\n\nSo raise a glass to the Face so kind,\nHugging Face, expanding the mind.\nConnecting minds, with code and care,\nA future of AI, beyond compare.\n\n\n\n",
+                                },
+                            ],
+                        }
+                    ],
+                    [
+                        {
+                            "input_text": [
+                                {
+                                    "role": "user",
+                                    "content": [{"type": "text", "text": "What is the capital of France?"}],
+                                }
+                            ],
+                            "generated_text": [
+                                {
+                                    "role": "user",
+                                    "content": [{"type": "text", "text": "What is the capital of France?"}],
+                                },
+                                {"role": "assistant", "content": "The capital of France is **Paris**. \n"},
+                            ],
+                        }
+                    ],
+                ],
+                ("tpu", None): [
+                    [
+                        {
+                            "input_text": [
+                                {
+                                    "role": "user",
+                                    "content": [{"type": "text", "text": "Write a poem on Hugging Face, the company"}],
+                                }
+                            ],
+                            "generated_text": [
+                                {
+                                    "role": "user",
+                                    "content": [{"type": "text", "text": "Write a poem on Hugging Face, the company"}],
+                                },
+                                {
+                                    "role": "assistant",
+                                    "content": "A digital embrace, a friendly face,\nHugging Face, a vibrant space.\nWhere models bloom and knowledge flows,\nAnd AI potential brightly glows.\n\nFrom transformers deep, a powerful core,\nTo datasets vast, and so much more.\nA community thrives, a helping hand,\nSharing insights across the land.\n\nPipelines built with elegant ease,\nFor NLP tasks, designed to please.\nFine-tuning models, a joyful art,\nTo tailor AI to play its part.\n\nDatasets curated, clean and bright,\nFueling innovation, day and night.\nSpaces to showcase, a vibrant show,\nWhere AI creations brightly grow.\n\nMore than just code, a spirit kind,\nAccessibility for all to find.\nDemocratizing AI, a noble quest,\nPutting power to the people's test.\n\nSo raise a glass to the Face so warm,\nWeathering the future's coming storm.\nHugging Face, a name to know,\nWhere AI blossoms and knowledge can grow.\n\n\n\n",
                                 },
                             ],
                         }

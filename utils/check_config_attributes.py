@@ -72,6 +72,21 @@ SPECIAL_CASES_TO_ALLOW = {
         "num_stacked_frames",
     ],  # Used via the `input_size` property
     "NemotronAsrStreamingEncoderConfig": ["num_mel_bins"],  # Used via the `subsampling_out_hidden_size` property
+    "ZacConfig": ["frame_rate"],  # Read through the `hop_length` property
+    # Read through the `input_sizes` and `internal_sampling_rate` properties; `mlp_ratio` through `per_layer_config`
+    "ZacDecoderConfig": ["latent_size", "frame_rate", "mlp_ratio"],
+    "ZacEncoderConfig": ["mlp_ratio"],  # Read through `per_layer_config`
+    "Zonos3MiniConfig": [
+        "codebook_size",  # Used via the `audio_vocab_size` property
+        # Read by the generation mixin (`generation_zonos3_mini.py`), not by the modeling file
+        "audio_stream_bos_id",
+        "audio_stream_eos_id",
+        "condition_bucket_counts",
+        "silence_frame",
+    ],
+    # Read by the generation mixins (`generation_zonos3_small.py`, `generation_zonos3_mini.py`)
+    "Zonos3SmallConfig": ["audio_stream_eos_id", "silence_frame"],
+    "Zonos3SmallWaveEncoderConfig": ["latent_size", "mlp_ratio"],  # Read through `output_sizes`, `per_layer_config`
     "Gemma4UnifiedAudioConfig": ["audio_embed_dim"],  # Used as meta data for other attributes/properties
     "Gemma4UnifiedVisionConfig": [
         "patch_size",
@@ -89,6 +104,7 @@ SPECIAL_CASES_TO_ALLOW = {
     ],
     "OpenAIPrivacyFilterConfig": ["classifier_dropout", "router_aux_loss_coef"],
     "Qwen4ExpTextConfig": ["split_ngram_parts"],  # Used by Concatenate during checkpoint conversion
+    "Qwen4MoeTextConfig": ["split_ngram_parts", "mtp_layer_types"],  # Used by Concatenate during checkpoint conversion
     "NougatConfig": ["decoder", "encoder"],
     "PI0Config": ["vlm_projection_dim"],
     "EuroBertConfig": ["is_causal"],  # not used directly, allows causal-bidirectional switch
@@ -218,6 +234,10 @@ SPECIAL_CASES_TO_ALLOW = {
         "temporal_patch_size",
     ],
     "Cohere2MoeConfig": ["rope_scaling", "sliding_window_pattern"],
+    "ErgoConfig": [
+        "global_attention_every_n_layers",  # used to derive layer_types
+        "num_dense_blocks",  # used to derive mlp_layer_types
+    ],
     "CsmConfig": ["tie_codebooks_embeddings"],
     "DeepseekV2Config": ["norm_topk_prob"],
     "DeepseekV4Config": [
@@ -339,11 +359,32 @@ SPECIAL_CASES_TO_ALLOW = {
     ],
     # Consumed by cache_utils to select indexed-attention cache layers.
     "HYV4VLTextConfig": ["layer_types"],
+    # Geometry metadata, variables used by channel-layout properties, and loss settings read by `loss_weathernext2`.
+    "WeatherNext2Config": [
+        "attention_k_hop",
+        "loss_weights",
+        "vars_with_nan_targets",
+        "ball_query_radius_fraction",
+        "mesh_splits",
+        "atmospheric_variables",
+        "forcing_variables",
+        "global_variables",
+        "input_variables",
+        "num_input_timesteps",
+        "pressure_levels",
+        "static_variables",
+        "target_variables",
+        "time_step_hours",
+    ],
     "UnlimitedOcrTextConfig": ["sliding_window"],  # only used for cache init
     # Use the DeepseekV3 implementation, which the auto mappings point to
     "SarvamMLAConfig": True,
     # Use the GLM-4-MoE implementation, which the auto mappings point to
     "SarvamMoEConfig": True,
+    "Param2MoeConfig": True,
+    "BailingMoeConfig": True,
+    # Read by `generation_molmo3.py` (grounding head decoding), which this check does not scan
+    "Molmo3Config": ["seg_mask_id"],
 }
 
 # Common and important attributes, even if they do not always appear in the modeling files (can be a regex pattern)

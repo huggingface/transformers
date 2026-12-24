@@ -30,8 +30,8 @@ from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPas
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...models.deepseek_v3.modeling_deepseek_v3 import DeepseekV3MoE, DeepseekV3TopkRouter
 from ...models.jamba.modeling_jamba import JambaAttention
-from ...models.llama.modeling_llama import LlamaRMSNorm
 from ...models.nemotron.modeling_nemotron import NemotronMLP
+from ...models.olmo2.modeling_olmo2 import Olmo2RMSNorm
 from ...models.zamba.modeling_zamba import ZambaForCausalLM
 from ...models.zamba2.modeling_zamba2 import Zamba2MambaMixer, Zamba2RMSNormGated
 from ...processing_utils import Unpack
@@ -86,15 +86,8 @@ class NemotronHMamba2Mixer(Zamba2MambaMixer):
         self.out_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=config.use_bias)
 
 
-class NemotronHRMSNorm(LlamaRMSNorm):
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.to(torch.float32)
-        variance = hidden_states.pow(2).mean(-1, keepdim=True)
-        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
-        # Unlike Llama, the weight multiply is kept in fp32 and only the result is cast back to the input
-        # dtype, matching the reference implementation.
-        return (self.weight.to(torch.float32) * hidden_states).to(input_dtype)
+class NemotronHRMSNorm(Olmo2RMSNorm):
+    pass
 
 
 class NemotronHMLP(NemotronMLP, nn.Module):
@@ -286,7 +279,6 @@ class NemotronHPreTrainedModel(PreTrainedModel):
     _supports_flash_attn_2 = True
     _supports_sdpa = True
     _supports_flex_attn = True
-    _is_stateful = True
     _can_compile_fullgraph = True
     _can_record_outputs = {
         "hidden_states": NemotronHBlock,
@@ -300,6 +292,8 @@ class NemotronHPreTrainedModel(PreTrainedModel):
         """Initialize the weights."""
         super()._init_weights(module)
         if isinstance(module, NemotronHMamba2Mixer):
+            if module.dt_softplus_bias is not None:
+                init.zeros_(module.dt_softplus_bias)
             # Only re-initialise params that were NOT loaded from a checkpoint.
             # `_is_hf_initialized` is set by `from_pretrained` on each loaded
             # parameter; without this guard a post-load safety pass of

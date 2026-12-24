@@ -278,6 +278,9 @@ class TrainingArguments:
             Label smoothing factor to prevent overconfidence. Replaces hard 0/1 targets with soft
             targets: 0 becomes `ε/num_labels` and 1 becomes `1 - ε + ε/num_labels`, where
             ε = `label_smoothing_factor`. Zero means no smoothing. Typical range: 0.0 to 0.1.
+            For multi-label classification (labels with the same shape as the logits), the smoothing
+            keeps the sum of each row of targets: with `n` active labels, 0 becomes `ε * n / num_labels`
+            and 1 becomes `1 - ε + ε * n / num_labels`. Not supported for regression.
 
         > Mixed Precision Training
 
@@ -710,6 +713,12 @@ class TrainingArguments:
                 - min_num_params (`int`, *optional*, defaults to `0`):
                     Minimum number of parameters per module for size-based auto-wrapping (used with
                     `auto_wrap_policy="SIZE_BASED_WRAP"`).
+                - ignored_modules (`str`, *optional*):
+                    Regex selecting the modules to ignore during sharding (leaves them unsharded). It must
+                    match the full module name as listed by `model.named_modules()`: `"lm_head"` or
+                    `".*head"` match `lm_head`, `"head"` matches nothing. Freeze the ignored modules
+                    (`requires_grad_(False)`): with FSDP2 the optimizer step fails when trainable parameters
+                    mix sharded and unsharded tensors.
                 - xla (`bool`, *optional*, defaults to `False`):
                     Whether to use PyTorch/XLA Fully Sharded Data Parallel Training. Experimental.
                 - xla_fsdp_settings (`dict`, *optional*):
@@ -1251,6 +1260,25 @@ class TrainingArguments:
             "help": "The revision to use when pushing to the Hub. Can be a branch name, a tag, or a commit hash."
         },
     )
+    push_to_bucket: bool = field(
+        default=False,
+        metadata={
+            "help": "Whether to sync intermediate checkpoints to a Hub bucket (mutable object storage, no git "
+            "history, chunk-level xet dedup) instead of committing them to the model repo. Independent of "
+            "`push_to_hub`; if both are set to `True`, the final checkpoint is also committed to the repo at the end of "
+            "training, even with `hub_strategy='end'`."
+        },
+    )
+    bucket_id: str | None = field(
+        default=None,
+        metadata={
+            "help": "Bucket id ('namespace/name') used when `push_to_bucket=True`. Defaults to `hub_model_id` if set, "
+            "otherwise the `output_dir` name under your namespace. Extra path components form a prefix inside the "
+            "bucket ('namespace/name/expt-1' syncs checkpoints under 'expt-1/'), so several runs can share one "
+            "bucket. Resume with `resume_from_checkpoint='hf://buckets/<bucket_id>'` (latest checkpoint) or "
+            "`'hf://buckets/<bucket_id>/checkpoint-<step>'`."
+        },
+    )
 
     # --- Best Model Tracking ---
     load_best_model_at_end: bool = field(
@@ -1549,6 +1577,10 @@ class TrainingArguments:
         # Expand ~ in paths so os.makedirs works correctly (#10628)
         if self.output_dir is not None:
             self.output_dir = os.path.expanduser(self.output_dir)
+
+        # Default the checkpoint bucket to the model repo id, else the output_dir name.
+        if self.push_to_bucket and self.bucket_id is None:
+            self.bucket_id = self.hub_model_id or os.path.basename(self.output_dir.rstrip("/"))
 
         if self.disable_tqdm is None:
             self.disable_tqdm = logger.getEffectiveLevel() > logging.WARN
@@ -2831,6 +2863,9 @@ class TrainingArguments:
         # Shared (v1 + v2) plugin args.
         if self.fsdp_config.get("cpu_offload", False):
             fsdp_plugin_args["cpu_offload"] = True
+
+        if "ignored_modules" in self.fsdp_config:
+            fsdp_plugin_args["ignored_modules"] = self.fsdp_config["ignored_modules"]
 
         auto_wrap_policy = self.fsdp_config.get("auto_wrap_policy", FSDP_AUTO_WRAP_POLICY[0])
         if auto_wrap_policy not in FSDP_AUTO_WRAP_POLICY:

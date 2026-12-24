@@ -2469,7 +2469,8 @@ class WatermarkLogitsProcessor(LogitsProcessor):
                     The downside of this scheme is that it considers all possible next tokens and can be slower than "lefthash".
             The context length of previous tokens to use in seeding. Higher context length makes watermarking more robust.
         context_width (`int`, *optional*, defaults to 1):
-            The number of previous tokens to use when setting the seed.
+            The number of previous tokens kept when setting the seed. Only "selfhash" uses all of them; "lefthash"
+            seeds on the last token alone, so `context_width > 1` does not change its green lists.
 
     Examples:
 
@@ -3272,3 +3273,21 @@ class DiaEOSDelayPatternLogitsProcessor(LogitsProcessor):
         self.delay_pattern -= self.active_batches[:, None].int()
 
         return scores
+
+
+def _equal(x, y):
+    if type(x) is not type(y):
+        return False
+    if isinstance(x, torch.Tensor):
+        return x.device == y.device and torch.equal(x, y)
+    if isinstance(x, dict):
+        return x.keys() == y.keys() and all(_equal(x[k], y[k]) for k in x.keys())
+    # Any other types, just rely on the basic comparison operator (which may not be implemented, so inaccurate)
+    return x == y
+
+
+def best_effort_equal(x: LogitsProcessor, y: LogitsProcessor) -> bool:
+    """Best effort comparison operator for `LogitsProcessor`. It tries to check if all internal attributes are the same,
+    but nothing guarantees that they can be compared correctly. For most processors this will be correct. A known adversarial
+    example are the processors setting `self.model` as torch Module cannot be compared."""
+    return _equal(vars(x), vars(y))

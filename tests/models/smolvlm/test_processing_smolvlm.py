@@ -92,23 +92,19 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             {"expected_dim": 1, "output_length": 1},
         ]
 
-    # Override as SmolVLM needs images/video to be an explicitly nested batch
-    def prepare_images_inputs(self, batch_size: int | None = None):
-        """This function prepares a list of PIL images for testing"""
-        images = super().prepare_images_inputs(batch_size)
-        if isinstance(images, (list, tuple)):
-            images = [[image] for image in images]
-        return images
-
-    def prepare_videos_inputs(self, batch_size: int | None = None):
-        """This function prepares a list of numpy videos."""
+    def prepare_videos_inputs(self, *args, num_frames: int = 8, **kwargs):
         # 2 frames instead of 8: with 8 frames the expanded video token sequence exceeds the max_length
         # used in truncation tests, truncation cuts through video tokens, and _check_special_mm_tokens
         # raises a mismatch error.
-        video_input = [np.random.randint(255, size=(3, 30, 400), dtype=np.uint8)] * 2
-        if batch_size is None:
-            return [[video_input]]
-        return [[video_input]] * batch_size
+        return super().prepare_videos_inputs(*args, **kwargs, num_frames=2)
+
+    def _count_embed_tokens(self, processor, inputs, modality):
+        if modality != "video":
+            return super()._count_embed_tokens(processor, inputs, modality)
+        # The fixture's `image_seq_len=2` defeats the most-repeated-token heuristic, so count `<image>` directly
+        entries = [entry for row in inputs["text_replacement_offsets"] for entry in row if entry["type"] == modality]
+        replacement_ids = [processor.tokenizer.encode(e["replacement"], add_special_tokens=False) for e in entries]
+        return [ids.count(processor.image_token_id) for ids in replacement_ids]
 
     def get_split_image_expected_tokens(self, processor, image_rows, image_cols):
         text_split_images = []
@@ -130,6 +126,24 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             + [self.fake_image_token_id]
         )
         return text_split_images
+
+    def test_video_prompt_frame_counts(self):
+        """Check that each prompt uses its video's frame count in a mixed-length batch."""
+        processor = self.get_processor()
+        videos = [np.zeros((num_frames, 16, 16, 3), dtype=np.uint8) for num_frames in (2, 4)]
+
+        inputs = processor(
+            text=[f"{self.video_token}Describe this clip."] * 2,
+            videos=videos,
+            do_sample_frames=False,
+            padding=True,
+            return_tensors="pt",
+        )
+        prompts = processor.batch_decode(inputs["input_ids"])
+        for prompt, frame_count in zip(prompts, ("two", "four")):
+            self.assertIn(f"series of {frame_count} frames", prompt)
+        for prompt, num_frames in zip(prompts, (2, 4)):
+            self.assertEqual(prompt.count("Frame from "), num_frames)
 
     def test_process_interleaved_images_prompts_no_image_splitting(self):
         processor_components = self.prepare_components()
@@ -504,9 +518,3 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 padding=True,
                 max_length=20,
             )
-
-    @unittest.skip(
-        "SmolVLM cannot accept list of decoded video frames, because it needs to know video fps and duration"
-    )
-    def test_apply_chat_template_decoded_video_0(self):
-        pass

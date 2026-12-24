@@ -31,6 +31,7 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available, is_vision_available
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
@@ -38,11 +39,9 @@ from ...test_modeling_common import (
     TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
     ModelTesterMixin,
     _test_eager_matches_sdpa_inference,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
 )
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -129,7 +128,7 @@ class OwlViTVisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class OwlViTVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class OwlViTVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as OWLVIT does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -231,10 +230,12 @@ class OwlViTTextModelTester(ModelTesterConfigMixin):
 
     def prepare_config_and_inputs(self):
         # The text model pools at `input_ids.argmax(-1)` (the EOS token has the highest id). Put a unique highest id at
-        # the last position, so the pooled token never lands on the left-padded positions used in
-        # `test_eager_matches_sdpa_inference`: such a token attends to nothing (causal mask) and eager/SDPA diverge.
+        # the second to last position, so the pooled token is neither on the left-padded positions used in
+        # `test_eager_matches_sdpa_inference` (such a token attends to nothing with the causal mask) nor on the masked
+        # last position of `test_flash_attn_2_inference_equivalence_right_padding`: the outputs at masked positions are
+        # not defined, so eager/SDPA/flash attention diverge there.
         input_ids = ids_tensor([self.batch_size * self.num_queries, self.seq_length], self.vocab_size - 1)
-        input_ids[:, -1] = self.vocab_size - 1
+        input_ids[:, -2] = self.vocab_size - 1
         input_mask = None
 
         if self.use_input_mask:
@@ -284,7 +285,7 @@ class OwlViTTextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class OwlViTTextModelTest(ModelTesterMixin, unittest.TestCase):
+class OwlViTTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = OwlViTTextModelTester
 
     all_model_classes = (OwlViTTextModel,) if is_torch_available() else ()
@@ -404,7 +405,7 @@ class OwlViTModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class OwlViTModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class OwlViTModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = OwlViTModelTester
 
     all_model_classes = (OwlViTModel,) if is_torch_available() else ()
@@ -580,7 +581,7 @@ class OwlViTForObjectDetectionTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class OwlViTForObjectDetectionTest(ModelTesterMixin, unittest.TestCase):
+class OwlViTForObjectDetectionTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = OwlViTForObjectDetectionTester
 
     all_model_classes = (OwlViTForObjectDetection,) if is_torch_available() else ()
