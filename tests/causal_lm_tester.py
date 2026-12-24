@@ -311,6 +311,23 @@ class CausalLMModelTest(
         result = model(input_ids, attention_mask=attention_mask, labels=sequence_labels)
         self.assertEqual(result.logits.shape, (self.model_tester.batch_size, self.model_tester.num_labels))
 
+    def test_sequence_classification_inputs_embeds_with_padding(self):
+        if self.model_tester.sequence_classification_class is None:
+            self.skipTest("Model does not support sequence classification")
+        config, input_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config.num_labels = 3
+        pad_token_id = config.get_text_config().pad_token_id
+        input_ids = input_dict["input_ids"]
+        input_ids[input_ids == pad_token_id] = pad_token_id + 1
+        input_ids[0, -2:] = pad_token_id
+        attention_mask = input_ids.ne(pad_token_id).to(torch_device)
+        model = self.model_tester.sequence_classification_class(config).to(torch_device).eval()
+        with torch.no_grad():
+            expected = model(input_ids, attention_mask=attention_mask).logits
+            inputs_embeds = model.get_input_embeddings()(input_ids)
+            logits = model(inputs_embeds=inputs_embeds, attention_mask=attention_mask).logits
+        torch.testing.assert_close(logits, expected)
+
     def test_sequence_classification_model_for_single_label(self):
         if self.model_tester.sequence_classification_class is None:
             self.skipTest("Model does not support sequence classification")
