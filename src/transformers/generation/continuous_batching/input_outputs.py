@@ -14,7 +14,7 @@
 import warnings
 from functools import partial
 from itertools import repeat
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 import numpy as np
 import torch
@@ -55,6 +55,8 @@ class PagedAttentionArgs(TypedDict):
             attention implementation doesn't require explicit masks.
         position_ids: Position IDs tensor of shape `(1, total_query_tokens)`.
         cu_seq_lens_q: Cumulative sequence lengths for queries, used for variable-length batching.
+        cu_seq_lens_q_cpu: A copy of `cu_seq_lens_q` on the CPU, only passed to models with linear attention layers.
+            Their varlen kernels read the sequence lengths on the host, and this copy spares them a sync.
         cu_seq_lens_k: Cumulative sequence lengths for keys/values. It's a dictionary mapping layer types
             (e.g., "full_attention", "sliding_attention") to tensors for hybrid models.
         max_length_q: Maximum query sequence length in the batch.
@@ -74,6 +76,7 @@ class PagedAttentionArgs(TypedDict):
     attention_mask: torch.Tensor | dict[str, torch.Tensor] | None
     position_ids: torch.Tensor
     cu_seq_lens_q: torch.Tensor
+    cu_seq_lens_q_cpu: NotRequired[torch.Tensor]
     cu_seq_lens_k: dict[str, torch.Tensor]
     max_length_q: int
     max_length_k: dict[str, int]
@@ -212,6 +215,7 @@ class ContinuousBatchingIOs:
             (num_output_rows, max_batch_tokens + 1), dtype=torch.int32, device=self.device, pin_memory=pin_memory
         )
         self.output_ids.zero_()
+        self.cumulative_seqlens_q_cpu = torch.zeros(1, dtype=torch.int32) if self.cache._has_linear_layers else None
         self.total_seqlen_q = 0
         self.total_seqlen_k: dict[str, int] = dict.fromkeys(self.cumulative_seqlens_k.keys(), 0)
         self.max_length_q = 0
@@ -273,7 +277,8 @@ class ContinuousBatchingIOs:
         other.current_batch = self.current_batch
         other.true_read_sizes = self.true_read_sizes[:]
         other.true_write_sizes = self.true_write_sizes[:]
-        # Transfer scalar attributes
+        # Transfer scalar attributes, and the CPU copy of the query lengths, which stays on the CPU
+        other.cumulative_seqlens_q_cpu = self.cumulative_seqlens_q_cpu
         other.total_seqlen_q = self.total_seqlen_q
         other.total_seqlen_k = dict(self.total_seqlen_k)
         other.max_length_q = self.max_length_q
@@ -496,6 +501,8 @@ class ContinuousBatchingIOs:
         self.position_ids[: len(position_ids)] = to_tensor(position_ids)
         self.cumulative_seqlens_q[: len(cumulative_seqlens_q)] = to_tensor(cumulative_seqlens_q)
         self.logits_indices[: len(logits_indices)] = to_tensor(logits_indices)
+        if self.cumulative_seqlens_q_cpu is not None:
+            self.cumulative_seqlens_q_cpu = torch.tensor(cumulative_seqlens_q, dtype=torch.int32)
 
         # Those kwargs are either dict of tensors or tensors, so we need to handle both cases
         for layer_type, layer_type_seqlens_k in cumulative_seqlens_k.items():
@@ -551,6 +558,8 @@ class ContinuousBatchingIOs:
             use_cache=False,
             is_causal=self.attention_mask is None,  # False for SDPA and eager, True for flash
         )
+        if self.cumulative_seqlens_q_cpu is not None:
+            kwargs["cu_seq_lens_q_cpu"] = self.cumulative_seqlens_q_cpu[: num_sequences + 1]
 
         # If there is padding, the max lengths are padded too, because they are part of the graph key
         if self.current_batch.is_padded:

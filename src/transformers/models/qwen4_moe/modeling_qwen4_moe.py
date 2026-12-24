@@ -42,7 +42,11 @@ from ...integrations.packed_indexer import (
     supports_packed_inference_compression_groups,
     supports_packed_inference_compression_indices,
 )
-from ...integrations.packed_linear_attention import supports_packed_inference_conv1d
+from ...integrations.packed_linear_attention import (
+    supports_packed_inference_conv1d,
+    supports_packed_inference_gated_delta_rule,
+    supports_packed_inference_token_history,
+)
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
@@ -450,6 +454,112 @@ def torch_recurrent_gated_delta_rule(
     return core_attn_out, last_recurrent_state
 
 
+@supports_packed_inference_gated_delta_rule
+def gated_delta_rule_forward(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    cache: Cache | None,
+    layer_idx: int,
+    state_idx: int = 0,
+    **kwargs,
+) -> torch.Tensor:
+    """Computes the gated delta rule of a linear attention layer, reading and updating its recurrent state in `cache`.
+    Args:
+        query: Query tensor of shape [batch_size, sequence_length, num_k_heads, k_head_dim]
+        key: Key tensor of shape [batch_size, sequence_length, num_k_heads, k_head_dim]
+        value: Value tensor of shape [batch_size, sequence_length, num_v_heads, v_head_dim]. num_v_heads can be equal
+            to num_k_heads, same for v_head_dim and k_head_dim.
+        g: Decay (in log space) tensor of shape [batch_size, sequence_length, num_v_heads]: the recurrent state is
+            multiplied by exp(g) at each step, so entries must be <= 0.
+        beta: Beta tensor of shape [batch_size, sequence_length, num_v_heads]
+        cache: The cache holding the recurrent state, updated in place, or None.
+        layer_idx: The index of the layer in `cache`.
+        state_idx: Which of the layer's recurrent states to use.
+        kwargs: Passed to the delta rule kernels.
+    Returns:
+        The output tensor of shape [batch_size, sequence_length, num_v_heads, v_head_dim]
+    """
+    seq_len = query.shape[1]
+    # Retrieve the recurrent state if there is a cache. It may be None if the layer is not initialized.
+    recurrent_state = cache.get_recurrent_state(layer_idx, state_idx=state_idx) if cache is not None else None
+
+    if recurrent_state is not None and seq_len == 1:
+        core_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            initial_state=recurrent_state,
+            output_final_state=cache is not None,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=kwargs.pop("cu_seq_lens_q", None),
+            **kwargs,
+        )
+    else:
+        num_intermediate_recurrent_states = cache.get_recurrent_states_to_keep(layer_idx) if cache is not None else 0
+        # Cannot be more than the number of tokens
+        num_intermediate_recurrent_states = min(num_intermediate_recurrent_states, seq_len)
+        # Since we want the last num_intermediate_recurrent_states, we need to artifically remove them from the chunks, and split the inputs
+        effective_sequence_length = seq_len - num_intermediate_recurrent_states
+        chunked_query, sequential_query = torch.tensor_split(query, [effective_sequence_length], dim=1)
+        chunked_key, sequential_key = torch.tensor_split(key, [effective_sequence_length], dim=1)
+        chunked_value, sequential_value = torch.tensor_split(value, [effective_sequence_length], dim=1)
+        chunked_beta, sequential_beta = torch.tensor_split(beta, [effective_sequence_length], dim=1)
+        chunked_g, sequential_g = torch.tensor_split(g, [effective_sequence_length], dim=1)
+
+        all_outputs = []
+        # First, perform the fast chunked computation
+        chunked_attn_out, chunked_last_recurrent_state = torch_chunk_gated_delta_rule(
+            chunked_query,
+            chunked_key,
+            chunked_value,
+            g=chunked_g,
+            beta=chunked_beta,
+            initial_state=recurrent_state,
+            output_final_state=cache is not None,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=kwargs.pop("cu_seq_lens_q", None),
+            **kwargs,
+        )
+        all_outputs.append(chunked_attn_out)
+        # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
+        intermediate_recurrent_states = []
+        last_recurrent_state = chunked_last_recurrent_state
+        for i in range(num_intermediate_recurrent_states):
+            local_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
+                sequential_query[:, i : i + 1, ...],
+                sequential_key[:, i : i + 1, ...],
+                sequential_value[:, i : i + 1, ...],
+                g=sequential_g[:, i : i + 1, ...],
+                beta=sequential_beta[:, i : i + 1, ...],
+                initial_state=last_recurrent_state,
+                output_final_state=True,
+                use_qk_l2norm_in_kernel=True,
+                **kwargs,
+            )
+            # Combine them
+            all_outputs.append(local_attn_out)
+            intermediate_recurrent_states.append(last_recurrent_state)
+
+        # Cat all outputs
+        core_attn_out = torch.cat(all_outputs, dim=1)
+
+        # In case we needed intermediate states, we return them, otherwise the last one is the chunked one
+        last_recurrent_state = (
+            intermediate_recurrent_states if len(intermediate_recurrent_states) > 0 else chunked_last_recurrent_state
+        )
+
+    # Update cache
+    if cache is not None:
+        cache.update_recurrent_state(last_recurrent_state, layer_idx, state_idx=state_idx)
+
+    return core_attn_out
+
+
 @use_kernelized_func(
     [
         torch_recurrent_gated_delta_rule,
@@ -518,11 +628,6 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
 
         # Set up dimensions for reshapes later
         batch_size, seq_len, _ = hidden_states.shape
-        # Retrieve the recurrent state if there is a cache. It may be None if the layer is not initialized.
-        if cache is not None:
-            recurrent_state = cache.get_recurrent_state(self.layer_idx, state_idx=0)
-        else:
-            recurrent_state = None
 
         mixed_qkv = self.in_proj_qkv(hidden_states)
         mixed_qkv = mixed_qkv.transpose(1, 2)
@@ -561,80 +666,7 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
         # If the model is loaded in fp16, without the .float() here, A might be -inf
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
 
-        if recurrent_state is not None and seq_len == 1:
-            core_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
-                query,
-                key,
-                value,
-                g=g,
-                beta=beta,
-                initial_state=recurrent_state,
-                output_final_state=cache is not None,
-                use_qk_l2norm_in_kernel=True,
-                cu_seqlens=kwargs.pop("cu_seq_lens_q", None),
-                **kwargs,
-            )
-        else:
-            num_intermediate_recurrent_states = (
-                cache.get_recurrent_states_to_keep(self.layer_idx) if cache is not None else 0
-            )
-            # Cannot be more than the number of tokens
-            num_intermediate_recurrent_states = min(num_intermediate_recurrent_states, seq_len)
-            # Since we want the last num_intermediate_recurrent_states, we need to artifically remove them from the chunks, and split the inputs
-            effective_sequence_length = seq_len - num_intermediate_recurrent_states
-            chunked_query, sequential_query = torch.tensor_split(query, [effective_sequence_length], dim=1)
-            chunked_key, sequential_key = torch.tensor_split(key, [effective_sequence_length], dim=1)
-            chunked_value, sequential_value = torch.tensor_split(value, [effective_sequence_length], dim=1)
-            chunked_beta, sequential_beta = torch.tensor_split(beta, [effective_sequence_length], dim=1)
-            chunked_g, sequential_g = torch.tensor_split(g, [effective_sequence_length], dim=1)
-
-            all_outputs = []
-            # First, perform the fast chunked computation
-            chunked_attn_out, chunked_last_recurrent_state = torch_chunk_gated_delta_rule(
-                chunked_query,
-                chunked_key,
-                chunked_value,
-                g=chunked_g,
-                beta=chunked_beta,
-                initial_state=recurrent_state,
-                output_final_state=cache is not None,
-                use_qk_l2norm_in_kernel=True,
-                cu_seqlens=kwargs.pop("cu_seq_lens_q", None),
-                **kwargs,
-            )
-            all_outputs.append(chunked_attn_out)
-            # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
-            intermediate_recurrent_states = []
-            last_recurrent_state = chunked_last_recurrent_state
-            for i in range(num_intermediate_recurrent_states):
-                local_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
-                    sequential_query[:, i : i + 1, ...],
-                    sequential_key[:, i : i + 1, ...],
-                    sequential_value[:, i : i + 1, ...],
-                    g=sequential_g[:, i : i + 1, ...],
-                    beta=sequential_beta[:, i : i + 1, ...],
-                    initial_state=last_recurrent_state,
-                    output_final_state=True,
-                    use_qk_l2norm_in_kernel=True,
-                    **kwargs,
-                )
-                # Combine them
-                all_outputs.append(local_attn_out)
-                intermediate_recurrent_states.append(last_recurrent_state)
-
-            # Cat all outputs
-            core_attn_out = torch.cat(all_outputs, dim=1)
-
-            # In case we needed intermediate states, we return them, otherwise the last one is the chunked one
-            last_recurrent_state = (
-                intermediate_recurrent_states
-                if len(intermediate_recurrent_states) > 0
-                else chunked_last_recurrent_state
-            )
-
-        # Update cache
-        if cache is not None:
-            cache.update_recurrent_state(last_recurrent_state, self.layer_idx)
+        core_attn_out = gated_delta_rule_forward(query, key, value, g, beta, cache, self.layer_idx, **kwargs)
 
         # reshape input data into 2D tensor
         core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
@@ -792,6 +824,65 @@ def _find_nth_prime_after(start: int, count: int) -> int:
     return prime
 
 
+@supports_packed_inference_token_history
+def token_history_forward(
+    input_ids: torch.Tensor,
+    cache: Cache | None,
+    layer_idx: int,
+    context_len: int,
+    fill_value: int,
+    state_idx: int = 0,
+    **kwargs,
+) -> tuple[torch.Tensor, torch.Tensor | None, slice | torch.Tensor]:
+    """
+    Prepends to the token ids the last `context_len` tokens of the previous forward pass, and stores the last
+    `context_len` tokens for the next one. The previous tokens are stored like a conv state in `cache`.
+
+    Args:
+        input_ids (`torch.Tensor` of shape `(batch_size, seq_len)`):
+            The token ids of the forward pass.
+        cache (`Cache`, *optional*):
+            The cache holding the previous tokens, updated in place.
+        layer_idx (`int`):
+            The index of the layer in `cache`.
+        context_len (`int`):
+            The number of previous tokens to prepend.
+        fill_value (`int`):
+            The token id prepended where there are no previous tokens.
+        state_idx (`int`, *optional*, defaults to 0):
+            Which of the layer's conv states holds the previous tokens.
+        kwargs:
+            May hold `seq_idx`, the index of the sequence of each token, when sequences are packed.
+
+    Returns:
+        `tuple` of the token history, of shape `(batch_size, num_previous_tokens + seq_len)`, the index of the sequence
+        of each token in it if sequences are packed, and the positions of the token ids in it. The cache may hold more
+        than `context_len` previous tokens.
+    """
+    # This is a trick to store the previous N=context_len `input_ids` - indeed the manipulations are identical to storing
+    # a past conv_state, so we can use an additional conv_states inside the Cache for it
+    cached_ctx = cache.get_conv_state(layer_idx, state_idx=state_idx) if cache is not None else None
+
+    if cached_ctx is not None:
+        previous_context = cached_ctx.clone()
+    else:
+        previous_context = input_ids.new_full((input_ids.shape[0], context_len), fill_value)
+
+    # Store the current input_ids for the next forward
+    if cache is not None:
+        input_ids_to_cache = input_ids
+        # In the case where `input_ids` would be smaller than `context_len`, the `update_conv_state` will pad with zeros, whereas
+        # here we want to pad with `fill_value`, so we do it explicitly
+        if cached_ctx is None and input_ids.shape[1] < context_len:
+            input_ids_to_cache = torch.nn.functional.pad(
+                input_ids_to_cache, (context_len - input_ids.shape[1], 0), value=fill_value
+            )
+        _ = cache.update_conv_state(input_ids_to_cache, layer_idx, state_idx=state_idx, conv_kernel_size=context_len)
+
+    token_positions = slice(previous_context.shape[1], None)
+    return torch.cat([previous_context, input_ids], dim=-1), kwargs.get("seq_idx"), token_positions
+
+
 class Qwen4MoeTextNGramEmbedding(nn.Module):
     def __init__(self, config: Qwen4MoeTextConfig, embedding_dim: int, layer_idx: int, ple_layer_index: int = 0):
         super().__init__()
@@ -854,33 +945,12 @@ class Qwen4MoeTextNGramEmbedding(nn.Module):
     def forward(
         self, input_ids: torch.Tensor, cache: Cache | None, **kwargs: Unpack[TransformersKwargs]
     ) -> torch.Tensor:
-        input_ids = input_ids.long()
-        # This is a trick to store the previous N=self.context_len `input_ids` - indeed the manipulations are identical to storing
-        # a past conv_state, so we can use an additional conv_states inside the Cache for it
-        cached_ctx = cache.get_conv_state(self.layer_idx, state_idx=2) if cache is not None else None
-
-        if cached_ctx is not None:
-            previous_context = cached_ctx.clone()
-        else:
-            previous_context = input_ids.new_full((input_ids.shape[0], self.context_len), self.eos_token_id)
-
-        # Store the current input_ids for the next forward
-        if cache is not None:
-            input_ids_to_cache = input_ids
-            # In the case where `input_ids` would be smaller than `self.context_len`, the `update_conv_state` will pad with zeros, whereas
-            # here we want to pad with eos, so we do it explicitly
-            if cached_ctx is None and input_ids.shape[1] < self.context_len:
-                input_ids_to_cache = torch.nn.functional.pad(
-                    input_ids_to_cache, (self.context_len - input_ids.shape[1], 0), value=self.eos_token_id
-                )
-            _ = cache.update_conv_state(
-                input_ids_to_cache, self.layer_idx, state_idx=2, conv_kernel_size=self.context_len
-            )
-
         # Get full token history
-        token_history = torch.cat([previous_context, input_ids], dim=-1)
+        token_history, seq_idx, token_positions = token_history_forward(
+            input_ids.long(), cache, self.layer_idx, self.context_len, self.eos_token_id, state_idx=2, **kwargs
+        )
         shifted_tokens = [
-            self._shift_right_ignore_eos(token_history, shift, **kwargs) for shift in range(self.ngram_size)
+            self._shift_right_ignore_eos(token_history, shift, seq_idx=seq_idx) for shift in range(self.ngram_size)
         ]
 
         blocks = []
@@ -898,13 +968,46 @@ class Qwen4MoeTextNGramEmbedding(nn.Module):
             ngram_ids = torch.remainder(mixed_ids.unsqueeze(-1), head_vocab_sizes.view(1, 1, -1))
             blocks.append(ngram_ids + head_offsets.view(1, 1, -1))
 
-        ngram_ids = torch.cat(blocks, dim=-1)[:, -input_ids.shape[1] :]
+        ngram_ids = torch.cat(blocks, dim=-1)[:, token_positions]
         # We need explicit device placement here, as the embedding may be skipped from device_map completely (we just need to be
         # careful in the case of offloading to disk)
         execution_device = (
             self.ngram_embedding.weight.device if self.ngram_embedding.weight.device.type != "meta" else None
         )
         return self.ngram_embedding(ngram_ids.to(execution_device)).to(ngram_ids.device).flatten(-2)
+
+
+# TODO: Add integration into the decode path (`update_conv1d`) so that `causal_conv1d_forward` can be used instead
+@supports_packed_inference_conv1d
+def dilated_causal_conv1d_forward(
+    conv1d: nn.Conv1d,
+    hidden_states: torch.Tensor,
+    cache: Cache | None,
+    layer_idx: int,
+    activation: str | None = None,
+    state_idx: int = 0,
+    **kwargs,
+) -> torch.Tensor:
+    """
+    Dilated version of `causal_conv1d_forward`, with the same signature. Its conv state keeps the last
+    `(kernel_size - 1) * dilation` inputs.
+    """
+    seq_len = hidden_states.shape[-1]
+    weight = conv1d.weight.squeeze(1)
+    dilation = conv1d.dilation[0]
+
+    if cache is not None:
+        hidden_states = cache.update_conv_state(
+            hidden_states, layer_idx, state_idx=state_idx, conv_kernel_size=(conv1d.kernel_size[0] - 1) * dilation
+        )
+
+    hidden_states = causal_conv1d_fn(
+        hidden_states, weight, conv1d.bias, activation=activation, dilation=dilation, **kwargs
+    )
+    # Drop the previous states prepended by the cache
+    if cache is not None:
+        hidden_states = hidden_states[:, :, -seq_len:]
+    return hidden_states
 
 
 @use_kernelized_func(causal_conv1d_fn)
@@ -926,7 +1029,6 @@ class Qwen4MoeTextPLELayer(nn.Module):
         self.ple_embedding = Qwen4MoeTextNGramEmbedding(config, ple_embed_dim, layer_idx, ple_layer_index)
         conv_kernel_size = config.ple_conv_kernel_size
         conv_dilation = config.ngram_size
-        self.short_conv_state_len = (conv_kernel_size - 1) * conv_dilation
         self.key_proj = nn.Linear(ple_embed_dim, hc_hidden_size, bias=False)
         self.value_proj = nn.Linear(ple_embed_dim, self.hidden_size, bias=False)
         self.norm_key = Qwen4MoeTextRMSNorm(hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps)
@@ -944,24 +1046,9 @@ class Qwen4MoeTextPLELayer(nn.Module):
     def _short_conv(
         self, hidden_states: torch.Tensor, cache: Cache | None, **kwargs: Unpack[TransformersKwargs]
     ) -> torch.Tensor:
-        # TODO: Add integration into the decode path (`update_conv1d`) so we can remove this private wrapper
-        seq_len = hidden_states.shape[1]
-        hidden_states = hidden_states.transpose(1, 2)
-        weight = self.conv1d.weight.squeeze(1)
-        dilation = self.conv1d.dilation[0]
-
-        if cache is not None:
-            hidden_states = cache.update_conv_state(
-                hidden_states, self.layer_idx, state_idx=1, conv_kernel_size=self.short_conv_state_len
-            )
-
-        hidden_states = causal_conv1d_fn(
-            hidden_states, weight, self.conv1d.bias, activation="silu", dilation=dilation, **kwargs
+        hidden_states = dilated_causal_conv1d_forward(
+            self.conv1d, hidden_states.transpose(1, 2), cache, self.layer_idx, activation="silu", state_idx=1, **kwargs
         )
-        # Drop the previous states prepended by the cache
-        if cache is not None:
-            hidden_states = hidden_states[:, :, -seq_len:]
-
         return hidden_states.transpose(1, 2)
 
     @force_accelerate_hooks("conv1d")

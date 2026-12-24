@@ -28,6 +28,8 @@ class LinearAttentionCacheAllocator(CacheAllocator):
     - a conv state with shape [conv_kernel_size - 1, conv_dim]
     - a recurrent state with a shape dependant on the model type: [num_v_heads, k_head_dim, v_head_dim] for a gated
       delta net, [intermediate_size, state_size] for Mamba, ...
+    Some layers keep more conv states, which hold all the inputs the regular cache keeps, like the per-layer embeddings
+    of Qwen4-Exp (the inputs of their dilated convolution, and their n-gram context). They follow the recurrent state.
 
     For a 3 layer model, with 2 blocks per sector, the cache is arranged this way:
 
@@ -62,7 +64,7 @@ class LinearAttentionCacheAllocator(CacheAllocator):
             - config: the configuration of the model, unused here but kept so all allocators share one constructor
             - cached_tensor_meta: metadata of the cached tensors, as layer_idx -> [(shape, dtype, device), ...]
               For linear attention layers, it holds the conv state, as the regular cache stores it, then the recurrent
-              state, for a batch of one.
+              state, then the other conv states of the layer by index, if any, for a batch of one.
             - cache_dtype: the dtype of the cache, also used to determine the number of bytes per page
             - page_size: the number of tokens per page
             - layer_indices: the indices of the layers which cache is handled by this allocator
@@ -70,31 +72,35 @@ class LinearAttentionCacheAllocator(CacheAllocator):
         """
         self.cache_dtype = cache_dtype
 
-        # Infer the shapes of the states and make sure they are the same across all layers
-        states_meta = set()
+        # Infer the shape and dtype of the states of each layer: its conv state, its recurrent state, then its other
+        # conv states
+        self.layer_states: dict[int, list[tuple[tuple[int, ...], torch.dtype]]] = {}
         for layer_idx in layer_indices:
-            (conv_shape, conv_dtype, _), (recurrent_shape, recurrent_dtype, _) = cached_tensor_meta[layer_idx]
-            states_meta.add((conv_shape, conv_dtype, recurrent_shape, recurrent_dtype))
-        if len(states_meta) != 1:
-            raise RuntimeError(f"The conv and recurrent state metadata differ between layers: {states_meta = }")
-        conv_shape, conv_dtype, recurrent_shape, recurrent_dtype = states_meta.pop()
-        # Captured conv_states have shape [batch_size, conv_dim, conv_kernel_size]. For the conv_states cache, we only
-        # need to keep the last (conv_kernel_size - 1) inputs, channels-last
-        _, conv_dim, conv_kernel_size = conv_shape
-        self.conv_state_shape = (conv_kernel_size - 1, conv_dim)
-        self.conv_state_dtype = conv_dtype
-        # Captured recurrent_states have shape [batch_size, *state_shape]
-        self.recurrent_state_shape = tuple(recurrent_shape[1:])
-        self.recurrent_state_dtype = recurrent_dtype
+            (conv_shape, conv_dtype, _), (recurrent_shape, recurrent_dtype, _), *other_conv_metas = cached_tensor_meta[
+                layer_idx
+            ]
+            # Captured conv_states have shape [batch_size, conv_dim, conv_kernel_size]. For the conv_states cache, we
+            # only need to keep the last (conv_kernel_size - 1) inputs, channels-last
+            _, conv_dim, conv_kernel_size = conv_shape
+            # Captured recurrent_states have shape [batch_size, *state_shape]
+            states = [((conv_kernel_size - 1, conv_dim), conv_dtype), (tuple(recurrent_shape[1:]), recurrent_dtype)]
+            # The other conv states keep all their inputs, channels-last: shape [batch_size, *channels, num_inputs]
+            states += [((shape[-1], *shape[1:-1]), dtype) for shape, dtype, _ in other_conv_metas]
+            self.layer_states[layer_idx] = states
 
-        conv_bytes = self.conv_state_dtype.itemsize * prod(self.conv_state_shape)
-        bytes_per_page = conv_bytes + self.recurrent_state_dtype.itemsize * prod(self.recurrent_state_shape)
-        # Each state is viewed in its own dtype from its byte offset, which must be a multiple of that dtype's size
-        if conv_bytes % self.recurrent_state_dtype.itemsize or bytes_per_page % self.conv_state_dtype.itemsize:
-            # NOTE: this means conv_dim is odd: that means the model arch is very weird, but we never know...
-            raise ValueError(
-                f"Misaligned linear attention states: {conv_bytes = }, {bytes_per_page = }. Please report this bug."
-            )
+        # Each state is viewed in its own dtype from its byte offset in the page, which must be a multiple of that
+        # dtype's size. Layers may keep different states, so the page fits the largest
+        self._state_offsets: dict[int, list[int]] = {}
+        alignment = max(dtype.itemsize for states in self.layer_states.values() for _, dtype in states)
+        bytes_per_page = 0
+        for layer_idx, states in self.layer_states.items():
+            offsets, end = [], 0
+            for shape, dtype in states:
+                start = ceil(end / dtype.itemsize) * dtype.itemsize
+                offsets.append(start)
+                end = start + dtype.itemsize * prod(shape)
+            self._state_offsets[layer_idx] = offsets
+            bytes_per_page = max(bytes_per_page, ceil(end / alignment) * alignment)
 
         # For a linear attention allocator, a page holds states, not tokens. We keep the page_size so the token-based
         # limits of hybrid models stay those of the attention allocators, and a fully linear model can take requests of
@@ -130,21 +136,15 @@ class LinearAttentionCacheAllocator(CacheAllocator):
         # The states are indexed by block, not by token, so change the write trash index accordingly
         self.write_trash_index = self.blocks_per_sector
 
-        # Each layer's states are a slice of every block: its conv state, then its recurrent state. We slice the bytes
-        # first, then cast them to each state's dtype and unflatten them to its shape
-        conv_bytes = self.conv_state_dtype.itemsize * prod(self.conv_state_shape)
-        self._conv_state_views: dict[int, torch.Tensor] = {
-            layer_idx: cache_tensor[:, i * self.bytes_per_page : i * self.bytes_per_page + conv_bytes]
-            .view(self.conv_state_dtype)
-            .unflatten(-1, self.conv_state_shape)
-            for i, layer_idx in enumerate(self.layer_indices)
-        }
-        self._recurrent_state_views: dict[int, torch.Tensor] = {
-            layer_idx: cache_tensor[:, i * self.bytes_per_page + conv_bytes : (i + 1) * self.bytes_per_page]
-            .view(self.recurrent_state_dtype)
-            .unflatten(-1, self.recurrent_state_shape)
-            for i, layer_idx in enumerate(self.layer_indices)
-        }
+        # Each layer's states are a slice of every block: its conv state, its recurrent state, then its other conv
+        # states. We slice the bytes first, then cast them to each state's dtype and unflatten them to its shape
+        self._state_views: dict[int, list[torch.Tensor]] = {}
+        for i, layer_idx in enumerate(self.layer_indices):
+            self._state_views[layer_idx] = []
+            for (shape, dtype), offset in zip(self.layer_states[layer_idx], self._state_offsets[layer_idx]):
+                start = i * self.bytes_per_page + offset
+                state_bytes = cache_tensor[:, start : start + dtype.itemsize * prod(shape)]
+                self._state_views[layer_idx].append(state_bytes.view(dtype).unflatten(-1, shape))
 
     # _________________________________________________ BLOCK LEVEL __________________________________________________ #
 
@@ -192,15 +192,18 @@ class LinearAttentionCacheAllocator(CacheAllocator):
         raise NotImplementedError("Linear attention does not support update.")
 
     def get_conv_state(self, layer_idx: int, state_idx: int) -> torch.Tensor:
-        if state_idx != 0:
-            raise ValueError(f"State index {state_idx} is not supported for CB.")
-        return self._conv_state_views[layer_idx]
+        """Returns the conv states of index `state_idx` of all the blocks of a layer, of shape
+        [num_blocks, num_inputs, *channels]."""
+        states = self._state_views[layer_idx]
+        if state_idx + 1 >= len(states):
+            raise ValueError(f"Layer {layer_idx} has no conv state of index {state_idx}.")
+        return states[0] if state_idx == 0 else states[state_idx + 1]
 
     def get_recurrent_state(self, layer_idx: int, state_idx: int) -> torch.Tensor:
-        """Returns the recurrent states of all the blocks of a layer, of shape [num_blocks, *recurrent_state_shape]."""
+        """Returns the recurrent states of all the blocks of a layer, of shape [num_blocks, *state_shape]."""
         if state_idx != 0:
             raise ValueError(f"State index {state_idx} is not supported for CB.")
-        return self._recurrent_state_views[layer_idx]
+        return self._state_views[layer_idx][1]
 
     def get_cache_for_block_table(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError("Linear attention does not support block table.")
