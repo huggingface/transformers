@@ -73,6 +73,8 @@ if is_torch_available():
         Gemma4TextConfig,
         Gemma4VisionConfig,
         GenerationConfig,
+        Glm4vConfig,
+        Glm4vForConditionalGeneration,
         LlamaConfig,
         LlamaForCausalLM,
         LlavaConfig,
@@ -867,6 +869,95 @@ class CacheTest(unittest.TestCase):
                 )
                 self.assertTrue(torch.equal(out.sequences, expected.sequences), case)
                 torch.testing.assert_close(torch.stack(out.scores), torch.stack(expected.scores), msg=case)
+
+    def test_chunked_prefill_splits_video_features(self):
+        """
+        GLM vision models reuse `image_token_id` for video frames inside `<|begin_of_video|>...<|end_of_video|>` spans.
+        Chunked prefill must slice image and video features by modality mask and keep chunk boundaries from losing the
+        enclosing video span.
+        """
+        set_seed(3)
+        img, vid, img_start, img_end, vid_start, vid_end = 90, 91, 92, 93, 94, 95
+        config = Glm4vConfig(
+            text_config={
+                "vocab_size": 128,
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "pad_token_id": 0,
+                "eos_token_id": None,
+                "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0, "mrope_section": [2, 3, 3]},
+            },
+            vision_config={
+                "depth": 1,
+                "hidden_size": 32,
+                "intermediate_size": 32,
+                "out_hidden_size": 32,
+                "num_heads": 2,
+                "image_size": 28,
+                "patch_size": 14,
+                "spatial_merge_size": 2,
+                "temporal_patch_size": 2,
+            },
+            image_token_id=img,
+            video_token_id=vid,
+            image_start_token_id=img_start,
+            image_end_token_id=img_end,
+            video_start_token_id=vid_start,
+            video_end_token_id=vid_end,
+        )
+        model = Glm4vForConditionalGeneration(config).to(torch_device).eval()
+        model.generation_config.eos_token_id = None
+        generation_kwargs = {
+            "max_new_tokens": 3,
+            "do_sample": False,
+            "output_scores": True,
+            "return_dict_in_generate": True,
+        }
+        image_tokens = [img_start, img, img_end]
+        image_types = [0, 1, 0]
+        video_tokens = [vid_start, img_start, img, img_end, 23, img_start, img, img_end, vid_end]
+        video_types = [0, 0, 2, 0, 0, 0, 2, 0, 0]
+
+        def make_inputs(prompt_tokens, token_types, has_image):
+            inputs = {
+                "input_ids": torch.tensor([[19, 20] + prompt_tokens + [21, 22]], device=torch_device),
+                "mm_token_type_ids": torch.tensor([[0, 0] + token_types + [0, 0]], device=torch_device),
+                "pixel_values_videos": torch.randn(8, 1176, device=torch_device),
+                "video_grid_thw": torch.tensor([[2, 2, 2]], device=torch_device),
+            }
+            inputs["attention_mask"] = torch.ones_like(inputs["input_ids"])
+            if has_image:
+                inputs["pixel_values"] = torch.randn(4, 1176, device=torch_device)
+                inputs["image_grid_thw"] = torch.tensor([[1, 2, 2]], device=torch_device)
+            return inputs
+
+        video_only = make_inputs(video_tokens, video_types, has_image=False)
+        video_only_alt = {**video_only, "pixel_values_videos": torch.randn(8, 1176, device=torch_device) * 5}
+        image_and_video = make_inputs(image_tokens + video_tokens, image_types + video_types, has_image=True)
+        video_and_image = make_inputs(video_tokens + image_tokens, video_types + image_types, has_image=True)
+
+        cases = [
+            ("video_only", video_only, (3, video_only["input_ids"].shape[1])),
+            ("image_video", image_and_video, (3,)),
+            ("video_image", video_and_image, (3,)),
+        ]
+        out_a = None
+        for name, inputs, chunk_sizes in cases:
+            expected = model.generate(**inputs, **generation_kwargs)
+            # 3 splits inside the video span; seq_len fits in one chunk
+            for chunk_size in chunk_sizes:
+                case = f"{name}, prefill_chunk_size={chunk_size}"
+                out = model.generate(**inputs, **generation_kwargs, prefill_chunk_size=chunk_size)
+                self.assertTrue(torch.equal(out.sequences, expected.sequences), case)
+                torch.testing.assert_close(torch.stack(out.scores), torch.stack(expected.scores), msg=case)
+                if name == "video_only" and chunk_size == 3:
+                    out_a = out
+
+        out_b = model.generate(**video_only_alt, **generation_kwargs, prefill_chunk_size=3)
+        self.assertFalse(torch.equal(torch.stack(out_a.scores), torch.stack(out_b.scores)))
 
     def test_chunked_prefill_raises_on_raw_image_inputs(self):
         """
