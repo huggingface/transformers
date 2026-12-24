@@ -1731,10 +1731,13 @@ class Qwen3OmniMoeThinkerTextModel(Qwen3OmniMoePreTrainedModel):
         )
 
     def _deepstack_process(
-        self, hidden_states: torch.Tensor, visual_pos_masks: torch.Tensor, visual_embeds: torch.Tensor
+        self, hidden_states: torch.Tensor, visual_pos_masks: torch.Tensor | None, visual_embeds: torch.Tensor
     ):
-        visual_pos_masks = visual_pos_masks.to(hidden_states.device)
         visual_embeds = visual_embeds.to(hidden_states.device, hidden_states.dtype)
+        if visual_pos_masks is None:
+            # The embeddings have a row for every position
+            return hidden_states + visual_embeds
+        visual_pos_masks = visual_pos_masks.to(hidden_states.device)
         hidden_states = hidden_states.clone()
         local_this = hidden_states[visual_pos_masks, :] + visual_embeds
         hidden_states[visual_pos_masks, :] = local_this
@@ -3059,10 +3062,13 @@ class Qwen3OmniMoeTalkerModel(Qwen3OmniMoePreTrainedModel):
         )
 
     def _deepstack_process(
-        self, hidden_states: torch.Tensor, visual_pos_masks: torch.Tensor, visual_embeds: torch.Tensor
+        self, hidden_states: torch.Tensor, visual_pos_masks: torch.Tensor | None, visual_embeds: torch.Tensor
     ):
-        visual_pos_masks = visual_pos_masks.to(hidden_states.device)
         visual_embeds = visual_embeds.to(hidden_states.device, hidden_states.dtype)
+        if visual_pos_masks is None:
+            # The embeddings have a row for every position
+            return hidden_states + visual_embeds
+        visual_pos_masks = visual_pos_masks.to(hidden_states.device)
         hidden_states = hidden_states.clone()
         local_this = hidden_states[visual_pos_masks, :] + visual_embeds
         hidden_states[visual_pos_masks, :] = local_this

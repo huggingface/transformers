@@ -120,7 +120,9 @@ class Scheduler(ABC):
         # If prefix sharing is enabled, we look for a prefix match and split the request if found
         if self.cache.use_prefix_sharing and state.status == RequestStatus.PENDING and not state.is_cpu_offloaded:
             state._hash_root = self.cache.hash_root
-            prefill_length = self.cache.search_prefix_match(state.request_id, state.remaining_prefill_tokens)
+            prefill_length = self.cache.search_prefix_match(
+                state.request_id, state.remaining_prefill_tokens, state.multimodal
+            )
             if prefill_length > 0:
                 self.active_requests[state.request_id] = state
                 self.waiting_requests.pop(state.request_id, None)  # takes effect even if scheduling fails later

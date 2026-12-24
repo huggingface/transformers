@@ -44,8 +44,9 @@ from .distributed import DistributedHelper
 from .initialization import resolve_continuous_batching_config
 from .input_outputs import ContinuousBatchingAsyncIOs, ContinuousBatchingIOs
 from .model_runner import ModelRunner
+from .multimodal import EncoderCache, MultimodalEncoder
 from .offloading_manager import OffloadingManager
-from .requests import GenerationOutput, RequestState, RequestStatus
+from .requests import GenerationOutput, MultimodalPrompt, RequestState, RequestStatus, ScheduledBatch
 from .scheduler import SCHEDULER_MAPPING, FIFOScheduler, Scheduler
 from .utils import (
     ThreadLocalCounter,
@@ -97,6 +98,10 @@ class ProtoPretrainedModel(nn.Module):
 
     @abstractmethod
     def set_attn_implementation(self, attn_implementation: str) -> None:
+        pass
+
+    @abstractmethod
+    def get_decoder(self) -> "ProtoPretrainedModel":
         pass
 
     @abstractmethod
@@ -357,6 +362,7 @@ class ContinuousBatchProcessor:
         model_dtype: torch.dtype,
         scheduler: Scheduler,
         distributed_helper: DistributedHelper,
+        multimodal_encoder: MultimodalEncoder,
     ) -> None:
         """Initialize the continuous batch processor.
 
@@ -374,6 +380,7 @@ class ContinuousBatchProcessor:
             model_dtype: Data type for model inputs/outputs
             scheduler: The [`Scheduler`] to use
             distributed_helper: The [`DistributedHelper`] to use
+            multimodal_encoder: The [`MultimodalEncoder`] that encodes the prompts with images, videos or audios
         """
         self.cache = cache
         self.config = config
@@ -387,6 +394,7 @@ class ContinuousBatchProcessor:
         self.model_dtype = model_dtype
         self.scheduler = scheduler
         self.distributed_helper = distributed_helper
+        self.multimodal_encoder = multimodal_encoder
 
         # Generation-related attributes
         self.do_sample = getattr(generation_config, "do_sample", True)
@@ -519,6 +527,7 @@ class ContinuousBatchProcessor:
         new_states, cancellations = self.distributed_helper.tp_broadcast_object_from_rank_0(payload)
 
         # All ranks apply the same updates in the same order.
+        admitted_states = []
         for state in new_states:
             try:
                 self.logit_processor.check_kwargs(state.logit_processor_kwargs)
@@ -529,10 +538,15 @@ class ContinuousBatchProcessor:
                         f"token), but the KV cache holds at most {self.cache.max_single_request_tokens} tokens for a "
                         "single request."
                     )
-                self.scheduler.add_waiting_request(state)
+                admitted_states.append(state)
             except Exception as e:
                 logger.error(f"Error processing new request: {e}", exc_info=True)
                 self._handle_request_error(e, state)
+        for state in admitted_states:
+            if state.multimodal is not None:
+                # The search of a cached prefix needs to know where the images, videos or audios start
+                state.multimodal.set_media_starts(self.multimodal_encoder.get_media_starts(state.initial_tokens))
+            self.scheduler.add_waiting_request(state)
         for request_id in cancellations:
             self.scheduler.set_request_cancellation(request_id)
         return False
@@ -579,6 +593,9 @@ class ContinuousBatchProcessor:
             # Otherwise, the loop has offloaded at least one request, and we try scheduling again.
             scheduled_batch = self.scheduler.schedule_batch(self.max_batch_tokens, self.cache.max_tokens_read)
 
+        # Encode the images, videos or audios of the requests that the cache does not already hold
+        self._encode_multimodal_requests(scheduled_batch)
+
         # If the list of scheduled requests is empty, it means we have no requests to process anymore
         if scheduled_batch.is_empty:
             return False
@@ -594,6 +611,18 @@ class ContinuousBatchProcessor:
 
         self.inputs_and_outputs.prepare_batch_tensors(scheduled_batch, logits_processors=self.logit_processor)
         return True
+
+    def _encode_multimodal_requests(self, scheduled_batch: ScheduledBatch) -> None:
+        """Encodes the images, videos or audios of the new requests of a batch, unless the cache already holds them. A
+        request that cannot be encoded fails and leaves the batch."""
+        states = [future_state.state for future_state in scheduled_batch.requests if future_state.state.multimodal]
+        errors = self.multimodal_encoder.encode(
+            states, self.cache.max_batch_tokens, self.inputs_and_outputs.compute_stream
+        )
+        for future_state in [f for f in scheduled_batch.requests if f.state.request_id in errors]:
+            self._handle_request_error(errors[future_state.state.request_id], future_state.state)
+            self.scheduler.finish_request(future_state.state.request_id)
+            scheduled_batch.remove(future_state)
 
     def update_batch(self) -> None:
         """Update request states based on generated tokens."""
@@ -1035,6 +1064,8 @@ class ContinuousBatchingManager:
         streaming: bool = False,
         record_timestamps: bool = False,
         eos_token_id: int | list[int] | None = None,
+        multimodal_inputs: dict[str, torch.Tensor] | None = None,
+        media_ids: list[str] | None = None,
         **logit_processor_kwargs: Any,
     ) -> str | None:
         """Add a new generation request to the queue. If the process is not a TP driver, this is a no-op.
@@ -1046,6 +1077,13 @@ class ContinuousBatchingManager:
             streaming: Whether to stream tokens as they're generated
             record_timestamps: Whether to record timestamps for each generated token
             eos_token_id: End-of-sequence token ID(s)
+            multimodal_inputs: For a prompt with images, videos or audios, what the processor returned for this prompt besides
+                `input_ids`, like `pixel_values` or `image_grid_thw`. The prompt must hold the image and video tokens
+                the processor added.
+            media_ids: One id per image, video or audio of the prompt, in the order of the prompt, like a hash of each
+                file: the same id must always come with the same image. Optional: without them the inputs are hashed
+                as a whole, which takes longer for large images, and a chat that gains an image has to be prefilled
+                again from its first image.
             logit_processor_kwargs: Keyword arguments for the logits processor.
 
         Returns:
@@ -1068,6 +1106,16 @@ class ContinuousBatchingManager:
         max_new_tokens = self.generation_config.max_new_tokens if max_new_tokens is None else max_new_tokens
         eos_token_id = self.generation_config.eos_token_id if eos_token_id is None else eos_token_id
 
+        multimodal = None
+        if multimodal_inputs:
+            # The token ids are passed on their own, and the attention mask of a single prompt has nothing to mask
+            not_multimodal = ("input_ids", "attention_mask")
+            multimodal = MultimodalPrompt(
+                {name: value.cpu() for name, value in multimodal_inputs.items() if name not in not_multimodal},
+                num_tokens=len(input_ids),
+                media_ids=media_ids,
+            )
+
         # NOTE: do we want to handle a case when the user wants token ids returned instead of decoded text?
         state = RequestState(
             request_id=request_id,
@@ -1078,6 +1126,7 @@ class ContinuousBatchingManager:
             eos_token_id=eos_token_id,
             streaming=streaming,
             logit_processor_kwargs=logit_processor_kwargs,
+            multimodal=multimodal,
         )
 
         # Use block=True with timeout to handle backpressure if queue is full
@@ -1091,16 +1140,23 @@ class ContinuousBatchingManager:
         max_new_tokens: int | None = None,
         streaming: bool = False,
         record_timestamps: bool = False,
+        multimodal_inputs: list[dict[str, torch.Tensor] | None] | None = None,
+        media_ids: list[list[str] | None] | None = None,
         **logit_processor_kwargs: Any,
     ) -> list[str]:
-        """Utility function to batch `add_request` and return their IDs. Check its documentation for more details."""
+        """Utility function to batch `add_request` and return their IDs. Check its documentation for more details.
+        `multimodal_inputs` and `media_ids` have one entry per prompt, which is None for a text-only prompt."""
         # Infer the request ids of all incoming requests
         num_requests = len(inputs)
         with self._request_lock:
             request_ids = [f"req_{i}" for i in range(self._request_counter, self._request_counter + num_requests)]
             self._request_counter += num_requests
         # If there is prefix sharing, we sort the inputs to maximize cache hits but keep the order of the requests
-        ids_and_inputs = list(zip(request_ids, inputs))
+        if multimodal_inputs is None:
+            multimodal_inputs = [None] * num_requests
+        if media_ids is None:
+            media_ids = [None] * num_requests
+        ids_and_inputs = list(zip(request_ids, inputs, multimodal_inputs, media_ids, strict=True))
         if self._use_prefix_sharing:
             ids_and_inputs = sorted(ids_and_inputs, key=lambda x: x[1], reverse=True)
         # EOS determination order: generation config -> model config -> -1 (no EOS)
@@ -1108,7 +1164,7 @@ class ContinuousBatchingManager:
         eos_token_id = self.model.config.eos_token_id if eos_token_id is None else eos_token_id
         eos_token_id = -1 if eos_token_id is None else eos_token_id
         # Add requests in order
-        for request_id, input_ids in ids_and_inputs:
+        for request_id, input_ids, request_multimodal_inputs, request_media_ids in ids_and_inputs:
             self.add_request(
                 input_ids=input_ids,
                 request_id=request_id,
@@ -1116,6 +1172,8 @@ class ContinuousBatchingManager:
                 streaming=streaming,
                 record_timestamps=record_timestamps,
                 eos_token_id=eos_token_id,
+                multimodal_inputs=request_multimodal_inputs,
+                media_ids=request_media_ids,
                 **logit_processor_kwargs,
             )
         return request_ids
@@ -1360,6 +1418,7 @@ class ContinuousBatchingManager:
             model_dtype=self.model.dtype,
             scheduler=scheduler,
             distributed_helper=self.distributed_helper,
+            multimodal_encoder=MultimodalEncoder(self.model, EncoderCache(paged_attention_cache.max_batch_tokens)),
         )
 
     def _run_probe_and_infer_num_sectors(
@@ -1584,6 +1643,7 @@ class ContinuousMixin:
         progress_bar: bool = False,
         persistent_manager: bool = False,
         warmup: bool = True,
+        multimodal_inputs: list[dict[str, torch.Tensor] | None] | None = None,
         **kwargs,
     ) -> dict[str, GenerationOutput]:
         """Generate sequences for a batch of prompts using continuous batching.
@@ -1596,6 +1656,9 @@ class ContinuousMixin:
             progress_bar: If set to true, a progress bar will be displayed
             persistent_manager: whether to persist the manager after the generation is finished. Default is False.
             warmup: whether to pre-capture CUDA graphs before processing requests. Default is True.
+            multimodal_inputs: For prompts with images, videos or audios, what the processor returned for each prompt besides
+                `input_ids`, like `pixel_values` or `image_grid_thw`. One entry per prompt, None for a prompt without
+                images or videos.
         Returns:
             `dict[str, GenerationOutput]`: a dictionary of request ids to GenerationOutput objects
         """
@@ -1655,7 +1718,10 @@ class ContinuousMixin:
         with manager_cm as manager, logging_cm, pbar_cm as pbar:
             try:
                 request_ids = manager.add_requests(
-                    inputs=inputs, max_new_tokens=max_new_tokens, record_timestamps=record_timestamps
+                    inputs=inputs,
+                    max_new_tokens=max_new_tokens,
+                    record_timestamps=record_timestamps,
+                    multimodal_inputs=multimodal_inputs,
                 )
                 while finished_count < num_requests:
                     result = manager.get_result(timeout=1)

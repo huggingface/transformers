@@ -266,13 +266,21 @@ class CacheAllocator(ABC):
         self.block_table[dest_request_id] = shared_blocks + fresh_blocks
         return blocks_to_copy, fresh_blocks
 
-    def match_prefix_blocks(self, prompt_ids: list[int], hash_root: int) -> list[int]:
+    def match_prefix_blocks(
+        self, prompt_ids: list[int], hash_root: int, media_hashes: dict[int, int] | None = None
+    ) -> list[int]:
         """Matches the longest prefix of the prompt against the ledger's hashed blocks, block by block, starting from
-        (hash_root). Returns the list of matched blocks."""
+        (hash_root). The tokens of a prompt don't tell its images, videos or audios apart, so each hash of
+        (media_hashes) joins the hashes from the block of the token it is given for. Returns the list of matched
+        blocks."""
+        media_hashes = media_hashes or {}
         matched_blocks = []
         current_hash = hash_root
         for b in range((len(prompt_ids) - 1) // self.tokens_per_page):
             tokens = prompt_ids[b * self.tokens_per_page : (b + 1) * self.tokens_per_page]
+            for token_index, media_hash in media_hashes.items():
+                if token_index // self.tokens_per_page == b:
+                    current_hash ^= media_hash
             current_hash = compute_block_hash(current_hash, tokens)
             block_id = self.ledger.hash_to_block.get(current_hash)
             if block_id is None:
@@ -288,11 +296,19 @@ class CacheAllocator(ABC):
         for block_id in shared_blocks:
             self.ledger.acquire(block_id)
 
-    def mark_complete_blocks(self, request_id: str, token_ids: list[int], new_new_blocks: int, hash_root: int) -> None:
+    def mark_complete_blocks(
+        self,
+        request_id: str,
+        token_ids: list[int],
+        new_new_blocks: int,
+        hash_root: int,
+        media_hashes: dict[int, int] | None = None,
+    ) -> None:
         """Registers the content hashes of the request's blocks completed by the last forward pass, walking the block
         table from the start so each hash chains to its parent's, starting from (hash_root). A block whose content
         duplicates an already-hashed block is de-duplicated on the spot: the request adopts the existing block and
-        releases its duplicate."""
+        releases its duplicate. (media_hashes) are the ones of `match_prefix_blocks`."""
+        media_hashes = media_hashes or {}
         block_table = self.block_table[request_id]
         parent_hash = hash_root
         for i, block_id in enumerate(block_table):
@@ -301,6 +317,9 @@ class CacheAllocator(ABC):
                 tokens = token_ids[i * self.tokens_per_page : (i + 1) * self.tokens_per_page]
                 if new_new_blocks == 0 or len(tokens) < self.tokens_per_page:
                     break
+                for token_index, media_hash in media_hashes.items():
+                    if token_index // self.tokens_per_page == i:
+                        parent_hash ^= media_hash
                 block_hash = compute_block_hash(parent_hash, tokens)
                 new_new_blocks -= 1
                 identical_block = self.ledger.register_new_hash(block_id, block_hash)
