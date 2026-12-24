@@ -25,6 +25,7 @@ from transformers import (
     is_torch_available,
 )
 from transformers.testing_utils import (
+    Expectations,
     cleanup,
     require_torch,
     slow,
@@ -32,6 +33,7 @@ from transformers.testing_utils import (
 )
 
 from ...alm_tester import ALMModelTest, ALMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -74,7 +76,7 @@ class Qwen3ASRModelTester(ALMModelTester):
 
 
 @require_torch
-class Qwen3ASRForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class Qwen3ASRForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen3ASRModelTester
     all_model_classes = (
         (Qwen3ASRForConditionalGeneration, Qwen3ASRModel, Qwen3ASRForTokenClassification)
@@ -272,7 +274,14 @@ class Qwen3ForcedAlignerIntegrationTest(unittest.TestCase):
 
     @slow
     def test_fixture_timestamps_batched(self):
-        path = self.fixtures_path / "expected_timestamps_batched.json"
+        fixture_name = Expectations(
+            {
+                (None, None): "expected_timestamps_batched.json",
+                ("xpu", 5): "expected_timestamps_batched_xpu_rocm.json",
+                ("rocm", None): "expected_timestamps_batched_xpu_rocm.json",
+            }
+        ).get_expectation()
+        path = self.fixtures_path / fixture_name
         with open(path, "r", encoding="utf-8") as f:
             expected_batch = json.load(f)
 

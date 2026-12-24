@@ -94,6 +94,10 @@ class SolarOpenIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     "Orange is the new blackRIB yshift yshift merits catheter merits yshiftCCTVCCTVCCTVCCTVCCTVCCTVCCTVCCTVCCTVCCTV SyllabusCCTVCCTV",
                     "Lorem ipsum dolor sit amet=√=√ 치수=√ 치수 치수 치수 치수 치수 Shelley Shelley Shelley Shelley Shelley Shelley Shelley Shelley Shelley площа площа",
                 ],
+                ("tpu", None): [
+                    "Orange is the new blackRIB yshift yshift merits merits yshift catheterCCTVCCTVCCTVCCTVCCTVCCTVCCTVCCTV SyllabusCCTVCCTVCCTVCCTV",
+                    "Lorem ipsum dolor sit amet=√=√=√ 치수 치수 치수 치수 치수 치수 치수 Shelley Shelley Shelley Shelley Shelley Shelley Shelley Shelley площа площа",
+                ],
             }
         ).get_expectation()
 

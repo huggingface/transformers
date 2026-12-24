@@ -42,7 +42,8 @@ from ..deepseek_v3.modeling_deepseek_v3 import (
 )
 from ..deepseek_v4.modeling_deepseek_v4 import DeepseekV4Experts
 from ..deepseek_v32.modeling_deepseek_v32 import DeepseekV32DecoderLayer
-from ..olmo3.modeling_olmo3 import Olmo3RMSNorm, Olmo3RotaryEmbedding, apply_rotary_pos_emb
+from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
+from ..olmo3.modeling_olmo3 import Olmo3RotaryEmbedding, apply_rotary_pos_emb
 from ..qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
 from ..qwen3_moe.modeling_qwen3_moe import (
     Qwen3MoeAttention,
@@ -159,7 +160,7 @@ def depth_scaled_residual_add(
     return hidden_states * hidden_states_scale + residual * residual_scale
 
 
-class BeamRMSNorm(Olmo3RMSNorm):
+class BeamRMSNorm(Olmo2RMSNorm):
     pass
 
 
