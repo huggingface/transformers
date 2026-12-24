@@ -1560,6 +1560,100 @@ class AudioUtilsFunctionTester(unittest.TestCase):
         with pytest.raises(ValueError):
             power_to_db(spectrogram, db_range=-80)
 
+    def test_spectrogram_batch_db_range_ignores_padding_frames(self):
+        # Regression test: db_range clipping must not depend on the other waveforms in the batch.
+        short = np.array([0, 0, 0.25, 1], dtype=np.float32)
+        long = np.zeros(6, dtype=np.float32)
+        window = np.array([0, 0.5, 1, 0.5], dtype=np.float32)
+        for power in [1.0, 2.0]:
+            kwargs = {
+                "window": window,
+                "frame_length": 4,
+                "hop_length": 1,
+                "center": False,
+                "power": power,
+                "log_mel": "dB",
+                "db_range": 6.0,
+            }
+            expected = spectrogram(short, **kwargs)
+            np.testing.assert_allclose(expected[:, 0], [-2.4988, -5.0515, -8.4988], atol=1e-4)
+            np.testing.assert_allclose(spectrogram_batch([short], **kwargs)[0], expected, rtol=1e-6, atol=1e-6)
+            np.testing.assert_allclose(spectrogram_batch([short, long], **kwargs)[0], expected, rtol=1e-6, atol=1e-6)
+
+    def test_spectrogram_batch_variable_length_matches_single(self):
+        rng = np.random.default_rng(0)
+        waveforms = [rng.standard_normal(n).astype(np.float32) for n in (23, 40, 31)]
+        window = window_function(8, "hann")
+        for center in [True, False]:
+            for db_range in [None, 20.0]:
+                for power in [1.0, 2.0]:
+                    with self.subTest(center=center, db_range=db_range, power=power):
+                        kwargs = {
+                            "window": window,
+                            "frame_length": 8,
+                            "hop_length": 3,
+                            "center": center,
+                            "power": power,
+                            "log_mel": "dB",
+                            "db_range": db_range,
+                        }
+                        batch = spectrogram_batch(waveforms, **kwargs)
+                        for waveform, spec in zip(waveforms, batch):
+                            expected = spectrogram(waveform, **kwargs)
+                            self.assertEqual(spec.shape, expected.shape)
+                            np.testing.assert_allclose(spec, expected, rtol=1e-5, atol=1e-5)
+
+    def test_spectrogram_batch_mel_db_range_matches_single(self):
+        rng = np.random.default_rng(1)
+        waveforms = [rng.standard_normal(n).astype(np.float32) for n in (30, 64)]
+        mel_filters = mel_filter_bank(
+            num_frequency_bins=9,
+            num_mel_filters=4,
+            min_frequency=0.0,
+            max_frequency=4000.0,
+            sampling_rate=8000,
+        )
+        kwargs = {
+            "window": window_function(16, "hann"),
+            "frame_length": 16,
+            "hop_length": 4,
+            "power": 2.0,
+            "mel_filters": mel_filters,
+            "log_mel": "dB",
+            "db_range": 15.0,
+        }
+        batch = spectrogram_batch(waveforms, **kwargs)
+        for waveform, spec in zip(waveforms, batch):
+            expected = spectrogram(waveform, **kwargs)
+            self.assertEqual(spec.shape, expected.shape)
+            np.testing.assert_allclose(spec, expected, rtol=1e-5, atol=1e-5)
+
+    def test_db_batch_valid_frames(self):
+        # (batch, frames, bins): item 0 has a loud padding frame that must be ignored when valid_frames is given
+        batch_spectrogram = np.full((2, 3, 2), 1.0)
+        batch_spectrogram[0, 2] = 1000.0
+        batch_spectrogram[0, 0, 0] = 0.01
+        for fn in [power_to_db_batch, amplitude_to_db_batch]:
+            with self.subTest(fn=fn.__name__):
+                full = fn(batch_spectrogram, db_range=10.0)
+                masked = fn(batch_spectrogram, db_range=10.0, valid_frames=[2, 3])
+                # padding frame raises the clipping floor if it is not excluded
+                self.assertGreater(full[0, 0, 0], masked[0, 0, 0])
+                # item 1 uses all frames, so it is unchanged
+                np.testing.assert_array_equal(full[1], masked[1])
+                # no db_range: valid_frames has no effect
+                np.testing.assert_array_equal(fn(batch_spectrogram), fn(batch_spectrogram, valid_frames=[2, 3]))
+
+    def test_db_batch_full_valid_frames_is_bitwise_identical(self):
+        rng = np.random.default_rng(2)
+        batch_spectrogram = rng.random((3, 5, 4)) + 1e-3
+        for fn in [power_to_db_batch, amplitude_to_db_batch]:
+            with self.subTest(fn=fn.__name__):
+                np.testing.assert_array_equal(
+                    fn(batch_spectrogram, db_range=12.0),
+                    fn(batch_spectrogram, db_range=12.0, valid_frames=[5, 5, 5]),
+                )
+
     def test_power_to_db_batch(self):
         # Setup a batch of spectrograms with varying values and lengths
         batch_spectrogram = np.zeros((3, 2, 3))
