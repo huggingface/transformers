@@ -44,6 +44,7 @@ from transformers.testing_utils import (
     require_torch,
     require_torch_accelerator,
     require_torch_optimi,
+    require_torchao,
 )
 from transformers.trainer_utils import check_target_module_exists
 
@@ -496,6 +497,38 @@ class TrainerOptimizerIntegrationTest(TestCasePlus, TrainerIntegrationCommon):
     @require_torch_accelerator
     def test_stable_adamw_lr_display_with_scheduler(self):
         self._check_lr_display_with_scheduler("stable_adamw", _ATTN_MLP_TARGET_MODULES, num_train_epochs=10)
+
+    # ---------------------------------------------------------------------------
+    # torchao optimizer tests
+    # ---------------------------------------------------------------------------
+
+    @require_torchao
+    def test_torchao_default_block_size(self):
+        model = nn.Linear(128, 64)
+        for optim, expected_block_size in (("adamw_torch_4bit", 128), ("adamw_torch_8bit", 256)):
+            args = TrainingArguments(self.get_auto_remove_tmp_dir(), optim=optim)
+            optimizer_cls, optimizer_kwargs = Trainer.get_optimizer_cls_and_kwargs(args, model)
+            optimizer = optimizer_cls(model.parameters(), **optimizer_kwargs)
+            self.assertEqual(optimizer.block_size, expected_block_size, optim)
+
+    @require_torchao
+    def test_torchao_optim_args(self):
+        model = nn.Linear(128, 64)
+        for optim, optim_args, expected in (
+            ("adamw_torch_4bit", "block_size=128", {"block_size": 128, "bf16_stochastic_round": False}),
+            (
+                "adamw_torch_8bit",
+                "block_size=64,bf16_stochastic_round=True",
+                {"block_size": 64, "bf16_stochastic_round": True},
+            ),
+        ):
+            args = TrainingArguments(self.get_auto_remove_tmp_dir(), optim=optim, optim_args=optim_args)
+            optimizer_cls, optimizer_kwargs = Trainer.get_optimizer_cls_and_kwargs(args, model)
+            optimizer = optimizer_cls(model.parameters(), **optimizer_kwargs)
+            model(torch.ones(2, 128)).sum().backward()
+            optimizer.step()
+            for key, value in expected.items():
+                self.assertEqual(getattr(optimizer, key), value, f"{optim} {key}")
 
     # ---------------------------------------------------------------------------
     # Misc optimizer tests
