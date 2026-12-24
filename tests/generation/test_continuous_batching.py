@@ -1004,29 +1004,80 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         self.assertTrue((cache.get_recurrent_state(0, 0, kwargs=dict(kwargs))[allocator.read_trash_index] == 0).all())
         self.assertTrue((cache.get_conv_state(0, 0, kwargs=dict(kwargs))[allocator.read_trash_index] == 0).all())
 
-    def test_linear_attention_misaligned_states_raise(self) -> None:
-        """Each state is viewed in its own dtype from its byte offset. A float16 conv state of 3 elements would leave
-        the float32 recurrent state on a misaligned offset, so it is refused."""
-        with self.assertRaisesRegex(ValueError, "Misaligned linear attention states"):
-            _make_linear_allocator(layer_indices=[0], conv_dim=3, conv_kernel_size=2)
+    def test_linear_attention_extra_conv_states(self) -> None:
+        """Some layers keep more conv states than the others, like the per-layer embeddings of Qwen4-Exp: the inputs of
+        their dilated convolution and their n-gram context. They follow the recurrent state, keep all their inputs, and
+        each state is viewed in its own dtype from an offset aligned to its size, even after a float16 conv state of 3
+        elements. The states written are read back, and they overlap neither the other states nor the other layers."""
+        device = torch.device("cpu")
+        conv_meta = (torch.Size([1, 3, 2]), torch.float16, device)
+        recurrent_meta = (torch.Size([1, 2, 4, 4]), torch.float32, device)
+        dilated_conv_meta = (torch.Size([1, 4, 3]), torch.float16, device)
+        context_meta = (torch.Size([1, 2]), torch.int64, device)
+        allocator = LinearAttentionCacheAllocator(
+            index=0,
+            config=None,  # type: ignore
+            cached_tensor_meta={
+                0: [conv_meta, recurrent_meta],
+                1: [conv_meta, recurrent_meta, dilated_conv_meta, context_meta],
+            },
+            cache_dtype=torch.float16,
+            page_size=256,
+            layer_indices=[0, 1],
+            allow_block_sharing=False,
+        )
+        pool = _setup_cache_pool([allocator], num_sectors=2)
+        pool.allocate_sector(allocator.index)
+        cache = PagedAttentionCache.__new__(PagedAttentionCache)
+        cache.layer_to_allocator = {0: allocator, 1: allocator}
+        allocator.allocate_cache_to_request("a", 0, 1)
+        blocks = torch.tensor(allocator.block_table["a"])
+        kwargs = {"read_index": [blocks], "write_index": [blocks]}
+
+        # The conv states are returned as the conv sees them, the inputs last, and the n-gram context as token ids
+        self.assertEqual(tuple(cache.get_conv_state(1, 1, kwargs=dict(kwargs)).shape[1:]), (4, 3))
+        self.assertEqual(tuple(cache.get_conv_state(1, 2, kwargs=dict(kwargs)).shape[1:]), (2,))
+        with self.assertRaisesRegex(ValueError, "no conv state of index 1"):
+            cache.get_conv_state(0, 1, kwargs=dict(kwargs))
+
+        # Write every state of the block, then read them back
+        torch.manual_seed(0)
+        states = {
+            (0, 0): torch.randn(1, 3, 1).half(),
+            (1, 0): torch.randn(1, 3, 1).half(),
+            (1, 1): torch.randn(1, 4, 3).half(),
+            (1, 2): torch.tensor([[7, 2**40]]),
+        }
+        for (layer_idx, state_idx), state in states.items():
+            cache.get_conv_state(layer_idx, state_idx, kwargs=dict(kwargs)).index_copy_(0, blocks, state)
+        recurrent_states = {layer_idx: torch.randn(1, 2, 4, 4) for layer_idx in (0, 1)}
+        for layer_idx, recurrent_state in recurrent_states.items():
+            cache.get_recurrent_state(layer_idx, 0, kwargs=dict(kwargs)).index_copy_(0, blocks, recurrent_state)
+        for (layer_idx, state_idx), state in states.items():
+            torch.testing.assert_close(cache.get_conv_state(layer_idx, state_idx, kwargs=dict(kwargs))[blocks], state)
+        for layer_idx, recurrent_state in recurrent_states.items():
+            torch.testing.assert_close(
+                cache.get_recurrent_state(layer_idx, 0, kwargs=dict(kwargs))[blocks], recurrent_state
+            )
 
     @parameterized.expand(
         [
-            # (sequence lengths, whether each sequence has a cached state, conv kernel size)
-            ([3, 1, 5], [True, False, True], 2),
-            ([3, 1, 5], [True, True, False], 4),
-            ([1, 1, 1], [True, True, True], 4),  # decode tokens only
-            ([2, 6], [False, True], 7),  # sequences shorter than the kernel
+            # (sequence lengths, whether each sequence has a cached state, conv kernel size, dilation)
+            ([3, 1, 5], [True, False, True], 2, 1),
+            ([3, 1, 5], [True, True, False], 4, 1),
+            ([1, 1, 1], [True, True, True], 4, 1),  # decode tokens only
+            ([2, 6], [False, True], 7, 1),  # sequences shorter than the kernel
+            ([3, 1, 8], [True, False, True], 2, 3),  # like the per-layer embeddings of Qwen4-Exp
         ]
     )
     def test_conv1d_and_update_varlen(
-        self, lengths: list[int], has_previous: list[bool], conv_kernel_size: int
+        self, lengths: list[int], has_previous: list[bool], conv_kernel_size: int, dilation: int
     ) -> None:
         """Each packed sequence is convolved after the state at its read index (the zero-filled read trash if it has
         none), as if it was convolved alone. The last inputs it sees become its new cached state, at its write index,
         and the other cached states, including the read trash, are kept."""
         torch.manual_seed(0)
-        conv_dim, state_len, cache_size = 5, conv_kernel_size - 1, 6
+        conv_dim, state_len, cache_size = 5, (conv_kernel_size - 1) * dilation, 6
         weight, bias = torch.randn(conv_dim, conv_kernel_size), torch.randn(conv_dim)
         # The cache is channels-last, and handed out as [cache_size, conv_dim, state_len] like the paged cache does
         conv_state = torch.randn(cache_size, state_len, conv_dim).transpose(1, 2)
@@ -1038,13 +1089,15 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         cu_seq_lens_q = torch.tensor([0, *itertools.accumulate(lengths)], dtype=torch.int32)
 
         out = conv1d_and_update_varlen(
-            hidden_states, weight, bias, conv_state, cu_seq_lens_q, read_index, write_index, "silu"
+            hidden_states, weight, bias, conv_state, cu_seq_lens_q, read_index, write_index, "silu", dilation
         )
 
         bounds = cu_seq_lens_q.tolist()
         for i, (start, end) in enumerate(zip(bounds[:-1], bounds[1:])):
             window = torch.cat([old_conv_state[read_index[i]], hidden_states[:, start:end]], dim=-1)
-            expected = torch.nn.functional.conv1d(window[None], weight[:, None], bias, groups=conv_dim)[0]
+            expected = torch.nn.functional.conv1d(
+                window[None], weight[:, None], bias, groups=conv_dim, dilation=dilation
+            )[0]
             torch.testing.assert_close(out[:, start:end], torch.nn.functional.silu(expected))
             torch.testing.assert_close(conv_state[write_index[i]], window[:, -state_len:])
         untouched = [j for j in range(cache_size) if j not in write_index.tolist()]
@@ -1198,6 +1251,9 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
                     {"layer_types": ["indexed_attention"] * 2, "ple_layer_ids": None},
                     Qwen4ExpForCausalLM,
                 ),
+                # A linear attention layer with per-layer embeddings, which also cache their n-gram context and the
+                # inputs of their dilated convolution, then an indexed attention layer
+                ("hybrid_qsa", Qwen4ExpTextModelTester, {}, Qwen4ExpForCausalLM),
             ]
             for attn_implementation in ("eager", "sdpa")
         ]
@@ -1207,7 +1263,8 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
     ) -> None:
         """Test continuous batching on models with MLA layers: they cache two latents of different shapes rather than
         keys and values of shape [num_key_value_heads, head_dim], plus the indexer keys for indexed layers. Also test
-        attention layers whose indexer pools its keys into groups, which cache the states the indexer pools."""
+        attention layers whose indexer pools its keys into groups, which cache the states the indexer pools, next to
+        linear attention layers with per-layer embeddings."""
         torch.manual_seed(0)
         config = tester_class(self, **tester_kwargs).get_config()
         model = model_class(config).to(torch_device).eval()

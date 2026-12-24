@@ -45,6 +45,7 @@ from ...integrations.packed_indexer import (
 from ...integrations.packed_linear_attention import (
     supports_packed_inference_conv1d,
     supports_packed_inference_gated_delta_rule,
+    supports_packed_inference_token_history,
 )
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_layers import GradientCheckpointingLayer
@@ -826,6 +827,63 @@ def _find_nth_prime_after(start: int, count: int) -> int:
     return prime
 
 
+@supports_packed_inference_token_history
+def token_history_forward(
+    input_ids: torch.Tensor,
+    cache: Cache | None,
+    layer_idx: int,
+    context_len: int,
+    fill_value: int,
+    state_idx: int = 0,
+    **kwargs,
+) -> tuple[torch.Tensor, torch.Tensor | None, slice | torch.Tensor]:
+    """
+    Prepends to the token ids the last `context_len` tokens of the previous forward pass, and stores the last
+    `context_len` tokens for the next one. The previous tokens are stored like a conv state in `cache`.
+
+    Args:
+        input_ids (`torch.Tensor` of shape `(batch_size, seq_len)`):
+            The token ids of the forward pass.
+        cache (`Cache`, *optional*):
+            The cache holding the previous tokens, updated in place.
+        layer_idx (`int`):
+            The index of the layer in `cache`.
+        context_len (`int`):
+            The number of previous tokens to prepend.
+        fill_value (`int`):
+            The token id prepended where there are no previous tokens.
+        state_idx (`int`, *optional*, defaults to 0):
+            Which of the layer's conv states holds the previous tokens.
+        kwargs:
+            May hold `seq_idx`, the index of the sequence of each token, when sequences are packed.
+
+    Returns:
+        `tuple` of the token history, of shape `(batch_size, context_len + seq_len)`, the index of the sequence of each
+        token in it if sequences are packed, and the positions of the token ids in it.
+    """
+    # This is a trick to store the previous N=context_len `input_ids` - indeed the manipulations are identical to storing
+    # a past conv_state, so we can use an additional conv_states inside the Cache for it
+    cached_ctx = cache.get_conv_state(layer_idx, state_idx=state_idx) if cache is not None else None
+
+    if cached_ctx is not None:
+        previous_context = cached_ctx.clone()
+    else:
+        previous_context = input_ids.new_full((input_ids.shape[0], context_len), fill_value)
+
+    # Store the current input_ids for the next forward
+    if cache is not None:
+        input_ids_to_cache = input_ids
+        # In the case where `input_ids` would be smaller than `context_len`, the `update_conv_state` will pad with zeros, whereas
+        # here we want to pad with `fill_value`, so we do it explicitly
+        if cached_ctx is None and input_ids.shape[1] < context_len:
+            input_ids_to_cache = torch.nn.functional.pad(
+                input_ids_to_cache, (context_len - input_ids.shape[1], 0), value=fill_value
+            )
+        _ = cache.update_conv_state(input_ids_to_cache, layer_idx, state_idx=state_idx, conv_kernel_size=context_len)
+
+    return torch.cat([previous_context, input_ids], dim=-1), kwargs.get("seq_idx"), slice(context_len, None)
+
+
 class Qwen4MoeTextNGramEmbedding(nn.Module):
     def __init__(self, config: Qwen4MoeTextConfig, embedding_dim: int, layer_idx: int, ple_layer_index: int = 0):
         super().__init__()
@@ -888,33 +946,12 @@ class Qwen4MoeTextNGramEmbedding(nn.Module):
     def forward(
         self, input_ids: torch.Tensor, cache: Cache | None, **kwargs: Unpack[TransformersKwargs]
     ) -> torch.Tensor:
-        input_ids = input_ids.long()
-        # This is a trick to store the previous N=self.context_len `input_ids` - indeed the manipulations are identical to storing
-        # a past conv_state, so we can use an additional conv_states inside the Cache for it
-        cached_ctx = cache.get_conv_state(self.layer_idx, state_idx=2) if cache is not None else None
-
-        if cached_ctx is not None:
-            previous_context = cached_ctx.clone()
-        else:
-            previous_context = input_ids.new_full((input_ids.shape[0], self.context_len), self.eos_token_id)
-
-        # Store the current input_ids for the next forward
-        if cache is not None:
-            input_ids_to_cache = input_ids
-            # In the case where `input_ids` would be smaller than `self.context_len`, the `update_conv_state` will pad with zeros, whereas
-            # here we want to pad with eos, so we do it explicitly
-            if cached_ctx is None and input_ids.shape[1] < self.context_len:
-                input_ids_to_cache = torch.nn.functional.pad(
-                    input_ids_to_cache, (self.context_len - input_ids.shape[1], 0), value=self.eos_token_id
-                )
-            _ = cache.update_conv_state(
-                input_ids_to_cache, self.layer_idx, state_idx=2, conv_kernel_size=self.context_len
-            )
-
         # Get full token history
-        token_history = torch.cat([previous_context, input_ids], dim=-1)
+        token_history, seq_idx, token_positions = token_history_forward(
+            input_ids.long(), cache, self.layer_idx, self.context_len, self.eos_token_id, state_idx=2, **kwargs
+        )
         shifted_tokens = [
-            self._shift_right_ignore_eos(token_history, shift, **kwargs) for shift in range(self.ngram_size)
+            self._shift_right_ignore_eos(token_history, shift, seq_idx=seq_idx) for shift in range(self.ngram_size)
         ]
 
         blocks = []
@@ -932,13 +969,46 @@ class Qwen4MoeTextNGramEmbedding(nn.Module):
             ngram_ids = torch.remainder(mixed_ids.unsqueeze(-1), head_vocab_sizes.view(1, 1, -1))
             blocks.append(ngram_ids + head_offsets.view(1, 1, -1))
 
-        ngram_ids = torch.cat(blocks, dim=-1)[:, -input_ids.shape[1] :]
+        ngram_ids = torch.cat(blocks, dim=-1)[:, token_positions]
         # We need explicit device placement here, as the embedding may be skipped from device_map completely (we just need to be
         # careful in the case of offloading to disk)
         execution_device = (
             self.ngram_embedding.weight.device if self.ngram_embedding.weight.device.type != "meta" else None
         )
         return self.ngram_embedding(ngram_ids.to(execution_device)).to(ngram_ids.device).flatten(-2)
+
+
+# TODO: Add integration into the decode path (`update_conv1d`) so that `causal_conv1d_forward` can be used instead
+@supports_packed_inference_conv1d
+def dilated_causal_conv1d_forward(
+    conv1d: nn.Conv1d,
+    hidden_states: torch.Tensor,
+    cache: Cache | None,
+    layer_idx: int,
+    activation: str | None = None,
+    state_idx: int = 0,
+    **kwargs,
+) -> torch.Tensor:
+    """
+    Dilated version of `causal_conv1d_forward`, with the same signature. Its conv state keeps the last
+    `(kernel_size - 1) * dilation` inputs.
+    """
+    seq_len = hidden_states.shape[-1]
+    weight = conv1d.weight.squeeze(1)
+    dilation = conv1d.dilation[0]
+
+    if cache is not None:
+        hidden_states = cache.update_conv_state(
+            hidden_states, layer_idx, state_idx=state_idx, conv_kernel_size=(conv1d.kernel_size[0] - 1) * dilation
+        )
+
+    hidden_states = causal_conv1d_fn(
+        hidden_states, weight, conv1d.bias, activation=activation, dilation=dilation, **kwargs
+    )
+    # Drop the previous states prepended by the cache
+    if cache is not None:
+        hidden_states = hidden_states[:, :, -seq_len:]
+    return hidden_states
 
 
 @use_kernelized_func(causal_conv1d_fn)
@@ -960,7 +1030,6 @@ class Qwen4MoeTextPLELayer(nn.Module):
         self.ple_embedding = Qwen4MoeTextNGramEmbedding(config, ple_embed_dim, layer_idx, ple_layer_index)
         conv_kernel_size = config.ple_conv_kernel_size
         conv_dilation = config.ngram_size
-        self.short_conv_state_len = (conv_kernel_size - 1) * conv_dilation
         self.key_proj = nn.Linear(ple_embed_dim, hc_hidden_size, bias=False)
         self.value_proj = nn.Linear(ple_embed_dim, self.hidden_size, bias=False)
         self.norm_key = Qwen4MoeTextRMSNorm(hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps)
@@ -978,24 +1047,9 @@ class Qwen4MoeTextPLELayer(nn.Module):
     def _short_conv(
         self, hidden_states: torch.Tensor, cache: Cache | None, **kwargs: Unpack[TransformersKwargs]
     ) -> torch.Tensor:
-        # TODO: Add integration into the decode path (`update_conv1d`) so we can remove this private wrapper
-        seq_len = hidden_states.shape[1]
-        hidden_states = hidden_states.transpose(1, 2)
-        weight = self.conv1d.weight.squeeze(1)
-        dilation = self.conv1d.dilation[0]
-
-        if cache is not None:
-            hidden_states = cache.update_conv_state(
-                hidden_states, self.layer_idx, state_idx=1, conv_kernel_size=self.short_conv_state_len
-            )
-
-        hidden_states = causal_conv1d_fn(
-            hidden_states, weight, self.conv1d.bias, activation="silu", dilation=dilation, **kwargs
+        hidden_states = dilated_causal_conv1d_forward(
+            self.conv1d, hidden_states.transpose(1, 2), cache, self.layer_idx, activation="silu", state_idx=1, **kwargs
         )
-        # Drop the previous states prepended by the cache
-        if cache is not None:
-            hidden_states = hidden_states[:, :, -seq_len:]
-
         return hidden_states.transpose(1, 2)
 
     @force_accelerate_hooks("conv1d")
