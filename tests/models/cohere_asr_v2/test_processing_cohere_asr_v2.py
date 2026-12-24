@@ -13,14 +13,18 @@
 # limitations under the License.
 """Testing suite for the Cohere ASR v2 processor."""
 
+import os
+import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
+from huggingface_hub import snapshot_download
 from jinja2.exceptions import TemplateError
 from parameterized import parameterized
 
 from transformers import CohereAsrV2Processor, is_torch_available
-from transformers.testing_utils import require_torchaudio
+from transformers.testing_utils import require_tokenizers, require_torchaudio
 
 from ...test_processing_common import ProcessorTesterMixin
 
@@ -51,6 +55,18 @@ class CohereAsrV2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.processor = self.get_processor()
         self.audio = np.zeros(16000, dtype=np.float32)
         self.blank_id = self.processor.alignment_tokenizer.convert_tokens_to_ids("▁")
+
+    @require_tokenizers
+    def test_offline_load_keeps_alignment_tokenizer(self):
+        # Reproducer for https://github.com/huggingface/transformers/issues/52195
+        # The alignment tokenizer has no `config.json`, so offline it used to fall back to the root tokenizer.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.dict(os.environ, {"HF_XET_CACHE": tmpdir}):
+                snapshot_download(self.model_id, cache_dir=tmpdir)
+                with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+                    processor = CohereAsrV2Processor.from_pretrained(self.model_id, cache_dir=tmpdir)
+        self.assertEqual(processor.alignment_tokenizer.vocab_size, 14716)
+        self.assertEqual(processor.tokenizer.vocab_size, 16384)
 
     @parameterized.expand([(1, "np"), (1, "pt"), (2, "np"), (2, "pt")])
     def test_apply_chat_template_audio(self, batch_size: int, return_tensors: str):

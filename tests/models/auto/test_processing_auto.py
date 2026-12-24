@@ -18,7 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from shutil import copyfile
+from shutil import copyfile, rmtree
 
 from huggingface_hub import snapshot_download, upload_folder
 
@@ -63,7 +63,6 @@ from transformers.testing_utils import (
     TemporaryHubRepo,
     get_tests_dir,
     is_staging_test,
-    require_scipy,
     require_tokenizers,
     require_torch,
     require_torchvision,
@@ -316,18 +315,22 @@ class AutoFeatureExtractorTest(unittest.TestCase):
         self.assertEqual(new_tokenizer.__class__.__name__, "NewTokenizerFast")
 
     @require_tokenizers
-    @require_scipy
-    def test_load_fallback_subfolder_remote_code(self):
-        # Reproducer for https://github.com/huggingface/transformers/pull/46592
-        # physical-intelligence/fast declares a `bpe_tokenizer` attribute (not `tokenizer`),
-        # so _load_tokenizer_from_pretrained tries to load from a `bpe_tokenizer` subfolder.
-        # The tokenizer files are actually at the repo root, so the fallback path must kick in.
+    def test_missing_additional_tokenizer_subfolder_raises(self):
+        # Additional tokenizers are loaded from their own subfolder (e.g. `decoder_tokenizer`).
+        # A missing subfolder must fail instead of falling back to the root tokenizer.
+        class DualTokenizerProcessor(ProcessorMixin):
+            def __init__(self, tokenizer, decoder_tokenizer):
+                super().__init__(tokenizer, decoder_tokenizer)
+
+        tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/tiny-random-BertForMaskedLM")
+        decoder_tokenizer = AutoTokenizer.from_pretrained("openai-community/gpt2")
+
         with tempfile.TemporaryDirectory() as tmp_dir:
-            processor = AutoProcessor.from_pretrained(
-                "physical-intelligence/fast", trust_remote_code=True, cache_dir=tmp_dir
-            )
-        self.assertIsNotNone(processor)
-        self.assertTrue(hasattr(processor, "bpe_tokenizer"))
+            processor = DualTokenizerProcessor(tokenizer=tokenizer, decoder_tokenizer=decoder_tokenizer)
+            processor.save_pretrained(tmp_dir)
+            rmtree(os.path.join(tmp_dir, "decoder_tokenizer"))
+            with self.assertRaises(ValueError):
+                DualTokenizerProcessor.from_pretrained(tmp_dir)
 
     def test_new_processor_registration(self):
         try:

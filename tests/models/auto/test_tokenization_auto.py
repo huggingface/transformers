@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+from huggingface_hub import snapshot_download
 from parameterized import parameterized
 
 import transformers
@@ -595,6 +596,21 @@ class AutoTokenizerTest(unittest.TestCase):
         tokenizer = AutoTokenizer.from_pretrained("sshleifer/tiny-mbart")
         self.assertIsInstance(tokenizer, TokenizersBackend)
         self.assertTrue(tokenizer.is_fast)
+
+    @require_tokenizers
+    def test_auto_tokenizer_offline_subfolder_without_config(self):
+        # Reproducer for https://github.com/huggingface/transformers/issues/52195
+        # `alignment_tokenizer` has no `config.json`; offline, the tokenizer must load from its subfolder
+        # rather than raise and let a processor fall back to the root tokenizer.
+        repo_id = "hf-internal-testing/tiny-processor-cohere-transcribe-2.0"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with unittest.mock.patch.dict(os.environ, {"HF_XET_CACHE": tmpdir}):
+                snapshot_download(repo_id, cache_dir=tmpdir)
+                with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+                    tokenizer = AutoTokenizer.from_pretrained(
+                        repo_id, subfolder="alignment_tokenizer", cache_dir=tmpdir, local_files_only=True
+                    )
+        self.assertEqual(tokenizer.vocab_size, 14716)
 
     def test_auto_tokenizer_fast_no_slow(self):
         tokenizer = AutoTokenizer.from_pretrained("Salesforce/ctrl")

@@ -2045,33 +2045,19 @@ class ProcessorMixin(PushToHubMixin):
         cls, sub_processor_type, pretrained_model_name_or_path, subfolder="", **kwargs
     ):
         """
-        Load a tokenizer attribute from given `model_id`. If processor has custom tokenizer,
-        try loading it from subfolder with fallback to `model_id` root.
+        Load a tokenizer attribute from given `model_id`. The primary tokenizer is loaded from `subfolder`,
+        additional tokenizers (e.g., "decoder_tokenizer") from the matching subfolder.
         """
         auto_processor_class = MODALITY_TO_AUTOPROCESSOR_MAPPING["tokenizer"]
         if sub_processor_type == "tokenizer":
-            # Primary tokenizer: load from root
-            tokenizer = auto_processor_class.from_pretrained(
-                pretrained_model_name_or_path, subfolder=subfolder, **kwargs
-            )
+            # Primary tokenizer: load from subfolder
+            tokenizer_subfolder = subfolder
         else:
             # Additional tokenizer: load from subfolder (e.g., "decoder_tokenizer")
             tokenizer_subfolder = os.path.join(subfolder, sub_processor_type) if subfolder else sub_processor_type
-            try:
-                tokenizer = auto_processor_class.from_pretrained(
-                    pretrained_model_name_or_path, subfolder=tokenizer_subfolder, **kwargs
-                )
-            except (OSError, ValueError):
-                fallback_folder = "the root directory" if not subfolder else f"subfolder `{subfolder}`"
-                logger.warning(
-                    f"Could not load tokenizer from subfolder `{tokenizer_subfolder}`. "
-                    f"Falling back to loading from {fallback_folder}. "
-                    f"This behavior is deprecated and will be removed in a future version."
-                )
-                tokenizer = auto_processor_class.from_pretrained(
-                    pretrained_model_name_or_path, subfolder=subfolder, **kwargs
-                )
-        return tokenizer
+        return auto_processor_class.from_pretrained(
+            pretrained_model_name_or_path, subfolder=tokenizer_subfolder, **kwargs
+        )
 
     @classmethod
     def _resolve_subprocessors(cls, pretrained_model_name_or_path, processor_dict, **kwargs):
