@@ -73,7 +73,7 @@ RUN uv pip install pytesseract decord scipy scikit-learn sentencepiece sacremose
 RUN uv pip install pretty_midi essentia resampy Levenshtein av phonemizer invisible_watermark schedulefree parameterized mistral-common --no-cache-dir
 
 RUN uv pip install gguf hqq fp-quant compressed_tensors bitsandbytes --no-cache-dir --extra-index-url https://download.pytorch.org/whl/xpu "torch==2.15.0+xpu" "triton==3.9.0"
-RUN uv pip install "git+https://github.com/ModelCloud/GPTQModel.git@b1df872e89b0fb1262c73ec03f7b846246b1cf16" --no-cache-dir
+RUN uv pip install "git+https://github.com/ModelCloud/GPTQModel.git@3eb3e28aee845c6c8292ff9240805eda6d95b7e8" --no-cache-dir
 RUN uv pip install auto-round --no-cache-dir
 RUN uv pip install hf_transfer optimum-quanto optimum hf-doc-builder transformers[dev] diffusers trl sentence_transformers pytorch_msssim peft --no-cache-dir
 RUN uv pip install --upgrade --no-deps diffusers
