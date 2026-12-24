@@ -22,6 +22,7 @@ from tests._helpers import _config_zero_init, floats_tensor, ids_tensor
 from tests.model_tester_config import ModelTesterConfigMixin
 from tests.test_configuration_common import ConfigTester
 from tests.test_modeling_common import ModelTesterMixin
+from tests.unittest_compat import UnittestCompatMixin
 from transformers import DacConfig, HiggsAudioV2TokenizerConfig, HubertConfig
 from transformers.testing_utils import (
     is_torch_available,
@@ -101,7 +102,7 @@ class HiggsAudioV2TokenizerModelTester(ModelTesterConfigMixin):
 
 @require_torch
 @require_torchaudio
-class HiggsAudioV2TokenizerModelTest(ModelTesterMixin, unittest.TestCase):
+class HiggsAudioV2TokenizerModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = HiggsAudioV2TokenizerModelTester
 
     all_model_classes = (HiggsAudioV2TokenizerModel,) if is_torch_available() else ()

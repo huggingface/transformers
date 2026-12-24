@@ -440,8 +440,8 @@ def _compile_constant_helpers():
     return cases
 
 
-@require_torch
 @parameterized.expand(_compile_constant_helpers())
+@require_torch
 def test_availability_helpers_are_compile_safe(helper_name: str, args: tuple):
     """
     These helpers get called from inside `torch.compile`d regions — e.g. `is_dtensor`, which every MoE

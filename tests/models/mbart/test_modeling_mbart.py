@@ -685,7 +685,7 @@ class MBartStandaloneDecoderModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class MBartStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class MBartStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = MBartStandaloneDecoderModelTester
 
     all_model_classes = (MBartDecoder, MBartForCausalLM) if is_torch_available() else ()

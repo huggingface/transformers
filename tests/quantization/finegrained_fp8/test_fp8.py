@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import tempfile
 import unittest
 from contextlib import ExitStack, contextmanager
@@ -26,6 +27,7 @@ from transformers import (
     FineGrainedFP8Config,
     OPTForCausalLM,
 )
+from transformers.integrations.finegrained_fp8 import Fp8Dequantize
 from transformers.quantizers.quantizer_finegrained_fp8 import FineGrainedFP8HfQuantizer
 from transformers.testing_utils import (
     get_device_properties,
@@ -720,3 +722,70 @@ class FP8ModulesToNotConvertTest(unittest.TestCase):
                 device_map="cpu",
             )
         self.assertEqual(model.model.layers[0].self_attn.conv1d.weight.dtype, torch.float32)
+
+    @patch.object(FineGrainedFP8HfQuantizer, "validate_environment", lambda *args, **kwargs: None)
+    def test_dequantized_weights_not_named_weight_take_the_requested_dtype(self):
+        # The checkpoint's bf16 `sconv.static_w` and `sconv.weight_proj` load as `sconv.static_weight` and
+        # `sconv.weight_proj.weight`
+        from transformers import Inkling2ForCausalLM, Inkling2TextConfig
+
+        config = Inkling2TextConfig(
+            vocab_size=64, unpadded_vocab_size=64, eos_token_id=2, hidden_size=32, intermediate_size=32,
+            moe_intermediate_size=16, n_routed_experts=8, num_hidden_layers=2, layer_types=["hybrid_sliding", "hybrid"],
+            num_attention_heads=2, num_key_value_heads=2, head_dim=16, swa_num_attention_heads=2,
+            swa_num_key_value_heads=2, swa_head_dim=16,
+        )  # fmt: skip
+        with tempfile.TemporaryDirectory() as tmp:
+            Inkling2ForCausalLM(config).to(torch.bfloat16).save_pretrained(f"{tmp}/bf16")
+            quantized = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/bf16", quantization_config=FineGrainedFP8Config(weight_block_size=(16, 16)), device_map="cpu"
+            )
+            quantized.save_pretrained(f"{tmp}/fp8")
+            model = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/fp8",
+                quantization_config=FineGrainedFP8Config(dequantize=True),
+                dtype=torch.float32,
+                device_map="cpu",
+            )
+        self.assertEqual({param.dtype for param in model.parameters()}, {torch.float32})
+
+
+class Fp8DequantizeTest(unittest.TestCase):
+    def test_dequantize_partial_block(self):
+        # Verify 576 rows with 128-block size (DeepSeek MLA kv_a_proj shape)
+        block = 128
+        rows, cols = 576, 256
+        scale_m, scale_n = math.ceil(rows / block), math.ceil(cols / block)
+
+        q = torch.randint(-100, 100, (rows, cols), dtype=torch.float32)
+        scales = torch.rand((scale_m, scale_n), dtype=torch.float32)
+
+        config = FineGrainedFP8Config(weight_block_size=[block, block])
+        quantizer = FineGrainedFP8HfQuantizer(config)
+
+        dequantizer = Fp8Dequantize(hf_quantizer=quantizer)
+        got = dequantizer._dequantize_one(q, scales, output_dtype=torch.float32)
+
+        expected_s = scales.repeat_interleave(block, 0).repeat_interleave(block, 1)[:rows, :cols]
+        expected = q * expected_s
+
+        torch.testing.assert_close(got, expected)
+
+    def test_dequantize_exact_division_different_block_size(self):
+        block = 128
+        rows, cols = 192, 256
+        scale_m, scale_n = math.ceil(rows / block), math.ceil(cols / block)
+
+        q = torch.randint(-100, 100, (rows, cols), dtype=torch.float32)
+        scales = torch.rand((scale_m, scale_n), dtype=torch.float32)
+
+        config = FineGrainedFP8Config(weight_block_size=[block, block])
+        quantizer = FineGrainedFP8HfQuantizer(config)
+
+        dequantizer = Fp8Dequantize(hf_quantizer=quantizer)
+        got = dequantizer._dequantize_one(q, scales, output_dtype=torch.float32)
+
+        expected_s = scales.repeat_interleave(block, 0).repeat_interleave(block, 1)[:rows, :cols]
+        expected = q * expected_s
+
+        torch.testing.assert_close(got, expected)

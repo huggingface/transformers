@@ -1297,6 +1297,27 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         model_state = model_fused.state_dict()
         torch.testing.assert_close(model_state["layers.0.self_attn.qkv_proj.weight"], qkv_weight)
 
+    def test_rope_permute_grouped_query_attention(self):
+        # 4 query heads and 2 key heads of size 4: each head is permuted on its own, so `k_proj` needs 2 heads, not 4
+        config = SimpleNamespace(num_attention_heads=4, num_key_value_heads=2, head_dim=4)
+        permute_op = PermuteForRope()
+        raw_q = torch.arange(16.0)[:, None].repeat(1, 3)
+        raw_k = torch.arange(8.0)[:, None].repeat(1, 3)
+
+        q = permute_op._permute_for_rope(raw_q, config)
+        k = permute_op._permute_for_rope(raw_k, config)
+        # interleaved (x0, y0, x1, y1) -> half-split (x0, x1, y0, y1) inside each head
+        self.assertEqual(q[:, 0].tolist(), [0, 2, 1, 3, 4, 6, 5, 7, 8, 10, 9, 11, 12, 14, 13, 15])
+        self.assertEqual(k[:, 0].tolist(), [0, 2, 1, 3, 4, 6, 5, 7])
+
+        reverse_op = permute_op.reverse_op
+        torch.testing.assert_close(reverse_op._permute_for_rope(q, config), raw_q)
+        torch.testing.assert_close(reverse_op._permute_for_rope(k, config), raw_k)
+
+        # without `head_dim` in the config, the head count is `num_attention_heads` as before
+        config = SimpleNamespace(num_attention_heads=4)
+        torch.testing.assert_close(permute_op._permute_for_rope(raw_q, config), q)
+
     def test_split_to_target_parameter_sizes(self):
         model = DummyModelWithNorm(PreTrainedConfig(), attention_shapes=((4, 2), (2, 2), (2, 2)))
         fused = torch.arange(16.0).reshape(8, 2)

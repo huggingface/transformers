@@ -107,6 +107,7 @@ from .logits_process import (
     TopPLogitsWarper,
     TypicalLogitsWarper,
     UnbatchedClassifierFreeGuidanceLogitsProcessor,
+    best_effort_equal,
 )
 from .stopping_criteria import (
     ConfidenceCriteria,
@@ -1621,8 +1622,9 @@ class GenerationMixin(ContinuousMixin):
                 )
             )
 
-        # TODO (joao): find a strategy to specify the order of the processors
-        processors = self._merge_criteria_processor_list(processors, logits_processor)
+        # Record the index before adding logits warpers, watermarking and normalization as those should always be applied
+        # last if any custom processors are present
+        custom_insert_idx = len(processors) if len(logits_processor) > 0 else None
 
         # Processors previously known as `LogitsWarpers`, only applied with sampling strategies
         if generation_config.do_sample:
@@ -1681,10 +1683,15 @@ class GenerationMixin(ContinuousMixin):
                     self.config.get_text_config().vocab_size, device
                 )
             )
-
         # `LogitNormalization` should always be the last logit processor, when present
         if generation_config.renormalize_logits is True:
             processors.append(LogitNormalization())
+
+        # Note: it's very important to merge with the user-provided `logits_processor` at the very end, to avoid adding the same
+        # processors twice
+        processors = self._merge_criteria_processor_list(
+            processors, logits_processor, custom_insert_idx=custom_insert_idx
+        )
         return processors
 
     def _get_stopping_criteria(
@@ -1729,38 +1736,49 @@ class GenerationMixin(ContinuousMixin):
         self,
         default_list: LogitsProcessorList | StoppingCriteriaList,
         custom_list: LogitsProcessorList | StoppingCriteriaList,
+        custom_insert_idx: int | None = None,
     ) -> LogitsProcessorList | StoppingCriteriaList:
         """
         Merge user-defined processors/criteria with the ones instantiated inside `generate`. In case the same
-        processor/criteria is present on both lists, use the user-defined one.
+        processor/criteria is present on both lists, use the user-defined one. If `custom_insert_idx`, any `custom_list`
+        entry that does not match an entry in `default_list` will be added at index `custom_insert_idx` instead of the end.
 
         (Note: up to v4.49.0, this function threw an exception is the same logit processor was found twice.)
         """
         if len(custom_list) == 0:
             return default_list
 
-        final_list = type(default_list)()
+        final_list = []
         for default in default_list:
             using_custom = False
             for custom in custom_list:
                 if type(custom) is type(default):
-                    object_type = "stopping criteria" if isinstance(custom, StoppingCriteria) else "logits processor"
-                    logger.warning_once(
-                        f"A custom {object_type} of type {type(custom)} has been passed to `.generate()`, but it "
-                        f"was also created in `.generate()`, given its parameterization. The custom {type(custom)} "
-                        f"will take precedence. Please check the docstring of {type(custom)} to see related "
-                        "`.generate()` flags."
-                    )
+                    # Only warn if the two instances are actually different
+                    if not best_effort_equal(custom, default):
+                        object_type = (
+                            "stopping criteria" if isinstance(custom, StoppingCriteria) else "logits processor"
+                        )
+                        logger.warning_once(
+                            f"A custom {object_type} of type {type(custom).__name__} has been passed to `.generate()`, but it "
+                            f"was also created in `.generate()`, given its parameterization. The custom {type(custom).__name__} "
+                            f"will take precedence. Please check the docstring of {type(custom).__name__} to see related "
+                            "`.generate()` flags."
+                        )
                     final_list.append(custom)
                     using_custom = True
                     break
             if not using_custom:
                 final_list.append(default)
 
-        for custom in custom_list:
-            if custom not in final_list:
-                final_list.append(custom)
-        return final_list
+        # Any custom that did not match a default one
+        extra_customs = [x for x in custom_list if x not in final_list]
+        # Maybe add them at a specific index to avoid issues with other processors
+        if custom_insert_idx is not None:
+            final_list = final_list[:custom_insert_idx] + extra_customs + final_list[custom_insert_idx:]
+        else:
+            final_list = final_list + extra_customs
+        # Recast to the correct type
+        return type(default_list)(final_list)
 
     def compute_transition_scores(
         self: "GenerativePreTrainedModel",
@@ -1995,15 +2013,7 @@ class GenerationMixin(ContinuousMixin):
         self: "GenerativePreTrainedModel", generation_config, input_ids_length, has_default_max_length
     ):
         """Performs validation related to the resulting generated length"""
-        # 1. Max length warnings related to poor parameterization
-        if has_default_max_length and generation_config.max_new_tokens is None:
-            # 20 is the default max_length of the generation config
-            warnings.warn(
-                f"Using the model-agnostic default `max_length` (={generation_config.max_length}) to control the "
-                "generation length. We recommend setting `max_new_tokens` to control the maximum length of the "
-                "generation.",
-                UserWarning,
-            )
+        # 1. Max length error
         if input_ids_length >= generation_config.max_length:
             input_ids_string = "decoder_input_ids" if self.config.is_encoder_decoder else "input_ids"
             raise ValueError(
@@ -2049,13 +2059,6 @@ class GenerationMixin(ContinuousMixin):
         """Prepared max and min length in generation configs to avoid clashes between similar attributes"""
 
         if generation_config.max_new_tokens is not None:
-            if not has_default_max_length and generation_config.max_length is not None:
-                logger.warning(
-                    f"Both `max_new_tokens` (={generation_config.max_new_tokens}) and `max_length`(="
-                    f"{generation_config.max_length}) seem to have been set. `max_new_tokens` will take precedence. "
-                    "Please refer to the documentation for more information. "
-                    "(https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)"
-                )
             generation_config.max_length = generation_config.max_new_tokens + input_ids_length
 
         # If both `inputs_embeds` and `input_ids` are passed, we correct length with `inputs_tensor.shape`
@@ -2075,13 +2078,6 @@ class GenerationMixin(ContinuousMixin):
 
         # same for min length
         if generation_config.min_new_tokens is not None:
-            if not has_default_min_length:
-                logger.warning(
-                    f"Both `min_new_tokens` (={generation_config.min_new_tokens}) and `min_length`(="
-                    f"{generation_config.min_length}) seem to have been set. `min_new_tokens` will take precedence. "
-                    "Please refer to the documentation for more information. "
-                    "(https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)"
-                )
             generation_config.min_length = generation_config.min_new_tokens + input_ids_length
 
         elif (
@@ -2122,6 +2118,10 @@ class GenerationMixin(ContinuousMixin):
         # with ``strict=True``. deepcopy can only be processed if ``strict=False``.
         generation_config = copy.deepcopy(generation_config)
 
+        # Lengths set by the user: once the defaults are merged, we can't tell them apart
+        user_max_length = kwargs.get("max_length") or generation_config.max_length
+        user_min_length = kwargs.get("min_length") or generation_config.min_length
+
         # First set values from the loaded `self.generation_config`, then set default values (BC)
         #
         # Only update values that are `None`, i.e. these values were not explicitly set by users to `generate()`,
@@ -2134,6 +2134,29 @@ class GenerationMixin(ContinuousMixin):
 
         # Finally, if there are any kwargs, update config with it -> highest priority at the end
         model_kwargs = generation_config.update(**kwargs)
+
+        if generation_config.max_new_tokens is not None:
+            if user_max_length is not None:
+                logger.warning(
+                    f"Both `max_new_tokens` (={generation_config.max_new_tokens}) and `max_length`(="
+                    f"{user_max_length}) seem to have been set. `max_new_tokens` will take precedence. "
+                    "Please refer to the documentation for more information. "
+                    "(https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)"
+                )
+        elif user_max_length is None and self.generation_config.max_length is None:
+            warnings.warn(
+                f"Using the model-agnostic default `max_length` (={generation_config.max_length}) to control the "
+                "generation length. We recommend setting `max_new_tokens` to control the maximum length of the "
+                "generation.",
+                UserWarning,
+            )
+        if generation_config.min_new_tokens is not None and user_min_length is not None:
+            logger.warning(
+                f"Both `min_new_tokens` (={generation_config.min_new_tokens}) and `min_length`(="
+                f"{user_min_length}) seem to have been set. `min_new_tokens` will take precedence. "
+                "Please refer to the documentation for more information. "
+                "(https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)"
+            )
 
         # Related to #40039: prior to this PR, models with sliding window attention were forced to have
         # `cache_implementation="hybrid"` (the static sliding window cache). For these models, we now want to use
