@@ -128,9 +128,10 @@ class SpatialLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertIsInstance(reloaded, SpatialLMProcessor)
         self.assertEqual(reloaded.chat_template, processor.chat_template)
         kwargs = {"text": "<|point_pad|>Hi", "point_clouds": self.prepare_point_clouds()[0], "return_tensors": "np"}
-        expected = processor(**kwargs)
-        for name, value in reloaded(**kwargs).items():
-            np.testing.assert_array_equal(value, expected[name])
+        expected, actual = processor(**kwargs), reloaded(**kwargs)
+        self.assertEqual(set(actual), set(expected))
+        for name, value in expected.items():
+            np.testing.assert_array_equal(actual[name], value)
 
     def test_truncated_point_tokens(self):
         with self.assertRaisesRegex(ValueError, "Mismatch in `point` token count"):

@@ -39,9 +39,9 @@ The original SpatialLM1.1 checkpoints, [SpatialLM1.1-Qwen-0.5B](https://huggingf
 - The prompt must contain the definition of the elements that the model writes, as in the example below. Replace the task by `Detect walls, doors, windows.` or `Detect boxes.` to detect fewer elements, or replace `boxes` by categories such as `bed, chair`.
 - [`AutoProcessor`] can't be used with the original checkpoints, because they don't have the configuration of a processor. Create a [`SpatialLMProcessor`] as in the example below. Once it is saved with [`~ProcessorMixin.save_pretrained`], [`AutoProcessor`] can load it.
 - The chat template of the checkpoints only supports messages whose content is a string.
-- The number of tokens of a point cloud depends on its size. [`SpatialLMProcessor`] repeats the `<|point_pad|>` token as many times as needed. Each prompt can only have one point cloud.
+- The number of tokens of a point cloud depends on its size. [`SpatialLMProcessor`] repeats the `<|point_pad|>` token as many times as needed. Each prompt can only have one point cloud, but the prompts of a batch can have different ones.
 - For training, set the labels of the `<|point_pad|>` and padding tokens to `-100`, so that the loss ignores them.
-- The encoder is loaded in full precision, whatever the `dtype` of the language model. Flash attention is only available for the language model, with `attn_implementation={"text_config": "flash_attention_2"}`.
+- The encoder is loaded in full precision, whatever the `dtype` of the language model. It does not support flash attention, which only takes half precision.
 - The Qwen checkpoint is used with the system message of the example below, and the Llama checkpoint without a system message. The chat template of the Llama checkpoint already adds the `<|begin_of_text|>` token. Tokenize with [`~ProcessorMixin.apply_chat_template`] as in the example, because tokenizing the formatted text separately adds it a second time.
 - During training, the space-filling curves that order the points are shuffled in each stage of the encoder. The original implementation also shuffles them during inference, which makes its outputs random even with greedy decoding.
 
