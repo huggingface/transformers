@@ -32,6 +32,7 @@ from tqdm.contrib.logging import logging_redirect_tqdm
 
 from ...configuration_utils import PretrainedConfig
 from ...generation.configuration_utils import ContinuousBatchingConfig, GenerationConfig
+from ...modeling_flash_attention_utils import find_head_dims_unsupported_by_flash
 from ...utils.generic import is_flash_attention_requested
 from ...utils.import_utils import is_flash_attn_2_available, is_flash_attn_3_available, is_torch_greater_or_equal
 from ...utils.logging import logging
@@ -818,18 +819,22 @@ class ContinuousBatchingManager:
             )
 
     def switch_to_cb_friendly_attn(self, model: ProtoPretrainedModel, auto_switch_to_flash: bool = True) -> None:
-        """Switch the attn implementation to one that is CB compatible. If auto_switch_to_flash is True, and the attn
-        implementation is SDPA or eager, also switch to flash if it is supported and available."""
+        """Switch the attn implementation of the text model to one that is CB compatible. If auto_switch_to_flash is
+        True, and the attn implementation is SDPA or eager, also switch to flash if it is supported and available."""
+        # Retrieve the text model and config: the rest is left untouched
+        text_config = model.config.get_text_config()
+        text_model = model if text_config is model.config else model.get_decoder()
         # The self._original_attn_impl is set only if the attn implementation is changed (makes this fn idempotent)
-        original_attn_impl = model.config._attn_implementation
+        original_attn_impl = text_config._attn_implementation
         target_implem = original_attn_impl
 
         # Check if flash attention is supported and available
+        flash_supported = text_model._supports_flash_attn
         is_flash = is_flash_attention_requested(requested_attention_implementation=target_implem)
         is_paged = target_implem == "paged|eager"
         # Flash attention only runs in half precision: a model in another dtype (e.g. float32) is not switched
-        is_half_precision = model.dtype in (torch.float16, torch.bfloat16)
-        if not is_flash and not is_paged and is_half_precision and model._supports_flash_attn and auto_switch_to_flash:
+        is_half_precision = text_model.dtype in (torch.float16, torch.bfloat16)
+        if not is_flash and not is_paged and flash_supported and is_half_precision and auto_switch_to_flash:
             # Try to use FA3, then FA2, then give up. Both regular package or kernels is fine.
             if is_flash_attn_3_available(kernels_fallback_ok=True):
                 version = 3
@@ -838,16 +843,24 @@ class ContinuousBatchingManager:
             # TODO: add FA4 to this list
             else:
                 version = None
+            # Flash must run all layers of the model, e.g. not Gemma 4's full attention layers with head dims of 512
+            flash_implem = f"flash_attention_{version}"
+            text_config = model.config.get_text_config(decoder=True)
+            unsupported_head_dims = find_head_dims_unsupported_by_flash(flash_implem, text_config) if version else None
             # Change and warn
             msg = "Continuous batching is much better when using flash attention."
-            if version is not None:
-                target_implem = f"flash_attention_{version}"
+            if version is None or unsupported_head_dims:
+                if unsupported_head_dims:
+                    msg = f"{msg} Tried auto-switching to flash, but the model has {unsupported_head_dims = }"
+                else:
+                    msg = f"{msg} Consider using a flash `attn_implementation` when loading the model."
+                logger.info(msg)
+            else:
+                target_implem = flash_implem
                 logger.warning(
                     f"{msg} Switching from {original_attn_impl} to {target_implem}. If you need to use eager or sdpa, "
                     "set `auto_switch_to_flash=False` in the continuous batching config."
                 )
-            else:
-                logger.info(f"{msg} Consider using a flash `attn_implementation` when loading the model.")
 
         # If the implementation is still eager, switch to paged|eager to avoid a crash
         target_implem = "paged|eager" if target_implem == "eager" else target_implem
@@ -862,7 +875,7 @@ class ContinuousBatchingManager:
 
         # If the target implementation is different from the original, set it and save the original
         if target_implem != original_attn_impl:
-            model.set_attn_implementation(target_implem)
+            text_model.set_attn_implementation(target_implem)
             self._original_attn_impl = original_attn_impl
 
     def warmup(self) -> None:
@@ -940,9 +953,11 @@ class ContinuousBatchingManager:
             logger.info("Continuous batching manager will be kept for next session.")
             self.model._cached_continuous_batching_manager = self  # type: ignore
 
-        # Restore the original attention implementation
+        # Restore the original attention implementation (on the text model only, as it is the only one switched)
         if self._original_attn_impl is not None:
-            self.model.set_attn_implementation(self._original_attn_impl)
+            text_config = self.model.config.get_text_config()
+            text_model = self.model if text_config is self.model.config else self.model.get_decoder()
+            text_model.set_attn_implementation(self._original_attn_impl)
             self._original_attn_impl = None
 
         # In all cases, a little cleanup is good
@@ -1132,20 +1147,29 @@ class ContinuousBatchingManager:
             return None
 
     def __iter__(self):
-        """Iterate over results as they become available."""
-        while self._generation_thread is not None and self._generation_thread.is_alive():
+        """Iterate over results as they become available, until the generation thread has stopped and all of its
+        results have been retrieved."""
+        # Check the thread before the queue: once the thread is dead, all of its results are already in the queue
+        while self.is_running() or not self.output_router.output_queue.empty():
             result = self.get_result(timeout=0.1)
             if result is not None:
                 yield result
 
     def request_id_iter(self, request_id: str) -> Generator[GenerationOutput]:
-        """Iterate over results matching a specific request id (blocking).
-
-        Uses the shared output queue with requeue. For high-concurrency serving,
-        use :meth:`register_result_handler` instead.
+        """Iterate over results matching a specific request id (blocking). Uses the shared output queue with requeue.
+        For high-concurrency serving, use :meth:`register_result_handler` instead.
         """
-        while self._generation_thread is not None and self._generation_thread.is_alive():
+        # This loops until the generation thread dies or the request finishes
+        while self.is_running():
             result = self.get_result(request_id=request_id, timeout=0.1)
+            if result is not None:
+                yield result
+                if result.is_finished():
+                    return
+        # The thread is dead, so no new results will come and the queue size is fixed. Go through the queue only once:
+        # `get_result` requeues results of other requests, so looking for a request that isn't there could loop forever
+        for _ in range(self.output_router.output_queue.qsize()):
+            result = self.get_result(request_id=request_id, timeout=0)
             if result is not None:
                 yield result
                 if result.is_finished():

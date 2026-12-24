@@ -184,8 +184,6 @@ class EsmModelTester(ModelTesterConfigMixin):
 class EsmModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = EsmModelTester
 
-    test_mismatched_shapes = False
-
     all_model_classes = (
         (
             EsmForMaskedLM,
