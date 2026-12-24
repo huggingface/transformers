@@ -32,6 +32,7 @@ import datasets
 from parameterized import parameterized
 
 from transformers import (
+    AutoConfig,
     AutoModel,
     AutoModelForCausalLM,
     LlamaConfig,
@@ -89,6 +90,7 @@ set_seed(42)
 T5_TINY = "patrickvonplaten/t5-tiny-random"
 GPT2_TINY = "sshleifer/tiny-gpt2"
 GPTJ_TINY = "hf-internal-testing/tiny-random-gptj"
+GEMMA3_TINY = "hf-internal-testing/tiny-random-Gemma3ForConditionalGeneration"
 
 # Accelerate config paths
 DS_ZERO2_CONFIG_FILE = os.path.join(CONFIGS_DIR, "deepspeed_zero2.yaml")
@@ -1369,6 +1371,54 @@ class TestNonTrainerIntegrationDeepSpeed(TestCasePlus):
                 f"baseline_std={baseline_std:.6f}, zero3_std={zero3_std:.6f}, ratio={ratio:.4f}"
             ),
         )
+
+    def test_from_config_zero3_composite_model(self):
+        # test that a composite model is initialized under zero3. The `_init_weights` of its vision tower initializes
+        # the parameters of child modules, which fails on the empty partitioned shards if they are not gathered
+        import deepspeed
+
+        ds_config = self._get_zero3_ds_config()
+
+        with mockenv_context(**self.dist_env_1_gpu):
+            dschf = HfDeepSpeedConfig(ds_config)  # noqa: F841 — prevent GC of weak-ref config
+            config = AutoConfig.from_pretrained(GEMMA3_TINY)
+            model = AutoModel.from_config(config)
+
+            embeddings = model.get_input_embeddings()
+            with deepspeed.zero.GatheredParameters(embeddings.weight, modifier_rank=None):
+                self.assertEqual(embeddings.weight.shape[0], config.get_text_config().vocab_size)
+
+    def test_from_config_zero3_nested_child_parameters_init(self):
+        # `_init_weights` can initialize a parameter several modules below the one it is called on (here
+        # `module.cross_attention_layer.mlp.fc2.weight` for the VJEPA2 pooler). If that parameter is not gathered,
+        # the init runs on an empty shard and is silently lost
+        import deepspeed
+
+        from transformers import VJEPA2Config, VJEPA2ForVideoClassification
+
+        config = VJEPA2Config(
+            patch_size=8,
+            crop_size=32,
+            frames_per_clip=4,
+            hidden_size=64,
+            num_attention_heads=4,
+            num_hidden_layers=2,
+            pred_hidden_size=32,
+            pred_num_attention_heads=4,
+            pred_num_hidden_layers=2,
+        )
+        baseline_model = VJEPA2ForVideoClassification._from_config(config)
+        baseline_std = baseline_model.pooler.cross_attention_layer.mlp.fc2.weight.std().item()
+
+        dschf = HfDeepSpeedConfig(self._get_zero3_ds_config())  # noqa: F841 — prevent GC of weak-ref config
+        with mockenv_context(**self.dist_env_1_gpu):
+            model = VJEPA2ForVideoClassification._from_config(config)
+
+        param = model.pooler.cross_attention_layer.mlp.fc2.weight
+        with deepspeed.zero.GatheredParameters(param, modifier_rank=None):
+            zero3_std = param.data.float().std().item()
+
+        self.assertAlmostEqual(zero3_std / baseline_std, 1.0, delta=0.3)
 
     def test_init_zero3_missing_params(self):
         # test that zero.Init() for missing parameters works correctly under zero3

@@ -79,6 +79,17 @@ class Serve:
                 )
             ),
         ] = None,
+        allowed_media_domains: Annotated[
+            list[str] | None,
+            typer.Option(
+                "--allowed-media-domains",
+                help=(
+                    "Hosts that image, audio and video URLs may point to even when they resolve to a non-public "
+                    "address, e.g. 'localhost' or '*.internal.example' (repeat the option for several). By default "
+                    "a URL is only fetched if its host resolves to a public address."
+                ),
+            ),
+        ] = None,
         decision_config: Annotated[
             str | None,
             typer.Option(help="Path to a JSON file with decision labels, temperatures, and a chat template."),
@@ -115,6 +126,12 @@ class Serve:
         host: Annotated[str, typer.Option(help="Server listen address.")] = "localhost",
         port: Annotated[int, typer.Option(help="Server listen port.")] = 8000,
         enable_cors: Annotated[bool, typer.Option(help="Enable permissive CORS.")] = False,
+        api_key: Annotated[
+            str | None,
+            typer.Option(
+                help="Require this key in an `Authorization: Bearer <key>` header on every request but /health."
+            ),
+        ] = None,
         log_level: Annotated[
             str, typer.Option(help="Logging level of serve's messages (e.g. 'info', 'warning')")
         ] = "info",
@@ -174,7 +191,9 @@ class Serve:
 
         self.chat_template_kwargs = self.parse_chat_template_kwargs(chat_template_kwargs, reasoning)
         self.force_model, self.model_timeout, self.decision_config = force_model, model_timeout, decision_config
+        self.allowed_media_domains = allowed_media_domains
         self.host, self.port, self.enable_cors = host, port, enable_cors
+        self.api_key = api_key
 
         if api_server_count > 1:
             self.run_api_servers(api_server_count)
@@ -211,6 +230,7 @@ class Serve:
             model_manager=model_manager,
             generation_state=self.generation_state,
             chat_template_kwargs=self.chat_template_kwargs,
+            allowed_media_domains=self.allowed_media_domains,
         )
 
         completion_handler = CompletionHandler(
@@ -222,6 +242,7 @@ class Serve:
             model_manager=model_manager,
             generation_state=self.generation_state,
             chat_template_kwargs=self.chat_template_kwargs,
+            allowed_media_domains=self.allowed_media_domains,
         )
 
         transcription_handler = TranscriptionHandler(model_manager)
@@ -241,6 +262,7 @@ class Serve:
             transcription_handler=transcription_handler,
             systemone_handler=systemone_handler,
             enable_cors=self.enable_cors,
+            api_key=self.api_key,
         )
 
         async def stop_if_an_engine_died() -> None:

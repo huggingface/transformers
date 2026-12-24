@@ -124,6 +124,7 @@ _deps = [
     "transformers-mlinter==0.1.7",
     "ty==0.0.20",
     "sacremoses",
+    "safehttpx>=0.2.2",
     "safetensors>=0.8.0",
     "sagemaker>=2.31.0",
     "schedulefree>=1.2.6",
@@ -148,8 +149,9 @@ _deps = [
     "typer",
     "unidic>=1.0.2",
     "unidic_lite>=1.0.7",
-    "urllib3<2.0.0",
+    "urllib3>=2.8.0",
     "uvicorn",
+    "zyphra-textnorm",
     "pytest-rich",
     "libcst",
     "rich",
@@ -192,8 +194,12 @@ if PYTHON_MINOR_VERSION < 14:
     extras["ray"] = deps_list("ray[tune]")
     extras["integrations"] += extras["ray"]
 extras["codecarbon"] = deps_list("codecarbon")
-extras["serving"] = deps_list("openai", "pydantic", "uvicorn", "fastapi", "starlette", "rich") + extras["torch"]
+extras["serving"] = (
+    deps_list("openai", "pydantic", "uvicorn", "fastapi", "starlette", "rich", "safehttpx", "urllib3")
+    + extras["torch"]
+)
 extras["num2words"] = deps_list("num2words")
+extras["zyphra-textnorm"] = deps_list("zyphra-textnorm")
 extras["benchmark"] = deps_list("optimum-benchmark")
 extras["ja"] = deps_list("fugashi", "ipadic", "unidic_lite", "unidic", "rhoknp")
 if PYTHON_MINOR_VERSION < 14:
@@ -243,6 +249,7 @@ extras["all"] = (
     + extras["tiktoken"]
     + extras["chat_template"]
     + extras["num2words"]
+    + extras["zyphra-textnorm"]
 )
 extras["all"] += extras["mistral-common"]
 

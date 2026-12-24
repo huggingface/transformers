@@ -55,6 +55,7 @@ from ...test_expert_parallel_mixin import ExpertParallelTesterMixin
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import ModelTesterMixin
 from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_librosa_available():
@@ -266,7 +267,7 @@ class Qwen3OmniMoeThinkerForConditionalGenerationTester:
 
 @require_torch
 class Qwen3OmniMoeThinkerForConditionalGenerationModelTest(
-    ModelTesterMixin, GenerationTesterMixin, TensorParallelTesterMixin, ExpertParallelTesterMixin, unittest.TestCase
+    ModelTesterMixin, GenerationTesterMixin, TensorParallelTesterMixin, ExpertParallelTesterMixin, UnittestCompatMixin
 ):
     """
     Model tester for `Qwen3OmniMoeThinkerForConditionalGeneration`.
@@ -1091,6 +1092,7 @@ class Qwen3OmniModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             ("cuda", None): "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog appears to be a Labrador Retriever.",
             ("cuda", (8, 6)): "user\nWhat's that sound and what kind of dog is this?\nassistant\nBased on the audio and visual information, here is a breakdown of what you're hearing and seeing:\n\n*   **The Sound:** The sound you hear is a **dog bark**. It is a single, sharp, and high-pitched bark, characteristic of a small dog.\n\n*   **The Dog:** The dog in the image is a **Golden Retriever**. This is identifiable by its classic features, including its golden-colored, medium-length coat, friendly expression, and sturdy build.",
             ("rocm", (9, 4)): "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog is a Labrador Retriever.",
+            ("xpu", 5): "user\nWhat's that sound and what kind of dog is this?\nassistant\nBased on the audio and visual information, here is a breakdown of what you're hearing and seeing:\n\n*   **The Sound:** The sound you hear is a **dog collar bell**. It's a small bell attached to the dog's collar that jingles when the dog moves, making it easier to locate.\n\n*   **The Dog:** The dog in the image is a **Golden Retriever**. This is identifiable by its characteristic features, including its long, dense, water-repellent golden coat, friendly expression, and sturdy build.",
         }).get_expectation()  # fmt: skip
 
         decoded_texts = self.processor.batch_decode(output, skip_special_tokens=True)
