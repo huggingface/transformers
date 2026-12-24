@@ -41,6 +41,9 @@ class DepthAnythingConfig(PreTrainedConfig):
     max_depth (`float`, *optional*):
         The maximum depth to use for the "metric" depth estimation head. 20 should be used for indoor models
         and 80 for outdoor models. For "relative" depth estimation, this value is ignored.
+    min_depth (`float`, *optional*, defaults to 0.001):
+        The minimum valid ground truth depth for the "metric" depth estimation loss. Pixels with a smaller depth are
+        ignored in the loss.
 
     Example:
 
@@ -82,7 +85,12 @@ class DepthAnythingConfig(PreTrainedConfig):
     head_in_index: int = -1
     head_hidden_size: int = 32
     depth_estimation_type: str = "relative"
-    max_depth: int | None = 1
+    max_depth: int | float | None = 1
+    min_depth: float = 0.001
+    silog_loss_lambda: float = 0.5
+    gradient_matching_loss_weight: float = 2.0
+    gradient_matching_loss_scales: int = 4
+    ssi_loss_trim_fraction: float = 0.1
 
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Validates the architecture of the config."""

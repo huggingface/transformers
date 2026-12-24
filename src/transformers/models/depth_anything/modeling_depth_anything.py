@@ -316,12 +316,17 @@ class DepthAnythingDepthEstimationHead(nn.Module):
     """
 )
 class DepthAnythingForDepthEstimation(DepthAnythingPreTrainedModel):
+    accepts_loss_kwargs = False
+
     def __init__(self, config: DepthAnythingConfig):
         super().__init__(config)
 
         self.backbone = load_backbone(config)
         self.neck = DepthAnythingNeck(config)
         self.head = DepthAnythingDepthEstimationHead(config)
+
+        if config.depth_estimation_type == "relative":
+            self.loss_type = "ForRelativeDepthEstimation"
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -332,10 +337,15 @@ class DepthAnythingForDepthEstimation(DepthAnythingPreTrainedModel):
     def forward(
         self,
         pixel_values: torch.Tensor,
-        labels: torch.LongTensor | None = None,
+        labels: torch.FloatTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> DepthEstimatorOutput:
         r"""
+        labels (`torch.FloatTensor` of shape `(batch_size, height, width)`, *optional*):
+            Ground truth depth maps for computing the loss. For metric depth estimation, pixels with a depth
+            outside `[config.min_depth, config.max_depth]` are ignored. For relative depth estimation, labels
+            should be inverse depth (disparity) maps and non-positive or non-finite pixels are ignored.
+
         Examples:
         ```python
         >>> from transformers import AutoImageProcessor, AutoModelForDepthEstimation
@@ -370,10 +380,6 @@ class DepthAnythingForDepthEstimation(DepthAnythingPreTrainedModel):
         >>> depth = depth.detach().cpu().numpy()
         >>> depth = Image.fromarray(depth.astype("uint8"))
         ```"""
-        loss = None
-        if labels is not None:
-            raise NotImplementedError("Training is not implemented yet")
-
         outputs = self.backbone.forward_with_filtered_kwargs(pixel_values, **kwargs)
         hidden_states = outputs.feature_maps
 
@@ -385,6 +391,21 @@ class DepthAnythingForDepthEstimation(DepthAnythingPreTrainedModel):
         hidden_states = self.neck(hidden_states, patch_height, patch_width)
 
         predicted_depth = self.head(hidden_states, patch_height, patch_width)
+
+        loss = None
+        if labels is not None:
+            loss = self.loss_function(
+                predicted_depth,
+                labels,
+                # for metric depth estimation
+                min_depth=self.config.min_depth,
+                max_depth=self.config.max_depth,
+                silog_lambda=self.config.silog_loss_lambda,
+                # for relative depth estimation
+                gradient_matching_weight=self.config.gradient_matching_loss_weight,
+                gradient_matching_scales=self.config.gradient_matching_loss_scales,
+                trim_fraction=self.config.ssi_loss_trim_fraction,
+            )
 
         return DepthEstimatorOutput(
             loss=loss,

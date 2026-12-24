@@ -14,6 +14,7 @@
 import torch
 import torch.nn as nn
 
+from ...backbone_utils import load_backbone
 from ...modeling_outputs import DepthEstimatorOutput
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack
@@ -32,7 +33,45 @@ from ..depth_anything.modeling_depth_anything import (
 
 
 class PromptDepthAnythingConfig(DepthAnythingConfig):
-    pass
+    r"""
+    reassemble_hidden_size (`int`, *optional*, defaults to 384):
+        The number of input channels of the reassemble layers.
+    reassemble_factors (`list[int]`, *optional*, defaults to `[4, 2, 1, 0.5]`):
+        The up/downsampling factors of the reassemble layers.
+    neck_hidden_sizes (`list[str]`, *optional*, defaults to `[48, 96, 192, 384]`):
+        The hidden sizes to project to for the feature maps of the backbone.
+    fusion_hidden_size (`int`, *optional*, defaults to 64):
+        The number of channels before fusion.
+    head_in_index (`int`, *optional*, defaults to -1):
+        The index of the features to use in the depth estimation head.
+    head_hidden_size (`int`, *optional*, defaults to 32):
+        The number of output channels in the second convolution of the depth estimation head.
+    depth_estimation_type (`str`, *optional*, defaults to `"relative"`):
+        The type of depth estimation to use. Can be one of `["relative", "metric"]`.
+    max_depth (`float`, *optional*):
+        The maximum depth to use for the "metric" depth estimation head. 20 should be used for indoor models
+        and 80 for outdoor models. For "relative" depth estimation, this value is ignored.
+
+    Example:
+
+    ```python
+    >>> from transformers import PromptDepthAnythingConfig, PromptDepthAnythingForDepthEstimation
+
+    >>> # Initializing a PromptDepthAnything small style configuration
+    >>> configuration = PromptDepthAnythingConfig()
+
+    >>> # Initializing a model from the PromptDepthAnything small style configuration
+    >>> model = PromptDepthAnythingForDepthEstimation(configuration)
+
+    >>> # Accessing the model configuration
+    >>> configuration = model.config
+    ```"""
+
+    min_depth = AttributeError()
+    silog_loss_lambda = AttributeError()
+    gradient_matching_loss_weight = AttributeError()
+    gradient_matching_loss_scales = AttributeError()
+    ssi_loss_trim_fraction = AttributeError()
 
 
 class PromptDepthAnythingLayer(nn.Module):
@@ -228,6 +267,18 @@ class PromptDepthAnythingNeck(DepthAnythingNeck):
     """
 )
 class PromptDepthAnythingForDepthEstimation(DepthAnythingForDepthEstimation):
+    accepts_loss_kwargs = AttributeError()
+
+    def __init__(self, config: PromptDepthAnythingConfig):
+        PromptDepthAnythingPreTrainedModel.__init__(self, config)
+
+        self.backbone = load_backbone(config)
+        self.neck = PromptDepthAnythingNeck(config)
+        self.head = PromptDepthAnythingDepthEstimationHead(config)
+
+        # Initialize weights and apply final processing
+        self.post_init()
+
     @merge_with_config_defaults
     @capture_outputs
     @auto_docstring
