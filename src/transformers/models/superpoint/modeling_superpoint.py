@@ -27,6 +27,7 @@ from transformers.models.superpoint.configuration_superpoint import SuperPointCo
 from ...utils import (
     ModelOutput,
     auto_docstring,
+    is_torchdynamo_exporting,
     logging,
 )
 
@@ -46,6 +47,16 @@ def remove_keypoints_from_borders(
 
 def top_k_keypoints(keypoints: torch.Tensor, scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Keeps the k keypoints with highest score"""
+    if is_torchdynamo_exporting():
+        num_keypoints = keypoints.shape[0]
+        kept_count = torch.sym_min(k, num_keypoints)
+        _, sorted_indices = torch.topk(scores, kept_count, dim=0)
+        original_indices = torch.arange(kept_count, device=scores.device)
+        # Keep the original order when the limit does not trim any detections.
+        needs_sort = torch.scalar_tensor(num_keypoints, dtype=torch.int64, device=scores.device) > k
+        indices = torch.where(needs_sort, sorted_indices, original_indices)
+        return keypoints[indices], scores[indices]
+
     if k >= len(keypoints):
         return keypoints, scores
     scores, indices = torch.topk(scores, k, dim=0)
