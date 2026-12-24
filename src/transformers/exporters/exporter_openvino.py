@@ -1588,6 +1588,10 @@ def _patch_sdpa(original):
             reps = q_heads // k_heads
             key = repeat_kv(key, reps)
             value = repeat_kv(value, reps)
+        if query.shape[-3] == key.shape[-3]:
+            if len(args) >= 4:
+                args = (*args[:3], False, *args[4:])
+            kwargs.pop("enable_gqa", None)
         # OV's SDPA op takes no `scale` from the traced graph (the aten node's scalar `scale` isn't
         # surfaced as a frontend input), so it always applies its own default ``head_dim**-0.5``. Models
         # with a non-default scale (T5-family fold ``1/sqrt(d)`` into init and pass ``scale=1.0``) would be
@@ -2474,7 +2478,6 @@ if is_openvino_available():
             ConversionExtension("aten._conj.default", _convert_conj),
             ConversionExtension("aten._to_copy.default", _convert_to_copy),
             ConversionExtension("aten.layer_norm.default", _convert_layer_norm),
-            ConversionExtension("aten.scaled_dot_product_attention.default", _convert_sdpa),
             ConversionExtension("aten.bitwise_not.default", _convert_bitwise_not),
             # SymInt builtins — see comment block above.
             ConversionExtension("<built-in function add>", _convert_sym_binop(ov_ops.add)),
@@ -2493,3 +2496,9 @@ if is_openvino_available():
             ConversionExtension(str(torch.sym_float), _convert_sym_unop(lambda x: ov_ops.convert(x, "f32"))),
         ]
     )
+    # OpenVINO 2026.5 lowers SDPA masks natively. Earlier releases still need the mask-dtype converter.
+    # `_convert_sdpa` can be deleted once 2026.5 is the minimum supported OpenVINO release.
+    if not is_openvino_greater_or_equal("2026.5", accept_dev=True):
+        _OV_CONVERSION_EXTENSIONS.append(
+            ConversionExtension("aten.scaled_dot_product_attention.default", _convert_sdpa)
+        )
