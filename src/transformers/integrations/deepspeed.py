@@ -15,11 +15,16 @@
 Integration with Deepspeed
 """
 
+import contextlib
 import copy
 import importlib.metadata
 import importlib.util
+import os
 import weakref
+from collections.abc import Callable
 from functools import partialmethod
+
+from packaging import version
 
 from ..dependency_versions_check import dep_version_check
 from ..utils import is_accelerate_available, is_torch_available, logging
@@ -244,9 +249,11 @@ class HfTrainerDeepSpeedConfig(HfDeepSpeedConfig):
             num_training_steps,
             "num_training_steps (calculated)",
         )
+        # `deepspeed>=0.19.6` rejects a non-positive `warmup_num_steps`, while older versions silently
+        # clamped it to 2. Keep the auto-filled value positive so that no-warmup runs still work.
         self.fill_match(
             "scheduler.params.warmup_num_steps",
-            args.get_warmup_steps(num_training_steps),
+            max(1, args.get_warmup_steps(num_training_steps)),
             "warmup_steps",
         )
 
@@ -290,10 +297,88 @@ def deepspeed_config():
         return None
 
 
+@contextlib.contextmanager
+def gather_zero3_params_on_init():
+    """
+    Under DeepSpeed ZeRO-3, a parameter is partitioned across the ranks and is empty until it is gathered. Make the
+    init functions of `transformers.initialization` gather such a parameter before writing to it, and partition it
+    again afterwards.
+
+    This is needed when `_init_weights` initializes a parameter of a child module (e.g. `module.q_proj.weight` for
+    an attention module), as only the parameters of the module itself are gathered at that point.
+    """
+    import deepspeed
+    from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
+
+    # This replaces the functions of `initialization.py` but lives here, so that all the DeepSpeed specific code
+    # stays in this file and `initialization.py` does not need to know about partitioned parameters.
+    from .. import initialization
+
+    def gather_before_init(init_fn):
+        def init_fn_with_gather(tensor, *args, **kwargs):
+            is_partitioned = getattr(tensor, "ds_status", None) == ZeroParamStatus.NOT_AVAILABLE
+            if not is_partitioned:
+                return init_fn(tensor, *args, **kwargs)
+            with deepspeed.zero.GatheredParameters(tensor, modifier_rank=0):
+                return init_fn(tensor, *args, **kwargs)
+
+        return init_fn_with_gather
+
+    init_fn_names = [*initialization.TORCH_INIT_FUNCTIONS, "copy_", "lecun_normal_", "default_flax_embed_init_"]
+    originals = {name: getattr(initialization, name) for name in init_fn_names}
+    try:
+        for name, init_fn in originals.items():
+            setattr(initialization, name, gather_before_init(init_fn))
+        yield
+    finally:
+        for name, init_fn in originals.items():
+            setattr(initialization, name, init_fn)
+
+
+def initialize_weights_zero3(model):
+    """
+    DeepSpeed ZeRO-3 variant of `PreTrainedModel.initialize_weights`. Mirrors the `smart_apply`
+    dispatch logic but gathers each module's partitioned parameters before calling
+    `_initialize_weights`, so initialization operates on full tensors instead of empty shards.
+
+    `_init_weights` often initializes the parameters of a child as well (e.g. `module.q_proj.weight` for an
+    attention module). Those are gathered one at a time by `gather_zero3_params_on_init`, so that the model is
+    never gathered as a whole.
+
+    Every rank runs the init, and the values of rank 0 are kept.
+    """
+    import deepspeed
+    import torch
+
+    from ..initialization import guard_torch_init_functions
+    from ..modeling_utils import PreTrainedModel
+
+    is_remote_code = model.is_remote_code()
+
+    def _apply_zero3(model_or_module, fn):
+        for child in model_or_module.children():
+            if isinstance(child, PreTrainedModel):
+                _apply_zero3(child, child._initialize_weights)
+            else:
+                _apply_zero3(child, fn)
+
+        # Gathering is a collective operation, so `fn` has to run on every rank: it may gather a child parameter
+        params = list(model_or_module.parameters(recurse=False))
+        with deepspeed.zero.GatheredParameters(params, modifier_rank=0):
+            fn(model_or_module, is_remote_code)
+
+    # `guard_torch_init_functions` comes second, so that the `torch.nn.init` functions gather as well
+    with torch.no_grad(), gather_zero3_params_on_init(), guard_torch_init_functions():
+        _apply_zero3(model, model._initialize_weights)
+
+
 def _apply_weight_conversions_to_state_dict(model, state_dict, weight_mapping):
     """
     Apply weight conversions (renaming and merging/splitting operations) to a state dict.
     This is a simplified version that handles the conversion without loading into the model.
+
+    This is a generator that yields the output of each conversion separately, so the caller can load it before the next
+    conversion allocates new tensors.
     """
     # Check for Tensor Parallelism - weight conversions are not tested with TP
     # TP uses ReplaceWithTensorSlicing which may conflict with our weight conversions
@@ -317,7 +402,7 @@ def _apply_weight_conversions_to_state_dict(model, state_dict, weight_mapping):
     # Preserve metadata from the original state dict
     metadata = getattr(state_dict, "_metadata", None)
 
-    prefix = model.base_model_prefix
+    base_model_prefix = model.base_model_prefix
 
     # Build a meta state dict for matching - only keys/shapes, no actual tensor data
     # This minimizes memory since we don't duplicate the model's parameters
@@ -332,13 +417,16 @@ def _apply_weight_conversions_to_state_dict(model, state_dict, weight_mapping):
     if len(converters) == 0:
         new_state_dict = {}
         for original_key, tensor in state_dict.items():
-            renamed_key, _ = rename_source_key(original_key, renamings, [], prefix, model_state_dict)
+            renamed_key, _ = rename_source_key(
+                original_key, renamings, [], base_model_prefix=base_model_prefix, meta_state_dict=model_state_dict
+            )
             if renamed_key in model_state_dict:
                 new_state_dict[renamed_key] = tensor
         # Attach metadata to the new state dict
         if metadata is not None:
             new_state_dict._metadata = metadata
-        return new_state_dict
+        yield new_state_dict
+        return
 
     # Full path: we have WeightConverter operations that require tensor fusion/splitting
     pattern_to_converter = {k: converter for converter in converters for k in converter.source_patterns}
@@ -351,7 +439,9 @@ def _apply_weight_conversions_to_state_dict(model, state_dict, weight_mapping):
     sorted_keys = sorted(state_dict.keys(), key=lambda k: dot_natural_key(k))
     for original_key in sorted_keys:
         tensor = state_dict.pop(original_key)
-        renamed_key, source_pattern = rename_source_key(original_key, renamings, converters, prefix, model_state_dict)
+        renamed_key, source_pattern = rename_source_key(
+            original_key, renamings, converters, base_model_prefix=base_model_prefix, meta_state_dict=model_state_dict
+        )
 
         # Only process if the renamed key is in the model's state dict
         if renamed_key in model_state_dict:
@@ -372,7 +462,7 @@ def _apply_weight_conversions_to_state_dict(model, state_dict, weight_mapping):
                 # (this handles keys like embed_tokens, lm_head, layernorm, attention)
                 new_state_dict[renamed_key] = tensor
 
-    # Apply the conversions and build the new state dict
+    # Apply the conversions one at a time
     for renamed_key, mapping in conversion_mapping.items():
         try:
             realized_value = mapping.convert(
@@ -380,21 +470,24 @@ def _apply_weight_conversions_to_state_dict(model, state_dict, weight_mapping):
                 model=model,
                 config=model.config,
             )
-            for target_name, param in realized_value.items():
-                param = param[0] if isinstance(param, list) else param
-                new_state_dict[target_name] = param
         except Exception as e:
             raise RuntimeError(
                 f"Failed to apply weight conversion for '{renamed_key}'. "
                 f"This likely means the checkpoint format is incompatible with the current model version. "
                 f"Error: {e}"
             ) from e
+        # Do not keep a reference to this group in the generator, so it can be freed before the next conversion
+        yield {
+            target_name: param[0] if isinstance(param, list) else param
+            for target_name, param in realized_value.items()
+        }
+        del realized_value
 
     # Attach metadata to the new state dict
     if metadata is not None:
         new_state_dict._metadata = metadata
 
-    return new_state_dict
+    yield new_state_dict
 
 
 def _load_state_dict_into_zero3_model(model_to_load, state_dict, load_config=None):
@@ -406,7 +499,8 @@ def _load_state_dict_into_zero3_model(model_to_load, state_dict, load_config=Non
 
     Args:
         model_to_load: The model to load weights into
-        state_dict: The state dict containing the weights
+        state_dict: The state dict containing the weights. Only rank 0 reads the values, so the other ranks can use
+            meta tensors
         load_config: Optional LoadStateDictConfig containing weight_mapping and other loading options
     """
     # copy state_dict so `_load_state_dict_into_zero3_model` can modify it
@@ -420,22 +514,17 @@ def _load_state_dict_into_zero3_model(model_to_load, state_dict, load_config=Non
     if load_config is not None:
         weight_mapping = getattr(load_config, "weight_mapping", None)
 
-    # Apply weight conversions if provided
+    # Apply weight conversions if provided. They are loaded one at a time, instead of holding the whole converted
+    # checkpoint in memory
+    state_dicts = [state_dict]
     if weight_mapping is not None and len(weight_mapping) > 0:
-        state_dict = _apply_weight_conversions_to_state_dict(model_to_load, state_dict, weight_mapping)
-        # Keep the current weight conversion mapping for later saving (in case it was coming directly from the user)
-        model_to_load._weight_conversions = weight_mapping
+        state_dicts = _apply_weight_conversions_to_state_dict(model_to_load, state_dict, weight_mapping)
 
     error_msgs = []
     meta_model_state_dict = model_to_load.state_dict()
     missing_keys = set(meta_model_state_dict.keys())
 
     prefix_model = getattr(model_to_load, "base_model_prefix", None)
-    # take care of the case where in the checkpoint we don't have the prefix
-    state_dict = {
-        (f"{prefix_model}.{k}" if meta_model_state_dict.get(f"{prefix_model}.{k}") is not None else k): v
-        for k, v in state_dict.items()
-    }
 
     # PyTorch's `_load_from_state_dict` does not copy parameters in a module's descendants
     # so we need to apply the function recursively.
@@ -448,6 +537,7 @@ def _load_state_dict_into_zero3_model(model_to_load, state_dict, load_config=Non
         # state_dict
         if is_deepspeed_zero3_enabled():
             import deepspeed
+            from deepspeed.accelerator import get_accelerator
 
             # In sharded models, each shard has only part of the full state_dict, so only gather
             # parameters that are in the current state_dict.
@@ -456,7 +546,7 @@ def _load_state_dict_into_zero3_model(model_to_load, state_dict, load_config=Non
             for k in named_parameters:
                 if k in state_dict:
                     param = named_parameters[k]
-                    # crutial to not init the weight again
+                    # crucial to not init the weight again
                     param._is_hf_initialized = True
                     params_to_gather.append(param)
                     missing_keys.discard(k)
@@ -469,11 +559,40 @@ def _load_state_dict_into_zero3_model(model_to_load, state_dict, load_config=Non
                     if torch.distributed.get_rank() == 0:
                         module._load_from_state_dict(*args)
 
+            # Buffers are not partitioned by ZeRO-3, but only rank 0 has their checkpoint values: broadcast them
+            named_buffers = dict(module.named_buffers(prefix=prefix[:-1], recurse=False))
+            for k, buf in named_buffers.items():
+                if k in state_dict and buf is not None:
+                    missing_keys.discard(k)
+                    value = state_dict[k]
+                    device = get_accelerator().current_device_name()
+                    if torch.distributed.get_rank() == 0:
+                        value = value.to(device).contiguous()
+                    else:
+                        value = torch.empty(value.shape, dtype=value.dtype, device=device)
+                    torch.distributed.broadcast(value, src=0)
+                    with torch.no_grad():
+                        buf.copy_(value)
+                    buf._is_hf_initialized = True
+
         for name, child in module._modules.items():
             if child is not None:
                 load(child, state_dict, prefix + name + ".", assign_to_params_buffers)
 
-    load(model_to_load, state_dict, assign_to_params_buffers=False)
+    for converted in state_dicts:
+        # take care of the case where in the checkpoint we don't have the prefix
+        state_dict = {
+            (f"{prefix_model}.{k}" if meta_model_state_dict.get(f"{prefix_model}.{k}") is not None else k): v
+            for k, v in converted.items()
+        }
+        load(model_to_load, state_dict, assign_to_params_buffers=False)
+        # Free this group before the next one is converted
+        del converted, state_dict
+
+    if weight_mapping is not None:
+        # Keep the current weight conversion mapping for later saving (in case it was coming directly from the user),
+        # but only the transforms that were actually used, like the regular loading path does.
+        model_to_load._weight_conversions = [conversion for conversion in weight_mapping if conversion.was_used()]
 
     return error_msgs, missing_keys
 
@@ -668,20 +787,69 @@ def deepspeed_sp_compute_loss(accelerator, model, inputs, return_outputs, pc):
     outputs = model(**inputs)
     loss = outputs.loss
 
-    sp_group = accelerator.torch_device_mesh["sp"].get_group()
-    sp_world_size = pc.sp_size
-    # differentiable weighted per-shard-loss aggregation across ranks
-    losses_per_rank = torch.distributed.nn.functional.all_gather(loss, group=sp_group)
-    # special dealing with SFT that has prompt tokens that aren't used in loss computation
-    good_tokens = (inputs["shift_labels"] != -100).view(-1).sum()
-    good_tokens_per_rank = torch.distributed.nn.functional.all_gather(good_tokens, group=sp_group)
-    # Skip ranks with zero valid tokens
-    total_loss = sum(
-        losses_per_rank[rank] * good_tokens_per_rank[rank]
-        for rank in range(sp_world_size)
-        if good_tokens_per_rank[rank] > 0
-    )
-    total_good_tokens = sum(good_tokens_per_rank)
-    loss = total_loss / max(total_good_tokens, 1)
+    # Prefer DeepSpeed SP groups when using Ulysses; otherwise fall back to torch device mesh.
+    if pc.sp_backend == "deepspeed" and pc.sp_size > 1:
+        from deepspeed.utils import groups
+
+        sp_group = groups._get_sequence_parallel_group()
+    elif accelerator.torch_device_mesh is not None:
+        sp_group = accelerator.torch_device_mesh["sp"].get_group()
+    else:
+        raise ValueError(
+            "Sequence parallelism is enabled but no SP process group is available. "
+            "Ensure torch_device_mesh is initialized or sp_backend='deepspeed' with sp_size > 1."
+        )
+    # Token-weighted mean over the SP group. A shard with no valid token (e.g. only prompt tokens in SFT) has a NaN
+    # mean and contributes zero.
+    good_tokens = (inputs["shift_labels"] != -100).sum()
+    local_sum = torch.where(good_tokens > 0, loss.float(), 0.0) * good_tokens
+    totals = torch.stack((local_sum.detach(), good_tokens.float()))
+    torch.distributed.all_reduce(totals, group=sp_group)
+    # The value is the mean over the whole sequence, but each rank backpropagates only its own share: DeepSpeed sums
+    # gradients over the SP group, so backpropagating the full mean on every rank would scale them by `sp_size`.
+    # Before deepspeed 0.20.2 (deepspeedai/DeepSpeed#8854), ZeRO-3 averages them instead.
+    deepspeed_version = version.parse(importlib.metadata.version("deepspeed"))
+    if is_deepspeed_zero3_enabled() and deepspeed_version < version.parse("0.20.2"):
+        local_sum = local_sum * pc.sp_size
+    loss = (local_sum + (totals[0] - local_sum.detach())) / totals[1].clamp(min=1)
 
     return (loss, outputs) if return_outputs else loss
+
+
+@contextlib.contextmanager
+def prevent_arange_dtype_change():
+    """
+    Prevent the `zero.Init` context from changing the dtype of `torch.arange` constructors, so that the explicit dtypes
+    passed inside the initialization of RoPE buffers do not get downcasted.
+    Note: it must be entered BEFORE zero.Init.
+    """
+    from deepspeed.runtime.zero import partition_parameters as pp
+
+    original_wrapper = pp.zero_wrapper_for_fp_tensor_constructor
+
+    def wrapper_without_arange(fn: Callable, *args, **kwargs) -> Callable:
+        # If it's torch.arange, override to not change the dtype
+        if fn is pp._orig_torch_arange:
+            # Only wrap the device, not the dtype!
+            def wrapped_fn(*inner_args, **inner_kwargs):
+                # If no explicit device is passed, deepspeed overrides it (but differently between versions)
+                if inner_kwargs.get("device") is None:
+                    # On recent versions, it's always passed explicitly as a kwarg to the wrapper
+                    if "target_device" in kwargs:
+                        inner_kwargs["device"] = kwargs["target_device"]
+                    # If it's not present in kwargs, it means older versions, and it was always computed as such
+                    else:
+                        inner_kwargs["device"] = torch.device(
+                            pp.get_accelerator().device_name(os.environ["LOCAL_RANK"])
+                        )
+                return fn(*inner_args, **inner_kwargs)
+
+            return wrapped_fn
+
+        return original_wrapper(fn, *args, **kwargs)
+
+    try:
+        pp.zero_wrapper_for_fp_tensor_constructor = wrapper_without_arange
+        yield
+    finally:
+        pp.zero_wrapper_for_fp_tensor_constructor = original_wrapper

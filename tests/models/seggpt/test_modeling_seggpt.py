@@ -30,9 +30,11 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available, is_vision_available
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -44,7 +46,7 @@ if is_torch_available():
 
 
 if is_vision_available():
-    from transformers import SegGptImageProcessor
+    from transformers import SegGptImageProcessorPil
 
 
 class SegGptModelTester:
@@ -160,7 +162,7 @@ class SegGptModelTester:
 
 
 @require_torch
-class SegGptModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class SegGptModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as SegGpt does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -346,7 +348,7 @@ def prepare_bool_masked_pos(config: SegGptConfig):
 class SegGptModelIntegrationTest(unittest.TestCase):
     @cached_property
     def default_image_processor(self):
-        return SegGptImageProcessor.from_pretrained("BAAI/seggpt-vit-large") if is_vision_available() else None
+        return SegGptImageProcessorPil.from_pretrained("BAAI/seggpt-vit-large") if is_vision_available() else None
 
     @slow
     def test_one_shot_inference(self):

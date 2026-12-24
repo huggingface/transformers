@@ -20,20 +20,23 @@ from typing import TYPE_CHECKING, Any, Optional, Union
 
 import torch
 from torch import nn
-from torch.distributed.fsdp import FullyShardedDataParallel
 from torch.utils.data import Dataset
 
+from .distributed.fsdp import is_fsdp_managed_module
 from .generation.configuration_utils import GenerationConfig
 from .integrations.deepspeed import is_deepspeed_zero3_enabled
-from .integrations.fsdp import is_fsdp_managed_module
 from .trainer import Trainer
 from .utils import is_datasets_available, logging
 
+
+if torch.distributed.is_available():
+    from torch.distributed.fsdp import FullyShardedDataParallel
 
 if is_datasets_available():
     import datasets
 
 if TYPE_CHECKING:
+    import optuna
     from torch.utils.data import IterableDataset
 
     from .data.data_collator import DataCollator
@@ -67,6 +70,7 @@ class Seq2SeqTrainer(Trainer):
         compute_metrics: Callable[["EvalPrediction"], dict] | None = None,
         callbacks: list["TrainerCallback"] | None = None,
         optimizers: tuple[torch.optim.Optimizer | None, torch.optim.lr_scheduler.LambdaLR | None] = (None, None),
+        optimizer_cls_and_kwargs: tuple[type[torch.optim.Optimizer], dict[str, Any]] | None = None,
         preprocess_logits_for_metrics: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ):
         super().__init__(
@@ -81,14 +85,24 @@ class Seq2SeqTrainer(Trainer):
             compute_metrics=compute_metrics,
             callbacks=callbacks,
             optimizers=optimizers,
+            optimizer_cls_and_kwargs=optimizer_cls_and_kwargs,
             preprocess_logits_for_metrics=preprocess_logits_for_metrics,
         )
 
-        # Override self.model.generation_config if a GenerationConfig is specified in args.
+        self._apply_generation_config()
+
+    def _apply_generation_config(self) -> None:
+        """Override `self.model.generation_config` if a `generation_config` is specified in args."""
         # Priority: args.generation_config > model.generation_config > default GenerationConfig.
         if self.args.generation_config is not None:
-            gen_config = self.load_generation_config(self.args.generation_config)
-            self.model.generation_config = gen_config
+            self.model.generation_config = self.load_generation_config(self.args.generation_config)
+
+    def _hp_search_setup(self, trial: "optuna.Trial | dict[str, Any] | None") -> None:
+        super()._hp_search_setup(trial)
+        # `train()` re-creates the model with `model_init`, so apply `args.generation_config` (possibly set by the
+        # trial) to the new model.
+        if self.model_init is not None:
+            self._apply_generation_config()
 
     @staticmethod
     def load_generation_config(gen_config_arg: str | GenerationConfig) -> GenerationConfig:
@@ -319,7 +333,7 @@ class Seq2SeqTrainer(Trainer):
 
         summon_full_params_context = (
             FullyShardedDataParallel.summon_full_params(self.model)
-            if isinstance(self.model, FullyShardedDataParallel)
+            if torch.distributed.is_available() and isinstance(self.model, FullyShardedDataParallel)
             else contextlib.nullcontext()
         )
 

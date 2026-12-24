@@ -105,6 +105,8 @@ class GPTNeoXTokenizer(TokenizersBackend):
         pad_token: str = "<|padding|>",
         add_prefix_space: bool = False,
         trim_offsets: bool = True,
+        add_bos_token: bool = False,
+        add_eos_token: bool = False,
         **kwargs,
     ):
         self.add_prefix_space = add_prefix_space
@@ -127,7 +129,7 @@ class GPTNeoXTokenizer(TokenizersBackend):
         self._tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(
             add_prefix_space=add_prefix_space, trim_offsets=trim_offsets
         )
-        self._tokenizer.decoder = decoders.ByteLevel(add_prefix_space=False, trim_offsets=True)
+        self._tokenizer.decoder = decoders.ByteLevel()
 
         super().__init__(
             errors=errors,
@@ -137,6 +139,8 @@ class GPTNeoXTokenizer(TokenizersBackend):
             pad_token=pad_token,
             add_prefix_space=add_prefix_space,
             trim_offsets=trim_offsets,
+            add_bos_token=add_bos_token,
+            add_eos_token=add_eos_token,
             **kwargs,
         )
 

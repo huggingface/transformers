@@ -13,7 +13,7 @@
 # limitations under the License
 """Tokenization classes for UDOP model."""
 
-from tokenizers import Tokenizer, decoders, pre_tokenizers, processors
+from tokenizers import Regex, Tokenizer, decoders, normalizers, pre_tokenizers, processors
 from tokenizers.models import Unigram
 
 from ...tokenization_utils_base import (
@@ -194,6 +194,7 @@ class UdopTokenizer(TokenizersBackend):
         pad_token_label=-100,
         only_label_first_subword=True,
         extra_special_tokens=None,
+        _spm_precompiled_charsmap: str | None = None,
         **kwargs,
     ):
         if "additional_special_tokens" in kwargs and "extra_special_tokens" not in kwargs:
@@ -218,7 +219,13 @@ class UdopTokenizer(TokenizersBackend):
             )
         )
 
-        self._tokenizer.normalizer = None
+        self._spm_precompiled_charsmap = _spm_precompiled_charsmap
+        list_normalizers = []
+        if _spm_precompiled_charsmap is not None:
+            list_normalizers.append(normalizers.Precompiled(_spm_precompiled_charsmap))
+        list_normalizers.append(normalizers.Strip(left=False, right=True))
+        list_normalizers.append(normalizers.Replace(Regex(" {2,}"), "▁"))
+        self._tokenizer.normalizer = normalizers.Sequence(list_normalizers)
 
         self._tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
             [
@@ -238,6 +245,7 @@ class UdopTokenizer(TokenizersBackend):
             pad_token_box=pad_token_box,
             pad_token_label=pad_token_label,
             only_label_first_subword=only_label_first_subword,
+            _spm_precompiled_charsmap=_spm_precompiled_charsmap,
             **kwargs,
         )
 
@@ -260,11 +268,11 @@ class UdopTokenizer(TokenizersBackend):
     @add_end_docstrings(UDOP_ENCODE_KWARGS_DOCSTRING)
     def __call__(
         self,
-        text: TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput] = None,
+        text: TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput] | None = None,
         text_pair: PreTokenizedInput | list[PreTokenizedInput] | None = None,
         boxes: list[list[int]] | list[list[list[int]]] | None = None,
         word_labels: list[int] | list[list[int]] | None = None,
-        text_target: TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput] = None,
+        text_target: TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput] | None = None,
         text_pair_target: TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput] | None = None,
         **kwargs,
     ) -> BatchEncoding:
@@ -305,7 +313,7 @@ class UdopTokenizer(TokenizersBackend):
         word_labels: list[int] | list[list[int]] | None = None,
         add_special_tokens: bool = True,
         padding: bool | str | PaddingStrategy = False,
-        truncation: bool | str | TruncationStrategy = None,
+        truncation: bool | str | TruncationStrategy | None = None,
         max_length: int | None = None,
         stride: int = 0,
         pad_to_multiple_of: int | None = None,
@@ -467,7 +475,7 @@ class UdopTokenizer(TokenizersBackend):
         word_labels: list[list[int]] | None = None,
         add_special_tokens: bool = True,
         padding: bool | str | PaddingStrategy = False,
-        truncation: bool | str | TruncationStrategy = None,
+        truncation: bool | str | TruncationStrategy | None = None,
         max_length: int | None = None,
         stride: int = 0,
         is_split_into_words: bool = False,
@@ -767,7 +775,7 @@ class UdopTokenizer(TokenizersBackend):
         word_labels: list[list[int]] | None = None,
         add_special_tokens: bool = True,
         padding: bool | str | PaddingStrategy = False,
-        truncation: bool | str | TruncationStrategy = None,
+        truncation: bool | str | TruncationStrategy | None = None,
         max_length: int | None = None,
         stride: int = 0,
         return_tensors: str | TensorType | None = None,
@@ -810,7 +818,7 @@ class UdopTokenizer(TokenizersBackend):
         word_labels: list[list[int]] | None = None,
         add_special_tokens: bool = True,
         padding: bool | str | PaddingStrategy = False,
-        truncation: bool | str | TruncationStrategy = None,
+        truncation: bool | str | TruncationStrategy | None = None,
         max_length: int | None = None,
         stride: int = 0,
         is_split_into_words: bool = False,

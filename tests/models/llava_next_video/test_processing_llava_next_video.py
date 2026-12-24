@@ -32,18 +32,9 @@ if is_vision_available():
 @require_vision
 class LlavaNextVideoProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = LlavaNextVideoProcessor
-
-    @classmethod
-    def _setup_tokenizer(cls):
-        tokenizer_class = cls._get_component_class_from_processor("tokenizer")
-        tokenizer = tokenizer_class.from_pretrained("llava-hf/LLaVA-NeXT-Video-7B-hf")
-        tokenizer.add_special_tokens({"additional_special_tokens": ["<image>", "<video>"]})
-        return tokenizer
-
-    @classmethod
-    def _setup_test_attributes(cls, processor):
-        cls.image_token = processor.image_token
-        cls.video_token = processor.video_token
+    # Tiny processor created with make_tiny_processor.py from "llava-hf/LLaVA-NeXT-Video-7B-hf"
+    tiny_model_id = "hf-internal-testing/tiny-processor-llava_next_video"
+    model_id = "llava-hf/LLaVA-NeXT-Video-7B-hf"
 
     @classmethod
     def prepare_processor_dict(cls):
@@ -53,6 +44,10 @@ class LlavaNextVideoProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             "patch_size": 128,
             "vision_feature_select_strategy": "default",
         }
+
+    def prepare_videos_inputs(self, *args, num_frames: int = 8, size: dict[str, int] | None = None, **kwargs):
+        # 2 frames instead of 8 and much smaller video to make tests faster
+        return super().prepare_videos_inputs(*args, **kwargs, num_frames=2, size={"height": 8, "width": 8})
 
     # Copied from tests.models.llava.test_processing_llava.LlavaProcessorTest.test_get_num_vision_tokens
     def test_get_num_vision_tokens(self):
