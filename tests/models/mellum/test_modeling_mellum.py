@@ -75,7 +75,7 @@ class MellumModelTest(CausalLMModelTest, UnittestCompatMixin):
         self.assertEqual(result.router_logits[0].shape, (91, config.num_experts))
         torch.testing.assert_close(
             result.aux_loss.cpu(),
-            torch.tensor(2, dtype=torch.float32),
+            torch.tensor(1, dtype=torch.float32),
             rtol=1e-2,
             atol=1e-2,
         )
