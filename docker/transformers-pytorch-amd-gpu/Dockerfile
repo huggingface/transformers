@@ -1,4 +1,4 @@
-FROM rocm/pytorch:rocm10.1.0_ubuntu26.04_py3.14_pytorch_release_2.13.0
+FROM rocm/pytorch:rocm10.2.0_ubuntu26.04_py3.14_pytorch_release_2.15.0
 LABEL maintainer="Hugging Face"
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -46,15 +46,15 @@ RUN cd transformers && python3 setup.py develop
 # Remove nvml and nvidia-ml-py as it is not compatible with ROCm. apex is not tested on NVIDIA either.
 RUN python3 -m pip uninstall py3nvml pynvml nvidia-ml-py apex -y
 
-# On ROCm, torchcodec is required to decode audio files. 0.13 matches the
-# torch 2.13 C++ ABI in the base image above;
+# On ROCm, torchcodec is required to decode audio files. 0.13 supports
+# torch >= 2.11, which covers the torch 2.15 in the base image above.
 RUN python3 -m pip install --no-cache-dir "torchcodec==0.13.0"
 
 # Install pre-built flash-attention wheel from AMD's mirror. Wheel is pinned
 # to the (ROCm, Ubuntu, Python, torch) ABI of the base image above; bumping
 # the base image generally requires a matching wheel from AMD.
 RUN python3 -m pip install --no-cache-dir \
-    https://rocm.frameworks.amd.com/whl-multi-arch/vllm/flash-attn/flash_attn-2.8.3%2Brocm10.1.0-cp314-cp314-linux_x86_64.whl
+    https://rocm.frameworks.amd.com/whl-multi-arch/flash-attn/flash_attn-2.8.4%2Brocm10.2.0.3f94643-cp314-cp314-manylinux_2_28_x86_64.whl
 
 RUN python3 -m pip install --no-cache-dir einops blobfile num2words
 
