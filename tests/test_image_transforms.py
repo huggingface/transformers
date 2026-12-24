@@ -38,6 +38,7 @@ if is_vision_available():
         id_to_rgb,
         normalize,
         pad,
+        rescale,
         resize,
         rgb_to_id,
         to_channel_dimension_format,
@@ -244,6 +245,14 @@ class ImageTransformsTester(unittest.TestCase):
         resized_image = resize(image, (30, 40), input_data_format="channels_first")
         self.assertIsInstance(resized_image, np.ndarray)
         self.assertEqual(resized_image.shape, (4, 30, 40))
+
+    def test_rescale_byte_image(self):
+        # Float32 multiplication by 1 / 255 does not agree with the reference.
+        pixels = np.arange(256, dtype=np.uint8).reshape(16, 16, 1)
+        expected = (pixels.astype(np.float64) * (1 / 255)).astype(np.float32)
+        actual = rescale(pixels, 1 / 255, data_format="channels_first", input_data_format="channels_last")
+        np.testing.assert_array_equal(actual, expected.transpose(2, 0, 1))
+        self.assertEqual(actual.dtype, np.float32)
 
     def test_normalize(self):
         image = np.random.randint(0, 256, (224, 224, 3)) / 255
