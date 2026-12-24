@@ -239,7 +239,7 @@ class RfDetrHungarianMatcher(HungarianMatcher):
         giou_cost = -generalized_box_iou(center_to_corners_format(out_bbox), center_to_corners_format(target_bbox))
 
         # Compute mask cost
-        height, width = out_bbox.shape[:2]
+        height, width = out_masks.shape[-2:]
         num_points = height * width // self.mask_point_sample_ratio
         point_coords = torch.rand(1, num_points, 2, device=out_masks.device)
 
@@ -313,9 +313,10 @@ class RfDetrImageLoss(LwDetrImageLoss):
         source_idx = self._get_source_permutation_idx(indices)
         source_masks = outputs["pred_masks"][source_idx]
         if source_masks.numel() == 0:
+            zero = source_masks.sum()
             return {
-                "loss_mask_ce": torch.zeros_like(source_masks),
-                "loss_mask_dice": torch.zeros_like(source_masks),
+                "loss_mask_ce": zero,
+                "loss_mask_dice": zero,
             }
 
         # gather matched target masks

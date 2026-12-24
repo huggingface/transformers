@@ -42,6 +42,7 @@ if is_torch_available():
     import torch
 
     from transformers import RfDetrDinov2Backbone, RfDetrForInstanceSegmentation, RfDetrForObjectDetection, RfDetrModel
+    from transformers.loss.loss_rf_detr import RfDetrHungarianMatcher, RfDetrImageLoss
 
 if is_vision_available():
     from PIL import Image
@@ -272,6 +273,62 @@ class RfDetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin
     def test_rf_detr_object_detection_head_model(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_rf_detr_object_detection_head_model(*config_and_inputs)
+
+    def test_segmentation_matcher_mask_points_and_empty_mask_loss(self):
+        matcher = RfDetrHungarianMatcher(
+            class_cost=0.0,
+            bbox_cost=0.0,
+            giou_cost=0.0,
+            cost_mask_class_cost=1.0,
+            cost_mask_dice_cost=1.0,
+            mask_point_sample_ratio=16,
+        )
+        # B * Q = 2 (< 4) with 16x16 masks: buggy out_bbox.shape[:2] yields 0 sampled points
+        pred_masks = torch.full((1, 2, 16, 16), -10.0, device=torch_device)
+        pred_masks[0, 0, :8, :8] = 10.0
+        pred_masks[0, 1, 8:, 8:] = 10.0
+        outputs = {
+            "logits": torch.zeros(1, 2, 2, device=torch_device),
+            "pred_boxes": torch.full((1, 2, 4), 0.5, device=torch_device),
+            "pred_masks": pred_masks,
+        }
+        target_masks = torch.zeros(2, 16, 16, device=torch_device)
+        target_masks[0, 8:, 8:] = 1.0
+        target_masks[1, :8, :8] = 1.0
+        targets = [
+            {
+                "class_labels": torch.tensor([0, 0], device=torch_device),
+                "boxes": torch.full((2, 4), 0.5, device=torch_device),
+                "masks": target_masks,
+            }
+        ]
+        torch.manual_seed(0)
+        (src_idx, tgt_idx) = matcher(outputs, targets, group_detr=1)[0]
+        self.assertEqual(src_idx.tolist(), [0, 1])
+        self.assertEqual(tgt_idx.tolist(), [1, 0])
+
+        # Empty matched masks must return 0D scalar zeros so total loss supports backward()
+        criterion = RfDetrImageLoss(
+            matcher=matcher,
+            num_classes=2,
+            focal_alpha=0.25,
+            losses=["masks"],
+            group_detr=1,
+            mask_point_sample_ratio=16,
+        )
+        pred_masks_grad = torch.randn(1, 2, 8, 8, device=torch_device, requires_grad=True)
+        empty_indices = [(torch.empty(0, dtype=torch.long), torch.empty(0, dtype=torch.long))]
+        empty_targets = [{"masks": torch.empty(0, 8, 8, device=torch_device)}]
+        mask_losses = criterion.loss_masks({"pred_masks": pred_masks_grad}, empty_targets, empty_indices, num_boxes=1)
+        self.assertEqual(mask_losses["loss_mask_ce"].shape, ())
+        self.assertEqual(mask_losses["loss_mask_dice"].shape, ())
+        total = (
+            torch.tensor(1.0, device=torch_device, requires_grad=True)
+            + mask_losses["loss_mask_ce"]
+            + mask_losses["loss_mask_dice"]
+        )
+        total.backward()
+        self.assertIsNotNone(pred_masks_grad.grad)
 
     @unittest.skip(reason="RTDetr does not use inputs_embeds")
     def test_inputs_embeds(self):
