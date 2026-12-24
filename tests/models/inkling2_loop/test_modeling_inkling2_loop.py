@@ -257,6 +257,20 @@ class Inkling2LoopVisionText2TextModelTest(VLMModelTest, UnittestCompatMixin):
     def test_can_set_attention_dynamically_composite_model(self):
         pass
 
+    def test_config_saved_with_released_names(self):
+        released_loop = {"core_start": 1, "core_end": 3, "num_passes": 3, "gate_rank": 8, "is_varloop": False}
+        config = self.model_tester.get_config()
+        config.text_config.loop_config = released_loop
+        config.text_config.loop_num_passes = 2
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config.save_pretrained(tmp_dir)
+            saved, _ = Inkling2LoopConfig.get_config_dict(tmp_dir)
+            reloaded = Inkling2LoopConfig.from_pretrained(tmp_dir)
+        self.assertEqual(saved["text_config"]["intermediate_size"], 16)
+        self.assertEqual(saved["text_config"]["loop_config"], {**released_loop, "num_passes": 2})
+        self.assertNotIn("loop_num_passes", saved["text_config"])
+        self.assertEqual(reloaded.text_config.loop_num_passes, 2)
+
 
 @slow
 @require_torch_accelerator
