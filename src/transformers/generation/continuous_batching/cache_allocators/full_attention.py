@@ -244,3 +244,115 @@ class FullAttentionCacheAllocator(CacheAllocator):
     def get_cache_for_block_table(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns the K and V cache views for a block table update."""
         return self._kv_page_views[layer_idx]
+
+
+class IndexedAttentionCacheAllocator(FullAttentionCacheAllocator):
+    """Cache allocator for a group of attention layers whose sparse attention indexer pools its keys into groups, like
+    the QSA attention of Qwen4-Exp. Besides its key and value, each token caches the states its indexer pools: its
+    indexer key and the rotary embeddings of its position. The indexer rebuilds the groups of every sequence from them
+    at each forward pass, so the unfinished group of a request needs no state of its own. Blocks, pages and indices
+    work like they do in the parent class, but each token takes a single row:
+
+        [  (KEY 0 | VALUE 0 | INDEXER STATES 0)  |  (KEY 1 | VALUE 1 | INDEXER STATES 1)  |  ...  ]
+
+    The model reads the indexer states through `get_compression_tail` and writes those of the new tokens through
+    `update_compressed_states`, right after the keys and values of the same layer, so they reuse the indices of that
+    update.
+    """
+
+    supports_block_table = False
+    rows_per_token = 1  # A single row for the key, the value and the indexer states of each token
+    layer_type = "indexed_attention"
+
+    def __init__(
+        self,
+        index: int,
+        config: PreTrainedConfig,
+        cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
+        cache_dtype: torch.dtype,
+        page_size: int,
+        layer_indices: list[int],
+        allow_block_sharing: bool,
+    ) -> None:
+        """Initializes the cache allocator for a group of indexed attention layers, with the parent class arguments.
+        The metadata of each layer holds its keys, its values, then its indexer states."""
+        self.cache_dtype = cache_dtype
+        # Infer the KV heads number and dim, and the width of the indexer states, and make sure they are the same
+        # across all layers. Keys have shape [batch_size, num_kv_heads, seq_len, head_dim]
+        shapes = {
+            (k_shape[1], k_shape[-1], states_shape[-1])
+            for (k_shape, _, _), _, (states_shape, _, _) in (cached_tensor_meta[i] for i in layer_indices)
+        }
+        if len(shapes) != 1:
+            raise ValueError(f"KV heads, head dim and indexer states differ between layers: found {shapes}")
+        self.num_key_value_heads, self.head_dim, self.indexer_states_numel = shapes.pop()
+
+        self.kv_numel = self.num_key_value_heads * self.head_dim
+        self.row_numel = 2 * self.kv_numel + self.indexer_states_numel
+        self._before_cache_tensor_init(
+            index=index,
+            layer_indices=layer_indices,
+            tokens_per_page=page_size,
+            bytes_per_page=self.row_numel * cache_dtype.itemsize * page_size,
+            allow_block_sharing=allow_block_sharing,
+        )
+        self._last_indices: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def register_cache_tensor(
+        self, bytes_per_sector: int, non_trash_bytes: int, cache_tensor: torch.Tensor, pool: CachePool
+    ) -> None:
+        """Registers the cache tensor so the allocator can use it for updates. The cache is viewed as one row per
+        token, and the keys, values and indexer states of a layer are column slices of its rows."""
+        self.bytes_per_sector = bytes_per_sector
+        # Byte view of the whole tensor as one row per block, used to copy blocks when forking
+        self._copy_view = cache_tensor.view(-1, self.bytes_per_block)
+
+        # Reshape the cache as one row per token. The view spans the entire tensor, including the trash sectors
+        total_bytes = non_trash_bytes + 2 * bytes_per_sector
+        total_tokens = (total_bytes // self.bytes_per_page) * self.tokens_per_page
+        cache_tensor = cache_tensor.view(self.cache_dtype)
+        cache_tensor = cache_tensor[: total_tokens * self.row_numel].view(total_tokens, self.row_numel)
+        self._after_cache_tensor_init(non_trash_bytes, bytes_per_sector, cache_tensor, pool)
+
+        # Precompute the per-layer shifted views used by update(), as the parent class does, and those of the indexer
+        # states
+        kv_shape = (self.num_key_value_heads, self.head_dim)
+        self._kv_token_views: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._indexer_token_views: dict[int, torch.Tensor] = {}
+        for i, layer_idx in enumerate(self.layer_indices):
+            rows = self.cache_tensor[i * self.tokens_per_page :]
+            self._kv_token_views[layer_idx] = (
+                rows[:, : self.kv_numel].unflatten(-1, kv_shape),
+                rows[:, self.kv_numel : 2 * self.kv_numel].unflatten(-1, kv_shape),
+            )
+            self._indexer_token_views[layer_idx] = rows[:, 2 * self.kv_numel :]
+
+    def update(
+        self,
+        key_states: torch.Tensor,  # shape [seqlen_q, num_kv_heads, head_dim]
+        value_states: torch.Tensor,  # shape [seqlen_q, num_kv_heads, head_dim]
+        layer_idx: int,
+        read_index: torch.Tensor,  # shape [seqlen_q + past_length]
+        write_index: torch.Tensor,  # shape [seqlen_q]
+    ) -> tuple[torch.Tensor, torch.Tensor]:  # shape [seqlen_q + past_length, num_kv_heads, head_dim]
+        """Updates the cache with the new keys and values of a layer like the parent class, and keeps its indices for
+        the indexer states."""
+        self._last_indices[layer_idx] = (read_index, write_index)
+        return super().update(key_states, value_states, layer_idx, read_index, write_index)
+
+    def read_indexer_states(self, layer_idx: int) -> torch.Tensor | None:  # shape [seqlen_q + past_length, numel]
+        """Returns the cached indexer states of a layer at the read indices of its last update, or None if that update
+        read nothing. The rows of the new tokens are those of their previous owner until `write_indexer_states`."""
+        read_index, _ = self._last_indices[layer_idx]
+        if read_index.numel() == 0:
+            return None
+        return torch.index_select(self._indexer_token_views[layer_idx], 0, read_index)
+
+    def write_indexer_states(
+        self,
+        indexer_states: torch.Tensor,  # shape [seqlen_q, numel]
+        layer_idx: int,
+    ) -> None:
+        """Writes the indexer states of the new tokens of a layer at the write indices of its last update."""
+        _, write_index = self._last_indices[layer_idx]
+        self._indexer_token_views[layer_idx].index_copy_(0, write_index, indexer_states)

@@ -38,6 +38,10 @@ from ...integrations import (
     use_kernelized_func,
 )
 from ...integrations.accelerate import force_accelerate_hooks
+from ...integrations.packed_indexer import (
+    supports_packed_inference_compression_groups,
+    supports_packed_inference_compression_indices,
+)
 from ...integrations.packed_linear_attention import supports_packed_inference_conv1d
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_layers import GradientCheckpointingLayer
@@ -1110,6 +1114,7 @@ def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool =
     return indices.masked_fill(top_scores == float("-inf"), -1)
 
 
+@supports_packed_inference_compression_indices
 def select_compression_indices(
     scores: torch.Tensor,
     attention_mask: torch.Tensor,
@@ -1203,6 +1208,7 @@ class Qwen4MoeTextIndexerSelector(nn.Module):
         )
 
 
+@supports_packed_inference_compression_groups
 def prepare_compression_groups(
     states: torch.Tensor,
     attention_mask: torch.Tensor,
