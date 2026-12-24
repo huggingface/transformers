@@ -183,6 +183,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             "image_token_id",
             "video_token_id",
             "audio_token_id",
+            "point_token_id",
             "vision_start_token_id",
             "audio_start_token_id",
             "audio_end_token_id",
@@ -1482,7 +1483,16 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 if (
                     "pixel" in key
                     or key
-                    in ["image_patches", "input_feature", "input_features", "feature_attention_mask", "input_values"]
+                    in [
+                        "image_patches",
+                        "input_feature",
+                        "input_features",
+                        "feature_attention_mask",
+                        "input_values",
+                        "point_values",
+                        "point_coordinates",
+                        "point_attention_mask",
+                    ]
                 ) and key != model.main_input_name:
                     keys_to_pop.append(key)
             for key in keys_to_pop:
