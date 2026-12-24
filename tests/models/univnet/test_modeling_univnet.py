@@ -105,7 +105,7 @@ class UnivNetModelTest(ModelTesterMixin, UnittestCompatMixin):
     test_resize_position_embeddings = False
     # UnivNetModel does not have a base_model_prefix attribute.
     test_missing_keys = False
-    is_encoder_decoder = False
+
     has_attentions = False
 
     def setUp(self):
