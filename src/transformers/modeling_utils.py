@@ -133,6 +133,7 @@ from .utils.import_utils import (
     is_huggingface_hub_greater_or_equal,
     is_sagemaker_mp_enabled,
     is_torch_cuda_available,
+    is_torch_greater_or_equal,
     is_tracing,
 )
 from .utils.loading_report import LoadStateDictInfo, log_state_dict_report
@@ -544,6 +545,7 @@ def _get_resolved_checkpoint_files(
     transformers_explicit_filename: str | None = None,
     download_kwargs: DownloadKwargs | None = None,
     tqdm_class: type | None = None,
+    weights_only: bool = True,
 ) -> tuple[list[str] | None, dict | None]:
     """Get all the checkpoint filenames based on `pretrained_model_name_or_path`, and optional metadata if the
     checkpoints are sharded.
@@ -664,6 +666,7 @@ def _get_resolved_checkpoint_files(
             }
             can_auto_convert = (
                 not is_offline_mode()  # for obvious reasons
+                and not local_files_only
                 # If we are in a CI environment or in a pytest run, we prevent the conversion
                 and not is_env_variable_true("DISABLE_SAFETENSORS_CONVERSION")
                 and not is_remote_code  # converter bot does not work on remote code
@@ -716,13 +719,43 @@ def _get_resolved_checkpoint_files(
                     if resolved_archive_file is not None:
                         is_sharded = True
 
-                # If we have a match, but it's `.bin` format, try to launch safetensors conversion for next time
                 if resolved_archive_file is not None:
                     safe_weights_name = SAFE_WEIGHTS_INDEX_NAME if is_sharded else SAFE_WEIGHTS_NAME
-                    if (
-                        filename in [WEIGHTS_NAME, WEIGHTS_INDEX_NAME]
+                    # PyTorch 2.16+ rejects legacy non-ZIP weights. Look up an existing conversion only;
+                    # never wait for a new conversion or relax weights_only on the caller's behalf.
+                    # Note: a resolved `revision` still compares equal to the requested one ("main" when None).
+                    should_use_existing_conversion = (
+                        can_auto_convert
+                        and filename == WEIGHTS_NAME
+                        and not is_sharded
+                        and weights_only
+                        and use_safetensors is None
+                        and revision == "main"
+                        and variant is None
+                        and is_torch_greater_or_equal("2.16", accept_dev=True)
+                        and not is_zipfile(resolved_archive_file)
+                    )
+                    if should_use_existing_conversion:
+                        try:
+                            converted, sha, sharded = auto_conversion(
+                                pretrained_model_name_or_path, existing_only=True, **cached_file_kwargs
+                            )
+                        except Exception as error:
+                            logger.warning(
+                                "Could not resolve safetensors for %s: %s", pretrained_model_name_or_path, error
+                            )
+                        else:
+                            if converted is None:
+                                logger.warning(
+                                    "No matching SFconvertbot weights for %s.", pretrained_model_name_or_path
+                                )
+                            else:
+                                resolved_archive_file, revision, is_sharded = converted, sha, sharded
+                                filename = SAFE_WEIGHTS_INDEX_NAME if is_sharded else SAFE_WEIGHTS_NAME
+                    elif (
+                        can_auto_convert
+                        and filename in [WEIGHTS_NAME, WEIGHTS_INDEX_NAME]
                         and not has_file(pretrained_model_name_or_path, safe_weights_name, **has_file_kwargs)
-                        and can_auto_convert
                     ):
                         Thread(
                             target=auto_conversion,
@@ -4416,6 +4449,7 @@ class PreTrainedModel(
                 is_remote_code=cls.is_remote_code(),
                 transformers_explicit_filename=getattr(config, "transformers_weights", None),
                 tqdm_class=tqdm_class,
+                weights_only=weights_only,
             )
             # EXPERIMENTAL: community pushed the decision head weights as separate files. We're using `config.extra_files`
             # as a way to fetch the filename per-class.
