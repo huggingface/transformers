@@ -295,8 +295,8 @@ class SeamlessM4TConformerRotaryEmbedding(nn.Module):
     def forward(self, hidden_states):
         sequence_length = hidden_states.shape[1]
 
-        # Under torch.compile the cached tensor is an output of an earlier compiled call, which CUDA graphs have
-        # already overwritten, so always recompute it
+        # Under torch.compile the embedding is a graph output that CUDA graphs overwrite on a later replay, so the
+        # cache is neither read nor written
         if (
             not is_torchdynamo_compiling()
             and sequence_length == self.cached_sequence_length
@@ -304,7 +304,6 @@ class SeamlessM4TConformerRotaryEmbedding(nn.Module):
         ):
             return self.cached_rotary_positional_embedding
 
-        self.cached_sequence_length = sequence_length
         # Embeddings are computed in the dtype of the inv_freq constant
         time_stamps = torch.arange(sequence_length).type_as(self.inv_freq)
         freqs = time_stamps[:, None] * self.inv_freq
@@ -313,8 +312,11 @@ class SeamlessM4TConformerRotaryEmbedding(nn.Module):
         cos_embeddings = embeddings.cos()[:, None, None, :]
         sin_embeddings = embeddings.sin()[:, None, None, :]
         # Computed embeddings are cast to the dtype of the hidden state inputs
-        self.cached_rotary_positional_embedding = torch.stack([cos_embeddings, sin_embeddings]).type_as(hidden_states)
-        return self.cached_rotary_positional_embedding
+        rotary_positional_embedding = torch.stack([cos_embeddings, sin_embeddings]).type_as(hidden_states)
+        if not is_torchdynamo_compiling():
+            self.cached_sequence_length = sequence_length
+            self.cached_rotary_positional_embedding = rotary_positional_embedding
+        return rotary_positional_embedding
 
 
 # Copied from transformers.models.wav2vec2_conformer.modeling_wav2vec2_conformer.Wav2Vec2ConformerRelPositionalEmbedding with Wav2Vec2->SeamlessM4T

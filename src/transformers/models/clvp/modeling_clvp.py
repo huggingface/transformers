@@ -263,8 +263,8 @@ class ClvpRotaryPositionalEmbedding(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         sequence_length = hidden_states.shape[1]
 
-        # Under torch.compile the cached tensor is an output of an earlier compiled call, which CUDA graphs have
-        # already overwritten, so always recompute it
+        # Under torch.compile the embedding is a graph output that CUDA graphs overwrite on a later replay, so the
+        # cache is neither read nor written
         if (
             not is_torchdynamo_compiling()
             and sequence_length == self.cached_sequence_length
@@ -272,13 +272,15 @@ class ClvpRotaryPositionalEmbedding(nn.Module):
         ):
             return self.cached_rotary_positional_embedding
 
-        self.cached_sequence_length = sequence_length
         time_stamps = torch.arange(sequence_length, device=hidden_states.device).type_as(self.inv_freq)
         freqs = time_stamps[:, None] * self.inv_freq
         embeddings = torch.cat((freqs, freqs), dim=-1)
 
-        self.cached_rotary_positional_embedding = embeddings.unsqueeze(0)
-        return self.cached_rotary_positional_embedding
+        rotary_positional_embedding = embeddings.unsqueeze(0)
+        if not is_torchdynamo_compiling():
+            self.cached_sequence_length = sequence_length
+            self.cached_rotary_positional_embedding = rotary_positional_embedding
+        return rotary_positional_embedding
 
 
 class ClvpSelfAttention(nn.Module):
