@@ -143,6 +143,9 @@ SPECIAL_CASES_TO_ALLOW = {
         "lsd_time_logit_mean",
         "lsd_time_logit_std",
     ],
+    # Read by `generation_yue2.py`: the token ranges of the score and of the semantic tokens, and the flow time schedule
+    "YuE2Config": ["semantic_token_offset", "semantic_vocab_size"],
+    "YuE2HeadConfig": ["timestep_shift"],
     # Same as `PocketTTSConfig`: read by the inherited `generation_pocket_tts.py` and by `loss/loss_lsd.py`
     "GradiumPhononTTSConfig": [
         "frame_rate",
