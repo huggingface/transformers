@@ -11,6 +11,8 @@ permissions: {}
 
 jobs:
   build_and_package:
+    # Needs Hugging Face's Hub token: skipped on forks.
+    if: github.repository == 'huggingface/transformers'
     permissions:
       contents: read
     runs-on: ubuntu-22.04
