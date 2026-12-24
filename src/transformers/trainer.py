@@ -107,6 +107,7 @@ from .trainer_pt_utils import (
     LengthGroupedSampler,
     distributed_broadcast_scalars,
     find_batch_size,
+    get_dataloader_sampler,
     get_model_param_count,
     get_parameter_names,
     is_attention_mask_causal,
@@ -1136,6 +1137,7 @@ class Trainer:
                 dataset=train_dataset,
                 lengths=lengths,
                 model_input_name=model_input_name,
+                seed=self.args.data_seed if self.args.data_seed is not None else self.args.seed,
             )
         elif self.args.train_sampling_strategy == "batch_rebalance":
             if is_datasets_available() and isinstance(train_dataset, datasets.Dataset):
@@ -1941,6 +1943,10 @@ class Trainer:
         if epoch == epochs_trained and resume_from_checkpoint is not None:
             if steps_trained_in_current_epoch > 0 and not self.args.ignore_data_skip:
                 train_dataloader = self.get_resumed_dataloader(train_dataloader, steps_trained_in_current_epoch)
+                # SkipBatchSampler can hide the length sampler inside a second batch sampler wrapper.
+                sampler = get_dataloader_sampler(train_dataloader)
+                if isinstance(sampler, LengthGroupedSampler):
+                    sampler.set_epoch(epoch)
                 step = steps_trained_in_current_epoch - 1
                 num_update_steps_trained = steps_trained_in_current_epoch // self.args.gradient_accumulation_steps
                 rng_to_sync = True

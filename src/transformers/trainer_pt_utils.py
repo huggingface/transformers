@@ -552,6 +552,7 @@ class LengthGroupedSampler(Sampler):
         lengths: list[int] | None = None,
         model_input_name: str | None = None,
         generator=None,
+        seed: int | None = None,
     ):
         if dataset is None and lengths is None:
             raise ValueError("One of dataset and lengths must be provided.")
@@ -573,12 +574,20 @@ class LengthGroupedSampler(Sampler):
 
         self.lengths = lengths
         self.generator = generator
+        self.seed = seed
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int):
+        self.epoch = epoch
 
     def __len__(self):
         return len(self.lengths)
 
     def __iter__(self):
-        indices = get_length_grouped_indices(self.lengths, self.batch_size, generator=self.generator)
+        generator = self.generator
+        if self.seed is not None:
+            generator = torch.Generator().manual_seed(self.seed + self.epoch)
+        indices = get_length_grouped_indices(self.lengths, self.batch_size, generator=generator)
         return iter(indices)
 
 

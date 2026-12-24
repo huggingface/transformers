@@ -454,6 +454,25 @@ class TrainerSamplerTest(unittest.TestCase):
         # The indices should be a permutation of range(6)
         self.assertEqual(sorted(indices), list(range(6)))
 
+    def test_group_by_length_resume_in_second_epoch(self):
+        data = [{"input_ids": [i]} for i in range(24)]
+        args = TrainingArguments(
+            train_sampling_strategy="group_by_length",
+            per_device_train_batch_size=4,
+            remove_unused_columns=False,
+            use_cpu=True,
+        )
+        trainer = Trainer(model=RegressionModel(), args=args, train_dataset=data)
+        loader = trainer.get_train_dataloader()
+        first = [batch["input_ids"].tolist() for batch in loader]
+        loader.set_epoch(1)
+        second = [batch["input_ids"].tolist() for batch in loader]
+        self.assertNotEqual(first, second)
+
+        resumed = trainer.get_resumed_dataloader(trainer.get_train_dataloader(), num_batches=2)
+        resumed.set_epoch(1)
+        self.assertEqual([batch["input_ids"].tolist() for batch in resumed], second[2:])
+
     def test_eval_sampler_deterministic_with_group_by_length(self):
         eval_dataset = SequenceClassificationDataset()
         args = TrainingArguments(train_sampling_strategy="group_by_length")
