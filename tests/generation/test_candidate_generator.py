@@ -115,6 +115,22 @@ class TestAssistantToTargetTranslator(unittest.TestCase):
         actual_target_logits = self.translator.get_target_logits(assistant_logits)
         self.assertTrue(torch.equal(actual_target_logits, expected_target_logits))
 
+    def test_get_target_logits_with_pruned_lm_head(self):
+        """Test logit mapping when the assistant vocabulary lists tokens out of token ID order."""
+        target = MockTokenizer({"a": 2, "b": 0})
+        assistant = MockTokenizer({"b": 1, "a": 0, "c": 2})
+        config = LlamaConfig(
+            vocab_size=3, hidden_size=4, intermediate_size=8, num_hidden_layers=1, num_attention_heads=1
+        )
+        model = LlamaForCausalLM(config).to(torch_device)
+        with torch.no_grad():
+            model.get_output_embeddings().weight[:, 0].copy_(torch.tensor([1.0, 2.0, 3.0], device=torch_device))
+        translator = AssistantToTargetTranslator(target, assistant, 3, model, assistant_prune_lm_head=True)
+        hidden = torch.tensor([[[1.0, 0.0, 0.0, 0.0]]], device=torch_device)
+        logits = translator.get_target_logits(model.get_output_embeddings()(hidden))
+        expected = torch.tensor([[[2.0, -torch.inf, 1.0]]], device=torch_device)
+        self.assertTrue(torch.equal(logits, expected))
+
 
 class MockTokenizer:
     """A simple mock tokenizer class that supports weak references."""
