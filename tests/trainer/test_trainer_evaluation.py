@@ -150,6 +150,23 @@ class TrainerEvaluationTest(TestCasePlus, TrainerIntegrationCommon):
             self.assertTrue(np.array_equal(labels[0], trainer.eval_dataset.ys[0]))
             self.assertTrue(np.array_equal(labels[1], trainer.eval_dataset.ys[1]))
 
+    def test_predict_preserves_order_with_group_by_length(self):
+        class VariableLengthDataset(RegressionDataset):
+            def __getitem__(self, i):
+                item = super().__getitem__(i)
+                item["input_ids"] = [0] * (i % 8 + 1)
+                return item
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            trainer = get_regression_trainer(
+                a=1.5, b=2.5, train_sampling_strategy="group_by_length", output_dir=tmp_dir
+            )
+            test_dataset = VariableLengthDataset(length=8)
+            output = trainer.predict(test_dataset)
+            x = test_dataset.x
+            self.assertTrue(np.allclose(output.predictions, 1.5 * x + 2.5))
+            self.assertTrue(np.array_equal(output.label_ids, test_dataset.ys[0]))
+
     def test_train_and_predict_loss_parity(self):
         """
         Tests that the loss computed during a training_step is the same as the one computed during prediction_step.
