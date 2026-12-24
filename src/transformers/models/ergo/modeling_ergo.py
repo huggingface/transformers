@@ -31,7 +31,7 @@ from ...distributed.utils import is_dtensor
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -428,7 +428,7 @@ class ErgoResidualGate(nn.Module):
         return branch_gate * hidden_states + residual_gate * residual
 
 
-class ErgoDecoderLayer(GradientCheckpointingLayer):
+class ErgoDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: ErgoConfig, layer_idx: int):
         super().__init__()
         self.self_attn = ErgoAttention(config, layer_idx)
@@ -474,7 +474,7 @@ class ErgoDecoderLayer(GradientCheckpointingLayer):
 class ErgoPreTrainedModel(PreTrainedModel):
     config: ErgoConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["ErgoDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True

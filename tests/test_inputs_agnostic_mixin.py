@@ -27,7 +27,7 @@ from safetensors.torch import load_file
 from transformers import PreTrainedConfig, PreTrainedModel, is_torch_available, logging, set_seed
 from transformers.conversion_mapping import get_model_conversion_mapping
 from transformers.core_model_loading import PrefixChange, WeightRenaming, process_target_pattern
-from transformers.modeling_layers import GradientCheckpointingLayer
+from transformers.modeling_layers import ActivationCheckpointingLayer
 from transformers.modeling_utils import FLASH_ATTN_KERNEL_FALLBACK, _get_tied_weight_keys
 from transformers.models.auto import get_values
 from transformers.models.auto.modeling_auto import (
@@ -1490,7 +1490,7 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
         config = self.model_tester.get_config()
 
         for model_class in self.all_model_classes:
-            if not model_class.supports_gradient_checkpointing:
+            if not model_class.supports_activation_checkpointing:
                 continue
 
             config.gradient_checkpointing = True
@@ -1501,18 +1501,18 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
         config = self.model_tester.get_config()
 
         for model_class in self.all_model_classes:
-            if not model_class.supports_gradient_checkpointing:
+            if not model_class.supports_activation_checkpointing:
                 continue
 
             # at init model should have gradient checkpointing disabled
             model = model_class(copy.deepcopy(config))
             self.assertFalse(model.is_activation_checkpointing)
 
-            # Gradient checkpointing is implemented via GradientCheckpointingLayer, if none is present this is likely
+            # Gradient checkpointing is implemented via ActivationCheckpointingLayer, if none is present this is likely
             # an implementation issue. Note we exclude clvp for now since they are still not using
-            # GradientCheckpointingLayer.
+            # ActivationCheckpointingLayer.
             if config.model_type not in ["clvp", "clvp_decoder"]:
-                self.assertTrue([m for m in model.modules() if isinstance(m, GradientCheckpointingLayer)])
+                self.assertTrue([m for m in model.modules() if isinstance(m, ActivationCheckpointingLayer)])
 
             # check enable works
             model.activation_checkpointing_enable()
@@ -1547,7 +1547,7 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
         config = self.model_tester.get_config()
 
         for model_class in self.all_model_classes:
-            if not model_class.supports_gradient_checkpointing:
+            if not model_class.supports_activation_checkpointing:
                 continue
 
             # at init model should have gradient checkpointing disabled

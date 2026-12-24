@@ -32,7 +32,7 @@ from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...integrations.latent_attention import conditional_kv_expansion
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeCausalLMOutputWithPast,
@@ -737,7 +737,7 @@ class HYV4VLHyperHead(nn.Module):
         return out.to(x.dtype)
 
 
-class HYV4VLDecoderLayer(GradientCheckpointingLayer):
+class HYV4VLDecoderLayer(ActivationCheckpointingLayer):
     """Similar to DSv4 but with a different Hyper Connection and mixed MLP/MoE patterns"""
 
     def __init__(self, config: HYV4VLConfig, layer_idx: int):
@@ -795,7 +795,7 @@ class HYV4VLDecoderLayer(GradientCheckpointingLayer):
 class HYV4VLPreTrainedModel(PreTrainedModel):
     config: HYV4VLConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["HYV4VLDecoderLayer", "HYV4VLVisionBlock"]
     # Combination of sinks and DSA disable anything but eager atm
     _supports_flash_attn = False
@@ -1072,7 +1072,7 @@ class HYV4VLVisionMLP(nn.Module):
         return hidden_states
 
 
-class HYV4VLVisionBlock(GradientCheckpointingLayer):
+class HYV4VLVisionBlock(ActivationCheckpointingLayer):
     def __init__(self, config: HYV4VLVisionConfig):
         super().__init__()
         self.embed_dim = config.hidden_size

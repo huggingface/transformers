@@ -29,7 +29,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...integrations import use_kernel_forward_from_hub
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, ModelOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -343,7 +343,7 @@ class WeatherNext2Attention(nn.Module):
         return self.o_proj(attn_output), attn_weights
 
 
-class WeatherNext2Layer(GradientCheckpointingLayer):
+class WeatherNext2Layer(ActivationCheckpointingLayer):
     def __init__(self, config: WeatherNext2Config, layer_idx: int):
         super().__init__()
         self.self_attn = WeatherNext2Attention(config, layer_idx)
@@ -375,7 +375,7 @@ class WeatherNext2PreTrainedModel(PreTrainedModel):
     config: WeatherNext2Config
     base_model_prefix = "model"
     main_input_name = "grid_features"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     # Modules whose forward mixes their children's outputs or reads their own buffers.
     _no_split_modules = [
         "WeatherNext2ConditionedNorm",

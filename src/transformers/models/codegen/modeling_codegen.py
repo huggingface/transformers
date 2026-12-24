@@ -28,7 +28,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -205,7 +205,7 @@ class CodeGenMLP(nn.Module):
         return hidden_states
 
 
-class CodeGenBlock(GradientCheckpointingLayer):
+class CodeGenBlock(ActivationCheckpointingLayer):
     def __init__(self, config: CodeGenConfig, layer_idx: int):
         super().__init__()
         inner_dim = config.n_inner if config.n_inner is not None else 4 * config.n_embd
@@ -242,7 +242,7 @@ class CodeGenBlock(GradientCheckpointingLayer):
 class CodeGenPreTrainedModel(PreTrainedModel):
     config: CodeGenConfig
     base_model_prefix = "transformer"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["CodeGenBlock"]
     _supports_flash_attn = True
     _supports_sdpa = True

@@ -31,7 +31,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import create_causal_mask, sliding_window_overlay
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedAudioTokenizerBase, PreTrainedModel
 from ...processing_utils import Unpack
@@ -466,7 +466,7 @@ class ZacAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class ZacTransformerLayer(GradientCheckpointingLayer):
+class ZacTransformerLayer(ActivationCheckpointingLayer):
     def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig, layer_idx: int):
         super().__init__()
         model_config = config
@@ -1020,7 +1020,7 @@ class ZacPreTrainedModel(PreTrainedModel):
     base_model_prefix = "zac"
     main_input_name = "input_values"
     input_modalities = ("audio",)
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     # residual blocks add their input to their output; the quantizers are called through `encode` / `decode`, which
     # the device-map hooks do not wrap
     _no_split_modules = ["ZacTransformerLayer", "ZacResidualUnit", "ZacConvNeXtBlock", "ZacResidualVectorQuantizer"]

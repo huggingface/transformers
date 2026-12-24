@@ -30,7 +30,7 @@ from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
 from ...generation import GenerateEncoderDecoderOutput, GenerationMixin
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPastAndCrossAttentions,
@@ -395,7 +395,7 @@ class CohereAsrV2EncoderConvolutionModule(nn.Module):
         return hidden_states.transpose(1, 2)
 
 
-class CohereAsrV2EncoderBlock(GradientCheckpointingLayer):
+class CohereAsrV2EncoderBlock(ActivationCheckpointingLayer):
     """Macaron Conformer block, pre-RMSNorm, without a per-block output norm."""
 
     def __init__(self, config: CohereAsrV2EncoderConfig, layer_idx: int | None = None):
@@ -452,7 +452,7 @@ class CohereAsrV2PreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     main_input_name = "input_features"
     input_modalities = "audio"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["CohereAsrV2EncoderBlock", "CohereAsrV2DecoderLayer"]
     _supports_flat_attention_mask = True
     _supports_sdpa = True
@@ -801,7 +801,7 @@ class CohereAsrV2CrossAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class CohereAsrV2DecoderLayer(GradientCheckpointingLayer):
+class CohereAsrV2DecoderLayer(ActivationCheckpointingLayer):
     """Pre-RMSNorm decoder layer: self-attention, cross-attention over the encoder output, then a SwiGLU feed-forward."""
 
     def __init__(self, config: CohereAsrV2DecoderConfig, layer_idx: int | None = None):

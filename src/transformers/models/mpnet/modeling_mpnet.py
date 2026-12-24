@@ -24,7 +24,7 @@ from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, MSELoss
 from ... import initialization as init
 from ...activations import ACT2FN, gelu
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
@@ -249,7 +249,7 @@ class MPNetOutput(nn.Module):
         return hidden_states
 
 
-class MPNetLayer(GradientCheckpointingLayer):
+class MPNetLayer(ActivationCheckpointingLayer):
     def __init__(self, config):
         super().__init__()
         self.attention = MPNetAttention(config)
@@ -341,7 +341,7 @@ class MPNetEncoder(nn.Module):
 class MPNetPreTrainedModel(PreTrainedModel):
     config: MPNetConfig
     base_model_prefix = "mpnet"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_sdpa = True
     _supports_flex_attn = True
 
