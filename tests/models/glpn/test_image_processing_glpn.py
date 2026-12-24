@@ -50,18 +50,6 @@ class GLPNImageProcessingTester(ImageProcessingTester):
 
         return self.num_channels, height, width
 
-    def prepare_image_inputs(self, equal_resolution=False, numpify=False, torchify=False):
-        return prepare_image_inputs(
-            batch_size=self.batch_size,
-            num_channels=self.num_channels,
-            min_resolution=self.min_resolution,
-            max_resolution=self.max_resolution,
-            size_divisor=self.size_divisor,
-            equal_resolution=equal_resolution,
-            numpify=numpify,
-            torchify=torchify,
-        )
-
     def prepare_depth_outputs(self):
         if not is_torch_available():
             return None
@@ -71,7 +59,7 @@ class GLPNImageProcessingTester(ImageProcessingTester):
             min_resolution=self.min_resolution,
             max_resolution=self.max_resolution,
             equal_resolution=True,
-            torchify=True,
+            return_tensors="torch",
         )
         depth_tensors = [depth_tensor.squeeze(0) for depth_tensor in depth_tensors]
         stacked_depth_tensors = torch.stack(depth_tensors, dim=0)
@@ -101,7 +89,9 @@ class GLPNImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         for image_processing_class in self.image_processing_classes.values():
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random numpy tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="np"
+            )
             for image in image_inputs:
                 self.assertIsInstance(image, np.ndarray)
 
@@ -115,7 +105,9 @@ class GLPNImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         for image_processing_class in self.image_processing_classes.values():
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random PyTorch tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="torch"
+            )
             for image in image_inputs:
                 self.assertIsInstance(image, torch.Tensor)
 
@@ -130,7 +122,9 @@ class GLPNImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random numpy tensors
             image_processing_class.num_channels = 4
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="np"
+            )
             for image in image_inputs:
                 self.assertIsInstance(image, np.ndarray)
 
@@ -147,7 +141,7 @@ class GLPNImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         if len(self.image_processing_classes) < 2:
             self.skipTest(reason="Skipping backends equivalence test as there are less than 2 backends")
 
-        dummy_images = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)
+        dummy_images = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="torch")
 
         # Create processors for each backend
         encodings = {}

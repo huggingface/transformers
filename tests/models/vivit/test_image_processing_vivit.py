@@ -51,12 +51,7 @@ class VivitImageProcessingTester(ImageProcessingTester):
     def expected_output_image_shape(self, images):
         return self.num_frames, self.num_channels, self.crop_size["height"], self.crop_size["width"]
 
-    def prepare_image_inputs(self, equal_resolution=False, numpify=False, torchify=False):
-        return_tensors = "pil"
-        if numpify:
-            return_tensors = "np"
-        elif torchify:
-            return_tensors = "torch"
+    def prepare_image_inputs(self, equal_resolution=False, return_tensors="pil"):
         return prepare_video_inputs(
             batch_size=self.batch_size,
             num_channels=self.num_channels,
@@ -114,7 +109,7 @@ class VivitImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         # Initialize image_processing
         image_processing = self.image_processing_class(**self.image_processor_dict)
         # create random numpy tensors
-        video_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+        video_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="np")
         for video in video_inputs:
             self.assertIsInstance(video, np.ndarray)
 
@@ -135,7 +130,7 @@ class VivitImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         image_processing = self.image_processing_class(**self.image_processor_dict)
         # create random numpy tensors
         self.image_processor_tester.num_channels = 4
-        video_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+        video_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="np")
         for video in video_inputs:
             self.assertIsInstance(video, np.ndarray)
 
@@ -168,7 +163,7 @@ class VivitImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         # Initialize image_processing
         image_processing = self.image_processing_class(**self.image_processor_dict)
         # create random PyTorch tensors
-        video_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+        video_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="torch")
         for video in video_inputs:
             self.assertIsInstance(video, torch.Tensor)
 

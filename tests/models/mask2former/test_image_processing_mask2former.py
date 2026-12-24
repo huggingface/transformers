@@ -89,7 +89,7 @@ class Mask2FormerImageProcessingTest(
         with_segmentation_maps=False,
         is_instance_map=False,
         segmentation_type="np",
-        numpify=False,
+        return_tensors="pil",
         input_data_format=None,
     ):
         image_processing = image_processing_class(**image_processor_tester.prepare_image_processor_dict())
@@ -97,22 +97,24 @@ class Mask2FormerImageProcessingTest(
         num_labels = image_processor_tester.num_labels
         annotations = None
         instance_id_to_semantic_id = None
-        image_inputs = image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=numpify)
+        image_inputs = image_processor_tester.prepare_image_inputs(
+            equal_resolution=False, return_tensors=return_tensors
+        )
         if with_segmentation_maps:
             high = num_labels
             if is_instance_map:
                 labels_expanded = list(range(num_labels)) * 2
                 instance_id_to_semantic_id = dict(enumerate(labels_expanded))
             annotations = [
-                np.random.randint(0, high * 2, img.shape[:2] if numpify else (img.size[1], img.size[0])).astype(
-                    np.uint8
-                )
+                np.random.randint(
+                    0, high * 2, img.shape[:2] if return_tensors == "np" else (img.size[1], img.size[0])
+                ).astype(np.uint8)
                 for img in image_inputs
             ]
             if segmentation_type == "pil":
                 annotations = [Image.fromarray(annotation) for annotation in annotations]
 
-        if input_data_format is ChannelDimension.FIRST and numpify:
+        if input_data_format is ChannelDimension.FIRST and return_tensors == "np":
             image_inputs = [np.moveaxis(img, -1, 0) for img in image_inputs]
 
         inputs = image_processing(
@@ -143,7 +145,7 @@ class Mask2FormerImageProcessingTest(
         def common(
             is_instance_map=False,
             segmentation_type=None,
-            numpify=False,
+            return_tensors="pil",
             num_channels=3,
             input_data_format=None,
             do_resize=True,
@@ -162,7 +164,7 @@ class Mask2FormerImageProcessingTest(
                     with_segmentation_maps=True,
                     is_instance_map=is_instance_map,
                     segmentation_type=segmentation_type,
-                    numpify=numpify,
+                    return_tensors=return_tensors,
                     input_data_format=input_data_format,
                 )
 
@@ -181,17 +183,17 @@ class Mask2FormerImageProcessingTest(
         common(is_instance_map=False, segmentation_type="pil")
         common(is_instance_map=True, segmentation_type="pil")
 
-        common(num_channels=1, numpify=True)
-        common(num_channels=1, numpify=True, input_data_format=ChannelDimension.FIRST)
-        common(num_channels=2, numpify=True, input_data_format=ChannelDimension.LAST)
-        common(num_channels=5, numpify=True, input_data_format=ChannelDimension.LAST, do_resize=False)
-        common(num_channels=5, numpify=True, input_data_format=ChannelDimension.FIRST, do_resize=False)
+        common(num_channels=1, return_tensors="np")
+        common(num_channels=1, return_tensors="np", input_data_format=ChannelDimension.FIRST)
+        common(num_channels=2, return_tensors="np", input_data_format=ChannelDimension.LAST)
+        common(num_channels=5, return_tensors="np", input_data_format=ChannelDimension.LAST, do_resize=False)
+        common(num_channels=5, return_tensors="np", input_data_format=ChannelDimension.FIRST, do_resize=False)
 
         with self.assertRaisesRegex(ValueError, expected_regex="Unable to infer channel dimension format"):
-            common(num_channels=5, numpify=True, do_resize=False)
+            common(num_channels=5, return_tensors="np", do_resize=False)
 
         with self.assertRaisesRegex(TypeError, expected_regex=r"Cannot handle this data type: .*"):
-            common(num_channels=5, numpify=True, input_data_format=ChannelDimension.LAST)
+            common(num_channels=5, return_tensors="np", input_data_format=ChannelDimension.LAST)
 
     def test_integration_instance_segmentation(self):
         # load 2 images and corresponding annotations from the hub

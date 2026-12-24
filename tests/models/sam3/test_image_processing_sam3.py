@@ -60,7 +60,9 @@ class Sam3ImageProcessingTest(ImageProcessingTestMixin, PostProcessSemanticSegme
     def test_call_segmentation_maps(self):
         for image_processing_class in self.image_processing_classes.values():
             image_processor = image_processing_class(**self.image_processor_dict)
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="torch"
+            )
             maps = []
             for image in image_inputs:
                 self.assertIsInstance(image, torch.Tensor)

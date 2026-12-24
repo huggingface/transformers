@@ -148,7 +148,7 @@ class Molmo2VideoProcessingTest(VideoProcessingTestMixin, unittest.TestCase):
 
     def test_video_token_pooling_is_per_video(self):
         video_processing = self.fast_video_processing_class(**self.video_processor_dict)
-        video_inputs = self.video_processor_tester.prepare_video_inputs(equal_resolution=False, numpify=True)
+        video_inputs = self.video_processor_tester.prepare_video_inputs(equal_resolution=False, return_tensors="np")
         together = video_processing(video_inputs, return_tensors="np")["video_token_pooling"]
         alone = video_processing(video_inputs[-1], return_tensors="np")["video_token_pooling"]
         np.testing.assert_array_equal(together[-len(alone) :], alone)
@@ -156,7 +156,9 @@ class Molmo2VideoProcessingTest(VideoProcessingTestMixin, unittest.TestCase):
     def test_call_numpy(self):
         for video_processing_class in self.video_processor_list:
             video_processing = video_processing_class(**self.video_processor_dict)
-            video_inputs = self.video_processor_tester.prepare_video_inputs(equal_resolution=False, numpify=True)
+            video_inputs = self.video_processor_tester.prepare_video_inputs(
+                equal_resolution=False, return_tensors="np"
+            )
             for video in video_inputs:
                 self.assertIsInstance(video, np.ndarray)
 
@@ -186,7 +188,9 @@ class Molmo2VideoProcessingTest(VideoProcessingTestMixin, unittest.TestCase):
     def test_call_sample_frames(self):
         for video_processing_class in self.video_processor_list:
             video_processing = video_processing_class(**self.video_processor_dict)
-            video_inputs = self.video_processor_tester.prepare_video_inputs(equal_resolution=False, numpify=True)
+            video_inputs = self.video_processor_tester.prepare_video_inputs(
+                equal_resolution=False, return_tensors="np"
+            )
 
             outputs = video_processing(video_inputs[0], return_tensors="pt", num_frames=3)
             self._assert_patchified_output(outputs, 1)

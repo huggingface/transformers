@@ -64,7 +64,7 @@ class VitMatteImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
 
     def test_call_numpy(self):
         # create random numpy tensors
-        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="np")
         for image in image_inputs:
             self.assertIsInstance(image, np.ndarray)
 
@@ -82,7 +82,7 @@ class VitMatteImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
 
     def test_call_pytorch(self):
         # create random PyTorch tensors
-        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="torch")
 
         for image in image_inputs:
             self.assertIsInstance(image, torch.Tensor)
@@ -100,7 +100,7 @@ class VitMatteImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             self.assertTrue(encoded_images.shape[-3] == 4)
 
         # create batched tensors
-        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)
+        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="torch")
         image_input = torch.stack(image_inputs, dim=0)
         self.assertIsInstance(image_input, torch.Tensor)
         self.assertTrue(image_input.shape[1] == 3)
@@ -142,7 +142,7 @@ class VitMatteImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
 
         # create random numpy tensors
         self.image_processor_tester.num_channels = 4
-        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="np")
 
         # Test not batched input (image processor does not support batched inputs)
         image = image_inputs[0]
@@ -257,7 +257,7 @@ class VitMatteImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         if len(self.image_processing_classes) < 2:
             self.skipTest(reason="Skipping backends equivalence test as there are less than 2 backends")
 
-        dummy_images = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)
+        dummy_images = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="torch")
         dummy_trimaps = [np.random.randint(0, 3, size=image.shape[1:]) for image in dummy_images]
 
         # Create processors for each backend

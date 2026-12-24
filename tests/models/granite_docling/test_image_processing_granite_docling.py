@@ -31,16 +31,13 @@ if is_vision_available():
 
 class GraniteDoclingImageProcessingTester(ImageProcessingTester):
     def __init__(self, **kwargs):
+        kwargs.setdefault("nested", True)
         kwargs.setdefault("size", {"height": 20, "width": 20})
         kwargs.setdefault("crop_to_patches", False)
         kwargs.setdefault("min_patches", 1)
         kwargs.setdefault("max_patches", 6)
 
         super().__init__(**kwargs)
-
-    def prepare_image_inputs(self, **kwargs):
-        # One image per sample: the processor expects a list of images per sample
-        return [[image] for image in super().prepare_image_inputs(**kwargs)]
 
     def expected_output_image_shape(self, images):
         # One tile per image when `crop_to_patches` is off, stacked on the tile dimension
@@ -86,13 +83,13 @@ class GraniteDoclingImageProcessingTest(ImageProcessingTestMixin, unittest.TestC
 
     def test_call_numpy(self):
         self._test_call(
-            self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True), np.ndarray
+            self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="np"), np.ndarray
         )
 
     def test_call_numpy_4_channels(self):
         # Images are always converted to RGB, so the output always has 3 channels
         self._test_call(
-            self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True), np.ndarray
+            self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="np"), np.ndarray
         )
 
     def test_call_pil(self):
@@ -100,7 +97,8 @@ class GraniteDoclingImageProcessingTest(ImageProcessingTestMixin, unittest.TestC
 
     def test_call_pytorch(self):
         self._test_call(
-            self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True), torch.Tensor
+            self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="torch"),
+            torch.Tensor,
         )
 
     def test_tiles_and_grid(self):

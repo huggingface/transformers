@@ -26,7 +26,7 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available
 
-from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin, prepare_image_inputs
+from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin
 
 
 if is_torch_available():
@@ -56,17 +56,8 @@ class SuperGlueImageProcessingTester(ImageProcessingTester):
     def expected_output_image_shape(self, images):
         return 2, self.num_channels, self.size["height"], self.size["width"]
 
-    def prepare_image_inputs(self, equal_resolution=False, numpify=False, torchify=False, pairs=True, batch_size=None):
-        batch_size = batch_size if batch_size is not None else self.batch_size
-        image_inputs = prepare_image_inputs(
-            batch_size=batch_size,
-            num_channels=self.num_channels,
-            min_resolution=self.min_resolution,
-            max_resolution=self.max_resolution,
-            equal_resolution=equal_resolution,
-            numpify=numpify,
-            torchify=torchify,
-        )
+    def prepare_image_inputs(self, pairs=True, **kwargs):
+        image_inputs = super().prepare_image_inputs(**kwargs)
         if pairs:
             image_inputs = [image_inputs[i : i + 2] for i in range(0, len(image_inputs), 2)]
         return image_inputs
@@ -218,7 +209,7 @@ class SuperGlueImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         for image_processing_class in self.image_processing_classes.values():
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random numpy tensors
-            image_pairs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+            image_pairs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="np")
             for image_pair in image_pairs:
                 self.assertEqual(len(image_pair), 2)
 
@@ -236,7 +227,7 @@ class SuperGlueImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
 
             # Test without paired images
             image_pairs = self.image_processor_tester.prepare_image_inputs(
-                equal_resolution=False, numpify=True, pairs=False
+                equal_resolution=False, return_tensors="np", pairs=False
             )
             with self.assertRaises(ValueError):
                 image_processing(image_pairs, return_tensors="pt").pixel_values
@@ -276,7 +267,9 @@ class SuperGlueImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         for image_processing_class in self.image_processing_classes.values():
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random PyTorch tensors
-            image_pairs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+            image_pairs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="torch"
+            )
             for image_pair in image_pairs:
                 self.assertEqual(len(image_pair), 2)
 
@@ -294,7 +287,7 @@ class SuperGlueImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
 
             # Test without paired images
             image_pairs = self.image_processor_tester.prepare_image_inputs(
-                equal_resolution=False, torchify=True, pairs=False
+                equal_resolution=False, return_tensors="torch", pairs=False
             )
             with self.assertRaises(ValueError):
                 image_processing(image_pairs, return_tensors="pt").pixel_values
@@ -304,7 +297,7 @@ class SuperGlueImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             image_processing = image_processing_class(**self.image_processor_dict)
 
             image_pairs = self.image_processor_tester.prepare_image_inputs(
-                equal_resolution=False, numpify=True, batch_size=2, pairs=False
+                equal_resolution=False, return_tensors="np", batch_size=2, pairs=False
             )
             self.assertEqual(len(image_pairs), 2)
             self.assertTrue(isinstance(image_pairs[0], np.ndarray))
@@ -427,7 +420,7 @@ class SuperGlueImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             self.skipTest(reason="Skipping backends equivalence test as there are less than 2 backends")
 
         dummy_image = self.image_processor_tester.prepare_image_inputs(
-            equal_resolution=False, numpify=True, batch_size=2, pairs=False
+            equal_resolution=False, return_tensors="np", batch_size=2, pairs=False
         )
         image_processor_pil = self.image_processing_classes["pil"](**self.image_processor_dict)
         image_processor_torchvision = self.image_processing_classes["torchvision"](**self.image_processor_dict)
@@ -447,7 +440,7 @@ class SuperGlueImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             self.skipTest("Skipping compilation test as torchvision image processor is not defined")
 
         torch.compiler.reset()
-        input_image = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=False)
+        input_image = self.image_processor_tester.prepare_image_inputs(equal_resolution=True)
         image_processor = self.image_processing_classes["torchvision"](**self.image_processor_dict)
         output_eager = image_processor(input_image, device=torch_device, return_tensors="pt")
 

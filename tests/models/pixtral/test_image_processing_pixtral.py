@@ -142,7 +142,7 @@ class PixtralImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random numpy tensors
-            image_inputs_list = self.image_processor_tester.prepare_image_inputs(numpify=True)
+            image_inputs_list = self.image_processor_tester.prepare_image_inputs(return_tensors="np")
             for image in image_inputs_list:
                 self.assertIsInstance(image, np.ndarray)
 
@@ -161,7 +161,7 @@ class PixtralImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random PyTorch tensors
-            image_inputs_list = self.image_processor_tester.prepare_image_inputs(torchify=True)
+            image_inputs_list = self.image_processor_tester.prepare_image_inputs(return_tensors="torch")
             for image in image_inputs_list:
                 self.assertIsInstance(image, torch.Tensor)
 

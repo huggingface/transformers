@@ -422,7 +422,7 @@ class JanusProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         processor = self.processor_class(**processor_components)
 
         input_str = f"lower newer {self.image_token}"
-        orig_image = self.prepare_images_inputs(numpify=True)
+        orig_image = self.prepare_images_inputs(return_tensors="np")
 
         inputs = processor(text=input_str, images=orig_image, do_resize=False, do_pad=False, return_tensors="pt")
         normalized_image_input = inputs.pixel_values
