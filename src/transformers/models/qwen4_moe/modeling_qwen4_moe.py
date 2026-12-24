@@ -858,8 +858,9 @@ def token_history_forward(
             May hold `seq_idx`, the index of the sequence of each token, when sequences are packed.
 
     Returns:
-        `tuple` of the token history, of shape `(batch_size, context_len + seq_len)`, the index of the sequence of each
-        token in it if sequences are packed, and the positions of the token ids in it.
+        `tuple` of the token history, of shape `(batch_size, num_previous_tokens + seq_len)`, the index of the sequence
+        of each token in it if sequences are packed, and the positions of the token ids in it. The cache may hold more
+        than `context_len` previous tokens.
     """
     # This is a trick to store the previous N=context_len `input_ids` - indeed the manipulations are identical to storing
     # a past conv_state, so we can use an additional conv_states inside the Cache for it
@@ -881,7 +882,8 @@ def token_history_forward(
             )
         _ = cache.update_conv_state(input_ids_to_cache, layer_idx, state_idx=state_idx, conv_kernel_size=context_len)
 
-    return torch.cat([previous_context, input_ids], dim=-1), kwargs.get("seq_idx"), slice(context_len, None)
+    token_positions = slice(previous_context.shape[1], None)
+    return torch.cat([previous_context, input_ids], dim=-1), kwargs.get("seq_idx"), token_positions
 
 
 class Qwen4MoeTextNGramEmbedding(nn.Module):
