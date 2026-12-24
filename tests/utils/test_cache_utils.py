@@ -2350,6 +2350,25 @@ class SyntheticCacheTest(unittest.TestCase):
             "Fully sliding StaticCache Scenario 3 failed",
         )
 
+    def test_sliding_window_layer_releases_long_prefill_storage(self):
+        layer = DynamicSlidingWindowLayer(sliding_window=self.window_size)
+        keys = torch.arange(3 * self.window_size, dtype=torch.float32).reshape(1, 1, -1, 1)
+        values = -keys
+        full_keys, full_values = layer.update(keys, values)
+        torch.testing.assert_close(full_keys, keys)
+        torch.testing.assert_close(full_values, values)
+
+        for cached, original in ((layer.keys, keys), (layer.values, values)):
+            torch.testing.assert_close(cached, original[:, :, 1 - self.window_size :, :])
+            self.assertEqual(cached.untyped_storage().nbytes(), cached.nbytes)
+
+        step = torch.ones_like(keys[:, :, :1])
+        new_keys, new_values = layer.update(step, -step)
+        expected = torch.cat((keys[:, :, 1 - self.window_size :, :], step), dim=2)
+        torch.testing.assert_close(new_keys, expected)
+        torch.testing.assert_close(new_values, -expected)
+        self.assertEqual(layer.get_seq_length(), keys.size(2) + 1)
+
     def test_dynamic_cache(self):
         """Test DynamicCache with manually prefilled states and hardcoded assertions.
         Scenario 1: prefill and update for one layer
