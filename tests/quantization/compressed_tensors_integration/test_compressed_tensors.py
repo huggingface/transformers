@@ -298,3 +298,82 @@ class CompressedTensorsTest(unittest.TestCase):
             outputs = model(**inputs, labels=labels)
         # smoke model: perplexity only needs to stay in the same ballpark as the dense model (~1255)
         self.assertLessEqual(torch.exp(outputs.loss), 5000.0)
+
+    def test_ignore_in_checkpoint_layout_is_renamed(self):
+        """VLM checkpoints saved before the v5 renames (e.g. RedHatAI/Mistral-Small-3.1-24B-Instruct-2503-FP8-dynamic)
+        list the vision tower in `ignore` under the checkpoint's names (`vision_tower.*`). They must still match the
+        model's renamed modules (`model.vision_tower.*`), or the vision tower is built quantized."""
+        from safetensors.torch import save_file
+
+        from transformers import Mistral3Config, Mistral3ForConditionalGeneration, MistralConfig, PixtralVisionConfig
+
+        config = Mistral3Config(
+            text_config=MistralConfig(
+                vocab_size=99,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=8,
+                tie_word_embeddings=False,
+            ),
+            vision_config=PixtralVisionConfig(
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=2,
+                num_attention_heads=2,
+                image_size=32,
+                patch_size=16,
+                head_dim=16,
+            ),
+        )
+        reference = Mistral3ForConditionalGeneration(config).to(torch.bfloat16)
+        to_checkpoint = {
+            "model.language_model.": "language_model.model.",
+            "lm_head.": "language_model.lm_head.",
+            "model.vision_tower.": "vision_tower.",
+            "model.multi_modal_projector.": "multi_modal_projector.",
+        }
+
+        def checkpoint_name(name):
+            prefix = next(p for p in to_checkpoint if name.startswith(p))
+            return to_checkpoint[prefix] + name.removeprefix(prefix)
+
+        state_dict = {checkpoint_name(k): v.clone() for k, v in reference.state_dict().items()}
+        ignore = []
+        for name, module in reference.named_modules():
+            if not isinstance(module, torch.nn.Linear):
+                continue
+            if name.startswith("model.language_model."):
+                scale = module.weight.abs().amax(dim=1, keepdim=True) / torch.finfo(torch.float8_e4m3fn).max
+                state_dict[checkpoint_name(name) + ".weight"] = (module.weight / scale).to(torch.float8_e4m3fn)
+                state_dict[checkpoint_name(name) + ".weight_scale"] = scale
+            else:
+                ignore.append(checkpoint_name(name + ".").removesuffix("."))
+        fp8 = {"num_bits": 8, "type": "float", "symmetric": True}
+        config.quantization_config = {
+            "quant_method": "compressed-tensors",
+            "format": "float-quantized",
+            "quantization_status": "compressed",
+            "config_groups": {
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": {**fp8, "strategy": "channel", "dynamic": False},
+                    "input_activations": {**fp8, "strategy": "token", "dynamic": True},
+                }
+            },
+            "ignore": ignore,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config.save_pretrained(tmp)
+            save_file({k: v.contiguous() for k, v in state_dict.items()}, os.path.join(tmp, "model.safetensors"))
+            model = Mistral3ForConditionalGeneration.from_pretrained(tmp, dtype=torch.bfloat16)
+
+        for name, module in reference.named_modules():
+            if isinstance(module, torch.nn.Linear) and not name.startswith("model.language_model."):
+                loaded = model.get_submodule(name)
+                self.assertIsNone(getattr(loaded, "quantization_scheme", None), name)
+                torch.testing.assert_close(loaded.weight, module.weight, rtol=0, atol=0, msg=name)
+        self.assertIsNotNone(model.model.language_model.layers[0].self_attn.q_proj.quantization_scheme)
