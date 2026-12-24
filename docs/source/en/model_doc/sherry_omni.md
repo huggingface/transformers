@@ -13,6 +13,12 @@ The example constructs a metadata-only model to plan placement before
 loading the weights. The n-gram shards stay in host memory. Moving the whole
 model to CUDA would also move that table.
 
+The checkpoint determines the acoustic layout. A configuration with
+`acoustic_adapter_rank=0` stores dense attention projections. Earlier
+snapshots include the residual projections in the same weight index.
+Keep the configuration and weights together; changing the rank does not
+convert a checkpoint.
+
 ```python
 import torch
 from transformers import AutoConfig, AutoModelForMultimodalLM, AutoProcessor
@@ -62,6 +68,32 @@ If generation stops inside reasoning or emits a tool call, `return_audio=True`
 returns an empty waveform. The returned token sequence still contains the
 original model output. The application is responsible for parsing and
 validating calls, executing tools and passing results back to the model.
+
+For example, after validating a weather call, append both messages to
+the original conversation. Pass decoded arguments as a dictionary and
+use the same ID for the call and its result. The temperature here is a
+test fixture.
+
+```python
+messages = [
+    {"role": "user", "content": "What is the temperature in Madrid?"},
+    {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {"id": "call_1", "type": "function",
+             "function": {"name": "get_weather", "arguments": {"city": "Madrid"}}}
+        ],
+    },
+    {"role": "tool", "tool_call_id": "call_1", "content": '{"temperature_c": 17}'},
+]
+prompt = processor.apply_chat_template(
+    messages, tokenize=False, add_generation_prompt=True, reasoning_effort="low", tool_choice="none"
+)
+```
+
+Use the resulting prompt for the next generation. For audio history,
+pass the original clips again in marker order.
 
 ## SherryOmniConfig
 

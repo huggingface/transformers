@@ -81,6 +81,16 @@ def test_snapshot_keys(tmp_path):
     assert ids[start + 3 :] == expected
 
 
+@pytest.mark.skipif(not os.getenv("SHERRY_TEST_SNAPSHOT"), reason="requires SherryOmni snapshot")
+def test_fused_acoustic_projections():
+    config = AutoConfig.from_pretrained(os.environ["SHERRY_TEST_SNAPSHOT"], acoustic_adapter_rank=0)
+    with torch.device("meta"):
+        model = AutoModelForMultimodalLM.from_config(config)
+    attention = model.encoder.layers[0].self_attn
+    assert isinstance(attention.q_proj, torch.nn.Linear)
+    assert "o_proj.bias" in attention.state_dict()
+
+
 def test_tool_calls_are_not_spoken():
     from transformers import CohereAsrFeatureExtractor, Qwen2Tokenizer, SherryOmniProcessor
 

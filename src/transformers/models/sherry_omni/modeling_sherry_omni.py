@@ -120,13 +120,14 @@ class SherryOmniForConditionalGeneration(PreTrainedModel, GenerationMixin):
         # Match the training-time encoder cast even when from_pretrained initializes
         # nonpersistent rotary buffers separately from the checkpoint weights.
         self.encoder.rotary_emb.to(dtype=self.encoder.dtype)
-        for layer in self.encoder.layers:
-            for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
-                setattr(
-                    layer.self_attn,
-                    name,
-                    SherryOmniProjection(getattr(layer.self_attn, name), config.acoustic_adapter_rank),
-                )
+        if config.acoustic_adapter_rank:
+            for layer in self.encoder.layers:
+                for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                    setattr(
+                        layer.self_attn,
+                        name,
+                        SherryOmniProjection(getattr(layer.self_attn, name), config.acoustic_adapter_rank),
+                    )
         self.projector = SherryOmniProjector(config)
         if config.enable_audio_output:
             self.speech_embedding = nn.Embedding(config.speech_vocab_size, text.hidden_size)
