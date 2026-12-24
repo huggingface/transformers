@@ -28,6 +28,7 @@ if is_vision_available():
     from ..image_transforms import center_to_corners_format
 
 from .loss_for_object_detection import (
+    _upcast,
     box_iou,
     dice_loss,
     generalized_box_iou,
@@ -94,9 +95,9 @@ class Sam3HungarianMatcher(nn.Module):
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
-        out_logits = outputs["logits"].reshape(batch_size * num_queries).float()
-        out_bbox = outputs["pred_boxes"].flatten(0, 1).float()  # [batch_size * num_queries, 4]
-        target_bbox = torch.cat([v["boxes"] for v in targets]).float()
+        out_logits = _upcast(outputs["logits"].reshape(batch_size * num_queries))
+        out_bbox = _upcast(outputs["pred_boxes"].flatten(0, 1))  # [batch_size * num_queries, 4]
+        target_bbox = torch.cat([v["boxes"] for v in targets]).to(out_bbox)
 
         # Focal binary class cost
         out_prob = out_logits.sigmoid()
@@ -114,7 +115,7 @@ class Sam3HungarianMatcher(nn.Module):
         cost_matrix = self.bbox_cost * cost_bbox + self.class_cost * cost_class + self.giou_cost * cost_giou
         max_value = torch.finfo(cost_matrix.dtype).max
         cost_matrix = torch.nan_to_num(cost_matrix, nan=max_value, posinf=max_value, neginf=max_value)
-        cost_matrix = cost_matrix.view(batch_size, num_queries, -1).cpu().float()
+        cost_matrix = cost_matrix.view(batch_size, num_queries, -1).cpu()
 
         sizes = [len(v["boxes"]) for v in targets]
         indices = [linear_sum_assignment(c[i]) for i, c in enumerate(cost_matrix.split(sizes, -1))]
@@ -168,14 +169,17 @@ class Sam3Loss(nn.Module):
             positive_target = target_classes.clone()
 
             if len(idx[0]) > 0:
-                src_boxes_xyxy = center_to_corners_format(outputs["pred_boxes"][idx])
-                target_boxes = torch.cat([t["boxes"][i] for t, (_, i) in zip(targets, indices)], dim=0)
+                src_boxes = _upcast(outputs["pred_boxes"][idx])
+                target_boxes = torch.cat([target["boxes"][i] for target, (_, i) in zip(targets, indices)], dim=0).to(
+                    src_boxes
+                )
+                src_boxes_xyxy = center_to_corners_format(src_boxes)
                 target_boxes_xyxy = center_to_corners_format(target_boxes)
                 iou_mat, _ = box_iou(src_boxes_xyxy, target_boxes_xyxy)
                 iou = torch.nan_to_num(torch.diag(iou_mat), nan=0.0)
-                t = prob[idx] ** self.ce_alpha * iou.to(prob.dtype) ** (1 - self.ce_alpha)
-                t = torch.clamp(t, min=0.01).detach()
-                positive_target[idx] = t.to(positive_target.dtype)
+                adaptive_target = prob[idx] ** self.ce_alpha * iou.to(prob.dtype) ** (1 - self.ce_alpha)
+                adaptive_target = torch.clamp(adaptive_target, min=0.01).detach()
+                positive_target[idx] = adaptive_target.to(positive_target.dtype)
 
         # Positive loss: BCE with IoU-adaptive target, weighted by pos_weight
         loss_bce = F.binary_cross_entropy_with_logits(src_logits, positive_target, reduction="none")
@@ -187,9 +191,7 @@ class Sam3Loss(nn.Module):
         ) * (prob**self.ce_gamma)
 
         if self.weight_dict["loss_presence"] > 0:
-            keep_loss = torch.tensor(
-                [len(t["boxes"]) > 0 for t in targets], dtype=loss_bce.dtype, device=loss_bce.device
-            ).unsqueeze(-1)
+            keep_loss = target_classes.any(dim=-1, keepdim=True)
             loss_bce = loss_bce * keep_loss
 
         loss_bce = loss_bce.mean()
@@ -199,7 +201,7 @@ class Sam3Loss(nn.Module):
         """Compute focal presence loss indicating whether any target exists in each image."""
         presence_logits = outputs["presence_logits"].reshape(-1, 1)
         presence_targets = torch.tensor(
-            [len(t["boxes"]) > 0 for t in targets],
+            [len(target["boxes"]) > 0 for target in targets],
             dtype=presence_logits.dtype,
             device=presence_logits.device,
         ).unsqueeze(-1)
@@ -226,7 +228,7 @@ class Sam3Loss(nn.Module):
             return {"loss_bbox": zero, "loss_giou": zero}
 
         src_boxes = outputs["pred_boxes"][idx]
-        target_boxes = torch.cat([t["boxes"][i] for t, (_, i) in zip(targets, indices)], dim=0).to(src_boxes.dtype)
+        target_boxes = torch.cat([target["boxes"][i] for target, (_, i) in zip(targets, indices)], dim=0).to(src_boxes)
 
         loss_bbox = F.l1_loss(src_boxes, target_boxes, reduction="none")
         loss_giou = 1 - torch.diag(
@@ -317,7 +319,7 @@ class Sam3Loss(nn.Module):
 
         indices = self.matcher(outputs_without_aux, targets)
 
-        num_boxes = sum(len(t["boxes"]) for t in targets)
+        num_boxes = sum(len(target["boxes"]) for target in targets)
         num_boxes = torch.as_tensor([num_boxes], dtype=torch.float, device=outputs["logits"].device)
         world_size = 1
         if _is_torch_distributed_initialized():
