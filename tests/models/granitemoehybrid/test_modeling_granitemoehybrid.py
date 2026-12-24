@@ -50,7 +50,11 @@ from ...unittest_compat import UnittestCompatMixin
 if is_torch_available():
     import torch
 
-    from transformers import GraniteMoeHybridForCausalLM, GraniteMoeHybridModel
+    from transformers import (
+        GraniteMoeHybridForCausalLM,
+        GraniteMoeHybridForSequenceClassification,
+        GraniteMoeHybridModel,
+    )
 
 
 class GraniteMoeHybridModelTester(BambaModelTester):
@@ -87,6 +91,7 @@ class GraniteMoeHybridModelTest(
         (
             GraniteMoeHybridModel,
             GraniteMoeHybridForCausalLM,
+            GraniteMoeHybridForSequenceClassification,
         )
         if is_torch_available()
         else ()
@@ -95,6 +100,7 @@ class GraniteMoeHybridModelTest(
         {
             "feature-extraction": GraniteMoeHybridModel,
             "text-generation": GraniteMoeHybridForCausalLM,
+            "text-classification": GraniteMoeHybridForSequenceClassification,
         }
         if is_torch_available()
         else {}
