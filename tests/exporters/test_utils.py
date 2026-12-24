@@ -55,7 +55,9 @@ if is_torch_available():
     import torch
     from torch import nn
 
+    from transformers import LlamaConfig, StaticCache
     from transformers.exporters.utils import (
+        _merge_decode_calls,
         cast_leaf_tensors,
         decompose_prefill_decode,
         duplicate_leaf_tensors,
@@ -409,3 +411,49 @@ class DecomposePrefillDecodeGuardTest(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "captured 1"):
             decompose_prefill_decode(_FakeGenerator(), {"input_ids": torch.zeros(1, 1, dtype=torch.long)})
+
+
+@require_torch
+class MergeDecodeCallsTest(unittest.TestCase):
+    def test_merge_decode_calls_inputs_embeds_only_with_static_cache(self):
+        # Models like Moshi replace `input_ids` with `inputs_embeds` after the first decode step
+        # and may prepend prompt embeddings so `cache.get_max_length()` exceeds `attention_mask.shape[1] + 2`.
+        config = LlamaConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            max_position_embeddings=32,
+            attn_implementation="eager",
+        )
+        cache = StaticCache(config=config, max_cache_len=8)
+        cache.update(torch.zeros(2, 2, 6, 8), torch.zeros(2, 2, 6, 8), 0, {"cache_position": torch.arange(6)})
+
+        class _FakeModel:
+            def __init__(self, cfg):
+                self.config = cfg
+
+        decode_calls = [
+            {
+                "input_ids": None,
+                "inputs_embeds": torch.zeros(2, 1, 16),
+                "cache": cache,
+                "attention_mask": torch.ones(2, 1, 1, 8, dtype=torch.bool),
+                "position_ids": torch.tensor([[6], [6]]),
+            },
+            {
+                "input_ids": None,
+                "inputs_embeds": torch.zeros(2, 1, 16),
+                "cache": cache,
+                "attention_mask": torch.ones(2, 1, 1, 8, dtype=torch.bool),
+                "position_ids": torch.tensor([[7], [7]]),
+            },
+        ]
+        # Original prompt mask length (5, with padding at the end) + 2 decode steps = 7 < cache.get_max_length() (8).
+        prompt_mask = torch.tensor([[1, 1, 1, 1, 0], [1, 1, 1, 1, 1]], dtype=torch.bool)
+        merged = _merge_decode_calls(decode_calls, _FakeModel(config), prompt_mask)
+        self.assertIsNone(merged["input_ids"])
+        self.assertEqual(merged["inputs_embeds"].shape, (2, 2, 16))
+        self.assertEqual(merged["attention_mask"].shape, (2, 1, 2, 8))
