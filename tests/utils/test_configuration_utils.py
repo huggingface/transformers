@@ -576,3 +576,12 @@ class ConfigSubclassKwOnlyTest(unittest.TestCase):
         cfg = BertWithPooling(pooling="mean", hidden_size=256)
         self.assertEqual(cfg.pooling, "mean")
         self.assertEqual(cfg.hidden_size, 256)
+
+    def test_custom_id2label_preserved_when_num_labels_disagrees(self):
+        """Passing incompatible num_labels with custom id2label/label2id should warn but preserve the maps."""
+        id2label = {0: "cat", 1: "dog", 2: "bird", 3: "fish"}
+        label2id = {"cat": 0, "dog": 1, "bird": 2, "fish": 3}
+        cfg = PreTrainedConfig(id2label=id2label, label2id=label2id, num_labels=3)
+        self.assertEqual(cfg.id2label, id2label)
+        self.assertEqual(cfg.label2id, label2id)
+        self.assertEqual(cfg.num_labels, 4)
