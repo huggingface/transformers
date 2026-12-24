@@ -41,6 +41,7 @@ from transformers import (
     DeepseekV32ForCausalLM,
     GenerationConfig,
     GenerationMixin,
+    Qwen4ExpForCausalLM,
     StaticCache,
 )
 from transformers.generation.continuous_batching.cache import (
@@ -100,6 +101,7 @@ from transformers.utils.generic import is_flash_attention_requested
 from ..distributed_testing_utils import run_distributed
 from ..models.deepseek_v3.test_modeling_deepseek_v3 import DeepseekV3ModelTester
 from ..models.deepseek_v32.test_modeling_deepseek_v32 import DeepseekV32ModelTester
+from ..models.qwen4_exp.test_modeling_qwen4_exp import Qwen4ExpTextModelTester
 
 
 # Constants for tests
@@ -1189,15 +1191,23 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
                 ("mla", DeepseekV3ModelTester, {"qk_rope_head_dim": 8}, DeepseekV3ForCausalLM),
                 # MLA layers with a sparse attention indexer, which also cache the indexer keys
                 ("indexed_mla", DeepseekV32ModelTester, {}, DeepseekV32ForCausalLM),
+                # Attention layers with an indexer pooling its keys into groups, which also cache the states it pools
+                (
+                    "indexed_qsa",
+                    Qwen4ExpTextModelTester,
+                    {"layer_types": ["indexed_attention"] * 2, "ple_layer_ids": None},
+                    Qwen4ExpForCausalLM,
+                ),
             ]
             for attn_implementation in ("eager", "sdpa")
         ]
     )
-    def test_continuous_batching_mla(
+    def test_continuous_batching_mla_and_indexers(
         self, _, tester_class, tester_kwargs: dict, model_class, attn_implementation: str
     ) -> None:
         """Test continuous batching on models with MLA layers: they cache two latents of different shapes rather than
-        keys and values of shape [num_key_value_heads, head_dim], plus the indexer keys for indexed layers."""
+        keys and values of shape [num_key_value_heads, head_dim], plus the indexer keys for indexed layers. Also test
+        attention layers whose indexer pools its keys into groups, which cache the states the indexer pools."""
         torch.manual_seed(0)
         config = tester_class(self, **tester_kwargs).get_config()
         model = model_class(config).to(torch_device).eval()

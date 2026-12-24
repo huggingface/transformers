@@ -42,6 +42,10 @@ from ...integrations import (
     use_kernelized_func,
 )
 from ...integrations.accelerate import force_accelerate_hooks
+from ...integrations.packed_indexer import (
+    supports_packed_inference_compression_groups,
+    supports_packed_inference_compression_indices,
+)
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_outputs import (
@@ -797,6 +801,7 @@ class Glm5NextTextLinearAttention(nn.Module):
         return output
 
 
+@supports_packed_inference_compression_groups
 def prepare_compression_groups(
     states: torch.Tensor,
     attention_mask: torch.Tensor,
@@ -864,6 +869,7 @@ def prepare_compression_groups(
     return groups[:, :-1], tail
 
 
+@supports_packed_inference_compression_indices
 def select_compression_indices(
     scores: torch.Tensor,
     attention_mask: torch.Tensor,
