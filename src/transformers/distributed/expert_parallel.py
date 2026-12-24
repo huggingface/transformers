@@ -35,11 +35,10 @@ if is_torch_available():
     import torch
 
 if is_torch_distributed_available():
-    from torch.distributed import all_gather_into_tensor, all_to_all_single, get_process_group_ranks
-    from torch.distributed._functional_collectives import all_to_all_single_autograd
+    from torch.distributed import all_to_all_single, get_process_group_ranks
     from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 
-    from .parallel_utils import _AllReduceBackward, _AllReduceForward, _WaitTensor
+    from .comms import comms_manager
 
 
 class ExpertParallelLayer:
@@ -223,10 +222,7 @@ class AllToAllEP(EPImplementation):
         recv_counts = torch.empty_like(send_counts)
         all_to_all_single(recv_counts, send_counts, group=ep_group)
         send_sizes, recv_sizes = torch.stack([send_counts.sum(dim=1), recv_counts.sum(dim=1)]).tolist()
-        recv_tokens = all_to_all_single_autograd(send_tokens, recv_sizes, send_sizes, ep_group)
-        # hand the experts the received rows, not the all-to-all's pending result (whose pointer is null until
-        # waited on): https://github.com/huggingface/transformers/pull/49421
-        recv_tokens = _WaitTensor.apply(recv_tokens)
+        recv_tokens = comms_manager.all_to_all(send_tokens, recv_sizes, send_sizes, ep_group)
         recv_expert_ids = torch.arange(self.num_local_experts, device=hidden_states.device).repeat(ep_size)
         recv_expert_ids = recv_expert_ids.repeat_interleave(recv_counts.reshape(-1), output_size=sum(recv_sizes))
         recv_expert_ids = recv_expert_ids.unsqueeze(-1)
@@ -238,7 +234,7 @@ class AllToAllEP(EPImplementation):
     def _combine_tokens(self, expert_output, state):
         """The expert outputs back to the ranks that sent the tokens, weighted and summed per token."""
         hidden_dim = expert_output.size(-1)
-        recv_out = all_to_all_single_autograd(
+        recv_out = comms_manager.all_to_all(
             expert_output, state.send_sizes, state.recv_sizes, self.ep_mesh.get_group()
         )
         # Restore the original (token, top-k slot) order, then apply routing weights.
@@ -285,12 +281,12 @@ class AllReduceEP(EPImplementation):
         ep_group = self.ep_mesh.get_group()
         # Each rank backpropagates through its own experts only, so the gradients of the shared inputs it computes are
         # partial: sum them over the group (the forward all-reduce has an identity backward).
-        hidden_states = _AllReduceBackward.apply(hidden_states, ep_group)
-        top_k_weights = _AllReduceBackward.apply(top_k_weights, ep_group)
+        hidden_states = comms_manager.all_reduce_backward(hidden_states, ep_group)
+        top_k_weights = comms_manager.all_reduce_backward(top_k_weights, ep_group)
         off_rank = (top_k_index // self.num_local_experts) != self.ep_mesh.get_local_rank()
         local_index = torch.where(off_rank, self.num_local_experts, top_k_index % self.num_local_experts)
         expert_output = self.experts_forward(hidden_states, local_index, top_k_weights.masked_fill(off_rank, 0.0))
-        return _AllReduceForward.apply(expert_output, ep_group)
+        return comms_manager.all_reduce_forward(expert_output, ep_group)
 
 
 def _uses_megamoe(experts: nn.Module) -> bool:
@@ -359,8 +355,7 @@ class MegaMoeEP(EPImplementation):
             top_k_weights = torch.nn.functional.pad(top_k_weights, (0, 0, 0, padding))
 
         local_output = self.experts_forward(hidden_states, top_k_index, top_k_weights, process_group=ep_group)
-        output = local_output.new_empty(rows_per_rank * ep_size, local_output.size(-1))
-        all_gather_into_tensor(output, local_output.contiguous(), group=ep_group)
+        output = comms_manager.all_gather(local_output, ep_group)
         return output[:num_tokens].to(hidden_states.dtype)
 
 
