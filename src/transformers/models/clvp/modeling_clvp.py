@@ -264,9 +264,9 @@ class ClvpRotaryPositionalEmbedding(nn.Module):
         sequence_length = hidden_states.shape[1]
 
         # Under torch.compile the cached tensor would be a graph output, which CUDA graphs overwrite on the next replay
-        use_cache = not is_torchdynamo_compiling()
+        use_embedding_cache = not is_torchdynamo_compiling()
         if (
-            use_cache
+            use_embedding_cache
             and sequence_length == self.cached_sequence_length
             and self.cached_rotary_positional_embedding is not None
         ):
@@ -277,7 +277,7 @@ class ClvpRotaryPositionalEmbedding(nn.Module):
         embeddings = torch.cat((freqs, freqs), dim=-1)
 
         rotary_positional_embedding = embeddings.unsqueeze(0)
-        if use_cache:
+        if use_embedding_cache:
             self.cached_sequence_length = sequence_length
             self.cached_rotary_positional_embedding = rotary_positional_embedding
         return rotary_positional_embedding
