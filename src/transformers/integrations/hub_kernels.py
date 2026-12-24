@@ -259,6 +259,7 @@ if is_kernels_available():
             version=4,
             entries=[
                 ("RMSNorm", "LigerRMSNorm", ("cuda", "rocm"), (Mode.TRAINING, Mode.INFERENCE)),
+                ("RMSNormZeroCentered", "LigerRMSNormZeroCentered", ("cuda", "rocm"), (Mode.INFERENCE,)),
             ],
         )
 
