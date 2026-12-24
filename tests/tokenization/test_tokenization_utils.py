@@ -19,8 +19,6 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import UTC, datetime
-from unittest.mock import patch
 
 import numpy as np
 
@@ -452,6 +450,9 @@ class TokenizerUtilsTest(unittest.TestCase):
     @require_jinja
     @require_tokenizers
     def test_apply_chat_template_static_datetime(self):
+        from datetime import UTC, datetime
+        from unittest.mock import patch
+
         template = "{{ strftime_now('%Y-%m-%d') }} {{ strftime_now(format='%H:%M %z') }}"
         tokenizer = TokenizersBackend(vocab={"[UNK]": 0}, chat_template=template)
         messages = [{"role": "user", "content": "Hello"}]
