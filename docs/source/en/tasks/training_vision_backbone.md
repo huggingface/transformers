@@ -36,7 +36,7 @@ pip install -Uq albumentations trackio transformers datasets
 Initialize [`DetrConfig`] with the pre-trained DINOv3 ConvNext backbone. Use `num_labels=1` to detect the license plate bounding boxes. Create [`DetrForObjectDetection`] with this configuration. Freeze the backbone to preserve DINOv3 features without updating weights. Load the [`DetrImageProcessor`].
 
 ```py
-from transformers import DetrConfig, DetrForObjectDetection, AutoImageProcessor
+from transformers import AutoBackbone, AutoConfig, AutoImageProcessor, DetrConfig, DetrForObjectDetection
 
 # Create a model with randomly initialized weights
 backbone_config = AutoConfig.from_pretrained("facebook/dinov3-convnext-large-pretrain-lvd1689m")
@@ -47,7 +47,7 @@ config = DetrConfig(backbone_config=backbone_config,
 model = DetrForObjectDetection(config)
 
 # Assign pretrained backbone checkpoint and freeze the weights
-model.model.backbone = backbone
+model.model.backbone.model = backbone
 model.model.freeze_backbone()
 
 image_processor = AutoImageProcessor.from_pretrained("facebook/detr-resnet-50")
