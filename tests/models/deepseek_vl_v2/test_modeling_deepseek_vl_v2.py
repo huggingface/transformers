@@ -76,6 +76,7 @@ class DeepseekVLV2VisionText2TextModelTester(VLMModelTester):
         batch_size = batch_size if batch_size is not None else self.batch_size
         return {
             "pixel_values_local": floats_tensor([batch_size, self.num_channels, self.image_size, self.image_size]),
+            "num_local_patches": torch.ones(batch_size, dtype=torch.long, device=torch_device),
             "image_spatial_crop": torch.ones((batch_size, 2), dtype=torch.long, device=torch_device),
         }
 
@@ -83,8 +84,8 @@ class DeepseekVLV2VisionText2TextModelTester(VLMModelTester):
 @require_torch
 class DeepseekVLV2ModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = DeepseekVLV2VisionText2TextModelTester
-    # The image features need the local tiles and their grid alongside `pixel_values`.
-    additional_model_inputs = ["pixel_values_local", "image_spatial_crop"]
+    # The image features need the local tiles, their count and their grid alongside `pixel_values`.
+    additional_model_inputs = ["pixel_values_local", "num_local_patches", "image_spatial_crop"]
 
     @unittest.skip(
         reason="DeepseekV2 computes RoPE in the complex domain; tests/models/deepseek_v2 overrides this check for it."

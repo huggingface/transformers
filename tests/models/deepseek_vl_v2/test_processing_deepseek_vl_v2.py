@@ -56,6 +56,7 @@ class DeepseekVLV2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         texts = ["<image> one", "<image><image><image> three"]
         inputs = processor(text=texts, images=[wide] * 4, padding=True, return_tensors="pt")
         self.assertEqual(inputs["image_spatial_crop"].tolist(), [[2, 1], [1, 1], [1, 1], [1, 1]])
+        self.assertEqual(inputs["num_local_patches"].tolist(), [2, 1, 1, 1])
         # Global 1 * 2 + separator 1 + local rows: 1 * (2 + 1) when tiled 2x1, 1 * (1 + 1) when not.
         image_tokens = (inputs["input_ids"] == processor.image_token_id).sum(-1).tolist()
         self.assertEqual(image_tokens, [3 + 3, 3 * (3 + 2)])

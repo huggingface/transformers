@@ -70,7 +70,7 @@ class DeepseekVLV2ImageProcessor(TorchvisionBackend):
     candidate_resolutions = DEFAULT_CANDIDATE_RESOLUTIONS
     background_color = [127, 127, 127]
     valid_kwargs = DeepseekVLV2ImageProcessorKwargs
-    model_input_names = ["pixel_values", "pixel_values_local", "image_spatial_crop"]
+    model_input_names = ["pixel_values", "pixel_values_local", "num_local_patches", "image_spatial_crop"]
 
     def resize_and_pad(
         self, images: "torch.Tensor", height: int, width: int, resample, background_color: list[int]
@@ -149,6 +149,7 @@ class DeepseekVLV2ImageProcessor(TorchvisionBackend):
             data={
                 "pixel_values": reorder_images(global_views, grouped_images_index),
                 "pixel_values_local": [image_tile for image_tiles in local_tiles for image_tile in image_tiles],
+                "num_local_patches": [len(image_tiles) for image_tiles in local_tiles],
                 "image_spatial_crop": reorder_images(spatial_crop, grouped_images_index),
             },
             tensor_type=return_tensors,
