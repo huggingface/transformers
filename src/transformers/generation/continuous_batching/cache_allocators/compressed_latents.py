@@ -29,6 +29,7 @@ class MLACacheAllocator(FullAttentionCacheAllocator):
 
     supports_block_table = False
     rows_per_token = 1  # A single row for the two latents of each token
+    index_head_dim = 0  # Width of the indexer keys cached after the latents, set by the subclass for indexed layers
 
     def __init__(
         self,
@@ -48,7 +49,8 @@ class MLACacheAllocator(FullAttentionCacheAllocator):
             raise ValueError(f"kv_lora_rank and qk_rope_head_dim differ between layers: found {kv_and_qk}")
         self.kv_lora_rank, self.qk_rope_head_dim = kv_and_qk.pop()
 
-        self.row_numel = self.kv_lora_rank + self.qk_rope_head_dim
+        self.latents_numel = self.kv_lora_rank + self.qk_rope_head_dim
+        self.row_numel = self.latents_numel + self.index_head_dim
         self.cache_dtype = cache_dtype
         self._before_cache_tensor_init(
             index=index,
@@ -79,7 +81,10 @@ class MLACacheAllocator(FullAttentionCacheAllocator):
         self._latent_token_views: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         for i, layer_idx in enumerate(self.layer_indices):
             rows = self.cache_tensor[i * self.tokens_per_page :]
-            self._latent_token_views[layer_idx] = (rows[:, : self.kv_lora_rank], rows[:, self.kv_lora_rank :])
+            self._latent_token_views[layer_idx] = (
+                rows[:, : self.kv_lora_rank],
+                rows[:, self.kv_lora_rank : self.latents_numel],
+            )
 
     def update(
         self,
@@ -104,3 +109,66 @@ class MLACacheAllocator(FullAttentionCacheAllocator):
     def get_cache_for_block_table(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns the K and V cache views for a block table update."""
         raise NotImplementedError("Not implemented for the MLA cache allocator")
+
+
+class IndexedMLACacheAllocator(MLACacheAllocator):
+    """Cache allocator for a group of MLA layers with a sparse attention indexer (DSA), which also cache the indexer
+    key of each token, after its two latents. The model caches the indexer keys through `update_compressed_states`,
+    right after the latents of the same layer, so they reuse the indices of that update.
+
+        [  (KV LATENT 0 | ROTATED KEY 0 | INDEXER KEY 0)  |  (KV LATENT 1 | ROTATED KEY 1 | INDEXER KEY 1)  |  ...  ]
+    """
+
+    layer_type = "indexed_attention"
+
+    def __init__(
+        self,
+        index: int,
+        config: PreTrainedConfig,
+        cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
+        cache_dtype: torch.dtype,
+        page_size: int,
+        layer_indices: list[int],
+        allow_block_sharing: bool,
+    ) -> None:
+        """Initializes the cache allocator for a group of indexed MLA layers, with the parent class arguments."""
+        self.index_head_dim = config.index_head_dim
+        super().__init__(index, config, cached_tensor_meta, cache_dtype, page_size, layer_indices, allow_block_sharing)
+        self._last_indices: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def register_cache_tensor(
+        self, bytes_per_sector: int, non_trash_bytes: int, cache_tensor: torch.Tensor, pool: CachePool
+    ) -> None:
+        """Registers the cache tensor like the parent class, plus the per-layer views of the indexer keys."""
+        super().register_cache_tensor(bytes_per_sector, non_trash_bytes, cache_tensor, pool)
+        self._indexer_token_views: dict[int, torch.Tensor] = {
+            layer_idx: self.cache_tensor[i * self.tokens_per_page :, self.latents_numel :]
+            for i, layer_idx in enumerate(self.layer_indices)
+        }
+
+    def update(
+        self,
+        key_states: torch.Tensor,
+        value_states: torch.Tensor,
+        layer_idx: int,
+        read_index: torch.Tensor,
+        write_index: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Updates the cache with the new latents of a layer like the parent class, and keeps its indices for the
+        indexer keys."""
+        self._last_indices[layer_idx] = (read_index, write_index)
+        return super().update(key_states, value_states, layer_idx, read_index, write_index)
+
+    def update_indexer(
+        self,
+        indexer_key_states: torch.Tensor,  # shape [seqlen_q, index_head_dim]
+        layer_idx: int,
+    ) -> torch.Tensor:
+        """Updates the cache with the new indexer keys of a layer, at the indices of its last update, and returns the
+        complete indexer keys (cached + new)."""
+        read_index, write_index = self._last_indices[layer_idx]
+        indexer_key_cache = self._indexer_token_views[layer_idx]
+        indexer_key_cache.index_copy_(0, write_index, indexer_key_states)
+        if read_index.numel() == 0:
+            return indexer_key_states
+        return torch.index_select(indexer_key_cache, 0, read_index)

@@ -30,6 +30,10 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...integrations.latent_attention import conditional_kv_expansion
+from ...integrations.packed_indexer import (
+    supports_packed_inference_indexer_keys,
+    supports_packed_inference_indexer_tokens,
+)
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask
 from ...modeling_layers import (
     GenericForSequenceClassification,
@@ -158,6 +162,7 @@ def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool =
     return indices.masked_fill(top_scores == float("-inf"), -1)
 
 
+@supports_packed_inference_indexer_tokens
 def select_indexer_tokens(
     scores: torch.Tensor,
     attention_mask: torch.Tensor,
@@ -272,6 +277,7 @@ def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     return q_embed, k_embed
 
 
+@supports_packed_inference_indexer_keys
 def prepare_indexer_keys(
     keys: torch.Tensor,
     attention_mask: torch.Tensor,
