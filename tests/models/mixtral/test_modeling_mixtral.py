@@ -90,7 +90,7 @@ class MixtralModelTest(CausalLMModelTest, UnittestCompatMixin):
         model.eval()
         result = model(input_ids, attention_mask=attention_mask)
         self.assertEqual(result.router_logits[0].shape, (91, config.num_local_experts))
-        torch.testing.assert_close(result.aux_loss.cpu(), torch.tensor(2, dtype=torch.float32), rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(result.aux_loss.cpu(), torch.tensor(1, dtype=torch.float32), rtol=1e-2, atol=1e-2)
 
         # First, we make sure that adding padding tokens doesn't change the loss
         # loss(input_ids, attention_mask=None) == loss(input_ids + padding, attention_mask=attention_mask_with_padding)
@@ -120,16 +120,52 @@ class MixtralLoadBalancingLossTest(unittest.TestCase):
                     # Include the first and last expert, with unused experts when top_k < num_experts.
                     logits = torch.arange(num_experts, device=torch_device, dtype=dtype).repeat(6, 1)
                     gate_logits = (logits.clone().requires_grad_(), logits.flip(-1).clone().requires_grad_())
-                    routing_weights = torch.cat([torch.softmax(layer, dim=-1) for layer in gate_logits])
-                    selected_experts = routing_weights.topk(top_k, dim=-1).indices
-                    tokens_per_expert = torch.nn.functional.one_hot(selected_experts, num_experts).float().mean(0)
-                    expected = num_experts * (tokens_per_expert * routing_weights.float().mean(0)).sum()
+                    layer_losses = []
+                    for layer in gate_logits:
+                        routing_weights = torch.softmax(layer, dim=-1)
+                        selected_experts = routing_weights.topk(top_k, dim=-1).indices
+                        tokens_per_expert = (
+                            torch.nn.functional.one_hot(selected_experts, num_experts).float().mean(dim=(0, 1))
+                        )
+                        layer_losses.append(num_experts * (tokens_per_expert * routing_weights.float().mean(0)).sum())
+                    expected = torch.stack(layer_losses).mean()
                     actual = load_balancing_loss_func(gate_logits, num_experts=num_experts, top_k=top_k)
                     torch.testing.assert_close(actual, expected)
                     actual_grads = torch.autograd.grad(actual, gate_logits)
                     expected_grads = torch.autograd.grad(expected, gate_logits)
                     for actual_grad, expected_grad in zip(actual_grads, expected_grads):
                         torch.testing.assert_close(actual_grad, expected_grad)
+
+    def test_per_layer_balance_and_topk_normalization(self):
+        # Uniform routing should give exact loss 1.0 regardless of top_k or num_layers.
+        num_experts = 4
+        for top_k in (1, 2, 4):
+            uniform_logits = tuple(torch.zeros(8, num_experts, device=torch_device) for _ in range(4))
+            loss = load_balancing_loss_func(uniform_logits, num_experts=num_experts, top_k=top_k)
+            torch.testing.assert_close(loss, torch.tensor(1.0, device=torch_device))
+
+        # Cyclic per-layer collapse: every layer routes 100% of tokens to different experts so cross-layer
+        # averages look uniform. Per-layer computation must penalize collapse (> 1.0) with non-zero gradients.
+        top_k = 2
+        layer_0 = torch.tensor([[3.0, 3.0, 0.0, 0.0]] * 8, device=torch_device, requires_grad=True)
+        layer_1 = torch.tensor([[0.0, 0.0, 3.0, 3.0]] * 8, device=torch_device, requires_grad=True)
+        loss = load_balancing_loss_func((layer_0, layer_1), num_experts=num_experts, top_k=top_k)
+        self.assertGreater(loss.item(), 1.8)
+        grads = torch.autograd.grad(loss, (layer_0, layer_1))
+        for grad in grads:
+            self.assertGreater(grad.abs().max().item(), 1e-3)
+
+        # Masked routing excludes padded tokens and remains finite when all tokens are masked.
+        mask = torch.tensor([[1, 1, 1, 1, 0, 0, 0, 0]], device=torch_device)
+        masked_loss = load_balancing_loss_func(
+            (layer_0, layer_1), num_experts=num_experts, top_k=top_k, attention_mask=mask
+        )
+        torch.testing.assert_close(masked_loss, loss)
+        zero_mask = torch.zeros(1, 8, device=torch_device)
+        zero_loss = load_balancing_loss_func(
+            (layer_0, layer_1), num_experts=num_experts, top_k=top_k, attention_mask=zero_mask
+        )
+        torch.testing.assert_close(zero_loss, torch.tensor(0.0, device=torch_device))
 
     @require_torch_gpu
     def test_cuda_graph_capture(self):

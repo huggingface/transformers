@@ -1480,47 +1480,43 @@ def load_balancing_loss_func(
     Returns:
         The auxiliary loss.
     """
-    if gate_logits is None or not isinstance(gate_logits, tuple):
+    if not gate_logits or not isinstance(gate_logits, tuple):
         return 0
 
-    # Accumulate assignment counts and probability sums layer by layer, normalizing at the end,
-    # so peak memory stays O(seq_len * num_experts) regardless of the number of layers.
+    # Compute the Switch Transformer load-balancing loss per layer and average across layers,
+    # keeping peak memory O(seq_len * num_experts) regardless of the number of layers.
     compute_device = gate_logits[0].device
     # Use histc to avoid bincount's device-to-host sync.
     # GPU requires integers for determinism; CPU and MPS require floats for support and determinism.
     histc_dtype = torch.float32 if compute_device.type in ("cpu", "mps") else torch.int32
-    tokens_per_expert_sum = torch.zeros(num_experts, dtype=torch.float32, device=compute_device)
-    router_prob_sum = torch.zeros(num_experts, dtype=torch.float32, device=compute_device)
-    total_rows = 0.0
+    overall_loss = torch.zeros((), dtype=torch.float32, device=compute_device)
 
     if attention_mask is not None:
         # The same flat mask applies to every layer's [batch_size * sequence_length] rows.
         flat_mask = attention_mask.reshape(-1).to(device=compute_device, dtype=torch.float32)
+        flat_mask_topk = flat_mask.repeat_interleave(top_k)
+        num_tokens = flat_mask.sum().clamp(min=1.0)
 
     for layer_gate in gate_logits:
         routing_weights = torch.nn.functional.softmax(layer_gate.to(compute_device), dim=-1)
         _, selected_experts = torch.topk(routing_weights, top_k, dim=-1)
         if attention_mask is None:
+            layer_num_tokens = max(routing_weights.shape[0], 1)
             # Count top-k assignments with fixed bounds to avoid a device-to-host sync.
-            tokens_per_expert_sum = tokens_per_expert_sum + torch.histc(
+            tokens_per_expert = torch.histc(
                 selected_experts.reshape(-1).to(histc_dtype), bins=num_experts, min=0, max=num_experts
-            )
-            # Sum of routing probabilities per expert
-            router_prob_sum = router_prob_sum + routing_weights.float().sum(dim=0)
-            total_rows = total_rows + routing_weights.shape[0]
+            ).float() / (layer_num_tokens * top_k)
+            router_prob_per_expert = routing_weights.float().mean(dim=0)
         else:
             # Same reductions, weighted by the attention mask to exclude padding tokens
-            tokens_per_expert_sum = tokens_per_expert_sum + torch.zeros(
-                num_experts, dtype=torch.float32, device=compute_device
-            ).scatter_add_(0, selected_experts.reshape(-1), flat_mask.repeat_interleave(top_k))
-            router_prob_sum = router_prob_sum + (routing_weights.float() * flat_mask.unsqueeze(-1)).sum(dim=0)
-            total_rows = total_rows + flat_mask.sum()
+            tokens_per_expert = torch.zeros(num_experts, dtype=torch.float32, device=compute_device).scatter_add_(
+                0, selected_experts.reshape(-1), flat_mask_topk
+            ) / (num_tokens * top_k)
+            router_prob_per_expert = (routing_weights.float() * flat_mask.unsqueeze(-1)).sum(dim=0) / num_tokens
 
-    tokens_per_expert = tokens_per_expert_sum / total_rows
-    router_prob_per_expert = router_prob_sum / total_rows
+        overall_loss = overall_loss + torch.sum(tokens_per_expert * router_prob_per_expert)
 
-    overall_loss = torch.sum(tokens_per_expert * router_prob_per_expert.unsqueeze(0))
-    return overall_loss * num_experts
+    return (overall_loss / len(gate_logits)) * num_experts
 
 
 class Ernie4_5_VLMoeForConditionalGeneration(Ernie4_5_VLMoePreTrainedModel, GenerationMixin):
