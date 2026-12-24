@@ -667,7 +667,7 @@ class SpatialLMModel(SpatialLMPreTrainedModel):
         point_outputs = None
         if point_values is not None:
             point_outputs = self.get_point_features(
-                point_values, point_coordinates, point_attention_mask, return_dict=True
+                point_values, point_coordinates, point_attention_mask, return_dict=True, **kwargs
             )
             point_features = point_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
             point_mask = self.get_placeholder_mask(input_ids, inputs_embeds, point_features)

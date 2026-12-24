@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import tempfile
 import unittest
 
 import numpy as np
 
-from transformers import AutoTokenizer, SpatialLMFeatureExtractor, SpatialLMProcessor
+from transformers import AutoProcessor, AutoTokenizer, SpatialLMFeatureExtractor, SpatialLMProcessor
 from transformers.testing_utils import require_torch
 
 from ...test_processing_common import ProcessorTesterMixin
@@ -100,7 +101,7 @@ class SpatialLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             "{{ message['content'] }}{% endgeneration %}{% else %}{{ message['content'] }}{% endif %}{% endfor %}"
         )
         messages = [
-            {"role": "user", "content": "<|point_pad|><|point_pad|>Detect walls.\n"},
+            {"role": "user", "content": "<|point_pad|>Detect walls.\n"},
             {"role": "assistant", "content": "wall_0=Wall(1,2,3)"},
         ]
         inputs = processor.apply_chat_template(
@@ -110,10 +111,26 @@ class SpatialLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             return_dict=True,
             return_tensors="pt",
             return_assistant_tokens_mask=True,
-            processor_kwargs={"point_clouds": self.prepare_point_clouds()},
+            processor_kwargs={"point_clouds": self.prepare_point_clouds()[0]},
         )
         assistant_ids = inputs["input_ids"][inputs["assistant_masks"].bool()]
         self.assertEqual(processor.decode(assistant_ids), "wall_0=Wall(1,2,3)")
+
+    def test_several_point_clouds_in_a_text(self):
+        with self.assertRaisesRegex(ValueError, "only have one point cloud"):
+            self.get_processor()(text="<|point_pad|><|point_pad|>", point_clouds=self.prepare_point_clouds())
+
+    def test_auto_processor(self):
+        processor = self.get_processor()
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            processor.save_pretrained(tmpdirname)
+            reloaded = AutoProcessor.from_pretrained(tmpdirname)
+        self.assertIsInstance(reloaded, SpatialLMProcessor)
+        self.assertEqual(reloaded.chat_template, processor.chat_template)
+        kwargs = {"text": "<|point_pad|>Hi", "point_clouds": self.prepare_point_clouds()[0], "return_tensors": "np"}
+        expected = processor(**kwargs)
+        for name, value in reloaded(**kwargs).items():
+            np.testing.assert_array_equal(value, expected[name])
 
     def test_truncated_point_tokens(self):
         with self.assertRaisesRegex(ValueError, "Mismatch in `point` token count"):
@@ -127,6 +144,9 @@ class SpatialLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             "door_0=Door(wall_0,40,80,120,50,100)\n"
             "door_1=Door(wall_7,40,80,120,50,100)\n"  # there is no such wall
             "bbox_0=Bbox(dining_table,40,80,120,640,64,128,192)\n"
+            "wall_2=Chair(0,40,80,1280,40,80,100,0)\n"
+            "wall_3=Wall(9999,40,80,1280,40,80,100,0)\n"
+            "wall_4=Wall(0,40,80,1280,40,80,100,0)junk\n"
             "bbox_1=Bbox(chair,40,80"
         )
         (layout,) = self.get_processor().post_process_layout(text, origins=[[1.0, 2.0, 3.0]])

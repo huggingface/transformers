@@ -39,16 +39,17 @@ The original SpatialLM1.1 checkpoints, [SpatialLM1.1-Qwen-0.5B](https://huggingf
 - The prompt must contain the definition of the elements that the model writes, as in the example below. Replace the task by `Detect walls, doors, windows.` or `Detect boxes.` to detect fewer elements, or replace `boxes` by categories such as `bed, chair`.
 - [`AutoProcessor`] can't be used with the original checkpoints, because they don't have the configuration of a processor. Create a [`SpatialLMProcessor`] as in the example below. Once it is saved with [`~ProcessorMixin.save_pretrained`], [`AutoProcessor`] can load it.
 - The chat template of the checkpoints only supports messages whose content is a string.
-- The number of tokens of a point cloud depends on its size. [`SpatialLMProcessor`] repeats the `<|point_pad|>` token as many times as needed.
+- The number of tokens of a point cloud depends on its size. [`SpatialLMProcessor`] repeats the `<|point_pad|>` token as many times as needed. Each prompt can only have one point cloud.
+- For training, set the labels of the `<|point_pad|>` and padding tokens to `-100`, so that the loss ignores them.
 - The encoder is loaded in full precision, whatever the `dtype` of the language model. Flash attention is only available for the language model, with `attn_implementation={"text_config": "flash_attention_2"}`.
-- The Qwen checkpoint is used with the system message of the example below, and the Llama checkpoint without a system message.
+- The Qwen checkpoint is used with the system message of the example below, and the Llama checkpoint without a system message. The chat template of the Llama checkpoint already adds the `<|begin_of_text|>` token. Tokenize with [`~ProcessorMixin.apply_chat_template`] as in the example, because tokenizing the formatted text separately adds it a second time.
 - During training, the space-filling curves that order the points are shuffled in each stage of the encoder. The original implementation also shuffles them during inference, which makes its outputs random even with greedy decoding.
 
 ## Usage example
 
 ```python
 import numpy as np
-import torch
+from huggingface_hub import hf_hub_download
 from transformers import (
     AutoModelForMultimodalLM,
     AutoTokenizer,
@@ -66,7 +67,14 @@ processor = SpatialLMProcessor(
 model = AutoModelForMultimodalLM.from_pretrained(checkpoint, device_map="auto")
 
 # Array of shape `(num_points, 6)`: `xyz` position in meters, and `rgb` color between 0 and 255
-point_cloud = np.load("room.npy")
+path = hf_hub_download("manycore-research/SpatialLM-Testset", "pcd/scene0000_00.ply", repo_type="dataset")
+with open(path, "rb") as file:
+    header, data = file.read().split(b"end_header\n", maxsplit=1)
+num_points = int(header.split(b"element vertex ")[1].split()[0])
+points = np.frombuffer(data, dtype=[("position", "<f4", 3), ("color", "u1", 4)], count=num_points)
+point_cloud = np.concatenate([points["position"], points["color"][:, :3]], axis=1)
+# The processor ignores these points, so the origin must not depend on them
+point_cloud = point_cloud[np.isfinite(point_cloud).all(axis=1)]
 
 code_template = """@dataclass
 class Wall:
@@ -115,15 +123,21 @@ messages = [
         f"The reference code is as followed: {code_template}",
     },
 ]
-prompt = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
-inputs = processor(text=prompt, point_clouds=point_cloud, return_tensors="pt").to(model.device)
+inputs = processor.apply_chat_template(
+    messages,
+    add_generation_prompt=True,
+    tokenize=True,
+    return_dict=True,
+    return_tensors="pt",
+    processor_kwargs={"point_clouds": point_cloud},
+).to(model.device)
 
 output = model.generate(**inputs, max_new_tokens=4096, do_sample=True, temperature=0.6, top_p=0.95, top_k=10)
 text = processor.decode(output[0, inputs["input_ids"].shape[1] :], skip_special_tokens=True)
 
 # Convert the text to meters, in the coordinate system of the point cloud
-layout = processor.post_process_layout(text, origins=[np.nanmin(point_cloud[:, :3], axis=0)])[0]
-print(layout[0])
+layout = processor.post_process_layout(text, origins=[point_cloud[:, :3].min(axis=0)])[0]
+print(layout)
 ```
 
 ## SpatialLMConfig

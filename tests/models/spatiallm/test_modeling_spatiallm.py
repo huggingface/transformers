@@ -154,6 +154,30 @@ class SpatialLMModelTest(MultiModalModelTest, UnittestCompatMixin):
         output = model.generate(inputs_embeds=inputs_embeds, **inputs, **generation_kwargs)
         self.assertEqual(output.tolist(), expected[:, inputs_dict["input_ids"].shape[1] :].tolist())
 
+    def test_point_outputs(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config._attn_implementation = "eager"
+        model = SpatialLMForConditionalGeneration(config).to(torch_device).eval()
+        with torch.no_grad():
+            outputs = model(**inputs_dict, output_hidden_states=True, output_attentions=True)
+            tuple_outputs = model(**inputs_dict, return_dict=False)
+        num_layers = sum(config.point_config.depths)
+        self.assertEqual(len(outputs.point_outputs.attentions), num_layers)
+        self.assertGreaterEqual(len(outputs.point_outputs.hidden_states), num_layers)
+        self.assertIsInstance(tuple_outputs[-1], tuple)
+
+    def test_beam_search_with_different_point_clouds(self):
+        """Each beam must see the point cloud of its own prompt."""
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = SpatialLMForConditionalGeneration(config).to(torch_device).eval()
+        generation_kwargs = {"num_beams": 3, "num_return_sequences": 2, "max_new_tokens": 4, "min_new_tokens": 4}
+        generation_kwargs |= {"do_sample": False, "pad_token_id": 0}
+        batched = model.generate(**inputs_dict, **generation_kwargs)
+        for idx in range(len(inputs_dict["input_ids"])):
+            inputs = {name: value[idx : idx + 1] for name, value in inputs_dict.items()}
+            single = model.generate(**inputs, **generation_kwargs)
+            self.assertEqual(batched[2 * idx : 2 * idx + 2].tolist(), single.tolist())
+
     def test_batched_point_clouds_of_different_sizes(self):
         """The Hilbert curve depends on the size of the scan, so each point cloud of a batch must have its own."""
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
@@ -275,9 +299,7 @@ class SpatialLMIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         points = np.frombuffer(data, dtype=[("position", "<f4", 3), ("color", "u1", 4)], count=num_points)
         return np.concatenate([points["position"], points["color"][:, :3]], axis=1)
 
-    def generate(self, checkpoint, system_messages, point_clouds, max_new_tokens=200):
-        """Detect the layout of each point cloud, with greedy decoding. Returns the inputs, the
-        numbers of point tokens and the generated texts."""
+    def load(self, checkpoint):
         processor = SpatialLMProcessor(
             feature_extractor=SpatialLMFeatureExtractor(),
             tokenizer=AutoTokenizer.from_pretrained(checkpoint, padding_side="left"),
@@ -286,6 +308,11 @@ class SpatialLMIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         if processor.tokenizer.pad_token is None:
             processor.tokenizer.pad_token = processor.tokenizer.eos_token
         model = AutoModelForMultimodalLM.from_pretrained(checkpoint, dtype=torch.float32, device_map=torch_device)
+        return processor, model
+
+    def generate(self, processor, model, system_messages, point_clouds, max_new_tokens=200):
+        """Detect the layout of each point cloud, with greedy decoding. Returns the inputs, the
+        numbers of point tokens and the generated texts."""
         code_template = (
             "@dataclass\nclass Wall:\n    ax: int\n    ay: int\n    az: int\n    bx: int\n    by: int\n    bz: int\n"
             "    height: int\n    thickness: int\n\n@dataclass\nclass Door:\n    wall_id: str\n    position_x: int\n"
@@ -304,9 +331,14 @@ class SpatialLMIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ),
             },
         ]
-        prompt = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
-        inputs = processor(text=[prompt] * len(point_clouds), point_clouds=point_clouds, return_tensors="pt")
-        inputs = inputs.to(torch_device)
+        inputs = processor.apply_chat_template(
+            [messages] * len(point_clouds),
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=True,
+            return_tensors="pt",
+            processor_kwargs={"point_clouds": point_clouds, "padding": True},
+        ).to(torch_device)
         output = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
         texts = processor.batch_decode(output[:, inputs["input_ids"].shape[1] :], skip_special_tokens=True)
         num_point_tokens = (inputs["input_ids"] == model.config.point_token_id).sum(1).tolist()
@@ -314,7 +346,7 @@ class SpatialLMIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     def test_generate_qwen(self):
         inputs, num_point_tokens, (text,) = self.generate(
-            self.qwen_checkpoint, [self.system_message], [self.prepare_point_cloud()]
+            *self.load(self.qwen_checkpoint), [self.system_message], [self.prepare_point_cloud()]
         )
         self.assertEqual(inputs["point_values"].shape, (1, 89769, 6))
         self.assertEqual(num_point_tokens, [320])
@@ -333,12 +365,14 @@ class SpatialLMIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertTrue(text.startswith(EXPECTED_TEXT), text)
 
     def test_generate_llama(self):
-        _, num_point_tokens, (text,) = self.generate(
-            self.llama_checkpoint, [], [self.prepare_point_cloud()], max_new_tokens=100
+        processor, model = self.load(self.llama_checkpoint)
+        inputs, num_point_tokens, (text,) = self.generate(
+            processor, model, [], [self.prepare_point_cloud()], max_new_tokens=100
         )
+        self.assertEqual((inputs["input_ids"] == processor.tokenizer.bos_token_id).sum(), 1)
         self.assertEqual(num_point_tokens, [320])
 
-        # Generated with this implementation, on CPU in float32
+        # Generated with the original implementation, without its random shuffling of the serialization orders
         EXPECTED_TEXT = Expectations(
             {
                 (None, None): "wall_0=Wall(0,3,3,132,3,3,131,0)\n"
@@ -353,9 +387,8 @@ class SpatialLMIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         """A smaller point cloud in the batch must not change the text of the other one."""
         point_cloud = self.prepare_point_cloud()
         half = point_cloud[point_cloud[:, 0] < np.median(point_cloud[:, 0])]
-        _, _, texts = self.generate(
-            self.qwen_checkpoint, [self.system_message], [point_cloud, half], max_new_tokens=60
-        )
+        processor, model = self.load(self.qwen_checkpoint)
+        _, _, texts = self.generate(processor, model, [self.system_message], [point_cloud, half], max_new_tokens=60)
         for cloud, text in zip((point_cloud, half), texts):
-            _, _, (expected,) = self.generate(self.qwen_checkpoint, [self.system_message], [cloud], max_new_tokens=60)
+            _, _, (expected,) = self.generate(processor, model, [self.system_message], [cloud], max_new_tokens=60)
             self.assertEqual(text, expected)

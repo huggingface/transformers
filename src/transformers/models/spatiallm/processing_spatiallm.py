@@ -82,7 +82,8 @@ class SpatialLMProcessor(ProcessorMixin):
         r"""
         point_clouds (`np.ndarray`, `torch.Tensor`, `list[np.ndarray]` or `list[torch.Tensor]`, *optional*):
             Point cloud, or list of point clouds, of shape `(num_points, 6)`. The columns are the `xyz` position in
-            meters, and the `rgb` color between 0 and 255. Each of them replaces a `point_token` of the text.
+            meters, and the `rgb` color between 0 and 255. Each of them replaces a `point_token`, which can only be once in
+            each text.
 
         Returns:
             [`BatchFeature`]: The tokenized text, with the fields `input_ids` and `attention_mask`, and the prepared point
@@ -116,6 +117,8 @@ class SpatialLMProcessor(ProcessorMixin):
                     f"The text has {num_placeholders} {self.point_token} tokens, but {len(num_point_tokens)} point clouds "
                     "were passed. There must be one token per point cloud."
                 )
+            if any(sample.count(self.point_token) > 1 for sample in text):
+                raise ValueError("Each text can only have one point cloud.")
             text, replacement_offsets = self._expand_point_tokens(text, num_point_tokens)
             text_inputs = self.tokenizer(text, **text_kwargs)
             self._check_special_mm_tokens(text, text_inputs, modalities=["point"])
@@ -181,8 +184,12 @@ class SpatialLMProcessor(ProcessorMixin):
         layouts = []
         for sample, origin in zip(text, origins):
             layout, wall_ids = [], set()
-            for match in re.finditer(r"^(wall|door|window|bbox)_(\d+)=\w+\(([^()\n]*)\)", sample, flags=re.MULTILINE):
-                element_type, element_id, values = match.groups()
+            for match in re.finditer(
+                r"^(wall|door|window|bbox)_(\d+)=(\w+)\(([^()\n]*)\)\s*$", sample, flags=re.MULTILINE
+            ):
+                element_type, element_id, class_name, values = match.groups()
+                if class_name != element_type.capitalize():
+                    continue
                 parameters, values = LAYOUT_PARAMETERS[element_type], values.split(",")
                 if len(values) != len(parameters):
                     continue
@@ -191,7 +198,7 @@ class SpatialLMProcessor(ProcessorMixin):
                 for (name, value_range), value in zip(parameters.items(), values):
                     if value_range is None:
                         element[name] = value.strip()
-                    elif value.strip().isdecimal():
+                    elif value.strip().isdecimal() and int(value) <= num_bins:
                         low, high = value_range
                         element[name] = int(value) / num_bins * (high - low) + low
                         if value_range is POSITION_RANGE:
