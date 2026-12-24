@@ -263,7 +263,7 @@ class CohereCompassModelTester(VLMModelTester):
 
 
 @require_torch
-class CohereCompassModelTest(VLMModelTest, unittest.TestCase):
+class CohereCompassModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = CohereCompassModelTester
 
     @unittest.skip("CohereCompass does not support video modeling.")
@@ -347,6 +347,7 @@ class CohereCompassIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {
                 ("cuda", None): "The dog in the picture is a Labrador Retriever. Labradors are known for their friendly and outgoing nature, making them excellent family pets. They are",
                 ("xpu", 5): "The dog in the picture is a Labrador Retriever. Labradors are known for their friendly and outgoing nature, making them excellent family pets. They are",
+                ("tpu", None): "The dog in the picture is a Labrador Retriever. Labradors are known for their friendly and outgoing nature, making them excellent family pets. They are",
             }
         )  # fmt: skip
 
@@ -374,6 +375,10 @@ class CohereCompassIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ],
                 ("xpu", 5): [
                     'The dog in the picture is a Labrador Retriever. Labradors are known for their friendly and outgoing nature, often described as "the joy of the',
+                    "Waves of blue embrace,\nWhispering secrets in the sea,\nNature's symphony.",
+                ],
+                ("tpu", None): [
+                    "The dog in the picture is a Labrador Retriever. Labradors are known for their friendly and outgoing nature, making them excellent family pets. They are",
                     "Waves of blue embrace,\nWhispering secrets in the sea,\nNature's symphony.",
                 ],
             }

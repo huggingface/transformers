@@ -286,7 +286,7 @@ class ChineseCLIPVisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class ChineseCLIPTextModelTest(ModelTesterMixin, unittest.TestCase):
+class ChineseCLIPTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = ChineseCLIPTextModelTester
 
     all_model_classes = (ChineseCLIPTextModel,) if is_torch_available() else ()
@@ -373,7 +373,7 @@ class ChineseCLIPTextModelTest(ModelTesterMixin, unittest.TestCase):
 
 
 @require_torch
-class ChineseCLIPVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class ChineseCLIPVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as CHINESE_CLIP does not use input_ids, inputs_embeds,
     attention_mask and seq_length.

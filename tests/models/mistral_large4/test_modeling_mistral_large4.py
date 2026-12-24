@@ -29,6 +29,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -100,7 +101,7 @@ class MistralLarge4VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class MistralLarge4ModelTest(VLMModelTest, unittest.TestCase):
+class MistralLarge4ModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = MistralLarge4VisionText2TextModelTester
     # Pixtral concatenates all images in a single sequence
     skip_test_image_features_output_shape = True

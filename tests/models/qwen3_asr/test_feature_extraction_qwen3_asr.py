@@ -109,7 +109,7 @@ class Qwen3ASRFeatureExtractionTest(SequenceFeatureExtractionTestMixin, unittest
         )
         self.assertEqual(out["input_features"].shape, (1, 128, 600))
         self.assertEqual(out["attention_mask"].shape, (1, 600))
-        self.assertEqual(int(out["attention_mask"].sum(-1)), 585)
+        self.assertEqual(int(out["attention_mask"].sum()), 585)
         self.assertEqual(out["input_features"].shape[-1] % 100, 0)
 
     def test_n_window_kwarg_override(self):
