@@ -56,7 +56,7 @@ Transformers supports two ways to train with FSDP2.
 
 - [Shard with Accelerate](#shard-with-accelerate) through [`~TrainingArguments.fsdp_config`]. [`Trainer`] loads the full model, and Accelerate wraps it with FSDP2 when training starts.
 
-  Shard with Accelerate if you need to resume training from a checkpoint or use [context parallelism](#evaluate-with-context-parallelism). A model sharded at load time can't save its optimizer state, so you can't pick up a failed run where it left off. [`DistributedConfig`] doesn't support context parallelism.
+  Shard with Accelerate if you need [context parallelism](#evaluate-with-context-parallelism). [`DistributedConfig`] doesn't support context parallelism yet.
 
 ## Shard at load time
 
@@ -72,14 +72,13 @@ model = AutoModelForCausalLM.from_pretrained(
 
 args = TrainingArguments(
     output_dir="out",
-    save_only_model=True,
     ...,
 )
 trainer = Trainer(model=model, args=args, train_dataset=train_dataset)
 trainer.train()
 ```
 
-Don't set `fsdp` or `fsdp_config` in [`TrainingArguments`]. Transformers already sharded the model and handles its gradient reduction, so [`Trainer`] skips the Accelerate FSDP wrap. Set `save_only_model=True` or `save_strategy="no"`. Otherwise, [`Trainer`] raises an error when you create it, because a model sharded at load time can't save its optimizer state.
+Don't set `fsdp` or `fsdp_config` in [`TrainingArguments`]. Transformers already sharded the model and handles its gradient reduction, so [`Trainer`] skips the Accelerate FSDP wrap. Each rank saves its optimizer state to `rank{i}-of-{n}-optimizer.pt`, so a run can resume from a checkpoint like any other [`Trainer`] run. Resuming into a different number of ranks isn't supported, and the optimizer starts from scratch.
 
 Launch the script with `torchrun`, one process per GPU.
 

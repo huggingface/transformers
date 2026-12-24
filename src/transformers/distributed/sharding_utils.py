@@ -344,6 +344,33 @@ def _dtensor_from_local_like(local_tensor: torch.Tensor, ref: DTensor) -> DTenso
     )
 
 
+def shard_state_dict_for_load(state_dict: dict[str, torch.Tensor], model) -> dict[str, torch.Tensor]:
+    """Split full checkpoint tensors back over the mesh the model's parameters live on.
+
+    A checkpoint holds whole tensors, while a model sharded at load time holds a shard of each one, so
+    loading the file as it stands fails on every sharded parameter's shape. Tensors whose target is
+    not a DTensor are left untouched.
+    """
+    targets = dict(model.named_parameters(remove_duplicate=False))
+    targets.update(model.named_buffers(remove_duplicate=False))
+    sharded = {}
+    for key, tensor in state_dict.items():
+        target = targets.get(key)
+        if (
+            isinstance(tensor, torch.Tensor)
+            and isinstance(target, torch.Tensor)
+            and isinstance(target.data, DTensor)
+            and not isinstance(tensor, DTensor)
+            and tensor.shape == target.shape
+        ):
+            local = DtensorShardOperation(target.data).shard_tensor(
+                tensor, device=target.data.device, dtype=target.data.dtype
+            )
+            tensor = _dtensor_from_local_like(local, target.data)
+        sharded[key] = tensor
+    return sharded
+
+
 def _tied_params_are_equal(source: torch.Tensor, target: torch.Tensor) -> bool:
     """`torch.equal`, but two DTensors sharded alike agree across ranks with a SUM all-reduce: DTensor's own `equal`
     uses a MIN all-reduce, which some backends (e.g. TPU) cannot lower."""

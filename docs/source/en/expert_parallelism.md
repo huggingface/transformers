@@ -211,8 +211,6 @@ The table below compares EP-only training with 2D EP+FSDP2 on 8xH100 GPUs. The w
 | `tp_size=4, fsdp_size=2` | 2900 | 34.2 GB |
 | `tp_size=2, fsdp_size=4` | 2830 | 32.3 GB |
 
-> [!WARNING]
-> Resuming from a checkpoint is not supported yet for models sharded at load time, so the [`Trainer`] only accepts `save_only_model=True` or `save_strategy="no"` for them.
 
 ## API reference
 
