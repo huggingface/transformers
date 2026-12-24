@@ -534,6 +534,28 @@ class TokenizerUtilsTest(unittest.TestCase):
 
     @require_jinja
     @require_tokenizers
+    def test_apply_chat_template_static_datetime(self):
+        from datetime import UTC, datetime
+        from unittest.mock import patch
+
+        template = "{{ strftime_now('%Y-%m-%d') }} {{ strftime_now(format='%H:%M %z') }}"
+        tokenizer = TokenizersBackend(vocab={"[UNK]": 0}, chat_template=template)
+        messages = [{"role": "user", "content": "Hello"}]
+        fixed = datetime(2025, 2, 10, 13, 45, tzinfo=UTC)
+
+        rendered = tokenizer.apply_chat_template([messages, messages], tokenize=False, static_datetime=fixed)
+        self.assertEqual(rendered, ["2025-02-10 13:45 +0000"] * 2)
+
+        # Reusing the cached template without the override should read the clock again.
+        with patch("transformers.utils.chat_template_utils.datetime") as clock:
+            clock.now.return_value = datetime(2026, 3, 11, 9, 30, tzinfo=UTC)
+            self.assertEqual(tokenizer.apply_chat_template(messages, tokenize=False), "2026-03-11 09:30 +0000")
+
+        with self.assertRaisesRegex(TypeError, "static_datetime"):
+            tokenizer.apply_chat_template(messages, tokenize=False, static_datetime="2025-02-10")
+
+    @require_jinja
+    @require_tokenizers
     def test_apply_chat_template_assistant_mask_left_truncation(self):
         vocab = ["[UNK]", "user", "assistant", "hello", "first", "reply", "question", "last", "answer"]
         backend = Tokenizer(tokenizers.models.WordLevel({word: i for i, word in enumerate(vocab)}, unk_token="[UNK]"))
