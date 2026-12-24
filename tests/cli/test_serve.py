@@ -405,6 +405,31 @@ class TestProcessorInputsFromMessages(unittest.TestCase):
             result = get_processor_inputs_from_messages(messages, Modality.LLM)
             self.assertEqual(result, [{"role": "assistant", "content": "Hello!"}])
 
+    def test_llm_tool_calls_preserves_assistant_text_and_strips_raw_markup(self):
+        """Ordinary assistant text alongside tool_calls is kept; raw tool-call markup is stripped."""
+        get_processor_inputs_from_messages = BaseHandler.get_processor_inputs_from_messages
+        tool_calls = [
+            {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": '{"city": "Paris"}'}}
+        ]
+
+        messages = [
+            {"role": "assistant", "content": "I chose COBALT as our trip label.", "tool_calls": tool_calls},
+            {
+                "role": "assistant",
+                "content": 'Let me check.\n<tool_call>\n{"name": "lookup", "arguments": {"city": "Paris"}}\n</tool_call>',
+                "tool_calls": tool_calls,
+            },
+            {
+                "role": "assistant",
+                "content": '<tool_call>\n{"name": "lookup", "arguments": {"city": "Paris"}}\n</tool_call>',
+                "tool_calls": tool_calls,
+            },
+        ]
+        result = get_processor_inputs_from_messages(messages, Modality.LLM)
+        self.assertEqual(result[0]["content"], "I chose COBALT as our trip label.")
+        self.assertEqual(result[1]["content"], "Let me check.")
+        self.assertEqual(result[2]["content"], "")
+
     def test_vlm_tool_use_fields_forwarded(self):
         """Tool-use fields should be forwarded for VLM modality as well."""
 
