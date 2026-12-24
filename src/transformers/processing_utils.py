@@ -25,6 +25,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from itertools import accumulate
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypedDict, TypeVar, Union, Unpack, is_typeddict
@@ -2434,6 +2435,7 @@ class ProcessorMixin(PushToHubMixin):
         load_audio_from_video: bool = False,
         processor_kwargs: dict | None = None,
         sanitize_control_tokens: bool | None = None,
+        static_datetime: datetime | None = None,
         **kwargs,
     ) -> str:
         """
@@ -2466,6 +2468,8 @@ class ProcessorMixin(PushToHubMixin):
                 See the tokenizer's `apply_chat_template`.
                 Requires `tokenize=True`. Defaults to `tokenizer.sanitize_control_tokens` when the output is tokenized
                 and `return_assistant_tokens_mask` is not set.
+            static_datetime (`datetime.datetime`, *optional*):
+                Date and time for `strftime_now()` to format during this call. Defaults to the current local time.
         """
         processor_kwargs = processor_kwargs or {}
 
@@ -2506,6 +2510,7 @@ class ProcessorMixin(PushToHubMixin):
             return_assistant_tokens_mask=return_assistant_tokens_mask,
             continue_final_message=continue_final_message,
             add_generation_prompt=add_generation_prompt,
+            static_datetime=static_datetime,
             **template_kwargs,
         )
 

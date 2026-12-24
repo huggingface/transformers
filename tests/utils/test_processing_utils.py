@@ -13,10 +13,11 @@
 # limitations under the License.
 
 import unittest
+from datetime import datetime
 
 from transformers import TokenizersBackend
 from transformers.processing_utils import ProcessingKwargs, ProcessorMixin
-from transformers.testing_utils import CaptureLogger, require_tokenizers
+from transformers.testing_utils import CaptureLogger, require_jinja, require_tokenizers
 from transformers.utils import logging
 
 
@@ -43,6 +44,14 @@ class DefaultsProcessor(ProcessorMixin):
 
 
 class ProcessorMixinTest(unittest.TestCase):
+    @require_jinja
+    @require_tokenizers
+    def test_apply_chat_template_static_datetime(self):
+        processor = DummyProcessor(chat_template="{{ strftime_now('%d/%m/%Y') }}")
+        processor.tokenizer = TokenizersBackend(vocab={"[UNK]": 0})
+        messages = [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}]
+        self.assertEqual(processor.apply_chat_template(messages, static_datetime=datetime(2025, 2, 10)), "10/02/2025")
+
     def test_merge_kwargs_propagate_flat_kwargs(self):
         """Flat top level args are propagated"""
         processor = DummyProcessor()

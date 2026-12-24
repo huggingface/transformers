@@ -117,20 +117,20 @@ You also have access to any tokens contained in `tokenizer.special_tokens_map`, 
 There are two callable functions available to you. To call them, use `{{- function_name(argument) }}`.
 
 - `raise_exception(msg)` raises a `TemplateException`. This is useful for debugging or warning users about incorrect template usage.
-- `strftime_now(format_str)` retrieves the current date and time in a specific format, which is often required in system messages. It is equivalent to [datetime.now().strftime(format_str)](https://docs.python.org/3/library/datetime.html#datetime.datetime.now) in Python.
+- `strftime_now(format_str)` formats the date and time, often for use in system messages. By default, it is equivalent to [datetime.now().strftime(format_str)](https://docs.python.org/3/library/datetime.html#datetime.datetime.now) in Python.
 
 When a template calls `strftime_now()`, rendering the same messages on different days can produce different model inputs.
 This can affect benchmark results and make evaluations harder to reproduce.
 For measured changes in benchmark answers across dates, see [Table 2 of *The Date You Didn’t Set*](https://arxiv.org/pdf/2611.31254v1#page=5).
 
-To pin the date, replace the call in a copy of the template with a variable such as `evaluation_date`.
-Pass the edited template and a fixed date in the format the model expects.
+Pass `static_datetime` to `apply_chat_template()` to fix the date and time for that call.
+The template still controls how `strftime_now()` formats the supplied value.
 
 ```py
-tokenizer.apply_chat_template(messages, chat_template=template, evaluation_date="10 February 2025")
-```
+from datetime import datetime
 
-If the template already supports a `date_string` override, pass that argument directly to `apply_chat_template()`.
+tokenizer.apply_chat_template(messages, static_datetime=datetime(2025, 2, 10))
+```
 
 ### Compatibility with non-Python Jinja
 

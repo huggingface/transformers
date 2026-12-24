@@ -19,6 +19,8 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import UTC, datetime
+from unittest.mock import patch
 
 import numpy as np
 
@@ -446,6 +448,25 @@ class TokenizerUtilsTest(unittest.TestCase):
         ]
         with self.assertRaises(ValueError):
             tokenizer.encode_message_with_chat_template(conversation[0], add_generation_prompt=True)
+
+    @require_jinja
+    @require_tokenizers
+    def test_apply_chat_template_static_datetime(self):
+        template = "{{ strftime_now('%Y-%m-%d') }} {{ strftime_now(format='%H:%M %z') }}"
+        tokenizer = TokenizersBackend(vocab={"[UNK]": 0}, chat_template=template)
+        messages = [{"role": "user", "content": "Hello"}]
+        fixed = datetime(2025, 2, 10, 13, 45, tzinfo=UTC)
+
+        rendered = tokenizer.apply_chat_template([messages, messages], tokenize=False, static_datetime=fixed)
+        self.assertEqual(rendered, ["2025-02-10 13:45 +0000"] * 2)
+
+        # Reusing the cached template without the override should read the clock again.
+        with patch("transformers.utils.chat_template_utils.datetime") as clock:
+            clock.now.return_value = datetime(2026, 3, 11, 9, 30, tzinfo=UTC)
+            self.assertEqual(tokenizer.apply_chat_template(messages, tokenize=False), "2026-03-11 09:30 +0000")
+
+        with self.assertRaisesRegex(TypeError, "static_datetime"):
+            tokenizer.apply_chat_template(messages, tokenize=False, static_datetime="2025-02-10")
 
     @require_jinja
     @require_tokenizers
