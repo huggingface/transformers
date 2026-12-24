@@ -20,6 +20,14 @@ Tokenizers are decoupled from their learned vocabularies. This allows you to ini
 
 This guide shows how to train and create a custom tokenizer.
 
+> [!AgentPrompt]
+> Help the user choose how to create or adapt a Transformers tokenizer. First find out whether they need to train a new vocabulary, define a custom vocabulary, or change the tokenization pipeline. Use this guide to choose the matching approach.
+>
+> 1. Ask for the language or domain, corpus source and size, starting tokenizer, desired vocabulary size, intended model, and intended use. Ask follow-up questions only when missing details affect the choice, and label your assumptions.
+> 2. Choose the matching workflow. To add tokens to an existing tokenizer, use `add_tokens` for regular tokens or `add_special_tokens` when they need special-token behavior. If you add tokens to a tokenizer paired with a model, resize the model's token embeddings with `resize_token_embeddings(len(tokenizer))`. For a new vocabulary that keeps an existing tokenizer pipeline, use `train_new_from_iterator` with representative text batches. For a supplied vocabulary and merge rules, check whether the tokenizer supports those inputs. Use a custom backend only when the existing pipeline cannot express the required behavior.
+> 3. Check compatibility with the intended model. A new vocabulary can change token IDs, so do not assume it matches a pretrained model's embeddings. Explain whether the model needs matching embeddings or further training.
+> 4. Validate the result. Save and reload the tokenizer, then test encoding and decoding on representative domain text and special tokens. Report the files created, starting tokenizer, vocabulary size, test results, and unresolved compatibility questions.
+
 ## Training a tokenizer
 
 An empty trainable tokenizer replaces the vocabulary with a new target vocabulary. This is useful for adapting to a new domain like finance, a low-resource language, or code.
@@ -64,50 +72,32 @@ trained_tokenizer.push_to_hub("finance-gemma-tokenizer")
 An empty tokenizer supports custom vocabulary with the `vocab` and `merges` arguments.
 
 - `vocab` is the complete set of tokens a tokenizer knows and each entry maps a token to its input id.
-- `merges` defines how the BPE algorithm should combine adjacent tokens. 
+- `merges` lists the pairs BPE can combine, in priority order. At each step, BPE applies the highest-priority pair that appears anywhere in the word. List the merges that build a long token before any competing merge that would consume its pieces. Each merged token must also be in the vocabulary.
+
+This example includes the characters in the input and Gemma's space marker (`▁`). The merge rules build the token `rallied` and leave the other words as individual characters. The example adds the result of each merge to the vocabulary so every merged token has an ID.
 
 ```py
 from transformers import GemmaTokenizer
 
-vocab={
-    "<pad>": 0,
-    "</s>": 1,
-    "<s>": 2,
-    "<unk>": 3,
-    "<mask>": 4,
-    "▁the": 5,
-    "▁stock": 6,
-    "▁market": 7,
-    "▁": 8,
-    "r": 9,
-    "a": 10,
-    "l": 11,
-    "i": 12,
-    "e": 13,
-    "d": 14,
-    "ra": 15,
-    "li": 16,
-    "lie": 17,
-    "lied": 18,
-    "ral": 19,
-    "ralli": 20,
-    "rallie": 21,
-    "rallied": 22,
-}
-merges=[
-    ("r", "a"),       # r + a → ra
-    ("l", "i"),       # l + i → li
-    ("li", "e"),      # li + e → lie
-    ("lie", "d"),     # lie + d → lied
-    ("ra", "l"),      # ra + l → ral
-    ("ral", "li"),    # ral + li → ralli
-    ("ralli", "e"),   # ralli + e → rallie
-    ("rallie", "d"),  # rallie + d → rallied
+merges = [
+    ("r", "a"),
+    ("l", "i"),
+    ("ra", "l"),
+    ("ral", "li"),
+    ("ralli", "e"),
+    ("rallie", "d"),
 ]
+# The character list contains the input letters and Gemma's space marker (▁).
+tokens = ["<pad>", "<eos>", "<bos>", "<unk>", "<mask>"] + list("▁acdehiklmorst")
+tokens.extend(left + right for left, right in merges)
+vocab = {token: i for i, token in enumerate(tokens)}
 
 tokenizer = GemmaTokenizer(vocab=vocab, merges=merges)
-encoded = tokenizer("the stock market rallied")
-print(encoded["input_ids"])
+ids = tokenizer.encode("the stock market rallied", add_special_tokens=False)
+print(tokenizer.convert_ids_to_tokens(ids))
+# ['t', 'h', 'e', '▁', 's', 't', 'o', 'c', 'k', '▁', 'm', 'a', 'r', 'k', 'e', 't', '▁', 'rallied']
+print(tokenizer.decode(ids))
+# the stock market rallied
 ```
 
 ## Subclassing TokenizersBackend
@@ -119,6 +109,7 @@ Tokenizers supports four different [backends](./fast_tokenizers#backends). Gener
 
 1. Subclass the [`TokenizersBackend`] with class attributes like padding side and the tokenization algorithm to use.
 2. Define the tokenization pipeline in the `__init__`. This includes the tokenization algorithm to use, how to split the raw text before the algorithm, and how to decode the tokens back to text.
+3. Accept `**kwargs` in `__init__` and pass them to `super().__init__()`. `TokenizersBackend` adds `backend` to the init arguments. [`~PreTrainedTokenizerBase.from_pretrained`] and [`~TokenizersBackend.train_new_from_iterator`] pass those arguments back to your class, along with extras like `vocab` and `merges`.
 
 ```py
 from tokenizers import Tokenizer, decoders, pre_tokenizers
@@ -137,6 +128,7 @@ class NewTokenizer(TokenizersBackend):
         bos_token="<s>",
         eos_token="</s>",
         pad_token="<pad>",
+        **kwargs,
     ):
         self._vocab = vocab or {
             str(unk_token): 0,
@@ -157,6 +149,7 @@ class NewTokenizer(TokenizersBackend):
             bos_token=bos_token,
             eos_token=eos_token,
             pad_token=pad_token,
+            **kwargs,
         )
 ```
 

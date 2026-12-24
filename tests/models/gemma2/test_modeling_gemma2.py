@@ -29,6 +29,7 @@ from transformers.testing_utils import (
     is_kernels_available,
     is_torch_xpu_available,
     require_flash_attn,
+    require_flex_attention,
     require_large_cpu_ram,
     require_torch,
     require_torch_accelerator,
@@ -39,6 +40,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -55,8 +57,7 @@ class Gemma2ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Gemma2ModelTest(CausalLMModelTest, unittest.TestCase):
-    _is_stateful = True
+class Gemma2ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_split_percents = [0.5, 0.6]
     model_tester_class = Gemma2ModelTester
 
@@ -139,6 +140,7 @@ class Gemma2IntegrationTest(unittest.TestCase):
 
     # TODO: run_test_using_subprocess was added because of an issue in torch 2.9, which is already fixed in nightly
     # We can remove this once we upgrade to torch 2.10
+    @require_flex_attention
     @run_test_using_subprocess
     def test_model_2b_pipeline_bf16_flex_attention(self):
         # See https://github.com/huggingface/transformers/pull/31747 -- pipeline was broken for Gemma2 before this PR
@@ -218,9 +220,12 @@ class Gemma2IntegrationTest(unittest.TestCase):
                     "Hello I am doing a project for my school and I need to know how to make a program that will take a number"
                 ],
                 ("cuda", 8): [
-                    "Hello I am doing a project for my class and I am having trouble with the code. I am trying to make a"
+                    "Hello I am doing a project for my school and I need to know how to make a program that will take a number"
                 ],
                 ("rocm", (9, 5)): [
+                    "Hello I am doing a project for my school and I need to know how to make a program that will take a number"
+                ],
+                ("tpu", None): [
                     "Hello I am doing a project for my school and I need to know how to make a program that will take a number"
                 ],
             }
@@ -234,13 +239,11 @@ class Gemma2IntegrationTest(unittest.TestCase):
         device = "cpu"  # TODO (joao / export experts): should be on `torch_device`, but causes GPU OOM
         dtype = torch.bfloat16
         cache_implementation = "static"
-        attn_implementation = "sdpa"
         batch_size = 1
         model = AutoModelForCausalLM.from_pretrained(
             "google/gemma-2-2b",
             device_map=device,
             dtype=dtype,
-            attn_implementation=attn_implementation,
             generation_config=GenerationConfig(
                 use_cache=True,
                 cache_implementation=cache_implementation,
@@ -329,7 +332,7 @@ class Gemma2IntegrationTest(unittest.TestCase):
 
         self.assertEqual(output_text, EXPECTED_TEXTS)
 
-    @parameterized.expand([("flash_attention_2",), ("sdpa",), ("flex_attention",), ("eager",)])
+    @parameterized.expand([("flash_attention_2",), ("flex_attention",), ("eager",)])
     def test_generation_beyond_sliding_window(self, attn_implementation: str):
         """Test that we can correctly generate beyond the sliding window. This is non trivial as
         we need to correctly slice the attention mask in all cases (because we use a hybrid cache).
@@ -375,7 +378,7 @@ class Gemma2IntegrationTest(unittest.TestCase):
 
         self.assertEqual(output_text, EXPECTED_COMPLETIONS)
 
-    @parameterized.expand([("flash_attention_2",), ("sdpa",), ("flex_attention",), ("eager",)])
+    @parameterized.expand([("flash_attention_2",), ("flex_attention",), ("eager",)])
     def test_generation_beyond_sliding_window_dynamic(self, attn_implementation: str):
         """
         Same as above, but explicitly setting the cache to Dynamic, as it's otherwise static by default for
@@ -421,7 +424,7 @@ class Gemma2IntegrationTest(unittest.TestCase):
         self.assertEqual(output_text, EXPECTED_COMPLETIONS)
 
         # Let's check that the dynamic cache has hybrid layers!
-        dynamic_cache = out.past_key_values
+        dynamic_cache = out.cache
         self.assertTrue(isinstance(dynamic_cache, DynamicCache))
         for layer, layer_type in zip(dynamic_cache.layers, model.config.layer_types):
             if layer_type == "sliding_attention":

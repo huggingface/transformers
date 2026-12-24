@@ -34,6 +34,7 @@ from transformers import (
     CTRLTokenizer,
     GPT2Tokenizer,
     HerbertTokenizer,
+    MarianConfig,
     PreTrainedTokenizerFast,
     PythonBackend,
     Qwen2Tokenizer,
@@ -87,6 +88,37 @@ if is_mistral_common_available():
 class AutoTokenizerTest(unittest.TestCase):
     def setUp(self):
         transformers.dynamic_module_utils.TIME_OUT_REMOTE_CODE = 0
+
+    # Byte-level tokenizer.json + Hub tokenizer_class LlamaTokenizer/Fast
+    # needs to be loaded as TokenizersBackend to support decoding of byte-level tokens.
+    BYTE_LEVEL_LLAMA_TOKENIZER_CLASS_CHECKPOINTS = [
+        "deepseek-ai/DeepSeek-R1-Distill-Llama-8B",
+        "deepseek-ai/deepseek-llm-7b-base",
+        "deepseek-ai/DeepSeek-V2-Lite",
+        "deepseek-ai/DeepSeek-V3-Base",
+        "deepseek-ai/DeepSeek-V3.2-Exp",
+        "deepseek-ai/deepseek-vl-1.3b-base",
+        "deepseek-ai/deepseek-vl2-tiny",
+        "deepseek-ai/DeepSeek-OCR",
+        "facebook/chameleon-7b",
+        "deepseek-community/Janus-Pro-1B",
+        "stepfun-ai/Step-3.5-Flash",
+        "Salesforce/xLAM-1b-fc-r",
+        "microsoft/wavecoder-ultra-6.7b",
+        "LSX-UniWue/LLaMmlein_1B_prerelease",
+        "AI-MO/NuminaMath-7B-TIR",
+        "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
+    ]
+
+    @parameterized.expand(BYTE_LEVEL_LLAMA_TOKENIZER_CLASS_CHECKPOINTS)
+    @slow
+    @require_tokenizers
+    def test_byte_level_llama_tokenizer_class_uses_tokenizers_backend(self, repo_id):
+        text = "Hello world. 嗯，"
+        tokenizer = AutoTokenizer.from_pretrained(repo_id)
+        # exact type: LlamaTokenizer subclasses TokenizersBackend
+        self.assertIs(type(tokenizer), TokenizersBackend)
+        self.assertEqual(tokenizer.decode(tokenizer.encode(text, add_special_tokens=False)), text)
 
     @slow
     def test_tokenizer_from_pretrained(self):
@@ -204,6 +236,18 @@ class AutoTokenizerTest(unittest.TestCase):
                 f"Found invalid mappings for: {invalid_entries}"
             ),
         )
+
+    def test_missing_sentencepiece_error_names_the_library(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            MarianConfig().save_pretrained(tmp_dir)
+            with (
+                mock.patch.dict(TOKENIZER_MAPPING_NAMES, {"marian": None}),
+                mock.patch(
+                    "transformers.models.auto.tokenization_auto.is_sentencepiece_available", return_value=False
+                ),
+            ):
+                with self.assertRaisesRegex(ImportError, "SentencePiece"):
+                    AutoTokenizer.from_pretrained(tmp_dir)
 
     @require_tokenizers
     def test_from_pretrained_use_fast_toggle(self):
@@ -542,7 +586,7 @@ class AutoTokenizerTest(unittest.TestCase):
 
     @require_tokenizers
     def test_auto_tokenizer_loads_bloom_repo_without_tokenizer_class(self):
-        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-BloomForCausalLM")
+        tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/tiny-BloomForCausalLM")
         self.assertIsInstance(tokenizer, TokenizersBackend)
         self.assertTrue(tokenizer.is_fast)
 
@@ -1011,8 +1055,8 @@ class NopConfig(PreTrainedConfig):
             mock_tb.assert_not_called()
             self.assertIs(result, mock_tokenizer)
 
-    @require_tokenizers
     @parameterized.expand([p for p in MODEL_IDS_TO_TOKENIZERS_BACKEND if "*" not in p])
+    @require_tokenizers
     def test_roundtrip_models_without_tokenizer_class(self, repo_id):
         text = "This is a test 😊 I was born in 92000, and this is falsé."
 
@@ -1032,9 +1076,9 @@ class NopConfig(PreTrainedConfig):
         "allenai/OLMo-7B-hf",
     ]
 
+    @parameterized.expand(TOKENIZERS_TEST_SPM_COMPILED_CHECKPOINTS)
     @slow
     @require_tokenizers
-    @parameterized.expand(TOKENIZERS_TEST_SPM_COMPILED_CHECKPOINTS)
     def test_right_to_left_mark(self, repo_id):
         # PR #45936: v5 tokenizer auto mapping changes to use TokenizersBackend.
         # Text contains U+200F (RIGHT-TO-LEFT MARK) which exposes ‏ handling
@@ -1062,11 +1106,12 @@ class NopConfig(PreTrainedConfig):
         "stabilityai/tiny-random-stablelm-2",
         "deepseek-ai/DeepSeek-R1-Distill-Llama-8B",
         "naver-clova-ix/donut-base-finetuned-docvqa",
+        "almanach/camembertv2-base",
     ]
 
+    @parameterized.expand(TOKENIZERS_BACKEND_AUTO_MAPPING_CHECKPOINTS)
     @slow
     @require_tokenizers
-    @parameterized.expand(TOKENIZERS_BACKEND_AUTO_MAPPING_CHECKPOINTS)
     def test_tokenizers_auto_agreements_models_without_tokenizer_class(self, repo_id):
         # PR #45936: v5 tokenizer auto mapping changes to use TokenizersBackend
         TOKENIZERS_BACKEND_AUTO_MAPPING_SHARED_TEXT = "foo_bar\n\n123 "

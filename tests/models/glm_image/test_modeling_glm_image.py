@@ -40,16 +40,13 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-)
+from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -198,7 +195,7 @@ class GlmImageVisionText2TextModelTester:
 
 
 @require_torch
-class GlmImageModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class GlmImageModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     all_model_classes = (GlmImageModel, GlmImageForConditionalGeneration) if is_torch_available() else ()
 
     model_split_percents = [0.7, 0.9]  # model too big to split at 0.5
@@ -550,8 +547,9 @@ class GlmImageIntegrationTest(unittest.TestCase):
         # fmt: off
         expected_tokens = Expectations(
             {
-                ("cuda", None): [ 9223, 11045, 7240, 14581, 4759, 3094, 10543, 8200, 572, 10543, 9223, 9223, 11667, 9223, 3114, 10543, 1143, 1143, 2007, 1153, 1153, 1153, 8932, 9223, 9223, 11045, 3114, 14581, 10543, 10094],
+                ("cuda", (8, 6)): [9223, 11045, 7240, 14581, 4759, 11667, 10543, 10094, 572, 10543, 9223, 9223, 9223, 9223, 3114, 9223, 10543, 4759, 4759, 1153, 6017, 1153, 8932, 9223, 9223, 11045, 11045, 14581, 4759, 10094],
                 ("xpu", 3): [9223, 11045, 11045, 14581, 4759, 11667, 10543, 10094, 572, 10543, 9223, 1275, 9223, 9223, 4759, 10543, 2007, 4759, 10543, 1153, 1153, 1153, 8932, 9223, 10094, 11045, 5705, 14581, 4759, 10094],
+                ("tpu", None): [9223, 11045, 5705, 14581, 4759, 11667, 10543, 10094, 1275, 2007, 1275, 9223, 11667, 1275, 9223, 10543, 2007, 1143, 10543, 2007, 1153, 1153, 1153, 10094, 1275, 11045, 3114, 4759, 14581, 10094],
             }
         )
         # fmt: on

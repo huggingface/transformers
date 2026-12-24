@@ -20,10 +20,8 @@ from transformers import (
     GlmAsrConfig,
     GlmAsrForConditionalGeneration,
     GlmAsrModel,
-    LlamaConfig,
     is_torch_available,
 )
-from transformers.models.glmasr.configuration_glmasr import GlmAsrEncoderConfig
 from transformers.testing_utils import (
     cleanup,
     require_torch,
@@ -33,6 +31,7 @@ from transformers.testing_utils import (
 
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -43,13 +42,12 @@ class GlmAsrModelTester(ALMModelTester):
     config_class = GlmAsrConfig
     base_model_class = GlmAsrModel
     conditional_generation_class = GlmAsrForConditionalGeneration
-    text_config_class = LlamaConfig
-    audio_config_class = GlmAsrEncoderConfig
+
     audio_mask_key = "input_features_mask"
 
-    def __init__(self, parent, **kwargs):
-        kwargs.setdefault("head_dim", 8)
-        super().__init__(parent, **kwargs)
+    small_config_overrides = {
+        "head_dim": 8,
+    }
 
     def create_audio_mask(self, batch_size: int | None = None):
         # Deterministic full-length mask: the base default randomizes lengths in [1, feat_seq_length],
@@ -70,19 +68,13 @@ class GlmAsrModelTester(ALMModelTester):
 
 
 @require_torch
-class GlmAsrForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class GlmAsrForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     """
     Model tester for `GlmAsrForConditionalGeneration`.
     """
 
     model_tester_class = GlmAsrModelTester
     pipeline_model_mapping = {"audio-text-to-text": GlmAsrForConditionalGeneration} if is_torch_available() else {}
-
-    @unittest.skip(
-        reason="This test does not apply to GlmAsr since inputs_embeds corresponding to audio tokens are replaced when input features are provided."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
 
 
 @require_torch

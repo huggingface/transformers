@@ -103,7 +103,7 @@ class PocketTTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 "`user` message (`test_chat_template_rejects_other_conversations`)."
             )
 
-    def prepare_text_inputs(self, batch_size=None, modalities=None):
+    def prepare_text_inputs(self, batch_size=None, modalities=None, num_mm_per_sample: int = 1):
         # prompts as the chat template renders them: the voice prompt first, the first audio position last
         text = super().prepare_text_inputs(batch_size=batch_size)
         voice_prompt, audio_bos = "<|audio_prompt_bos|>" + self.audio_token, "<|audio_bos|>"
@@ -333,6 +333,10 @@ class PocketTTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         single = processor.decode(latents[1, :2])
         torch.testing.assert_close(single, audio[1], atol=1e-5, rtol=0)
         self.assertEqual(single[0].item(), 0.0)
+
+    @unittest.skip("model is extremely custom!")
+    def test_if_input_has_mismatching_tokens_and_mm_data(self):
+        pass
 
 
 @slow

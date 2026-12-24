@@ -17,7 +17,6 @@ import unittest
 from tempfile import TemporaryDirectory
 
 import numpy as np
-import pytest
 
 from transformers.image_utils import load_image
 from transformers.testing_utils import (
@@ -47,12 +46,28 @@ class Kosmos2_5ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     # Tiny processor created with make_tiny_processor.py from "microsoft/kosmos-2.5"
     tiny_model_id = "hf-internal-testing/tiny-processor-kosmos2_5"
 
+    def prepare_text_inputs(self, batch_size: int | None = None, modalities: str | list | None = None):
+        # dont add special tokens in input text!
+        if batch_size is None:
+            return "lower newer"
+
+        if batch_size < 1:
+            raise ValueError("batch_size must be greater than 0")
+
+        if batch_size == 1:
+            return ["lower newer"]
+        return ["lower newer", "upper older longer string"] + ["lower newer"] * (batch_size - 2)
+
     @staticmethod
     def prepare_processor_dict():
         return {"num_image_tokens": 5}
 
     @unittest.skip("Kosmos2_5Processor removes 'rows' and 'cols' from the output")
     def test_subprocessor_defaults_1_images(self):
+        pass
+
+    @unittest.skip("Kosmos2_5Processor requires images and can't be called with text only")
+    def test_processor_single_text_same_as_batched(self):
         pass
 
     def test_image_procesor_load_save_reload(self):
@@ -68,33 +83,6 @@ class Kosmos2_5ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         processor = AutoProcessor.from_pretrained(self.tmpdirname)
         tokenizer = AutoTokenizer.from_pretrained(self.tmpdirname)
         self.assertEqual(processor.tokenizer.__class__, tokenizer.__class__)
-
-    @require_torch
-    def test_model_input_names(self):
-        image_processor = self.get_component("image_processor")
-        tokenizer = self.get_component("tokenizer")
-
-        processor = Kosmos2_5Processor(tokenizer=tokenizer, image_processor=image_processor)
-
-        input_str = "This is a test"
-        image_input = self.prepare_images_inputs()
-
-        # both image and text
-        inputs = processor(text=input_str, images=image_input)
-        self.assertListEqual(
-            list(inputs.keys()),
-            [
-                "flattened_patches",
-                "attention_mask",
-                "width",
-                "height",
-                "input_ids",
-                "image_embeds_position_mask",
-            ],
-        )
-        # test if it raises when no input is passed
-        with pytest.raises(ValueError):
-            processor()
 
     # Rewrite as KOSMOS-2.5 processor applies custom normalization and we can't check `out.mean()`
     def _check_modality_outputs(self, inputs: dict, modality: str):

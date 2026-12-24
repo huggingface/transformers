@@ -14,11 +14,10 @@
 
 import copy
 import unittest
-from inspect import signature
 
+from ._helpers import floats_tensor
 from .multimodal_tester import MultiModalModelTest, MultiModalModelTester
 from .test_modeling_common import (
-    floats_tensor,
     is_torch_available,
     torch_device,
 )
@@ -29,9 +28,6 @@ if is_torch_available():
 
 
 class VLMModelTester(MultiModalModelTester):
-    vision_config_class = None
-    _required_attributes = MultiModalModelTester._required_attributes + ("base_model_class", "vision_config_class")
-
     @property
     def pipeline_model_mapping(self):
         return {
@@ -39,44 +35,43 @@ class VLMModelTester(MultiModalModelTester):
             "image-text-to-text": self.conditional_generation_class,
         }
 
-    def __init__(self, parent, **kwargs):
-        # Overrides of _TEXT_MODEL_TESTER_DEFAULTS
-        kwargs.setdefault(
-            "seq_length",
-            7
-            + kwargs.get(
-                "num_image_tokens",
-                (kwargs.get("image_size", 8) // kwargs.get("patch_size", 4)) ** 2,
-            ),
-        )
-        kwargs.setdefault("pad_token_id", 0)
+    defaults = {
+        **MultiModalModelTester.defaults,
+        "pad_token_id": 0,
+        "use_token_type_ids": False,
+        "hidden_dropout_prob": 0.1,
+        "attention_probs_dropout_prob": 0.1,
+        "type_vocab_size": 16,
+        "type_sequence_label_size": 2,
+        "initializer_range": 0.02,
+        "num_labels": 3,
+        "num_choices": 4,
+        "image_token_id": 3,
+        "is_decoder": False,
+        "image_size": 8,
+        "patch_size": 4,
+        "num_channels": 3,
+        "projection_dim": 32,
+        "projector_hidden_act": "gelu",
+        "vision_feature_select_strategy": "default",
+        "vision_feature_layer": -1,
+        "tie_word_embeddings": False,
+        "vision_rope_parameters": {"rope_type": "axial", "rope_theta": 10000},
+    }
 
-        # VLM-specific defaults
-        kwargs.setdefault("use_token_type_ids", False)
-        kwargs.setdefault("hidden_dropout_prob", 0.1)
-        kwargs.setdefault("attention_probs_dropout_prob", 0.1)
-        kwargs.setdefault("type_vocab_size", 16)
-        kwargs.setdefault("type_sequence_label_size", 2)
-        kwargs.setdefault("initializer_range", 0.02)
-        kwargs.setdefault("num_labels", 3)
-        kwargs.setdefault("num_choices", 4)
-        kwargs.setdefault("image_token_id", 3)
-        kwargs.setdefault("is_decoder", False)
-        kwargs.setdefault("image_size", 8)
-        kwargs.setdefault("patch_size", 4)
-        kwargs.setdefault("num_channels", 3)
-        kwargs.setdefault("projection_dim", 32)
-        kwargs.setdefault("projector_hidden_act", "gelu")
-        kwargs.setdefault("vision_feature_select_strategy", "default")
-        kwargs.setdefault("vision_feature_layer", -1)
-        kwargs.setdefault("tie_word_embeddings", False)
-        kwargs.setdefault("num_image_tokens", (kwargs["image_size"] // kwargs["patch_size"]) ** 2)
-
-        super().__init__(parent, **kwargs)
-
-        # Computed default depending on base-class defaults for hidden_size / num_attention_heads.
-        if not hasattr(self, "head_dim"):
-            self.head_dim = self.hidden_size // self.num_attention_heads
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        if "num_image_tokens" not in values:
+            values["num_image_tokens"] = (values["image_size"] // values["patch_size"]) ** 2
+        # The shared text sequence length is replaced by the vision default,
+        # unless a model or caller explicitly supplies it.
+        explicit_seq_length = "seq_length" in kwargs or "seq_length" in cls.small_config_overrides
+        if not explicit_seq_length:
+            values["seq_length"] = 7 + values["num_image_tokens"]
+        if "head_dim" not in values:
+            values["head_dim"] = values["hidden_size"] // values["num_attention_heads"]
+        return values
 
     # -- Overridable VLM-specific hooks ------------------------------------------------------
 
@@ -86,11 +81,14 @@ class VLMModelTester(MultiModalModelTester):
         return floats_tensor([batch_size, self.num_channels, self.image_size, self.image_size], scale=1.0)
 
     def place_image_tokens(self, input_ids, config):
+        # Images of single token usually don't stuble upon edge cases like real model
+        # Lets enforce bigger images for better testing
+        if self.num_image_tokens == 1:
+            raise ValueError("You must use a bigger test image to occupy at least `2` tokens.")
+
         # Override if the image tokens shouldn't be placed at the start of the test sequence
         image_token_id = getattr(config, "image_token_id", self.image_token_id)
-        # Clear any accidental image tokens first
         input_ids = input_ids.clone()
-        input_ids[input_ids == image_token_id] = self.bos_token_id
         # Place image tokens at the start
         input_ids[:, : self.num_image_tokens] = image_token_id
         return input_ids
@@ -101,27 +99,11 @@ class VLMModelTester(MultiModalModelTester):
     def _special_token_ids(self):
         return super()._special_token_ids | {self.image_token_id}
 
-    def _build_modality_sub_configs(self):
-        return {"vision_config": self.get_vision_config()}
-
     def _prepare_modality_inputs(self, input_ids, config, batch_size: int | None = None):
         pixel_values = self.create_pixel_values(batch_size=batch_size)
         input_ids = self.place_image_tokens(input_ids, config)
         additional_inputs = self.get_additional_inputs(config, input_ids, pixel_values, batch_size=batch_size)
         return input_ids, {"pixel_values": pixel_values, **additional_inputs}
-
-    # -- Vision sub-config construction ------------------------------------------------------
-
-    @property
-    def vision_config_args(self):
-        return list(signature(self.vision_config_class.__init__).parameters.keys())
-
-    def get_vision_config(self):
-        kwargs = self._collect_kwargs(self.vision_config_args, self.vision_config_class)
-        # do not use the same rope config as LM backbone, vision will always use axial rope (i hope)
-        if "rope_parameters" in kwargs:
-            kwargs["rope_parameters"] = {"rope_type": "axial", "rope_theta": 10_000}
-        return self.vision_config_class(**kwargs)
 
 
 class VLMModelTest(MultiModalModelTest):
@@ -191,6 +173,48 @@ class VLMModelTest(MultiModalModelTest):
             elif "token_type_ids" in curr_input_dict:
                 double_input_dict["token_type_ids"] = curr_input_dict["token_type_ids"]
             _ = model(**double_input_dict)
+
+    def test_multimodal_beam_expansion(self):
+        """
+        Tests that multiple images per prompt are expanded in the correct order during beam search
+
+        See https://github.com/huggingface/transformers/pull/52199
+        """
+        if self.model_tester.conditional_generation_class is None:
+            self.skipTest("Model does not support generation")
+
+        config, input_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        input_ids = input_dict["input_ids"]
+        batch_size = input_ids.shape[0]
+
+        # Simulate two images per prompt
+        _, double_input_dict = self.model_tester._prepare_modality_inputs(
+            torch.cat([input_ids, input_ids], dim=1), config, batch_size=batch_size * 2
+        )
+        double_input_dict.update({k: v for k, v in input_dict.items() if k not in double_input_dict})
+
+        for key in ["input_ids", "attention_mask", "token_type_ids", "mm_token_type_ids"]:
+            if key in input_dict and input_dict[key] is not None:
+                double_input_dict[key] = torch.cat([input_dict[key], input_dict[key]], dim=1)
+
+        model = self.model_tester.conditional_generation_class(config).to(torch_device)
+        model.eval()
+
+        generation_kwargs = {
+            "max_new_tokens": 1,
+            "do_sample": False,
+            "return_dict_in_generate": True,
+            "output_logits": True,
+        }
+        greedy_outputs = model.generate(**double_input_dict, **generation_kwargs)
+        beam_outputs = model.generate(**double_input_dict, num_beams=2, **generation_kwargs)
+
+        torch.testing.assert_close(
+            beam_outputs.logits[0],
+            greedy_outputs.logits[0].repeat_interleave(2, dim=0),
+            atol=1e-5,
+            rtol=1e-4,
+        )
 
     @unittest.skip(
         "VLMs need lots of steps to prepare images/mask correctly to get pad-free inputs. "

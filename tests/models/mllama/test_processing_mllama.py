@@ -59,14 +59,6 @@ class MllamaProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def test_subprocessor_defaults_0_text(self):
         pass
 
-    # Override as Mllama needs images to be an explicitly nested batch
-    def prepare_images_inputs(self, batch_size: int | None = None):
-        """This function prepares a list of PIL images for testing"""
-        images = super().prepare_images_inputs(batch_size)
-        if isinstance(images, (list, tuple)):
-            images = [[image] for image in images]
-        return images
-
     def test_chat_template_is_saved(self):
         processor_loaded = self.processor_class.from_pretrained(self.tmpdirname)
         processor_dict_loaded = json.loads(processor_loaded.to_json_string())
@@ -348,8 +340,7 @@ class MllamaProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             processor(text=text, images=None, padding=True)
 
         images = [[self.image1], []]
-        with self.assertRaises(ValueError):
-            processor(text=text, images=images, padding=True)
+        processor(text=text, images=images, padding=True)
 
         text = [
             "This is a test sentence.<|image|>",

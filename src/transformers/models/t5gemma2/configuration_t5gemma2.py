@@ -40,7 +40,6 @@ class T5Gemma2TextConfig(PreTrainedConfig):
     """
 
     model_type = "t5gemma2_text"
-    keys_to_ignore_at_inference = ["past_key_values"]
     base_model_tp_plan = {
         "layers.*.self_attn.q_proj": "colwise",
         "layers.*.self_attn.k_proj": "colwise",
@@ -109,7 +108,7 @@ class T5Gemma2TextConfig(PreTrainedConfig):
         # instead of halving the already-halved window. Configs that inherit this one without the
         # flag never convert, hence the `False` fallback.
         if getattr(self, "use_bidirectional_attention", False):
-            output["sliding_window"] = (self.sliding_window - 1) * 2
+            output["sliding_window"] = self.sliding_window * 2
         return output
 
     def convert_rope_params_to_dict(self, **kwargs):
@@ -181,7 +180,7 @@ class T5Gemma2EncoderConfig(PreTrainedConfig):
         "eoi_token_id": "eoi_token_index",
     }
     sub_configs_defaults = {
-        "text_config": SubConfigSpec(config_class=T5Gemma2TextConfig),
+        "text_config": T5Gemma2TextConfig,
         "vision_config": SubConfigSpec(config_class=AutoConfig, model_type="siglip_vision_model"),
     }
 
@@ -208,7 +207,6 @@ class T5Gemma2DecoderConfig(PreTrainedConfig):
     """
 
     model_type = "t5gemma2_decoder"
-    keys_to_ignore_at_inference = ["past_key_values"]
     base_model_tp_plan = {
         "layers.*.self_attn.q_proj": "colwise",
         "layers.*.self_attn.k_proj": "colwise",
@@ -277,7 +275,7 @@ class T5Gemma2DecoderConfig(PreTrainedConfig):
         # instead of halving the already-halved window. Configs that inherit this one without the
         # flag never convert, hence the `False` fallback.
         if getattr(self, "use_bidirectional_attention", False):
-            output["sliding_window"] = (self.sliding_window - 1) * 2
+            output["sliding_window"] = self.sliding_window * 2
         return output
 
     def convert_rope_params_to_dict(self, **kwargs):
@@ -330,10 +328,9 @@ class T5Gemma2Config(PreTrainedConfig):
     """
 
     model_type = "t5gemma2"
-    keys_to_ignore_at_inference = ["past_key_values"]
     sub_configs_defaults = {
-        "encoder": SubConfigSpec(config_class=T5Gemma2EncoderConfig),
-        "decoder": SubConfigSpec(config_class=T5Gemma2DecoderConfig),
+        "encoder": T5Gemma2EncoderConfig,
+        "decoder": T5Gemma2DecoderConfig,
     }
 
     attribute_map = {

@@ -20,8 +20,6 @@ from transformers import (
     DeepseekVLConfig,
     DeepseekVLForConditionalGeneration,
     DeepseekVLModel,
-    LlamaConfig,
-    SiglipVisionConfig,
     is_torch_available,
 )
 from transformers.testing_utils import (
@@ -31,24 +29,23 @@ from transformers.testing_utils import (
 )
 
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
 class DeepseekVLVisionText2TextModelTester(VLMModelTester):
     base_model_class = DeepseekVLModel
     config_class = DeepseekVLConfig
-    text_config_class = LlamaConfig
-    vision_config_class = SiglipVisionConfig
+
     conditional_generation_class = DeepseekVLForConditionalGeneration
 
-    def get_vision_config(self):
-        config = super().get_vision_config()
-        config.vision_use_head = False
-        return config
+    small_config_overrides = {
+        "vision_use_head": False,
+    }
 
 
 @require_torch
-class DeepseekVLModelTest(VLMModelTest, unittest.TestCase):
+class DeepseekVLModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = DeepseekVLVisionText2TextModelTester
     pipeline_model_mapping = (
         {

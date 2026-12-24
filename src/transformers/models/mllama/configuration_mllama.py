@@ -14,7 +14,7 @@
 
 from huggingface_hub.dataclasses import strict
 
-from ...configuration_utils import PreTrainedConfig, SubConfigSpec
+from ...configuration_utils import PreTrainedConfig
 from ...utils import auto_docstring, logging
 
 
@@ -118,6 +118,21 @@ class MllamaTextConfig(PreTrainedConfig):
     ```"""
 
     model_type = "mllama_text_model"
+    base_model_tp_plan = {
+        "layers.*.self_attn.q_proj": "colwise",
+        "layers.*.self_attn.k_proj": "colwise",
+        "layers.*.self_attn.v_proj": "colwise",
+        "layers.*.self_attn.o_proj": "rowwise",
+        "layers.*.cross_attn.q_proj": "colwise",
+        "layers.*.cross_attn.k_proj": "colwise",
+        "layers.*.cross_attn.v_proj": "colwise",
+        "layers.*.cross_attn.q_norm": "replicated_with_grad_allreduce",
+        "layers.*.cross_attn.k_norm": "replicated_with_grad_allreduce",
+        "layers.*.cross_attn.o_proj": "rowwise",
+        "layers.*.mlp.gate_proj": "colwise",
+        "layers.*.mlp.up_proj": "colwise",
+        "layers.*.mlp.down_proj": "rowwise",
+    }
     base_config_key = "text_config"
     default_theta = 500000.0
 
@@ -174,8 +189,8 @@ class MllamaConfig(PreTrainedConfig):
     model_type = "mllama"
     attribute_map = {"image_token_id": "image_token_index"}
     sub_configs_defaults = {
-        "text_config": SubConfigSpec(config_class=MllamaTextConfig),
-        "vision_config": SubConfigSpec(config_class=MllamaVisionConfig),
+        "text_config": MllamaTextConfig,
+        "vision_config": MllamaVisionConfig,
     }
 
     vision_config: dict | PreTrainedConfig | None = None

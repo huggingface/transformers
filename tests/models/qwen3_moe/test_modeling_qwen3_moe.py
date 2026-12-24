@@ -39,6 +39,7 @@ if is_torch_available():
         Qwen3MoeModel,
     )
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class Qwen3MoeModelTester(CausalLMModelTester):
@@ -47,7 +48,7 @@ class Qwen3MoeModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Qwen3MoeModelTest(CausalLMModelTest, unittest.TestCase):
+class Qwen3MoeModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen3MoeModelTester
 
     # TODO (ydshieh): Check this. See https://app.circleci.com/pipelines/github/huggingface/transformers/79245/workflows/9490ef58-79c2-410d-8f51-e3495156cf9c/jobs/1012146
@@ -197,9 +198,7 @@ class Qwen3MoeIntegrationTest(unittest.TestCase):
 
     @slow
     def test_speculative_generation(self):
-        EXPECTED_TEXT_COMPLETION = (
-            "To be or not to be: a question of life and death\n\nThe question of life and death is a question that has"
-        )
+        EXPECTED_TEXT_COMPLETION = "To be or not to be... that is the question. In the case of the long-running debate on the existence of God"
         prompt = "To be or not to"
         tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-30B-A3B-Base", use_fast=False)
         model = self.get_model()
