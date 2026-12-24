@@ -1706,6 +1706,64 @@ def _build_checkpoint_conversion_mapping():
                 operations=[MergeModulelist(dim=0)],
             ),
         ],
+        # Zyphra/ZONOS3-Mini keys: speaker encoder at the top level, attention residual queries named after the
+        # original depth router
+        "zonos3_mini": [
+            WeightRenaming(r"^speaker_encoder\.", "model.speaker_encoder."),
+            WeightRenaming(r"depth_queries", "attention_residual_queries"),
+            # Query and key projections: saved for interleaved RoPE, the model uses rotate-half
+            WeightConverter(
+                source_patterns=r"self_attn\.q_proj\.weight",
+                target_patterns="self_attn.q_proj.weight",
+                operations=[PermuteForRope()],
+            ),
+            WeightConverter(
+                source_patterns=r"self_attn\.k_proj\.weight",
+                target_patterns="self_attn.k_proj.weight",
+                operations=[PermuteForRope()],
+            ),
+        ],
+        # Zyphra/ZONOS3-Small keys: heads, audio encoder and projector under the original names
+        "zonos3_small": [
+            WeightRenaming(r"depth_queries", "attention_residual_queries"),
+            WeightRenaming(r"embeddings\.embed_tokens\.", "embed_tokens."),
+            WeightRenaming(r"embeddings\.embed_audio_tokens\.", "embed_audio_tokens.embed_audio_tokens."),
+            WeightRenaming(r"^lm_head\.", "audio_lm_head."),
+            WeightRenaming(r"^text_lm_head\.", "lm_head."),
+            WeightRenaming(r"refcomp_projection\.", "audio_projector.latents_proj."),
+            WeightRenaming(r"refcomp_transformer\.proj1\.", "audio_projector.linear_1."),
+            WeightRenaming(r"refcomp_transformer\.proj2\.", "audio_projector.linear_2."),
+            WeightRenaming(r"refcomp_transformer\.in_norm\.", "audio_tower.input_norm."),
+            WeightRenaming(r"refcomp_transformer\.w_in\.", "audio_tower.input_proj."),
+            WeightRenaming(r"refcomp_transformer\.out_norm\.", "audio_tower.norm."),
+            WeightRenaming(r"refcomp_transformer\.layers\.", "audio_tower.layers."),
+            WeightRenaming(r"\.wo\.", ".attention.o_proj."),
+            WeightRenaming(r"\.temp", ".attention.temperature"),
+            WeightRenaming(r"\.w2\.", ".feed_forward.down_proj."),
+            # Audio encoder: fused query / key / value rows (query and key saved for interleaved RoPE) and fused up /
+            # gate rows
+            WeightConverter(
+                source_patterns="wqkv",
+                target_patterns=["attention.q_proj", "attention.k_proj", "attention.v_proj"],
+                operations=[Chunk(dim=0), PermuteForRope(permute_layer_names=["q_proj", "k_proj"])],
+            ),
+            WeightConverter(
+                source_patterns="w13",
+                target_patterns=["feed_forward.up_proj", "feed_forward.gate_proj"],
+                operations=[Chunk(dim=0)],
+            ),
+            # Query and key projections: saved for interleaved RoPE, the model uses rotate-half
+            WeightConverter(
+                source_patterns=r"self_attn\.q_proj\.weight",
+                target_patterns="self_attn.q_proj.weight",
+                operations=[PermuteForRope()],
+            ),
+            WeightConverter(
+                source_patterns=r"self_attn\.k_proj\.weight",
+                target_patterns="self_attn.k_proj.weight",
+                operations=[PermuteForRope()],
+            ),
+        ],
         "liquid_codec": [
             # released keys: backbones under `lfm.`, STFT ends at top level, quantizer projections under `fsq.`
             WeightRenaming(source_patterns=r"^_frontend\.out\.", target_patterns="encoder.subsampler.out_proj."),

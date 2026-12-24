@@ -47,8 +47,8 @@ class Nemotron3_5TranscribeProcessorTest(ProcessorTesterMixin, unittest.TestCase
         # TODO: @eustlb, drop the revision once NVIDIA merges the Transformers files (hub PR #5) into main
         return super()._setup_from_pretrained(model_id, revision="refs/pr/5", **kwargs)
 
-    @require_librosa
     @parameterized.expand([(1, "np"), (1, "pt"), (2, "np"), (2, "pt")])
+    @require_librosa
     def test_apply_chat_template_audio(self, batch_size: int, return_tensors: str):
         if return_tensors == "np":
             self.skipTest("Nemotron3_5Transcribe only supports PyTorch tensors")

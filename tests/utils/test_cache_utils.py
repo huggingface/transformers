@@ -45,6 +45,7 @@ from transformers.utils import (
     is_hqq_available,
     is_kernels_available,
     is_optimum_quanto_available,
+    is_torch_flex_attn_available,
     is_torch_greater_or_equal,
 )
 
@@ -57,7 +58,6 @@ if is_torch_available():
         AutoTokenizer,
         Cache,
         CLIPVisionConfig,
-        CompileConfig,
         CTRLConfig,
         CTRLLMHeadModel,
         DynamicCache,
@@ -395,6 +395,8 @@ class CacheTest(unittest.TestCase):
             if not (is_kernels_available() and torch_device == "cuda"):
                 self.skipTest("Flash attention needs the kernels library and a CUDA device")
             model = model.to(torch.bfloat16)
+        if attn_implementation == "flex_attention" and not is_torch_flex_attn_available():
+            self.skipTest("FlexAttention is not available on this device")
         model.set_attn_implementation(attn_implementation)
         return model
 
@@ -456,13 +458,17 @@ class CacheTest(unittest.TestCase):
         model = self._sliding_window_model()
         input_ids = torch.randint(1, 99, (1, 3), device=torch_device)
         generation_kwargs = {"max_new_tokens": 10, "min_new_tokens": 10, "do_sample": False}
+        # The model knows which backend compiles on the device it sits on
+        compile_config = model._default_compile_config()
+        compile_config.dynamic = False
+        compile_config.fullgraph = True
         torch._dynamo.reset()
         torch._dynamo.utils.counters.clear()
         with torch._dynamo.config.patch(error_on_recompile=True):
             output = model.generate(
                 input_ids,
                 cache_implementation="static",
-                compile_config=CompileConfig(dynamic=False, fullgraph=True),
+                compile_config=compile_config,
                 **generation_kwargs,
             )
         self.assertEqual(torch._dynamo.utils.counters["stats"]["unique_graphs"], 1)
@@ -1798,8 +1804,8 @@ class CacheHardIntegrationTest(unittest.TestCase):
         _ = model(**inputs)
         _ = model.generate(**inputs, max_new_tokens=2, cache_implementation="hybrid")
 
-    @require_torch_accelerator
     @parameterized.expand(TEST_CACHE_IMPLEMENTATIONS)
+    @require_torch_accelerator
     def test_cache_gptj_model(self, cache_implementation):
         """Tests caches with GPT-J model. Regression test for https://github.com/huggingface/transformers/pull/34799"""
         _skip_on_failed_cache_prerequisites(self, cache_implementation)
