@@ -24,6 +24,7 @@ from ...generation import (
     GenerationMixin,
     GenerationMode,
 )
+from ...generation.configuration_utils import ALL_STATIC_CACHE_IMPLEMENTATIONS
 from ...generation.logits_process import LogitsProcessorList
 from ...generation.stopping_criteria import MaxLengthCriteria, StoppingCriteriaList
 from ...generation.utils import GenerateNonBeamOutput
@@ -213,6 +214,21 @@ class CsmGenerationMixin(GenerationMixin):
         # `fullgraph=True` compiled forward
         maybe_install_capturing_hooks(self)
 
+        # The depth decoder runs a full `generate` per frame. With a static cache, give it one cache for the whole
+        # generation (reset before each frame) rather than a new one per call, so that its compiled forward always sees
+        # the same cache tensors and CUDA graphs (`mode="reduce-overhead"`) are replayed instead of re-recorded
+        depth_decoder_kwargs = {}
+        depth_decoder_cache_implementation = self.depth_decoder.generation_config.cache_implementation
+        if depth_decoder_cache_implementation in ALL_STATIC_CACHE_IMPLEMENTATIONS:
+            depth_decoder_kwargs["cache"] = self.depth_decoder._prepare_static_cache(
+                cache_implementation=depth_decoder_cache_implementation,
+                batch_size=batch_size,
+                max_cache_len=self.config.num_codebooks,
+                prefill_chunk_size=None,
+                model_kwargs={},
+            )
+            depth_decoder_kwargs["cache_implementation"] = None
+
         prefill_consumed = False
         outputs = self._prefill(
             input_ids,
@@ -275,8 +291,12 @@ class CsmGenerationMixin(GenerationMixin):
             depth_decoder_input_ids = nn.functional.pad(first_codebook_ids, (1, 0), value=0)
             backbone_last_hidden_state = outputs.hidden_states[-1][:, -1, :]
 
+            if "cache" in depth_decoder_kwargs:
+                depth_decoder_kwargs["cache"].reset()
             depth_decoder_outputs = self.depth_decoder.generate(
-                input_ids=depth_decoder_input_ids, backbone_last_hidden_state=backbone_last_hidden_state.clone()
+                input_ids=depth_decoder_input_ids,
+                backbone_last_hidden_state=backbone_last_hidden_state.clone(),
+                **depth_decoder_kwargs,
             )
             codebook_ids = (
                 depth_decoder_outputs
