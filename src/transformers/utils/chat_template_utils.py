@@ -16,6 +16,7 @@ import dataclasses
 import inspect
 import json
 import re
+import sys
 import types
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
@@ -211,8 +212,25 @@ def _parse_type_hint(hint: str) -> dict:
 
 
 def _convert_type_hints_to_json_schema(func: Callable) -> dict:
-    type_hints = get_type_hints(func)
-    signature = inspect.signature(func)
+    if sys.version_info >= (3, 14):
+        from annotationlib import Format
+
+        signature = inspect.signature(func, annotation_format=Format.FORWARDREF)
+    else:
+        signature = inspect.signature(func)
+
+    try:
+        type_hints = get_type_hints(func)
+    except NameError:
+        if signature.return_annotation is inspect.Signature.empty:
+            raise
+        # A local return type may be out of scope. Resolve the inputs in the tool's
+        # namespace so an unknown parameter type still raises.
+        inputs = {
+            p.name: p.annotation for p in signature.parameters.values() if p.annotation is not inspect.Parameter.empty
+        }
+        type_hints = get_type_hints(types.SimpleNamespace(__annotations__=inputs, __wrapped__=func))
+
     func_name = getattr(func, "__name__", "operation")
     # For methods, we need to ignore the first "self" or "cls" parameter. Here we assume that if the first parameter
     # is named "self" or "cls" and has no type hint, it is an implicit receiver argument.
