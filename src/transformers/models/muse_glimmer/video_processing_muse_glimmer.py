@@ -46,6 +46,9 @@ class MuseGlimmerVideoProcessorInitKwargs(VideosKwargs, total=False):
         Maximum number of vision tokens per video frame; frames are resized to stay under this cap.
     merge_size (`int`, *optional*):
         Factor by which the patch grid is downsampled by pixel shuffling after the vision encoder.
+    video_compression_ratio (`int`, *optional*):
+        Spatial compression ratio applied to video patch grids inside the vision encoder (e.g. `1` for 1.0,
+        `4` or `16` for 1.5+). Frames are aligned to `patch_size * merge_size * sqrt(video_compression_ratio)`.
     frame_timestamp_format (`str`, *optional*):
         Format in which frame timestamps are inserted when constructing prompts.
     """
@@ -54,6 +57,7 @@ class MuseGlimmerVideoProcessorInitKwargs(VideosKwargs, total=False):
     temporal_patch_size: int
     max_video_frame_tokens: int
     merge_size: int
+    video_compression_ratio: int
     frame_timestamp_format: str
 
 
@@ -105,6 +109,7 @@ class MuseGlimmerVideoProcessor(BaseVideoProcessor):
     patch_size = 14
     temporal_patch_size = 2
     merge_size = 2
+    video_compression_ratio = 1
     max_video_frame_tokens = 144
     num_frames = 96
     fps = 2.0
@@ -131,14 +136,21 @@ class MuseGlimmerVideoProcessor(BaseVideoProcessor):
         patch_size: int,
         merge_size: int,
         max_tokens: int,
+        video_compression_ratio: int = 1,
         **kwargs,
     ) -> torch.Tensor:
         """Resize dynamically based on input video aspect ratio."""
+        pool_factor = math.isqrt(video_compression_ratio) if video_compression_ratio >= 1 else 0
+        if video_compression_ratio < 1 or pool_factor * pool_factor != video_compression_ratio:
+            raise ValueError(
+                f"`video_compression_ratio` must be a positive perfect square (e.g. 1, 4, 16), "
+                f"got {video_compression_ratio}."
+            )
         height, width = videos.shape[-2:]
         resized_height, resized_width = smart_resize(
             height=height,
             width=width,
-            patch_size=patch_size * merge_size,
+            patch_size=patch_size * merge_size * pool_factor,
             max_tokens=max_tokens,
         )
 
@@ -215,6 +227,7 @@ class MuseGlimmerVideoProcessor(BaseVideoProcessor):
         """
         fps = fps if fps is not None else self.fps
         num_frames = num_frames if num_frames is not None else self.num_frames
+        temporal_patch_size = temporal_patch_size if temporal_patch_size is not None else self.temporal_patch_size
         if metadata.fps is None:
             logger.warning_once(
                 "The `fps` of the input video could not be inferred. Defaulting to `fps=24`. "
@@ -223,10 +236,10 @@ class MuseGlimmerVideoProcessor(BaseVideoProcessor):
             metadata.fps = 24
 
         total_num_frames = metadata.total_num_frames
-        num_frames = min(int(total_num_frames * fps / metadata.fps), num_frames, total_num_frames)
-        num_frames = max(temporal_patch_size, (num_frames // temporal_patch_size) * temporal_patch_size)
-        num_frames = min(num_frames, total_num_frames)
-        indices = torch.linspace(0, total_num_frames - 1, num_frames).long()
+        n = int(total_num_frames * fps / metadata.fps)
+        n = min(max(temporal_patch_size, n), num_frames, total_num_frames)
+        n = max(temporal_patch_size, (n // temporal_patch_size) * temporal_patch_size)
+        indices = torch.linspace(0, total_num_frames - 1, n, dtype=torch.float64).long()
         return indices
 
     def _preprocess(
@@ -244,6 +257,7 @@ class MuseGlimmerVideoProcessor(BaseVideoProcessor):
         temporal_patch_size: int,
         max_video_frame_tokens: int,
         merge_size: int,
+        video_compression_ratio: int = 1,
         disable_grouping: bool = False,
         **kwargs,
     ) -> BatchFeature:
@@ -257,6 +271,7 @@ class MuseGlimmerVideoProcessor(BaseVideoProcessor):
                     patch_size=patch_size,
                     merge_size=merge_size,
                     max_tokens=max_video_frame_tokens,
+                    video_compression_ratio=video_compression_ratio,
                     resample=resample,
                 )
             resized_videos_grouped[shape] = stacked_videos
