@@ -292,7 +292,7 @@ class Deimv2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin
         if is_torch_available()
         else {}
     )
-    is_encoder_decoder = True
+
     test_resize_embeddings = False
 
     def _prepare_for_class(self, inputs_dict, model_class, return_labels=False):
@@ -869,7 +869,7 @@ class Deimv2LiteEncoderModelTest(ModelTesterMixin, PipelineTesterMixin, Unittest
         if is_torch_available()
         else {}
     )
-    is_encoder_decoder = True
+
     test_resize_embeddings = False
     has_attentions = False
 
@@ -1207,7 +1207,7 @@ class Deimv2DINOv3ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompa
         if is_torch_available()
         else {}
     )
-    is_encoder_decoder = True
+
     test_resize_embeddings = False
 
     def _prepare_for_class(self, inputs_dict, model_class, return_labels=False):

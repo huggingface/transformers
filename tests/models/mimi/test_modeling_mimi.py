@@ -153,7 +153,6 @@ class MimiModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = MimiModelTester
 
     all_model_classes = (MimiModel,) if is_torch_available() else ()
-    is_encoder_decoder = True
 
     test_resize_embeddings = False
     test_torch_exportable = False  # data-dependent guard in conv padding (`u0 + u1 + 2 < 7`)

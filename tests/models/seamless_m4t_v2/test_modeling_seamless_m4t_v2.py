@@ -325,7 +325,6 @@ class SeamlessM4Tv2ModelTester(ModelTesterConfigMixin):
 class SeamlessM4Tv2ModelWithSpeechInputTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = SeamlessM4Tv2ModelTester
 
-    is_encoder_decoder = True
     test_missing_keys = False
 
     test_resize_embeddings = False
@@ -461,7 +460,7 @@ class SeamlessM4Tv2ModelWithSpeechInputTest(ModelTesterMixin, UnittestCompatMixi
             )
             out_len = len(outputs)
 
-            if self.is_encoder_decoder:
+            if config.get_text_config(decoder=True).is_encoder_decoder:
                 correct_outlen = 5
 
                 # loss is at first position
@@ -509,7 +508,7 @@ class SeamlessM4Tv2ModelWithSpeechInputTest(ModelTesterMixin, UnittestCompatMixi
 
             if hasattr(self.model_tester, "num_hidden_states_types"):
                 added_hidden_states = self.model_tester.num_hidden_states_types
-            elif self.is_encoder_decoder:
+            elif config.get_text_config(decoder=True).is_encoder_decoder:
                 added_hidden_states = 2
             else:
                 added_hidden_states = 1
@@ -531,7 +530,6 @@ class SeamlessM4Tv2ModelWithSpeechInputTest(ModelTesterMixin, UnittestCompatMixi
 
 @require_torch
 class SeamlessM4Tv2ModelWithTextInputTest(ModelTesterMixin, UnittestCompatMixin):
-    is_encoder_decoder = True
     test_missing_keys = False
 
     test_resize_embeddings = True

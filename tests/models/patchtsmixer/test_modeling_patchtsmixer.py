@@ -220,7 +220,6 @@ class PatchTSMixerModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompa
         else ()
     )
     pipeline_model_mapping = {"feature-extraction": PatchTSMixerModel} if is_torch_available() else {}
-    is_encoder_decoder = False
 
     test_missing_keys = False
     test_inputs_embeds = False

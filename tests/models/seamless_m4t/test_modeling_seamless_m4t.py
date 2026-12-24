@@ -311,7 +311,6 @@ class SeamlessM4TTextInputModelTester(SeamlessM4TModelTester):
 class SeamlessM4TModelWithSpeechInputTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = SeamlessM4TModelTester
 
-    is_encoder_decoder = True
     test_missing_keys = False
 
     test_resize_embeddings = False
@@ -447,7 +446,7 @@ class SeamlessM4TModelWithSpeechInputTest(ModelTesterMixin, UnittestCompatMixin)
             )
             out_len = len(outputs)
 
-            if self.is_encoder_decoder:
+            if config.get_text_config(decoder=True).is_encoder_decoder:
                 correct_outlen = 5
 
                 # loss is at first position
@@ -495,7 +494,7 @@ class SeamlessM4TModelWithSpeechInputTest(ModelTesterMixin, UnittestCompatMixin)
 
             if hasattr(self.model_tester, "num_hidden_states_types"):
                 added_hidden_states = self.model_tester.num_hidden_states_types
-            elif self.is_encoder_decoder:
+            elif config.get_text_config(decoder=True).is_encoder_decoder:
                 added_hidden_states = 2
             else:
                 added_hidden_states = 1
@@ -522,7 +521,6 @@ class SeamlessM4TModelWithSpeechInputTest(ModelTesterMixin, UnittestCompatMixin)
 class SeamlessM4TModelWithTextInputTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = SeamlessM4TTextInputModelTester
 
-    is_encoder_decoder = True
     test_missing_keys = False
 
     test_resize_embeddings = True

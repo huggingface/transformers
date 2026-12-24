@@ -223,7 +223,7 @@ class PegasusModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
         if is_torch_available()
         else {}
     )
-    is_encoder_decoder = True
+
     test_resize_position_embeddings = True
 
     test_missing_keys = False
@@ -538,8 +538,6 @@ class PegasusStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin,
 
     all_model_classes = (PegasusDecoder, PegasusForCausalLM) if is_torch_available() else ()
     test_resize_position_embeddings = True
-
-    is_encoder_decoder = False
 
     def setUp(
         self,
