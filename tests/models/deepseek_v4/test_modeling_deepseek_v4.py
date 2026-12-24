@@ -385,14 +385,18 @@ class DeepseekV4IntegrationTest(unittest.TestCase):
         quantization_config = FineGrainedFP8Config(dequantize=True)
         config = AutoConfig.from_pretrained(self.model_id)
         tokenizer = AutoTokenizer.from_pretrained(self.model_id)
-        model = AutoModelForCausalLM.from_pretrained(
-            self.model_id,
-            config=config,
-            dtype="auto",
-            device_map="auto",
-            attn_implementation="eager",
-            quantization_config=quantization_config,
-        )
+        # The dequantized checkpoint does not fit the runner's GPU+CPU budget, so `device_map="auto"`
+        # maps the tail to `"disk"`; dequantized weights must be re-saved there, which needs a folder.
+        with tempfile.TemporaryDirectory() as offload_folder:
+            model = AutoModelForCausalLM.from_pretrained(
+                self.model_id,
+                config=config,
+                dtype="auto",
+                device_map="auto",
+                offload_folder=offload_folder,
+                attn_implementation="eager",
+                quantization_config=quantization_config,
+            )
 
         inputs = tokenizer(self.prompt, return_tensors="pt").to(model.device)
         with torch.no_grad():
@@ -503,28 +507,34 @@ class DeepseekV4IntegrationTest(unittest.TestCase):
         quantization_config = FineGrainedFP8Config(dequantize=True)
         config = AutoConfig.from_pretrained(self.model_id)
         tokenizer = AutoTokenizer.from_pretrained(self.model_id)
-        model = AutoModelForCausalLM.from_pretrained(
-            self.model_id,
-            config=config,
-            dtype="auto",
-            device_map="auto",
-            attn_implementation="eager",
-            quantization_config=quantization_config,
-        )
+        # As in `test_v4_flash_dequantized_generation`, `device_map="auto"` spills
+        # dequantized weights to `"disk"`, so an `offload_folder` is required.
+        with tempfile.TemporaryDirectory() as offload_folder:
+            model = AutoModelForCausalLM.from_pretrained(
+                self.model_id,
+                config=config,
+                dtype="auto",
+                device_map="auto",
+                offload_folder=offload_folder,
+                attn_implementation="eager",
+                quantization_config=quantization_config,
+            )
 
-        for i, (prompt, expected) in enumerate(cases, start=1):
-            with self.subTest(prompt_index=i):
-                inputs = tokenizer(_v4_chat(prompt), return_tensors="pt", add_special_tokens=False).to(model.device)
-                with torch.no_grad():
-                    output_ids = model.generate(
-                        **inputs,
-                        max_new_tokens=64,
-                        do_sample=False,
-                        pad_token_id=tokenizer.eos_token_id,
+            for i, (prompt, expected) in enumerate(cases, start=1):
+                with self.subTest(prompt_index=i):
+                    inputs = tokenizer(_v4_chat(prompt), return_tensors="pt", add_special_tokens=False).to(
+                        model.device
                     )
-                new_tokens = output_ids[0, inputs.input_ids.size(1) :]
-                completion = tokenizer.decode(new_tokens, skip_special_tokens=True)
-                self.assertEqual(completion, expected)
+                    with torch.no_grad():
+                        output_ids = model.generate(
+                            **inputs,
+                            max_new_tokens=64,
+                            do_sample=False,
+                            pad_token_id=tokenizer.eos_token_id,
+                        )
+                    new_tokens = output_ids[0, inputs.input_ids.size(1) :]
+                    completion = tokenizer.decode(new_tokens, skip_special_tokens=True)
+                    self.assertEqual(completion, expected)
 
 
 # `{loadtime_dispatch}` is forwarded to `from_pretrained(experts_implementation=…)`
