@@ -18,7 +18,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig
@@ -47,6 +46,8 @@ class ExaoneMoeConfig(PreTrainedConfig):
                                                     \--k dense layers--/
     n_group (`int`, *optional*, defaults to 1):
         Number of groups for routed experts.
+    swiglu_limit (`float`, *optional*):
+        Clamp applied to the gate (above) and the up projection (both sides) before the SwiGLU. `None` disables it.
 
     Example:
 
@@ -118,12 +119,35 @@ class ExaoneMoeConfig(PreTrainedConfig):
     routed_scaling_factor: float = 2.5
     n_group: int = 1
     topk_group: int = 1
+    swiglu_limit: float | None = None
 
     def __post_init__(self, **kwargs):
         if self.mlp_layer_types is None:
             self.mlp_layer_types = [
                 "dense" if i < self.first_k_dense_replace else "sparse" for i in range(self.num_hidden_layers)
             ]
+
+        # K-EXAONE 2.0 Hub configs list per-layer values, `0` meaning none
+        sliding_windows = kwargs.pop("sliding_windows", None)
+        swiglu_limits = kwargs.pop("swiglu_limits", None)
+
+        per_layer_config = {}
+        if sliding_windows is not None:
+            # The most common window is the global one
+            windows = [window for window in sliding_windows if window]
+            self.sliding_window = max(set(windows), key=windows.count)
+
+            for layer_idx, window in enumerate(sliding_windows):
+                if window and window != self.sliding_window:
+                    per_layer_config.setdefault(layer_idx, {})["sliding_window"] = window
+
+        if swiglu_limits is not None:
+            for layer_idx, limit in enumerate(swiglu_limits):
+                if limit:
+                    per_layer_config.setdefault(layer_idx, {})["swiglu_limit"] = limit
+
+        if per_layer_config:
+            kwargs.setdefault("per_layer_config", per_layer_config)
         if self.sliding_window is None:
             self.sliding_window_pattern = 0
         if self.layer_types is None:
