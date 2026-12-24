@@ -1531,6 +1531,36 @@ class TrainerIntegrationTest(TestCasePlus):
             )
             trainer.train()
 
+    def test_context_parallel_rejects_non_2d_attention_mask(self):
+        """
+        Tests that a mask that isn't 2D is rejected on every batch under context parallelism. Accelerate replaces the
+        mask with `is_causal=True`, so a packed (block-causal) mask would silently be trained as plain causal.
+        """
+        from accelerate import ParallelismConfig
+
+        config = LlamaConfig(
+            vocab_size=64, hidden_size=16, intermediate_size=32, num_hidden_layers=2, num_attention_heads=2
+        )
+        trainer = Trainer(
+            model=LlamaForCausalLM(config), args=TrainingArguments(output_dir=self.get_auto_remove_tmp_dir())
+        )
+        input_ids = torch.tensor([[1, 2, 3, 4]])
+        padding_mask = torch.ones_like(input_ids)
+        # Two packed sequences of length 2
+        block_causal_mask = torch.block_diag(torch.ones(2, 2), torch.ones(2, 2)).tril().bool()[None, None]
+
+        with patch.object(type(trainer.accelerator), "parallelism_config", ParallelismConfig(cp_size=2)):
+            # A valid first batch must not disable the check for the following ones
+            cp_context, _ = trainer._prepare_context_parallel_inputs(
+                trainer.model, {"input_ids": input_ids, "labels": input_ids, "attention_mask": padding_mask}
+            )
+            self.assertTrue(any(buffer is padding_mask for buffer in cp_context.keywords["buffers"]))
+
+            with self.assertRaisesRegex(ValueError, "only supports 2D attention masks"):
+                trainer._prepare_context_parallel_inputs(
+                    trainer.model, {"input_ids": input_ids, "labels": input_ids, "attention_mask": block_causal_mask}
+                )
+
     def test_training_arguments_are_left_untouched(self):
         tmp_dir = self.get_auto_remove_tmp_dir()
         trainer = get_regression_trainer(output_dir=tmp_dir)
