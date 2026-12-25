@@ -2960,6 +2960,54 @@ def _build_checkpoint_conversion_mapping():
         ),
     ]
 
+    mapping["mistral_contrastive"] = [
+        # Heads that live on the towers in the original checkpoint sit on the root model here
+        WeightRenaming(r"^text_model\.text_projection\.", r"text_projection."),
+        WeightRenaming(
+            r"^vision_model\.(visual_projection|pre_mm_projector_norm|patch_merger|contrastive_pre_norm)\.", r"\1."
+        ),
+        # The text tower is renamed `language_model`, so that only original checkpoints match the Q/K converter below
+        # (a native `text_model.*` checkpoint would otherwise get its Q/K permuted a second time)
+        WeightRenaming(r"^text_model\.(?!layers\.\d+\.self_attn\.[qk]_proj\.)", r"language_model."),
+        # Vision tower layers use the Pixtral names (Q and K are moved under `transformer` by the converter below)
+        # (`attention.` must stay first: saving reverts the renamings in reverse order, `attention_norm` before it)
+        WeightRenaming(
+            r"^vision_model\.layers\.(\d+)\.self_attn\.(?=[vo]_proj\.)",
+            r"vision_model.transformer.layers.\1.attention.",
+        ),
+        WeightRenaming(
+            r"^vision_model\.layers\.(\d+)\.self_attn\.(?=[qk]_proj\.)", r"vision_model.layers.\1.attention."
+        ),
+        WeightRenaming(
+            r"^vision_model\.layers\.(\d+)\.input_layernorm\.", r"vision_model.transformer.layers.\1.attention_norm."
+        ),
+        WeightRenaming(
+            r"^vision_model\.layers\.(\d+)\.post_attention_layernorm\.",
+            r"vision_model.transformer.layers.\1.ffn_norm.",
+        ),
+        WeightRenaming(r"^vision_model\.layers\.(\d+)\.mlp\.", r"vision_model.transformer.layers.\1.feed_forward."),
+        # Video encoder: CLIP-style layer names
+        WeightRenaming(r"^temporal_encoder\.blocks\.(\d+)\.norm1\.", r"temporal_encoder.layers.\1.layer_norm1."),
+        WeightRenaming(r"^temporal_encoder\.blocks\.(\d+)\.norm2\.", r"temporal_encoder.layers.\1.layer_norm2."),
+        WeightRenaming(
+            r"^temporal_encoder\.blocks\.(\d+)\.(?=[qkv]_proj|out_proj)", r"temporal_encoder.layers.\1.self_attn."
+        ),
+        WeightRenaming(r"^temporal_encoder\.blocks\.(\d+)\.mlp\.c_fc\.", r"temporal_encoder.layers.\1.mlp.fc1."),
+        WeightRenaming(r"^temporal_encoder\.blocks\.(\d+)\.mlp\.c_proj\.", r"temporal_encoder.layers.\1.mlp.fc2."),
+        WeightRenaming(r"^temporal_encoder\.norm\.", r"temporal_encoder.post_layernorm."),
+        # Q and K of both towers are saved for interleaved (complex) RoPE, Mistral and Pixtral expect rotate-half. The
+        # lookaheads keep the layer index in place and restrict the permutation to Q and K
+        WeightConverter(
+            source_patterns=r"^vision_model\.layers\.(?=\d+\.\w+\.[qk]_proj\.)",
+            target_patterns=r"vision_model.transformer.layers.(?=\d+\.attention\.[qk]_proj\.)",
+            operations=[PermuteForRope(subconfig_key="vision_config")],
+        ),
+        WeightConverter(
+            source_patterns=r"^text_model\.layers\.(?=\d+\.self_attn\.[qk]_proj\.)",
+            target_patterns=r"language_model.layers.(?=\d+\.self_attn\.[qk]_proj\.)",
+            operations=[PermuteForRope(subconfig_key="text_config")],
+        ),
+    ]
     mapping["mistral_large4"] = [
         # Dispatch the root vision_encoder to the vision model
         WeightRenaming(r"^vision_encoder\.", "model.vision_tower."),

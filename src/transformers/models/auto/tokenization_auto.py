@@ -233,6 +233,7 @@ TOKENIZER_MAPPING_NAMES = OrderedDict[str, str | None](
             if is_mistral_common_available()
             else ("TokenizersBackend" if is_tokenizers_available() else None),
         ),
+        ("mistral_contrastive", "TokenizersBackend" if is_tokenizers_available() else None),
         (
             "mistral_large4",
             "MistralCommonBackend"
