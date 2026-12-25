@@ -61,6 +61,8 @@ if is_torch_available():
         Inkling2LoopModel,
         Inkling2LoopTextModel,
     )
+    from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+    from transformers.core_model_loading import WeightConverter
 
 
 def check_loop_cache(test, batch_size, cache, seq_length, config, check_cache):
@@ -126,6 +128,19 @@ class Inkling2LoopTextModelTest(CausalLMModelTest, UnittestCompatMixin):
     @unittest.skip("Chained renames leave no intermediate key after the reverse mapping")
     def test_reverse_loading_mapping(self):
         pass
+
+    def test_nvfp4_outer_scale_denominators_are_replicated(self):
+        # The [1] denominator is shared by all the experts: sharded like them, every rank but the first gets nothing
+        replicated = {
+            pattern
+            for converter in get_checkpoint_conversion_mapping("inkling2_loop_text")
+            if isinstance(converter, WeightConverter)
+            for pattern in converter.replicated_source_patterns
+        }
+        self.assertEqual(
+            replicated,
+            {r"mlp\.experts\.w13_weight_outer_scale_denominator", r"mlp\.experts\.w2_weight_outer_scale_denominator"},
+        )
 
     def _check_cache_for_generate(self, batch_size, cache, seq_length, config):
         check_loop_cache(self, batch_size, cache, seq_length, config, super()._check_cache_for_generate)
