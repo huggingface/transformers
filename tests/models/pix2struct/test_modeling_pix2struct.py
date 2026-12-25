@@ -503,46 +503,6 @@ class Pix2StructModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTeste
 
             self.assertListEqual(arg_names[: len(expected_arg_names)], expected_arg_names)
 
-    def test_training(self):
-        if not self.model_tester.is_training:
-            self.skipTest(reason="model_tester.is_training is set to False")
-
-        for model_class in self.all_model_classes[:-1]:
-            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-            config.return_dict = True
-
-            model = model_class(config)
-            model.to(torch_device)
-            model.train()
-            inputs = self._prepare_for_class(inputs_dict, model_class, return_labels=True)
-
-            # hardcode labels to be the same as input_ids
-            inputs["labels"] = inputs["input_ids"]
-
-            loss = model(**inputs).loss
-            loss.backward()
-
-    def check_training_gradient_checkpointing(self, gradient_checkpointing_kwargs=None):
-        if not self.model_tester.is_training:
-            self.skipTest(reason="model_tester.is_training is set to False")
-
-        for model_class in self.all_model_classes[:-1]:
-            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-            config.use_cache = False
-            config.return_dict = True
-
-            model = model_class(config)
-            model.to(torch_device)
-            model.activation_checkpointing_enable(activation_checkpointing_kwargs=gradient_checkpointing_kwargs)
-            model.train()
-            inputs = self._prepare_for_class(inputs_dict, model_class, return_labels=True)
-
-            # hardcode labels to be the same as input_ids
-            inputs["labels"] = inputs["input_ids"]
-
-            loss = model(**inputs).loss
-            loss.backward()
-
     # overwrite because `vocab_size` is not an attribute of `Pix2StructConfig` but rather `Pix2StructTextConfig`
     def test_resize_tokens_embeddings(self):
         original_config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
