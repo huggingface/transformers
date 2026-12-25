@@ -396,6 +396,49 @@ class Transpose(ConversionOps):
         return Transpose(dim0=self.dim1, dim1=self.dim0, check_dims=self.check_dims)
 
 
+class Unflatten(ConversionOps):
+    """Unflatten `dim` into `(config.<num_shards_attribute>, -1)`, e.g. experts fused as `(num_experts * intermediate, hidden)`."""
+
+    def __init__(self, num_shards_attribute: str, dim: int = 0):
+        self.num_shards_attribute = num_shards_attribute
+        self.dim = dim
+
+    @torch.no_grad
+    def convert(
+        self, input_dict: dict[str, torch.Tensor], source_patterns: list[str], target_patterns: list[str], **kwargs
+    ) -> dict[str, torch.Tensor]:
+        target_pattern = Conv3dToLinear._get_target_pattern(input_dict, source_patterns, target_patterns)
+        tensors = next(iter(input_dict.values()))
+        tensor = tensors[0] if isinstance(tensors, list) else tensors
+        num_shards = getattr(kwargs["config"].get_text_config(), self.num_shards_attribute)
+        return {target_pattern: tensor.unflatten(self.dim, (num_shards, -1)).contiguous()}
+
+    @property
+    def reverse_op(self) -> ConversionOps:
+        return Flatten(self.num_shards_attribute, self.dim)
+
+
+class Flatten(ConversionOps):
+    """Flatten `dim` and `dim + 1`, the reverse of `Unflatten`."""
+
+    def __init__(self, num_shards_attribute: str, dim: int = 0):
+        self.num_shards_attribute = num_shards_attribute
+        self.dim = dim
+
+    @torch.no_grad
+    def convert(
+        self, input_dict: dict[str, torch.Tensor], source_patterns: list[str], target_patterns: list[str], **kwargs
+    ) -> dict[str, torch.Tensor]:
+        target_pattern = Conv3dToLinear._get_target_pattern(input_dict, source_patterns, target_patterns)
+        tensors = next(iter(input_dict.values()))
+        tensor = tensors[0] if isinstance(tensors, list) else tensors
+        return {target_pattern: tensor.flatten(self.dim, self.dim + 1).contiguous()}
+
+    @property
+    def reverse_op(self) -> ConversionOps:
+        return Unflatten(self.num_shards_attribute, self.dim)
+
+
 class Conv3dToLinear(ConversionOps):
     """Conv3d weights → flattened Linear layout."""
 
