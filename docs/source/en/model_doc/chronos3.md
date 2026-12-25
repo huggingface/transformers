@@ -37,6 +37,42 @@ outputs = model(past_values=past_values, num_output_patches=2)
 quantile_preds = outputs.quantile_preds  # (batch_size, num_quantiles, num_output_patches * patch_size)
 ```
 
+For text-conditioned forecasting, encode your series description externally with `Qwen/Qwen3-Embedding-0.6B` and pass the resulting embeddings via `text_embeds` and `text_mask`:
+
+```python
+import torch
+from transformers import AutoModel, AutoModelForTimeSeriesPrediction, AutoTokenizer
+
+encoder_id = "Qwen/Qwen3-Embedding-0.6B"
+tokenizer = AutoTokenizer.from_pretrained(encoder_id)
+text_encoder = AutoModel.from_pretrained(encoder_id).eval()
+
+instruction = (
+    "Instruct: Represent the description of a time series' augmentation "
+    "(spikes, jumps, level shifts, trends, variance-scale changes, volatility regimes "
+    "and bursts including recurring bursts, seasonality, clipping) for forecasting conditioning.\n\nQuery: "
+)
+text = "This is variate <variate_0>. Expect a sharp upward spike in the first week."
+inputs = tokenizer(instruction + text, padding=True, padding_side="right", return_tensors="pt", return_offsets_mapping=True)
+ends = inputs.pop("offset_mapping")[0, :, 1].tolist()
+
+with torch.no_grad():
+    hidden = text_encoder(**inputs).last_hidden_state[0].float()
+
+# Pool tokens after the instruction into the anchor sentence mean and the remaining text mean
+tokens = [i for i, end in enumerate(ends) if end > len(instruction)]
+anchor_end = len(instruction) + text.index(".") + 1
+k = sum(0 < ends[i] <= anchor_end for i in tokens)
+text_embeds = torch.stack([hidden[tokens[:k]].mean(0), hidden[tokens[k:]].mean(0)]).unsqueeze(0)
+text_mask = torch.ones(1, text_embeds.shape[1], dtype=torch.bool)
+
+model = AutoModelForTimeSeriesPrediction.from_pretrained("amazon/chronos-3-base").eval()
+past_values = torch.randn(1, 128)
+with torch.no_grad():
+    outputs = model(past_values=past_values, num_output_patches=2, text_embeds=text_embeds, text_mask=text_mask)
+quantile_preds = outputs.quantile_preds
+```
+
 ## Chronos3Config
 
 [[autodoc]] Chronos3Config
