@@ -240,6 +240,31 @@ class Dinov2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin
     def test_config(self):
         self.config_tester.run_common_tests()
 
+    def test_reference_position_interpolation(self):
+        config = self.model_tester.get_config()
+        embeddings = Dinov2Model(config).embeddings.to(torch_device)
+        patch_size = config.patch_size
+        grid_size = config.image_size // patch_size
+        height, width = grid_size + 2, grid_size + 5
+        positions = embeddings.position_embeddings
+        patch_positions = positions[:, 1:].reshape(1, grid_size, grid_size, config.hidden_size).permute(0, 3, 1, 2)
+        tokens = positions.new_empty(1, 1 + height * width, config.hidden_size)
+
+        # The default still uses the exact output size. Meta's non-register checkpoints
+        # use scale factors computed from the target grid plus 0.1 instead.
+        with torch.no_grad():
+            for offset in (None, 0.1):
+                with self.subTest(offset=offset):
+                    if offset is None:
+                        resize_kwargs = {"size": (height, width)}
+                    else:
+                        config.interpolate_offset = offset
+                        resize_kwargs = {"scale_factor": ((height + offset) / grid_size, (width + offset) / grid_size)}
+                    expected = nn.functional.interpolate(patch_positions, mode="bicubic", **resize_kwargs)
+                    expected = torch.cat((positions[:, :1], expected.flatten(2).transpose(1, 2)), dim=1)
+                    actual = embeddings.interpolate_pos_encoding(tokens, height * patch_size, width * patch_size)
+                    torch.testing.assert_close(actual, expected)
+
     @unittest.skip(reason="Dinov2 does not use inputs_embeds")
     def test_inputs_embeds(self):
         pass
