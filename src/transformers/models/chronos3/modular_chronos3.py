@@ -365,6 +365,7 @@ class Chronos3InstanceNorm(nn.Module):
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]]:
         orig_dtype = hidden_states.dtype
         values = hidden_states.to(torch.float32)
+
         if loc_scale is None:
             loc = torch.nan_to_num(torch.nanmean(values, dim=-1, keepdim=True), nan=0.0)
             scale = torch.nan_to_num((values - loc).square().nanmean(dim=-1, keepdim=True).sqrt(), nan=1.0)
@@ -373,6 +374,7 @@ class Chronos3InstanceNorm(nn.Module):
             constant = hi == torch.where(observed, values, torch.inf).amin(dim=-1, keepdim=True)
             loc = torch.where(constant, hi, loc)
             scale = torch.where(constant | (scale == 0), self.eps, scale)
+
             if scale_hints is not None and scale_hint_distance is not None:
                 far = torch.nan_to_num((scale_hints.float().to(loc.device) - loc).abs(), nan=0.0).amax(
                     dim=-1, keepdim=True
@@ -380,15 +382,19 @@ class Chronos3InstanceNorm(nn.Module):
                 scale = torch.where(
                     far > scale_hint_distance * scale, far / CHRONOS3_SCALE_HINT_TARGET_DISTANCE, scale
                 )
+
             skip_mask = skip.to(device=values.device, dtype=torch.bool).view(-1, 1) if skip is not None else None
             if skip_mask is not None:
                 loc = torch.where(skip_mask, 0.0, loc)
                 scale = torch.where(skip_mask, 1.0, scale)
+
             loc_scale = (loc, scale, skip_mask)
+
         loc, scale, skip_mask = loc_scale
         scaled = (values - loc) / scale
         if self.use_arcsinh:
             scaled = _unless_skipped(skip_mask, torch.arcsinh, scaled)
+
         return scaled.to(orig_dtype), loc_scale
 
     def inverse(
@@ -500,25 +506,30 @@ class Chronos3SeriesPhase(nn.Module):
         mask = context_mask[..., None].float()
         count = mask.sum(1).clamp_min(1)[..., None]
         device_type = hidden_states.device.type if hidden_states.device.type != "mps" else "cpu"
+
         with torch.autocast(device_type=device_type, enabled=False):
             values = hidden_states[:, offset : offset + num_context_patches].float()
             readout = (values @ self.signal.float().T) * torch.rsqrt(
                 values.pow(2).mean(-1, keepdim=True) + self.variance_epsilon
             )
             readout = readout * mask
+
             speeds = self.speeds.float()
             clock = (torch.arange(num_context_patches, device=values.device) - num_context_patches).float()[:, None]
             clock = clock * speeds
             sums = readout.transpose(1, 2) @ torch.cat((clock.cos(), clock.sin()), dim=-1)
+
             half = speeds.shape[0]
             real = 1.0 + sums[..., :half] / count
             imag = -sums[..., half:] / count
+
             radius_sq = real * real + imag * imag
             inv_radius = torch.rsqrt(radius_sq.clamp_min(torch.finfo(radius_sq.dtype).tiny))
             cos = torch.where(radius_sq > 0, real * inv_radius, 1.0)
             sin = imag * inv_radius
             cos = torch.where(self.turned, cos, 1.0)
             sin = torch.where(self.turned, sin, 0.0)
+
             return torch.cat((cos, cos), dim=-1), torch.cat((sin, sin), dim=-1)
 
 
@@ -1029,6 +1040,7 @@ class Chronos3Model(Chronos3PreTrainedModel):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         patch_size = self.config.patch_size
         horizon = num_output_patches * patch_size
+
         if future_covariates is not None:
             future_covariates, _ = self.instance_norm(future_covariates, loc_scale=loc_scale)
             future_covariates = future_covariates.to(self.dtype)
@@ -1038,6 +1050,7 @@ class Chronos3Model(Chronos3PreTrainedModel):
             future_covariates = torch.where(future_covariates_mask > 0.0, future_covariates, 0.0)
             if check_nans and torch.isnan(future_covariates).any():
                 raise ValueError("future_covariates contains NaNs that future_covariates_mask does not mask")
+
             pad = horizon - future_covariates.shape[-1]
             future_covariates = F.pad(future_covariates, (0, pad))
             future_covariates_mask = F.pad(future_covariates_mask.to(future_covariates.dtype), (0, pad))
@@ -1046,6 +1059,7 @@ class Chronos3Model(Chronos3PreTrainedModel):
         else:
             covariates = torch.zeros(batch_size, num_output_patches, patch_size, device=device, dtype=self.dtype)
             covariates_mask = torch.zeros_like(covariates)
+
         time_enc = self._time_encoding(0, horizon, batch_size, patch_size, device)
         return torch.cat([time_enc, covariates, covariates_mask], dim=-1), covariates_mask
 
@@ -1293,9 +1307,11 @@ class Chronos3ModelForPrediction(Chronos3PreTrainedModel):
             else ~torch.isnan(target)
         ).float()
         target = torch.where(target_mask > 0.0, target, 0.0)
+
         pad = quantile_preds.shape[-1] - target.shape[-1]
         target = F.pad(target, (0, pad))
         target_mask = F.pad(target_mask, (0, pad))
+
         quantiles = self.quantiles.view(1, -1, 1)
         loss = 2.0 * torch.abs((target - quantile_preds) * ((target <= quantile_preds).float() - quantiles))
         loss_mask = target_mask * (1.0 - covariates_mask.reshape(covariates_mask.shape[0], 1, -1))
