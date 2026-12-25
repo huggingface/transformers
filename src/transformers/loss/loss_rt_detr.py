@@ -18,6 +18,7 @@ import torch.nn.functional as F
 
 from ..utils import is_scipy_available, is_vision_available, logging, requires_backends
 from .loss_for_object_detection import (
+    _upcast,
     box_iou,
     dice_loss,
     generalized_box_iou,
@@ -96,22 +97,21 @@ class RTDetrHungarianMatcher(nn.Module):
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
-        # We flatten to compute the cost matrices in a batch
-        out_bbox = outputs["pred_boxes"].flatten(0, 1)  # [batch_size * num_queries, 4]
+        logits = _upcast(outputs["logits"].flatten(0, 1))
+        out_bbox = _upcast(outputs["pred_boxes"].flatten(0, 1))  # [batch_size * num_queries, 4]
         # Also concat the target labels and boxes
         target_ids = torch.cat([v["class_labels"] for v in targets])
-        target_bbox = torch.cat([v["boxes"] for v in targets])
+        target_bbox = torch.cat([v["boxes"] for v in targets]).to(out_bbox)
         # Compute the classification cost. Contrary to the loss, we don't use the NLL,
         # but approximate it in 1 - proba[target class].
         # The 1 is a constant that doesn't change the matching, it can be omitted.
         if self.use_focal_loss:
-            out_prob = F.sigmoid(outputs["logits"].flatten(0, 1))
-            out_prob = out_prob[:, target_ids]
+            out_prob = logits.sigmoid()[:, target_ids]
             neg_cost_class = (1 - self.alpha) * (out_prob**self.gamma) * (-(1 - out_prob + 1e-8).log())
             pos_cost_class = self.alpha * ((1 - out_prob) ** self.gamma) * (-(out_prob + 1e-8).log())
             class_cost = pos_cost_class - neg_cost_class
         else:
-            out_prob = outputs["logits"].flatten(0, 1).softmax(-1)  # [batch_size * num_queries, num_classes]
+            out_prob = logits.softmax(-1)
             class_cost = -out_prob[:, target_ids]
 
         # Compute the L1 cost between boxes

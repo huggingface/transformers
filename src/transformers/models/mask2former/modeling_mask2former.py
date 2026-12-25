@@ -30,6 +30,7 @@ from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithCrossAttenti
 from ...modeling_utils import PreTrainedModel
 from ...pytorch_utils import compile_compatible_method_lru_cache
 from ...utils import auto_docstring, is_accelerate_available, logging, torch_compilable_check
+from ...utils.generic import maybe_autocast
 from .configuration_mask2former import Mask2FormerConfig
 
 
@@ -448,8 +449,8 @@ class Mask2FormerHungarianMatcher(nn.Module):
         # iterate through batch size
         batch_size = masks_queries_logits.shape[0]
         for i in range(batch_size):
-            pred_probs = class_queries_logits[i].softmax(-1)
-            pred_mask = masks_queries_logits[i]
+            pred_probs = class_queries_logits[i].float().softmax(-1)
+            pred_mask = masks_queries_logits[i].float()
 
             # Compute the classification cost. Contrary to the loss, we don't use the NLL, but approximate it in 1 - proba[target class]. The 1 is a constant that doesn't change the matching, it can be omitted.
             cost_class = -pred_probs[:, class_labels[i]]
@@ -466,10 +467,9 @@ class Mask2FormerHungarianMatcher(nn.Module):
             pred_coordinates = point_coordinates.repeat(pred_mask.shape[0], 1, 1)
             pred_mask = sample_point(pred_mask, pred_coordinates, align_corners=False).squeeze(1)
 
-            # compute the cross entropy loss between each mask pairs -> shape (num_queries, num_labels)
-            cost_mask = pair_wise_sigmoid_cross_entropy_loss(pred_mask, target_mask)
-            # Compute the dice loss between each mask pairs -> shape (num_queries, num_labels)
-            cost_dice = pair_wise_dice_loss(pred_mask, target_mask)
+            with maybe_autocast(device_type=masks_queries_logits.device.type, enabled=False):
+                cost_mask = pair_wise_sigmoid_cross_entropy_loss(pred_mask, target_mask)
+                cost_dice = pair_wise_dice_loss(pred_mask, target_mask)
             # final cost matrix
             cost_matrix = self.cost_mask * cost_mask + self.cost_class * cost_class + self.cost_dice * cost_dice
             # Replace NaN and inf values with max value to avoid linear_sum_assignment errors. Max value is used to match
