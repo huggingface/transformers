@@ -1147,7 +1147,10 @@ class Chronos3Model(Chronos3PreTrainedModel):
 
         dtype = inputs_embeds.dtype
         seq_len = attention_mask.shape[1]
-        use_flex = self.config._attn_implementation == "flex_attention" and create_block_mask is not None
+        use_flex = (
+            self.config._attn_implementation == "flex_attention"
+            and create_block_mask is not None  # trf-ignore: TRF051
+        )
         if use_flex:
             keep_mask = attention_mask > 0
             time_mask = _build_flex_time_mask(keep_mask, seq_len)
