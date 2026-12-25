@@ -151,7 +151,7 @@ class MiniMaxLightningAttention(nn.Module):
     def get_slope_rate(self, device=None):
         base = 1 / (2 ** (8 / self.num_attention_heads))
         exponent = torch.arange(self.num_attention_heads, device=device) + 1
-        factor = 1 - self.layer_idx / (self.num_hidden_layers - 1 + 1e-5) + 1e-5
+        factor = 1 - self.layer_idx / max(self.num_hidden_layers - 1, 1) + 1e-5
 
         rate = base**exponent
         rate = rate * factor
@@ -181,7 +181,7 @@ class MiniMaxLightningAttention(nn.Module):
         attention_mask: torch.Tensor | None,
         cache: Cache | None = None,
         **kwargs: Unpack[FlashAttentionKwargs],
-    ) -> tuple[torch.Tensor, torch.Tensor | None, tuple[torch.Tensor] | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         batch_size, seq_len, hidden_size = hidden_states.shape
         num_blocks = (seq_len + self.block_size - 1) // self.block_size
 
@@ -635,6 +635,7 @@ class MiniMaxModel(MiniMaxPreTrainedModel):
 
     @merge_with_config_defaults
     @capture_outputs
+    @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
@@ -646,6 +647,10 @@ class MiniMaxModel(MiniMaxPreTrainedModel):
         use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | MoeModelOutputWithPast:
+        r"""
+        cache (`MiniMaxCache`, *optional*):
+            Cache returned by an earlier forward pass. If `use_cache=True` and no cache is supplied, the model initializes one.
+        """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
