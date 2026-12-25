@@ -385,6 +385,10 @@ class DeepseekV4IntegrationTest(unittest.TestCase):
         quantization_config = FineGrainedFP8Config(dequantize=True)
         config = AutoConfig.from_pretrained(self.model_id)
         tokenizer = AutoTokenizer.from_pretrained(self.model_id)
+        # Dequantizing rewrites every weight, so weights spilled to disk by
+        # `device_map="auto"` must be re-saved and need an `offload_folder`.
+        offload_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(offload_dir.cleanup)
         model = AutoModelForCausalLM.from_pretrained(
             self.model_id,
             config=config,
@@ -392,6 +396,7 @@ class DeepseekV4IntegrationTest(unittest.TestCase):
             device_map="auto",
             attn_implementation="eager",
             quantization_config=quantization_config,
+            offload_folder=offload_dir.name,
         )
 
         inputs = tokenizer(self.prompt, return_tensors="pt").to(model.device)
@@ -503,6 +508,10 @@ class DeepseekV4IntegrationTest(unittest.TestCase):
         quantization_config = FineGrainedFP8Config(dequantize=True)
         config = AutoConfig.from_pretrained(self.model_id)
         tokenizer = AutoTokenizer.from_pretrained(self.model_id)
+        # Dequantizing rewrites every weight, so weights spilled to disk by
+        # `device_map="auto"` must be re-saved and need an `offload_folder`.
+        offload_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(offload_dir.cleanup)
         model = AutoModelForCausalLM.from_pretrained(
             self.model_id,
             config=config,
@@ -510,6 +519,7 @@ class DeepseekV4IntegrationTest(unittest.TestCase):
             device_map="auto",
             attn_implementation="eager",
             quantization_config=quantization_config,
+            offload_folder=offload_dir.name,
         )
 
         for i, (prompt, expected) in enumerate(cases, start=1):
