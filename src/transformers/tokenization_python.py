@@ -895,7 +895,7 @@ class PythonBackend(PreTrainedTokenizerBase):
         """
         if self.special_tokens_pattern == "cls_sep":
             # [CLS] seq0 [SEP] or [CLS] seq0 [SEP] seq1 [SEP]
-            if self.cls_token_id is None and self.sep_token_id is None:
+            if self.cls_token_id is None or self.sep_token_id is None:
                 raise ValueError(
                     "Cannot add special tokens following 'cls_sep' pattern because one or several special tokens "
                     f"are not defined (cls_token_id={self.cls_token_id}; sep_token_id={self.sep_token_id})"
@@ -931,7 +931,7 @@ class PythonBackend(PreTrainedTokenizerBase):
 
         elif self.special_tokens_pattern == "bos_eos":
             # [BOS] seq0 [EOS] or [BOS] seq0 [EOS] seq1 [EOS]
-            if self.bos_token_id is None and self.eos_token_id is None:
+            if self.bos_token_id is None or self.eos_token_id is None:
                 raise ValueError(
                     "Cannot add special tokens following 'bos_eos' pattern because one or several special tokens "
                     f"are not defined (bos_token_id={self.bos_token_id}; eos_token_id={self.eos_token_id})"
@@ -944,7 +944,7 @@ class PythonBackend(PreTrainedTokenizerBase):
 
         elif self.special_tokens_pattern == "cls_double_sep":
             # [CLS] seq0 [SEP] or [CLS] seq0 [SEP] [SEP] seq1 [SEP]
-            if self.cls_token_id is None and self.sep_token_id is None:
+            if self.cls_token_id is None or self.sep_token_id is None:
                 raise ValueError(
                     "Cannot add special tokens following 'cls_double_sep' pattern because one or several special tokens "
                     f"are not defined (cls_token_id={self.cls_token_id}; sep_token_id={self.sep_token_id})"
