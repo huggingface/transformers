@@ -29,7 +29,14 @@ from ...modeling_outputs import BaseModelOutput
 from ...modeling_rope_utils import RopeParameters
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
-from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple, logging
+from ...utils import (
+    ModelOutput,
+    TransformersKwargs,
+    auto_docstring,
+    can_return_tuple,
+    is_torch_flex_attn_available,
+    logging,
+)
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..llama.modeling_llama import (
@@ -38,6 +45,13 @@ from ..llama.modeling_llama import (
     eager_attention_forward,
     rotate_half,
 )
+
+
+if is_torch_flex_attn_available():
+    from torch.nn.attention.flex_attention import BlockMask, create_block_mask
+else:
+    BlockMask = None
+    create_block_mask = None
 
 
 logger = logging.get_logger(__name__)
@@ -311,6 +325,30 @@ def _masked_aggregates(values: torch.Tensor, mask: torch.Tensor, use_arcsinh: bo
     return torch.stack([mean, largest, smallest], dim=-2)
 
 
+def _build_flex_time_mask(keep_mask: torch.Tensor, num_queries: int) -> "BlockMask":
+    batch_size, key_len = keep_mask.shape
+
+    def mask_mod(batch_idx, head_idx, q_idx, kv_idx):
+        return keep_mask[batch_idx, kv_idx]
+
+    return create_block_mask(
+        mask_mod, B=batch_size, H=None, Q_LEN=num_queries, KV_LEN=key_len, device=keep_mask.device
+    )
+
+
+def _build_flex_group_mask(
+    group_ids: torch.Tensor, keep_mask: torch.Tensor, num_time_steps: int, start_time: int = 0
+) -> "BlockMask":
+    batch_size = group_ids.shape[0]
+
+    def group_mask_mod(t_idx, head_idx, q_idx, kv_idx):
+        return (group_ids[q_idx] == group_ids[kv_idx]) & keep_mask[kv_idx, start_time + t_idx]
+
+    return create_block_mask(
+        group_mask_mod, B=num_time_steps, H=None, Q_LEN=batch_size, KV_LEN=batch_size, device=keep_mask.device
+    )
+
+
 def _aggregate_loss(
     preds: torch.Tensor, targets: torch.Tensor, num_steps: torch.Tensor, quantiles: torch.Tensor
 ) -> torch.Tensor:
@@ -581,12 +619,14 @@ class Chronos3Attention(nn.Module):
                 turned_k = torch.where(is_turned, turned_k, key_states)
             query_states, key_states = turned_q, turned_k
 
-        if attention_mask is not None and num_queries is not None and attention_mask.shape[-2] > 1:
-            attention_mask = attention_mask[..., -num_queries:, :]
-        if attention_mask is not None and attention_mask.dtype != query_states.dtype:
-            attention_mask = (
-                attention_mask.float().clamp_min(torch.finfo(query_states.dtype).min).to(query_states.dtype)
-            )
+        is_block_mask = BlockMask is not None and isinstance(attention_mask, BlockMask)
+        if not is_block_mask:
+            if attention_mask is not None and num_queries is not None and attention_mask.shape[-2] > 1:
+                attention_mask = attention_mask[..., -num_queries:, :]
+            if attention_mask is not None and attention_mask.dtype != query_states.dtype:
+                attention_mask = (
+                    attention_mask.float().clamp_min(torch.finfo(query_states.dtype).min).to(query_states.dtype)
+                )
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -688,7 +728,8 @@ class Chronos3EncoderLayer(GradientCheckpointingLayer):
             source = block_input if angles_from_input or num_output_positions is not None else hidden_states
             angles = self.group_attn.series_rope(source, context_mask, offset)
             if num_output_positions is not None:
-                group_time_mask = group_time_mask[-num_output_positions:]
+                if BlockMask is None or not isinstance(group_time_mask, BlockMask):
+                    group_time_mask = group_time_mask[-num_output_positions:]
                 group_query_logn = (
                     group_query_logn[:, -num_output_positions:] if group_query_logn is not None else None
                 )
@@ -891,6 +932,7 @@ class Chronos3PreTrainedModel(PreTrainedModel):
     main_input_name = "past_values"
     _no_split_modules = ["Chronos3EncoderLayer"]
     _supports_sdpa = True
+    _supports_flex_attn = True
     _keep_in_fp32_modules = ["shared", "input_patch_embedding", "final_layer_norm"]
     _can_record_outputs = {
         "hidden_states": Chronos3EncoderLayer,
@@ -1099,13 +1141,35 @@ class Chronos3Model(Chronos3PreTrainedModel):
             position_ids = torch.cat([anchor.unsqueeze(1).expand(batch_size, num_text_tokens), position_ids], dim=-1)
 
         dtype = inputs_embeds.dtype
-        time_mask = ((1.0 - attention_mask.to(dtype)) * torch.finfo(dtype).min)[:, None, None, :]
-        group_time_mask = None
-        if not singleton_groups:
-            same_group = (group_ids[:, None] == group_ids[None, :]).to(attention_mask.dtype)
-            group_time_mask = torch.einsum("qb,bt->tqb", same_group, attention_mask).contiguous()[:, None]
-            mask_dtype = group_time_mask.dtype if torch.is_floating_point(group_time_mask) else dtype
-            group_time_mask = (1.0 - group_time_mask) * torch.finfo(mask_dtype).min
+        seq_len = attention_mask.shape[1]
+        use_flex = self.config._attn_implementation == "flex_attention" and create_block_mask is not None
+        if use_flex:
+            keep_mask = attention_mask > 0
+            time_mask = _build_flex_time_mask(keep_mask, seq_len)
+            last_time_mask = (
+                _build_flex_time_mask(keep_mask, num_output_positions)
+                if num_output_positions is not None and num_output_positions < seq_len
+                else time_mask
+            )
+            group_time_mask = None
+            last_group_time_mask = None
+            if not singleton_groups:
+                group_time_mask = _build_flex_group_mask(group_ids, keep_mask, seq_len)
+                last_group_time_mask = (
+                    _build_flex_group_mask(group_ids, keep_mask, num_output_positions, seq_len - num_output_positions)
+                    if num_output_positions is not None and num_output_positions < seq_len
+                    else group_time_mask
+                )
+        else:
+            time_mask = ((1.0 - attention_mask.to(dtype)) * torch.finfo(dtype).min)[:, None, None, :]
+            last_time_mask = time_mask
+            group_time_mask = None
+            if not singleton_groups:
+                same_group = (group_ids[:, None] == group_ids[None, :]).to(attention_mask.dtype)
+                group_time_mask = torch.einsum("qb,bt->tqb", same_group, attention_mask).contiguous()[:, None]
+                mask_dtype = group_time_mask.dtype if torch.is_floating_point(group_time_mask) else dtype
+                group_time_mask = (1.0 - group_time_mask) * torch.finfo(mask_dtype).min
+            last_group_time_mask = group_time_mask
         time_logn, group_logn = _compute_query_logn(
             group_ids, attention_mask, num_output_patches, self.config.logn_ref_time, self.config.logn_ref_group
         )
@@ -1117,8 +1181,8 @@ class Chronos3Model(Chronos3PreTrainedModel):
             hidden_states = layer(
                 hidden_states,
                 position_embeddings=position_embeddings,
-                attention_mask=time_mask,
-                group_time_mask=group_time_mask,
+                attention_mask=last_time_mask if is_last else time_mask,
+                group_time_mask=last_group_time_mask if is_last else group_time_mask,
                 time_query_logn=time_logn,
                 group_query_logn=group_logn,
                 context_mask=patched_context_mask,

@@ -290,6 +290,28 @@ class Chronos3ModelTest(ModelTesterMixin, UnittestCompatMixin):
             out_sdpa = model_sdpa(past_values=past_values, group_ids=group_ids, num_output_patches=2)
         torch.testing.assert_close(out_eager.quantile_preds, out_sdpa.quantile_preds, atol=1e-4, rtol=1e-4)
 
+    def test_flex_matches_eager(self):
+        from transformers.utils import is_torch_flex_attn_available
+
+        if not is_torch_flex_attn_available() or not torch.cuda.is_available():
+            self.skipTest("flex_attention requires CUDA and PyTorch flex_attention support")
+
+        config = self.model_tester.get_config()
+        model_eager = Chronos3ModelForPrediction(config).to("cuda", dtype=torch.bfloat16).eval()
+        model_eager.config._attn_implementation = "eager"
+
+        model_flex = Chronos3ModelForPrediction(config).to("cuda", dtype=torch.bfloat16).eval()
+        model_flex.load_state_dict(model_eager.state_dict())
+        model_flex.config._attn_implementation = "flex_attention"
+
+        past_values = torch.randn(2, config.context_length, device="cuda", dtype=torch.bfloat16)
+        past_values[0, :8] = float("nan")
+        group_ids = torch.tensor([0, 0], device="cuda")
+        with torch.no_grad():
+            out_eager = model_eager(past_values=past_values, group_ids=group_ids, num_output_patches=2)
+            out_flex = model_flex(past_values=past_values, group_ids=group_ids, num_output_patches=2)
+        torch.testing.assert_close(out_eager.quantile_preds, out_flex.quantile_preds, atol=1e-2, rtol=1e-2)
+
     def test_left_padding_invariance_with_text(self):
         config = self.model_tester.get_config()
         model = Chronos3ModelForPrediction(config).to(torch_device).eval()
