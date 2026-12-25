@@ -1071,6 +1071,8 @@
         title: DINOv3
       - local: model_doc/dpt
         title: DPT
+      - local: model_doc/dyhead
+        title: Dynamic Head
       - local: model_doc/efficientloftr
         title: EfficientLoFTR
       - local: model_doc/efficientnet
