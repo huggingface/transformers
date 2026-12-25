@@ -86,7 +86,6 @@ class Chronos3Config(PreTrainedConfig):
     """
 
     model_type = "chronos3"
-    keys_to_ignore_at_inference = []
     is_encoder_decoder = False
 
     hidden_size: int = 1024

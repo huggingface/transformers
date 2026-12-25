@@ -167,6 +167,10 @@ class Chronos3ModelTest(ModelTesterMixin, UnittestCompatMixin):
     def test_kernels_can_run_without_crashing_training(self):
         pass
 
+    @unittest.skip(reason="FA backend not yet supported because of forced masks")
+    def test_sdpa_can_dispatch_on_flash(self):
+        pass
+
     @unittest.skip(reason="Covered by test_eager_matches_sdpa (mixin expects input_ids)")
     def test_eager_matches_sdpa_inference(self):
         pass

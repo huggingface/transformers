@@ -182,6 +182,7 @@ class Chronos3MLP(nn.Module):
         super().__init__()
         self.config = config
         self.activation_fn = ACT2FN[config.hidden_act]
+        # Key difference from CLIPMLP: no linear biases and dropout between projections.
         self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
         self.fc2 = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
         self.dropout = nn.Dropout(config.hidden_dropout)
@@ -222,14 +223,10 @@ class Chronos3ResidualBlock(nn.Module):
         return self.dropout(self.output_layer(hidden)) + self.residual_layer(hidden_states)
 
 
-def _chronos3_pair_speeds(head_dim: int, theta: float) -> torch.Tensor:
-    return 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.int64).float() / head_dim))
-
-
 class Chronos3RotaryEmbedding(nn.Module):
     """Rotary position embedding on even dim pairs only (odd pairs are reserved for series phase)."""
 
-    def __init__(self, config: Chronos3Config, device=None):
+    def __init__(self, config: Chronos3Config):
         super().__init__()
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
@@ -241,16 +238,16 @@ class Chronos3RotaryEmbedding(nn.Module):
         if self.rope_type != "default":
             rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type]
         inv_freq, self.attention_scaling = rope_init_fn(self.config)
-        self.inv_freq = nn.Buffer(inv_freq.to(device=device), persistent=False)
+
+        self.inv_freq = nn.Buffer(inv_freq, persistent=False)
         self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
-        rope_theta = (config.rope_parameters or {}).get("rope_theta", 10000.0)
-        self.rope_theta = rope_theta
-        self.head_dim = config.head_dim
-        inv_freq = _chronos3_pair_speeds(config.head_dim, rope_theta)
-        inv_freq[1::2] = 0.0
 
     @staticmethod
-    def compute_default_rope_parameters(config: Chronos3Config, **kwargs) -> tuple[torch.Tensor, float]:
+    def compute_default_rope_parameters(
+        config: Chronos3Config | None = None,
+        device: torch.device | None = None,
+        seq_len: int | None = None,
+    ) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
         Args:
@@ -260,13 +257,12 @@ class Chronos3RotaryEmbedding(nn.Module):
             Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
             post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
         """
-        base = config.rope_parameters["rope_theta"]
-        dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
-
-        attention_factor = 1.0  # Unused in this type of RoPE
-        # Compute the inverse frequencies
-        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq, attention_factor
+        base = (config.rope_parameters or {}).get("rope_theta", 10000.0)
+        dim = config.head_dim
+        # Key difference from LlamaRotaryEmbedding: zero out odd dim pairs (reserved for SeriesPhase).
+        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.int64).float() / dim))
+        inv_freq[1::2] = 0.0
+        return inv_freq.to(device=device), 1.0
 
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids):
@@ -278,9 +274,12 @@ class Chronos3RotaryEmbedding(nn.Module):
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
     def initial_buffers(self) -> dict[str, torch.Tensor]:
-        inv_freq = _chronos3_pair_speeds(self.head_dim, self.rope_theta)
-        inv_freq[1::2] = 0.0
+        inv_freq, _ = self.compute_default_rope_parameters(self.config)
         return {"inv_freq": inv_freq}
+
+
+def _chronos3_pair_speeds(head_dim: int, theta: float) -> torch.Tensor:
+    return 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.int64).float() / head_dim))
 
 
 class Chronos3SeriesPhase(nn.Module):
@@ -882,10 +881,10 @@ class Chronos3PreTrainedModel(PreTrainedModel):
             for query in module.queries:
                 init.zeros_(query)
         # Re-populate non-persistent buffers after meta-device loading.
-        if hasattr(module, "initial_buffers"):
+        if isinstance(module, (Chronos3RotaryEmbedding, Chronos3SeriesPhase, Chronos3ModelForPrediction)):
             for name, value in module.initial_buffers().items():
                 buf = getattr(module, name)
-                init.copy_(buf, value.to(device=buf.device if buf.device.type != "meta" else "cpu"))
+                init.copy_(buf, value.to(device=buf.device, dtype=buf.dtype))
 
 
 def _compute_query_logn(
@@ -955,8 +954,10 @@ class Chronos3Model(Chronos3PreTrainedModel):
         self.frame = Chronos3FrameToken(config) if config.text_embed_dim is not None else None
         self.post_init()
 
-    def _time_encoding(self, start: int, length: int, batch_size: int, patch_size: int) -> torch.Tensor:
-        steps = torch.arange(start, start + length, device=self.device, dtype=torch.float32)
+    def _time_encoding(
+        self, start: int, length: int, batch_size: int, patch_size: int, device: torch.device
+    ) -> torch.Tensor:
+        steps = torch.arange(start, start + length, device=device, dtype=torch.float32)
         num_patches = length // patch_size
         steps = steps.reshape(1, num_patches, patch_size).expand(batch_size, -1, -1)
         return steps.div(self.config.time_encoding_scale).to(self.dtype)
@@ -991,7 +992,9 @@ class Chronos3Model(Chronos3PreTrainedModel):
         patch_attention_mask = patched_mask.sum(dim=-1) > 0
         batch_size, num_patches = patch_attention_mask.shape
         patch_size = self.config.patch_size
-        time_enc = self._time_encoding(-num_patches * patch_size, num_patches * patch_size, batch_size, patch_size)
+        time_enc = self._time_encoding(
+            -num_patches * patch_size, num_patches * patch_size, batch_size, patch_size, past_values.device
+        )
         return torch.cat([time_enc, patched_context, patched_mask], dim=-1), patch_attention_mask, loc_scale
 
     def _prepare_patched_future(
@@ -1001,6 +1004,7 @@ class Chronos3Model(Chronos3PreTrainedModel):
         loc_scale: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None],
         num_output_patches: int,
         batch_size: int,
+        device: torch.device,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         patch_size = self.config.patch_size
         horizon = num_output_patches * patch_size
@@ -1019,9 +1023,9 @@ class Chronos3Model(Chronos3PreTrainedModel):
             covariates = future_covariates.reshape(batch_size, num_output_patches, patch_size)
             covariates_mask = future_covariates_mask.reshape(batch_size, num_output_patches, patch_size)
         else:
-            covariates = torch.zeros(batch_size, num_output_patches, patch_size, device=self.device, dtype=self.dtype)
+            covariates = torch.zeros(batch_size, num_output_patches, patch_size, device=device, dtype=self.dtype)
             covariates_mask = torch.zeros_like(covariates)
-        time_enc = self._time_encoding(0, horizon, batch_size, patch_size)
+        time_enc = self._time_encoding(0, horizon, batch_size, patch_size, device)
         return torch.cat([time_enc, covariates, covariates_mask], dim=-1), covariates_mask
 
     def _encode_inputs(
@@ -1047,12 +1051,13 @@ class Chronos3Model(Chronos3PreTrainedModel):
         if future_covariates is not None and not future_covariates.is_floating_point():
             future_covariates = future_covariates.float()
 
+        input_device = past_values.device
         batch_size = past_values.shape[0]
         singleton_groups = group_ids is None and not self.training
         if group_ids is None:
-            group_ids = torch.arange(batch_size, dtype=torch.long, device=self.device)
+            group_ids = torch.arange(batch_size, dtype=torch.long, device=input_device)
 
-        norm_skip = row_tags.to(self.device) >= 0 if row_tags is not None else None
+        norm_skip = row_tags.to(input_device) >= 0 if row_tags is not None else None
         patched_context, patched_context_mask, loc_scale = self._prepare_patched_context(
             past_values, past_observed_mask, scale_hints=scale_hints, norm_skip=norm_skip
         )
@@ -1065,11 +1070,11 @@ class Chronos3Model(Chronos3PreTrainedModel):
             attention_mask = torch.cat([attention_mask, attention_mask.new_ones(batch_size, 1)], dim=-1)
 
         patched_future, covariates_mask = self._prepare_patched_future(
-            future_covariates, future_covariates_mask, loc_scale, num_output_patches, batch_size
+            future_covariates, future_covariates_mask, loc_scale, num_output_patches, batch_size, input_device
         )
         inputs_embeds = torch.cat([inputs_embeds, self.input_patch_embedding(patched_future)], dim=-2)
         attention_mask = torch.cat([attention_mask, attention_mask.new_ones(batch_size, num_output_patches)], dim=-1)
-        position_ids = torch.arange(inputs_embeds.shape[1], device=self.device).expand(batch_size, -1)
+        position_ids = torch.arange(inputs_embeds.shape[1], device=input_device).expand(batch_size, -1)
 
         num_text_tokens = 0
         if self.text is not None and self.frame is not None:
@@ -1080,9 +1085,9 @@ class Chronos3Model(Chronos3PreTrainedModel):
             )
             frame = self.frame(loc_scale, context_for_frame[..., -self.config.context_length :], self.dtype)
             parts = [
-                self.text(None, None, batch_size, self.dtype, self.device),
-                self.text(text_embeds, text_mask, batch_size, self.dtype, self.device, row_tags=row_tags),
-                (frame, torch.ones(batch_size, 1, dtype=torch.bool, device=self.device)),
+                self.text(None, None, batch_size, self.dtype, input_device),
+                self.text(text_embeds, text_mask, batch_size, self.dtype, input_device, row_tags=row_tags),
+                (frame, torch.ones(batch_size, 1, dtype=torch.bool, device=input_device)),
             ]
             text_tokens = torch.cat([tokens for tokens, _ in parts], dim=1)
             text_attn_mask = torch.cat([mask for _, mask in parts], dim=1).to(self.dtype)
