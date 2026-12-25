@@ -40,13 +40,13 @@ from safetensors import safe_open
 from safetensors.torch import load as _safe_load_bytes
 from safetensors.torch import save_file as safe_save_file
 from torch import nn
-from torch.autograd.graph import save_on_cpu
 from torch.distributions import constraints
 from torch.utils.checkpoint import checkpoint
 
 from transformers.distributed.utils import is_dtensor
 
 from . import initialization as init
+from .activation_offload import ActivationOffloadManager
 from .configuration_utils import PreTrainedConfig
 from .conversion_mapping import get_model_conversion_mapping
 from .core_model_loading import (
@@ -3155,7 +3155,10 @@ class PreTrainedModel(
                 Hold the activations saved for the recompute in pinned host memory rather than on the accelerator.
                 This frees `layers x sequence x hidden` bytes of device memory, which is what dominates at long
                 sequence lengths, and costs a device-to-host copy in the forward and a host-to-device copy in the
-                backward. Both copies run on the compute stream, so the step gets slower.
+                backward. Both copies run on their own streams, and the reload of the tensor the backward asks for
+                next starts while the current layer is still recomputing, so the transfers overlap compute rather
+                than serializing against it. The most recently saved activation stays on the accelerator, because
+                the backward asks for it first.
             activation_checkpointing_kwargs (dict, *optional*):
                 Additional keyword arguments passed along to the `torch.utils.checkpoint.checkpoint` function.
         """
@@ -3178,15 +3181,16 @@ class PreTrainedModel(
         if activation_checkpointing_kwargs is None:
             activation_checkpointing_kwargs = {"use_reentrant": False}
 
-        if offload:
-            # `get_current_accelerator()` is None when no accelerator is available, in which case the
-            # activations already live on the host and there is nothing to copy off a device.
-            device_type = (get_current_accelerator() or torch.device("cpu")).type
+        # With no accelerator, activations already live on the host.
+        accelerator = get_current_accelerator() if offload else None
+        if accelerator is not None:
+            manager = self._enable_activation_offload(accelerator.type)
 
             def checkpoint_func(function, *args, **kwargs):
-                with save_on_cpu(pin_memory=True, device_type=device_type):
+                with manager.hooks_ctx():
                     return checkpoint(function, *args, **kwargs)
         else:
+            self._disable_activation_offload()
             checkpoint_func = checkpoint
 
         gradient_checkpointing_func = functools.partial(checkpoint_func, **activation_checkpointing_kwargs)
@@ -3276,6 +3280,22 @@ class PreTrainedModel(
                 " `gradient_checkpointing` to modules of the model that uses checkpointing."
             )
 
+    def _enable_activation_offload(self, device_type: str) -> ActivationOffloadManager:
+        """Attach one activation-offload manager to this model and return it.
+
+        The manager's slot order spans every checkpointed layer, so there is one per model rather than one per
+        layer. Saved activations belong to their autograd graph, including when several forwards precede a
+        backward or a forward is discarded without a backward.
+        """
+        self._disable_activation_offload()
+        manager = ActivationOffloadManager(device_type)
+
+        self._activation_offload_manager = manager
+        return manager
+
+    def _disable_activation_offload(self) -> None:
+        self._activation_offload_manager = None
+
     def activation_checkpointing_disable(self):
         """
         Deactivates activation checkpointing for the current model.
@@ -3299,6 +3319,8 @@ class PreTrainedModel(
                     "Please update to the new format on your modeling file. To use the new format, you need to completely remove the definition of the method `_set_gradient_checkpointing` in your model."
                 )
                 self.apply(partial(self._set_gradient_checkpointing, value=False))
+
+        self._disable_activation_offload()
 
         if self.main_input_name == "input_ids" or getattr(self, "_hf_peft_config_loaded", False):
             self.disable_input_require_grads()
