@@ -1958,6 +1958,17 @@ def convert_and_load_state_dict_in_model(
         # 2. finally, collect the tensor into the proper converter
         if renamed_key in meta_model_state_dict:
             empty_param = meta_model_state_dict.get(renamed_key)
+            # Uneven sharding can leave this rank no rows of the parameter, so it has nothing to collect or convert.
+            # It is loaded as an empty local shard right away: a parameter left unloaded would be re-initialized, and
+            # that is a collective the ranks that did load never join
+            if is_dtensor(empty_param) and empty_param._local_tensor.numel() == 0:
+                local_shard = torch.empty(
+                    empty_param._local_tensor.shape,
+                    dtype=empty_param.dtype,
+                    device=empty_param.device_mesh.device_type,
+                )
+                set_param_for_module(model, renamed_key, local_shard, loading_info, hf_quantizer)
+                continue
             # If we enter here, we have a WeightConverter operation to perform
             if source_pattern is not None:
                 new_converter = deepcopy(pattern_to_converter[source_pattern])
