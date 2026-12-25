@@ -56,6 +56,9 @@ rendered properly in your Markdown viewer.
 > We currently recommend using the [PaddleOCR official method for inference](https://www.paddleocr.ai/latest/en/version3.x/pipeline_usage/PaddleOCR-VL.html), as it is faster and supports page-level document parsing.
 > The example code below only supports element-level recognition.
 
+> [!TIP]
+> The published checkpoints set `use_cache=False`, so [`~GenerationMixin.generate`] recomputes the whole sequence for every new token by default. Turn the KV cache on for much faster generation: pass `use_cache=True` to `generate`, or `generate_kwargs={"use_cache": True}` to [`Pipeline`].
+
 We have four types of element-level recognition:
 
 - Text recognition, indicated by the prompt `OCR:`.
@@ -86,7 +89,7 @@ messages = [
         ]
     }
 ]
-result = pipe(text=messages)
+result = pipe(text=messages, generate_kwargs={"use_cache": True})
 print(result[0]["generated_text"])
 ```
 
@@ -117,7 +120,7 @@ inputs = processor.apply_chat_template(
 	return_tensors="pt",
 ).to(model.device)
 
-outputs = model.generate(**inputs, max_new_tokens=100)
+outputs = model.generate(**inputs, max_new_tokens=100, use_cache=True)
 result = processor.decode(outputs[0][inputs["input_ids"].shape[-1]:-1])
 print(result)
 ```
@@ -146,7 +149,7 @@ messages = [
         ]
     }
 ]
-result = pipe(text=[messages, messages])
+result = pipe(text=[messages, messages], generate_kwargs={"use_cache": True})
 print(result[0][0]["generated_text"])
 print(result[1][0]["generated_text"])
 ```
@@ -181,7 +184,7 @@ inputs = processor.apply_chat_template(
     padding_side='left',
 ).to(model.device)
 
-generated_ids = model.generate(**inputs, max_new_tokens=100)
+generated_ids = model.generate(**inputs, max_new_tokens=100, use_cache=True)
 generated_ids_trimmed = [out_ids[len(in_ids) :] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)]
 result = processor.batch_decode(generated_ids_trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False)
 print(result)
