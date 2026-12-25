@@ -21,6 +21,7 @@ Launched via ``torchrun`` from ``test_trainer_distributed_transformers.py``.
 
 import argparse
 from datetime import timedelta
+from unittest.mock import patch
 
 import torch.distributed as dist
 from datasets import Dataset
@@ -46,6 +47,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output_dir", required=True)
     parser.add_argument("--dp_replicate_size", type=int, default=1)
+    parser.add_argument("--lora", action="store_true")
     script_args = parser.parse_args()
 
     dist.init_process_group(backend=get_distributed_backend(torch_device), timeout=timedelta(seconds=60))
@@ -56,6 +58,10 @@ def main():
     model = AutoModelForCausalLM.from_pretrained(
         "trl-internal-testing/tiny-Qwen3ForCausalLM", distributed_config=distributed_config
     )
+    if script_args.lora:
+        from peft import LoraConfig, get_peft_model
+
+        model = get_peft_model(model, LoraConfig(target_modules=["q_proj"]))
     input_ids = [[i + 10] * 8 for i in range(32)]
     args = TrainingArguments(
         output_dir=script_args.output_dir,
@@ -67,11 +73,27 @@ def main():
     callback = GradientReductionCallback()
     dataset = Dataset.from_dict({"input_ids": input_ids, "labels": input_ids})
     trainer = Trainer(model=model, args=args, train_dataset=dataset, callbacks=[callback])
-    trainer.train()
+    if script_args.lora:
+        # Only adapter parameters are trainable. Count reductions during backward to catch both premature
+        # synchronization and a second reduction from Trainer's fallback hook.
+        reductions = []
+        backward = trainer.accelerator.backward
 
-    # 3 micro-batches without reduction, then the reduced gradients of the optimizer step, twice
-    expected = [False, False, False, True] * 2
-    assert callback.reduced == expected, f"rank {dist.get_rank()}: {callback.reduced} != {expected}"
+        def count_reductions(*args, **kwargs):
+            with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce:
+                backward(*args, **kwargs)
+            reductions.append(reduce.call_count)
+
+        with patch.object(trainer.accelerator, "backward", count_reductions):
+            trainer.train()
+        num_adapters = sum(p.requires_grad for p in model.parameters())
+        assert num_adapters > 0
+        assert reductions == [0, 0, 0, num_adapters] * 2, reductions
+    else:
+        trainer.train()
+        # 3 micro-batches without reduction, then the reduced gradients of the optimizer step, twice
+        expected = [False, False, False, True] * 2
+        assert callback.reduced == expected, f"rank {dist.get_rank()}: {callback.reduced} != {expected}"
     trainer.end()
 
 
