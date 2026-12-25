@@ -42,6 +42,7 @@ from transformers.utils import (
     resolve_revision,
     to_py_obj,
 )
+from transformers.utils.chat_template_utils import _tools_per_conversation
 from transformers.utils.import_utils import is_mistral_common_available, is_torch_available, requires
 
 
@@ -1038,7 +1039,7 @@ class MistralCommonBackend(PreTrainedTokenizerBase):
     def apply_chat_template(  # type: ignore[override]
         self,
         conversation: list[dict[str, str]] | list[list[dict[str, str]]],
-        tools: list[dict | Callable] | None = None,
+        tools: list[dict | Callable] | list[list[dict | Callable] | None] | None = None,
         add_generation_prompt: bool = False,
         continue_final_message: bool = False,
         tokenize: bool = True,
@@ -1063,6 +1064,8 @@ class MistralCommonBackend(PreTrainedTokenizerBase):
                 giving the name, description and argument types for the tool. See our
                 [chat templating guide](https://huggingface.co/docs/transformers/main/en/chat_templating#automated-function-conversion-for-tool-use)
                 for more information.
+                When `conversation` is a batch, `tools` can also hold one list of tools (or `None`) per conversation,
+                and each conversation is then rendered with its own tools.
             add_generation_prompt (`bool`, *optional*):
                 This argument is a no-op for `MistralCommonBackend`. However, it cannot be used at the same time as `continue_final_message` to keep the API consistent.
                 If any conversation ends with an assistant message, it will raise an error. In such cases, use `continue_final_message` instead.
@@ -1181,7 +1184,8 @@ class MistralCommonBackend(PreTrainedTokenizerBase):
         images: list[np.ndarray] = []
         audios: list[np.ndarray] = []
 
-        for conversation in conversations:
+        tools_per_conversation = _tools_per_conversation(tools, len(conversations)) or [tools] * len(conversations)
+        for conversation, conversation_tools in zip(conversations, tools_per_conversation):
             messages: list[dict[str, str | list[dict[str, str | dict[str, Any]]]]] = []
             for message in conversation:
                 message = _maybe_adapt_message(message)
@@ -1189,7 +1193,7 @@ class MistralCommonBackend(PreTrainedTokenizerBase):
 
             chat_request = ChatCompletionRequest.from_openai(
                 messages=messages,
-                tools=tools,
+                tools=conversation_tools,
                 continue_final_message=continue_final_message,
                 reasoning_effort=reasoning_effort,
                 **kwargs,
