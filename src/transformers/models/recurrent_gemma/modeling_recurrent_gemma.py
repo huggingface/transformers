@@ -335,8 +335,7 @@ class RecurrentGemmaRglru(nn.Module):
             reset=reset,
             recurrent_states=self.recurrent_states,
         )
-        # Without autograd (e.g. generate), update in place to keep a fixed address: under CUDA graphs a new tensor
-        # would be overwritten by the next replay. With autograd the states are part of the graph and are replaced.
+        # Without autograd, update in place so the state keeps a fixed address under CUDA graphs
         if self.recurrent_states is None or torch.is_grad_enabled():
             self.recurrent_states = recurrent_states
         else:
@@ -447,8 +446,7 @@ class RecurrentGemmaRecurrentBlock(nn.Module):
                 x_branch = torch.sum(conv_state * self.conv_1d.weight[:, 0, :], dim=-1) + self.conv_1d.bias
                 x_branch = x_branch.unsqueeze(-1)
                 new_conv1d_state = conv_state[:, :, 1:]
-            # Without autograd (e.g. generate), update in place to keep a fixed address: under CUDA graphs a new
-            # tensor would be overwritten by the next replay. With autograd the state is part of the graph.
+            # Without autograd, update in place so the state keeps a fixed address under CUDA graphs
             if torch.is_grad_enabled():
                 self.conv1d_state = new_conv1d_state
             else:
@@ -468,7 +466,7 @@ class RecurrentGemmaRecurrentBlock(nn.Module):
         # recurrent_states always computed in full precision
         self.rg_lru.recurrent_states = torch.zeros((batch, self.lru_width), device=device, dtype=torch.float32)
         self.conv1d_state = torch.zeros((batch, self.lru_width, self.conv1d_width - 1), device=device, dtype=dtype)
-        # Fixed data pointers let CUDA graphs keep the in-place state updates (not supported while tracing)
+        # Let compiled graphs update the states in place instead of copying them as inputs
         if not is_torchdynamo_compiling():
             torch._dynamo.mark_static_address(self.rg_lru.recurrent_states)
             torch._dynamo.mark_static_address(self.conv1d_state)
