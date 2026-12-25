@@ -232,8 +232,9 @@ def convert_checkpoint(repo_or_path: str, output_dir: str, dtype: str | None = N
     model.load_state_dict(state_dict, strict=True)
     if verify:
         verify_parity(local_dir, model)
-    if dtype is not None:
-        model = model.to(getattr(torch, dtype))
+    target_dtype = dtype or orig_config.get("dtype")
+    if target_dtype is not None:
+        model = model.to(getattr(torch, target_dtype))
 
     os.makedirs(output_dir, exist_ok=True)
     model.save_pretrained(output_dir, safe_serialization=True)
