@@ -119,7 +119,103 @@ def convert_config(orig_config: dict) -> Chronos3Config:
     )
 
 
-def convert_checkpoint(repo_or_path: str, output_dir: str, dtype: str | None = None) -> None:
+def verify_parity(local_dir: str, hf_model: Chronos3ModelForPrediction) -> None:
+    """Compare converted HF model outputs against `chronos.chronos3.Chronos3Model` in float32."""
+    from transformers import AutoConfig
+
+    orig_register = AutoConfig.register
+    AutoConfig.register = lambda *args, **kwargs: None
+    try:
+        from chronos.chronos3 import Chronos3Model as RefChronos3Model
+        from chronos.chronos3.text.encoding import Chronos3TextInputs
+    finally:
+        AutoConfig.register = orig_register
+
+    ref_model = RefChronos3Model.from_pretrained(local_dir, dtype=torch.float32).eval()
+    hf_eval = hf_model.to(torch.float32).eval()
+
+    torch.manual_seed(0)
+    past_values = torch.randn(2, 128, dtype=torch.float32)
+    past_values[0, :7] = float("nan")
+    group_ids = torch.tensor([0, 0], dtype=torch.long)
+    future_cov = torch.randn(2, 32, dtype=torch.float32)
+    future_cov[:, :16] = float("nan")
+    future_values = torch.randn(2, 32, dtype=torch.float32)
+
+    with torch.no_grad():
+        hf_uni = hf_eval(past_values=past_values[:1], num_output_patches=2)
+        ref_uni = ref_model(context=past_values[:1], num_output_patches=2)
+        torch.testing.assert_close(hf_uni.quantile_preds, ref_uni.quantile_preds, atol=1e-4, rtol=1e-4)
+
+        hf_grp = hf_eval(
+            past_values=past_values,
+            group_ids=group_ids,
+            future_covariates=future_cov,
+            future_values=future_values,
+            num_output_patches=2,
+        )
+        ref_grp = ref_model(
+            context=past_values,
+            group_ids=group_ids,
+            future_covariates=future_cov,
+            future_target=future_values,
+            num_output_patches=2,
+        )
+        torch.testing.assert_close(hf_grp.quantile_preds, ref_grp.quantile_preds, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(hf_grp.loss, ref_grp.loss, atol=1e-4, rtol=1e-4)
+
+        if hf_eval.aggregation_head is not None:
+            agg_mask = torch.ones(2, 2, 32, dtype=torch.float32)
+            agg_mask[:, 0, 16:] = 0.0
+            hf_agg = hf_eval(
+                past_values=past_values,
+                group_ids=group_ids,
+                future_values=future_values,
+                aggregation_mask=agg_mask,
+                num_output_patches=2,
+            )
+            ref_agg = ref_model(
+                context=past_values,
+                group_ids=group_ids,
+                future_target=future_values,
+                aggregation_mask=agg_mask,
+                num_output_patches=2,
+            )
+            torch.testing.assert_close(hf_agg.aggregate_preds, ref_agg.aggregate_preds, atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(hf_agg.loss, ref_agg.loss, atol=1e-4, rtol=1e-4)
+
+        if hf_eval.config.text_embed_dim is not None:
+            text_embeds = torch.randn(2, 4, hf_eval.config.text_embed_dim, dtype=torch.float32)
+            text_mask = torch.tensor([[True, True, False, False], [True, True, True, False]])
+            scale_hints = (
+                torch.tensor([[50.0], [float("nan")]], dtype=torch.float32)
+                if hf_eval.config.scale_hint_distance is not None
+                else None
+            )
+            row_tags = torch.tensor([-1, 0], dtype=torch.long) if hf_eval.config.num_row_tags is not None else None
+            hf_txt = hf_eval(
+                past_values=past_values,
+                group_ids=group_ids,
+                text_embeds=text_embeds,
+                text_mask=text_mask,
+                scale_hints=scale_hints,
+                row_tags=row_tags,
+                num_output_patches=2,
+            )
+            ref_txt = ref_model(
+                context=past_values,
+                group_ids=group_ids,
+                text=Chronos3TextInputs(
+                    embeds=text_embeds, mask=text_mask, scale_hints=scale_hints, row_tags=row_tags
+                ),
+                num_output_patches=2,
+            )
+            torch.testing.assert_close(hf_txt.quantile_preds, ref_txt.quantile_preds, atol=1e-4, rtol=1e-4)
+
+    print("Verification passed: HF model matches reference Chronos3Model.")
+
+
+def convert_checkpoint(repo_or_path: str, output_dir: str, dtype: str | None = None, verify: bool = False) -> None:
     if os.path.isdir(repo_or_path):
         local_dir = repo_or_path
     else:
@@ -134,6 +230,8 @@ def convert_checkpoint(repo_or_path: str, output_dir: str, dtype: str | None = N
 
     model = Chronos3ModelForPrediction(config)
     model.load_state_dict(state_dict, strict=True)
+    if verify:
+        verify_parity(local_dir, model)
     if dtype is not None:
         model = model.to(getattr(torch, dtype))
 
@@ -146,8 +244,9 @@ def main():
     parser.add_argument("--repo_id", type=str, default="amazon/chronos-3-tiny", help="HF repo id or local dir.")
     parser.add_argument("--output_dir", type=str, required=True, help="Output directory for converted checkpoint.")
     parser.add_argument("--dtype", type=str, default=None, choices=["float32", "float16", "bfloat16"])
+    parser.add_argument("--verify", action="store_true", help="Verify outputs match chronos.chronos3.Chronos3Model.")
     args = parser.parse_args()
-    convert_checkpoint(args.repo_id, args.output_dir, dtype=args.dtype)
+    convert_checkpoint(args.repo_id, args.output_dir, dtype=args.dtype, verify=args.verify)
 
 
 if __name__ == "__main__":
