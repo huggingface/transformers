@@ -1631,8 +1631,6 @@ class Qwen4VisionModel(Qwen4PreTrainedModel):
 @auto_docstring
 class Qwen4Model(Qwen4PreTrainedModel):
     base_model_prefix = "model"
-    # Reference: fix gemma3 grad acc #37208
-    accepts_loss_kwargs = False
     input_modalities = ("image", "video", "text")
     _no_split_modules = ["Qwen4TextDecoderLayer", "Qwen4VisionBlock"]
     config: Qwen4Config
@@ -2068,8 +2066,6 @@ class Qwen4ForCausalLM(Qwen4PreTrainedModel, GenerationMixin):
 class Qwen4ForConditionalGeneration(Qwen4PreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
-    # Reference: fix gemma3 grad acc #37208
-    accepts_loss_kwargs = False
     input_modalities = ("image", "video", "text")
     config: Qwen4Config
 

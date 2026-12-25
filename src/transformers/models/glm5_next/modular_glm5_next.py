@@ -42,6 +42,7 @@ from ...integrations import (
     use_kernelized_func,
 )
 from ...integrations.accelerate import force_accelerate_hooks
+from ...loss.loss_utils import load_balancing_loss_func
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_outputs import (
@@ -96,7 +97,6 @@ from ..mamba.modeling_mamba import (
     causal_conv1d_update,
 )
 from ..minimax_m3_vl.modeling_minimax_m3_vl import MiniMaxM3VLExperts
-from ..mixtral.modeling_mixtral import load_balancing_loss_func
 from ..qwen2_moe.modeling_qwen2_moe import Qwen2MoeMLP
 from ..qwen3_next.modeling_qwen3_next import Qwen3NextRMSNormGated
 
@@ -1640,12 +1640,6 @@ class Glm5NextForConditionalGeneration(Glm46VForConditionalGeneration, Glm5NextP
         hidden_states = slice_logits_to_keep(hidden_states, logits_to_keep)
         logits = self.lm_head(hidden_states)
 
-        loss = None
-        if labels is not None:
-            loss = self.loss_function(
-                logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
-            )
-
         aux_loss = None
         if outputs.router_logits is not None:
             aux_loss = load_balancing_loss_func(
@@ -1654,8 +1648,17 @@ class Glm5NextForConditionalGeneration(Glm46VForConditionalGeneration, Glm5NextP
                 self.num_experts_per_tok,
                 attention_mask,
             )
-            if labels is not None:
-                loss += self.router_aux_loss_coef * aux_loss.to(loss.device)  # make sure to reside in the same device
+
+        loss = None
+        if labels is not None:
+            loss = self.loss_function(
+                logits=logits,
+                labels=labels,
+                vocab_size=self.config.text_config.vocab_size,
+                aux_loss=aux_loss,
+                aux_loss_coef=self.router_aux_loss_coef,
+                **kwargs,
+            )
 
         return MultimodalMoeCausalLMOutputWithPast(
             loss=loss,
