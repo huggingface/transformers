@@ -355,6 +355,11 @@ class BertJapaneseTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
         assert encoded_sentence == [2] + text + [3]
         assert encoded_pair == [2] + text + [3] + text_2 + [3]
 
+    def test_pair_returns_token_type_ids(self):
+        tokenizer = self.get_tokenizer()
+        encoding = tokenizer("こんにちは、世界。", "こんばんは、世界。")
+        self.assertEqual(encoding["token_type_ids"], [0] * 6 + [1] * 6)
+
 
 @custom_tokenizers
 class BertJapaneseCharacterTokenizationTest(TokenizerTesterMixin, unittest.TestCase):

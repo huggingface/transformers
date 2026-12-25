@@ -16,7 +16,9 @@ Shared types, constants, and utilities for the serving layer.
 """
 
 import asyncio
+import base64
 import collections
+import contextlib
 import contextvars
 import copy
 import enum
@@ -29,6 +31,7 @@ import os
 import queue
 import secrets
 import signal
+import tempfile
 import threading
 import time
 import uuid
@@ -37,6 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from huggingface_hub import scan_cache_dir
 from tqdm import tqdm
@@ -1336,6 +1340,9 @@ class BaseHandler:
             How the models generate.
         chat_template_kwargs (`dict`, *optional*):
             The chat template's arguments for every request (a request's own override them).
+        allowed_media_domains (`list[str]`, *optional*):
+            Hosts whose image, audio and video URLs are fetched even when they resolve to a non-public address
+            (`--allowed-media-domains`).
     """
 
     _valid_params_class: type | None = None
@@ -1348,10 +1355,12 @@ class BaseHandler:
         model_manager: "ModelManager",
         generation_state: GenerationState,
         chat_template_kwargs: dict | None = None,
+        allowed_media_domains: list[str] | None = None,
     ):
         self.model_manager = model_manager
         self.generation_state = generation_state
         self.chat_template_kwargs = chat_template_kwargs or {}
+        self.allowed_media_domains = tuple(allowed_media_domains or ())
 
     def _validate_request(self, body: dict) -> None:
         """Validate request fields against the handler's params class and unused fields."""
@@ -1511,16 +1520,18 @@ class BaseHandler:
         # 32 video frames (Gemma 4's default) unless the template's arguments set it: some processors load them all
         kwargs: dict = {"num_frames": 32} if has_video else {}
         kwargs.update(self._chat_template_kwargs(body))
-        return engine.processor.apply_chat_template(
-            processor_inputs,
-            add_generation_prompt=True,
-            tools=self._normalize_tools(body.get("tools")),
-            return_tensors=None if engine.use_cb else "pt",
-            return_dict=True,
-            tokenize=True,
-            load_audio_from_video=engine.modality == Modality.MULTIMODAL and has_video,
-            **kwargs,
-        )
+        with tempfile.TemporaryDirectory() if has_video else contextlib.nullcontext() as video_dir:
+            self._resolve_media(processor_inputs, video_dir)
+            return engine.processor.apply_chat_template(
+                processor_inputs,
+                add_generation_prompt=True,
+                tools=self._normalize_tools(body.get("tools")),
+                return_tensors=None if engine.use_cb else "pt",
+                return_dict=True,
+                tokenize=True,
+                load_audio_from_video=engine.modality == Modality.MULTIMODAL and has_video,
+                **kwargs,
+            )
 
     @staticmethod
     def _normalize_tools(tools: list[dict] | None) -> list[dict] | None:
@@ -1534,6 +1545,56 @@ class BaseHandler:
             {"type": "function", "function": {k: v for k, v in t.items() if k != "type"}} if "function" not in t else t
             for t in tools
         ]
+
+    def fetch_safe_media(self, url: str) -> bytes:
+        """Downloads a media URL sent in a request with `safehttpx`, which only connects to public addresses and checks
+        every redirect the same way."""
+        import httpx2
+        import safehttpx
+        from fastapi import HTTPException
+
+        # Hugging Face hosts resolve to internal addresses inside its infrastructure (e.g. on Spaces)
+        trusted_hosts = ["hf.co", "huggingface.co", "*.hf.co", "*.huggingface.co", *self.allowed_media_domains]
+        try:
+            response = safehttpx.get_sync(url, domain_whitelist=trusted_hosts, follow_redirects=True, timeout=10)
+            response.raise_for_status()
+        except (ValueError, httpx2.HTTPError) as e:
+            raise HTTPException(status_code=400, detail=f"Could not fetch the media URL: {e}") from e
+        return response.content
+
+    @staticmethod
+    def _as_data_uri(media: str, media_type: str) -> str:
+        """Base64 media (or already a `data:` URI) as a `data:` URI, which the loading helpers only ever decode."""
+        if media.startswith("data:"):
+            return media
+        return f"data:{media_type}/;base64,{media}"
+
+    def _resolve_media(self, processor_inputs: list[dict], video_dir: str | None) -> None:
+        """Resolves the media of a request to their content, so that the processor's loading helpers don't: they
+        download a URL wherever it points and open a bare string as a local file when one exists at that path. A URL
+        is downloaded here, with `fetch_safe_media`: images and audios are passed as `data:` URIs, videos as files in
+        `video_dir`."""
+        from fastapi import HTTPException
+
+        for message in processor_inputs:
+            parts = message["content"] if isinstance(message["content"], list) else []
+            for part in parts:
+                if part["type"] not in ("image", "audio", "video"):
+                    continue
+                media = part.pop("url")
+                is_url = media.startswith(("http://", "https://"))
+                if part["type"] == "video":
+                    if not is_url:
+                        raise HTTPException(status_code=400, detail="A video must be an http(s) URL.")
+                    # The loaders pick a decoder from the extension
+                    extension = os.path.splitext(urlparse(media).path)[1]
+                    with tempfile.NamedTemporaryFile(dir=video_dir, suffix=extension, delete=False) as video_file:
+                        video_file.write(self.fetch_safe_media(media))
+                    part["path"] = video_file.name
+                    continue
+                if is_url:
+                    media = base64.b64encode(self.fetch_safe_media(media)).decode("ascii")
+                part["url"] = self._as_data_uri(media, part["type"])
 
     @staticmethod
     def get_processor_inputs_from_messages(messages: list[dict], modality: Modality) -> list[dict]:

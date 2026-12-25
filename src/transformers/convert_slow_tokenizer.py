@@ -845,6 +845,16 @@ class AlbertConverter(SpmConverter):
             for piece in proto.pieces
         ]
 
+    @classmethod
+    def convert_from_spm(cls, vocab=None, **kwargs):
+        # The original tokenizer splits a trailing comma off a number ("13," -> "13", ","). We get the same result
+        # from Unigram by making the number-comma pieces too unlikely to ever be picked, as `vocab()` does above.
+        if vocab is not None:
+            kwargs["vocab"] = [
+                (piece, score) if check_number_comma(piece) else (piece, score - 100) for piece, score in vocab
+            ]
+        return kwargs
+
     def normalizer(self, proto):
         list_normalizers = [
             normalizers.Replace("``", '"'),
@@ -1219,6 +1229,16 @@ class XLNetConverter(SpmConverter):
             (piece.piece, piece.score) if check_number_comma(piece.piece) else (piece.piece, piece.score - 100)
             for piece in proto.pieces
         ]
+
+    @classmethod
+    def convert_from_spm(cls, vocab=None, **kwargs):
+        # The original tokenizer splits a trailing comma off a number ("13," -> "13", ","). We get the same result
+        # from Unigram by making the number-comma pieces too unlikely to ever be picked, as `vocab()` does above.
+        if vocab is not None:
+            kwargs["vocab"] = [
+                (piece, score) if check_number_comma(piece) else (piece, score - 100) for piece, score in vocab
+            ]
+        return kwargs
 
     def normalizer(self, proto):
         list_normalizers = [
