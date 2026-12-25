@@ -66,3 +66,8 @@ class CTRLTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
 
         input_bpe_tokens = [0, 1, 2, 4, 5, 1, 0, 3, 6]
         self.assertListEqual(tokenizer.convert_tokens_to_ids(input_tokens), input_bpe_tokens)
+
+    def test_pair_returns_token_type_ids(self):
+        tokenizer = self.get_tokenizer()
+        encoding = tokenizer("adapt react", "readapt apt")
+        self.assertEqual(encoding["token_type_ids"], [0] * 5 + [1] * 3)
