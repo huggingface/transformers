@@ -3546,6 +3546,93 @@ class TestAttentionImplementation(unittest.TestCase):
             mock_sdpa.call_args.args[2].shape[1], 2 if expected_enable_gqa else 4
         )  # check if value was repeated
 
+    @parameterized.expand(
+        [
+            # (name, attn_impl, q_heads, kv_heads, q_len, use_mask, global_groups, expect_pack_gqa)
+            ("sdpa_unmasked_gqa", "sdpa", 2, 1, 6, False, 4, False),
+            ("sdpa_masked_prefill_gqa", "sdpa", 2, 1, 6, True, 4, False),
+            ("sdpa_masked_decode_gqa", "sdpa", 2, 1, 1, True, 4, True),
+            ("eager_paged_gqa", "eager_paged", 2, 1, 6, True, 4, False),
+            ("sdpa_mha_no_attr", "sdpa", 2, 2, 4, False, None, False),
+            ("eager_paged_mha_no_attr", "eager_paged", 2, 2, 4, False, None, False),
+        ]
+    )
+    def test_sdpa_and_eager_paged_use_local_gqa_head_ratio(
+        self, _name, attn_impl, q_heads, kv_heads, q_len, use_mask, global_groups, expect_pack_gqa
+    ):
+        """Under unit_colwise TP, local Q/KV head ratio can differ from global `module.num_key_value_groups`."""
+        import contextlib
+
+        from transformers.integrations.eager_paged import eager_paged_attention_forward
+        from transformers.integrations.sdpa_attention import repeat_kv, sdpa_attention_forward
+
+        head_dim = 16
+        kv_len = 6
+        local_groups = q_heads // kv_heads
+        module = torch.nn.Module()
+        if global_groups is not None:
+            module.num_key_value_groups = global_groups
+
+        query = torch.randn(1, q_heads, q_len, head_dim)
+        key = torch.randn(1, kv_heads, kv_len, head_dim)
+        value = torch.randn(1, kv_heads, kv_len, head_dim)
+        attention_mask = torch.zeros(1, 1, q_len, kv_len) if use_mask else None
+        key_ref = repeat_kv(key, local_groups)
+        value_ref = repeat_kv(value, local_groups)
+
+        if attn_impl == "eager_paged":
+            scaling = head_dim**-0.5
+            output, _ = eager_paged_attention_forward(
+                module, query, key, value, attention_mask=attention_mask, scaling=scaling
+            )
+            expected, _ = eager_paged_attention_forward(
+                torch.nn.Module(), query, key_ref, value_ref, attention_mask=attention_mask, scaling=scaling
+            )
+        else:
+            with contextlib.ExitStack() as stack:
+                if use_mask:
+                    stack.enter_context(
+                        patch("transformers.integrations.sdpa_attention._is_torch_xpu_available", False)
+                    )
+                    stack.enter_context(
+                        patch("transformers.integrations.sdpa_attention._is_torch_mps_available", False)
+                    )
+                if expect_pack_gqa:
+                    stack.enter_context(
+                        patch(
+                            "transformers.integrations.sdpa_attention.repeat_kv",
+                            side_effect=AssertionError("K/V were repeated"),
+                        )
+                    )
+                output, _ = sdpa_attention_forward(module, query, key, value, attention_mask=attention_mask)
+                expected, _ = sdpa_attention_forward(
+                    torch.nn.Module(), query, key_ref, value_ref, attention_mask=attention_mask
+                )
+
+        self.assertEqual(output.shape, (1, q_len, q_heads, head_dim))
+        torch.testing.assert_close(output, expected)
+
+    def test_sdpa_local_gqa_torch_compile_fullgraph(self):
+        """`query.shape[1] // key.shape[1]` must not introduce graph breaks under `torch.compile(fullgraph=True)`."""
+        from transformers.integrations.sdpa_attention import sdpa_attention_forward
+
+        module = torch.nn.Module()
+        module.num_key_value_groups = 4
+
+        @torch.compile(fullgraph=True)
+        def compiled_sdpa(q, k, v, mask):
+            return sdpa_attention_forward(module, q, k, v, attention_mask=mask)[0]
+
+        k = torch.randn(1, 1, 8, 16)
+        v = torch.randn(1, 1, 8, 16)
+        q_prefill = torch.randn(1, 2, 8, 16)
+        q_decode = torch.randn(1, 2, 1, 16)
+
+        out_prefill = compiled_sdpa(q_prefill, k, v, torch.zeros(1, 1, 8, 8))
+        out_decode = compiled_sdpa(q_decode, k, v, torch.zeros(1, 1, 1, 8))
+        self.assertEqual(out_prefill.shape, (1, 8, 2, 16))
+        self.assertEqual(out_decode.shape, (1, 1, 2, 16))
+
     def test_flash_attn_available_no_keyerror_when_missing_from_distribution_map(self):
         # Regression test for https://github.com/huggingface/transformers/issues/45520.
         # When flash_attn is importable but not present in the package distribution mapping

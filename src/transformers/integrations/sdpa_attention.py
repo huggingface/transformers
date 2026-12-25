@@ -116,16 +116,17 @@ def sdpa_attention_forward(
 
     sdpa_kwargs = {}
     q_length = query.shape[2]
-    if hasattr(module, "num_key_value_groups") and module.num_key_value_groups > 1:
+    num_key_value_groups = query.shape[1] // key.shape[1]
+    if num_key_value_groups > 1:
         if use_gqa_in_sdpa(attention_mask, key, value):
             sdpa_kwargs["enable_gqa"] = True
         elif q_length == 1 and not is_torchdynamo_compiling():
-            query = pack_gqa(query, module.num_key_value_groups)
-            attention_mask = pack_gqa(attention_mask, module.num_key_value_groups)
-            position_bias = pack_gqa(position_bias, module.num_key_value_groups)
+            query = pack_gqa(query, num_key_value_groups)
+            attention_mask = pack_gqa(attention_mask, num_key_value_groups)
+            position_bias = pack_gqa(position_bias, num_key_value_groups)
         else:
-            key = repeat_kv(key, module.num_key_value_groups)
-            value = repeat_kv(value, module.num_key_value_groups)
+            key = repeat_kv(key, num_key_value_groups)
+            value = repeat_kv(value, num_key_value_groups)
 
     kv_length = key.shape[2]
 
