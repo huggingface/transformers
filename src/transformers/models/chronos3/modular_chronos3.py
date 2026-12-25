@@ -325,6 +325,7 @@ def _masked_aggregates(values: torch.Tensor, mask: torch.Tensor, use_arcsinh: bo
     return torch.stack([mean, largest, smallest], dim=-2)
 
 
+@torch.compiler.disable
 def _build_flex_time_mask(keep_mask: torch.Tensor, num_queries: int) -> "BlockMask":
     batch_size, key_len = keep_mask.shape
 
@@ -336,6 +337,7 @@ def _build_flex_time_mask(keep_mask: torch.Tensor, num_queries: int) -> "BlockMa
     )
 
 
+@torch.compiler.disable
 def _build_flex_group_mask(
     group_ids: torch.Tensor, keep_mask: torch.Tensor, num_time_steps: int, start_time: int = 0
 ) -> "BlockMask":
@@ -1127,11 +1129,14 @@ class Chronos3Model(Chronos3PreTrainedModel):
                 self.text(text_embeds, text_mask, batch_size, self.dtype, input_device, row_tags=row_tags),
                 (frame, torch.ones(batch_size, 1, dtype=torch.bool, device=input_device)),
             ]
+
             text_tokens = torch.cat([tokens for tokens, _ in parts], dim=1)
             text_attn_mask = torch.cat([mask for _, mask in parts], dim=1).to(self.dtype)
             num_text_tokens = text_tokens.shape[1]
+
             inputs_embeds = torch.cat([text_tokens, inputs_embeds], dim=-2)
             attention_mask = torch.cat([text_attn_mask, attention_mask], dim=-1)
+
             anchor = (
                 _first_observed_position(
                     patched_context_mask, position_ids, group_ids, self.config.anchor_skips_unobserved_rows
@@ -1176,6 +1181,7 @@ class Chronos3Model(Chronos3PreTrainedModel):
         position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
 
         hidden_states = self.dropout(inputs_embeds)
+
         for i, layer in enumerate(self.layers):
             is_last = i == len(self.layers) - 1
             hidden_states = layer(
@@ -1191,6 +1197,7 @@ class Chronos3Model(Chronos3PreTrainedModel):
                 angles_from_input=is_last,
                 **kwargs,
             )
+
         hidden_states = self.dropout(self.final_layer_norm(hidden_states))
         return hidden_states, loc_scale, covariates_mask
 
@@ -1285,6 +1292,7 @@ class Chronos3ModelForPrediction(Chronos3PreTrainedModel):
             "quantile_increment_scale": increment_scale,
         }
 
+    @torch.compiler.disable
     def _monotone_quantiles(self, head_output: torch.Tensor) -> torch.Tensor:
         median_idx = self.median_index
         head_output = head_output.float()
@@ -1402,9 +1410,11 @@ class Chronos3ModelForPrediction(Chronos3PreTrainedModel):
         if aggregation_mask is not None:
             if self.aggregation_head is None:
                 raise ValueError("aggregation_mask requires use_aggregation_head=True")
+
             horizon = quantile_preds.shape[-1]
             mask = F.pad((aggregation_mask > 0).float(), (0, horizon - aggregation_mask.shape[-1]))
             mask = mask * (1.0 - covariates_mask.reshape(batch_size, 1, -1).float())
+
             target = None
             if future_values is not None:
                 target = future_values.to(device=self.device, dtype=torch.float32)
@@ -1415,21 +1425,25 @@ class Chronos3ModelForPrediction(Chronos3PreTrainedModel):
                     )
                     target = torch.where(obs_mask, target, torch.nan)
                 mask = mask * ~torch.isnan(target)[:, None]
+
             num_steps = mask.sum(-1)
             per_step = _masked_aggregates(quantile_preds.detach(), mask, self.config.use_arcsinh)
             agg_norm = self.aggregation_head(forecast_embeds, mask, per_step_aggregates=per_step)
+
             if target is not None:
                 norm_target, _ = self.model.instance_norm(target, loc_scale=loc_scale)
                 agg_targets = _masked_aggregates(norm_target[:, None], mask, self.config.use_arcsinh)
                 agg_loss = _aggregate_loss(agg_norm, agg_targets, num_steps, self.quantiles)
                 loss = agg_loss if loss is None else loss + agg_loss
                 agg_norm = agg_norm.detach()
+
             if not self.training:
                 mean_agg, largest_agg, smallest_agg = agg_norm.unbind(-2)
                 agg_norm = torch.stack(
                     [torch.minimum(torch.maximum(mean_agg, smallest_agg), largest_agg), largest_agg, smallest_agg],
                     dim=-2,
                 )
+
             unscaled_agg = self.model.instance_norm.inverse(agg_norm.flatten(1), loc_scale).view_as(agg_norm)
             aggregate_preds = torch.cat(
                 [unscaled_agg[:, :, :1] * num_steps[..., None, None], unscaled_agg[:, :, 1:]], dim=2
