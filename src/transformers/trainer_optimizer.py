@@ -587,7 +587,7 @@ class MuonWithAdamW(torch.optim.Optimizer):
         self.muon = torch.optim.Muon(muon_param_groups, **(muon_kwargs or {}))
         self.adamw = torch.optim.AdamW(adamw_param_groups, **(adamw_kwargs or {})) if adamw_param_groups else None
         inner_param_groups = self.muon.param_groups + (self.adamw.param_groups if self.adamw is not None else [])
-        super().__init__(inner_param_groups, {})
+        super().__init__(inner_param_groups, {"lr": self.muon.defaults["lr"]})
         self._link_inner_optimizers()
 
     def _link_inner_optimizers(self):
@@ -649,6 +649,8 @@ class _MuonFactory:
         encoder, decoder = getattr(model, "encoder", None), getattr(model, "decoder", None)
         if base_model is model and isinstance(encoder, nn.Module) and isinstance(decoder, nn.Module):
             base_modules = (encoder, decoder)
+        elif base_model is model and getattr(model, "input_modalities", None) == ("image",):
+            base_modules = (model.get_encoder(modality="image"),)
         else:
             base_modules = (base_model if base_model is not None else model,)
         muon_ids = {id(p) for module in base_modules for p in module.parameters() if p.ndim == 2} - excluded_ids

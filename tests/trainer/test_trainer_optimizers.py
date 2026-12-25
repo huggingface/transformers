@@ -26,10 +26,12 @@ import numpy as np
 from parameterized import parameterized
 
 from transformers import (
+    CLIPForImageClassification,
     GPT2Config,
     GPT2LMHeadModel,
     LlamaConfig,
     LlamaForCausalLM,
+    SiglipForImageClassification,
     T5Config,
     T5ForQuestionAnswering,
     T5ForSequenceClassification,
@@ -555,15 +557,27 @@ class TrainerOptimizerIntegrationTest(TestCasePlus, TrainerIntegrationCommon):
         bias = model.get_encoder().block[0].layer[0].SelfAttention.relative_attention_bias.weight
         self.assertEqual(adamw_decay[id(bias)], 0.0)
 
+    @parameterized.expand([(CLIPForImageClassification,), (SiglipForImageClassification,)])
     @require_torch_greater_or_equal("2.9")
-    def test_muon_lr_scheduler_reaches_both_optimizers(self):
+    def test_muon_image_classification_head(self, model_cls):
+        vision_config = {"hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 1, "num_attention_heads": 2}
+        model = model_cls(model_cls.config_class(vision_config=vision_config))
+        args = TrainingArguments(self.get_auto_remove_tmp_dir(), optim="muon")
+        optimizer = Trainer(model, args).create_optimizer()
+
+        adamw_ids = {id(p) for group in optimizer.adamw.param_groups for p in group["params"]}
+        self.assertIn(id(model.classifier.weight), adamw_ids)
+
+    @parameterized.expand(["linear", "polynomial"])
+    @require_torch_greater_or_equal("2.9")
+    def test_muon_lr_scheduler_reaches_both_optimizers(self, scheduler):
         tiny_llama, train_dataset = self._get_llama_and_dataset()
         args = TrainingArguments(
             self.get_auto_remove_tmp_dir(),
             optim="muon",
-            learning_rate=1e-3,
+            learning_rate=2e-4,
             warmup_steps=4,
-            lr_scheduler_type="linear",
+            lr_scheduler_type=scheduler,
         )
         trainer = Trainer(tiny_llama, args, train_dataset=train_dataset)
         trainer.create_optimizer_and_scheduler(num_training_steps=10)
@@ -572,7 +586,8 @@ class TrainerOptimizerIntegrationTest(TestCasePlus, TrainerIntegrationCommon):
             optimizer.step()
             trainer.lr_scheduler.step()
 
-        expected_lr = 1e-3 * 2 / 4
+        self.assertEqual(optimizer.defaults["lr"], args.learning_rate)
+        expected_lr = args.learning_rate * 2 / 4
         inner_groups = optimizer.muon.param_groups + optimizer.adamw.param_groups
         self.assertEqual(len(inner_groups), len(optimizer.param_groups))
         for group in inner_groups:
