@@ -31,7 +31,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_lo
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import maybe_autocast
+from ...utils.generic import maybe_autocast, no_inherit_decorator
 from ..deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4DecoderLayer,
     DeepseekV4HyperConnection,
@@ -383,6 +383,7 @@ class HYV4MoE(Glm4MoeLiteMoE):
     pass
 
 
+@no_inherit_decorator
 class HYV4HyperConnection(DeepseekV4HyperConnection):
     """
     Independent Hyper-Connection following the DeepSeek-V4 form (parameters on the module).
