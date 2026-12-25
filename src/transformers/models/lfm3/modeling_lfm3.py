@@ -64,7 +64,7 @@ class Lfm3RMSNorm(nn.Module):
 
 
 class Lfm3RotaryEmbedding(nn.Module):
-    def __init__(self, config: Lfm3Config, device=None):
+    def __init__(self, config: Lfm3Config):
         super().__init__()
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
@@ -77,14 +77,14 @@ class Lfm3RotaryEmbedding(nn.Module):
             rope_init_fn: Callable = self.compute_default_rope_parameters
             if self.rope_type[layer_type] != "default":
                 rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type[layer_type]]
-            curr_inv_freq, curr_attention_scaling = rope_init_fn(config, device, layer_type=layer_type)
+            curr_inv_freq, curr_attention_scaling = rope_init_fn(config, layer_type=layer_type)
             setattr(self, f"{layer_type}_inv_freq", nn.Buffer(curr_inv_freq, persistent=False))
             setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(curr_inv_freq.clone(), persistent=False))
             setattr(self, f"{layer_type}_attention_scaling", curr_attention_scaling)
 
     @staticmethod
     def compute_default_rope_parameters(
-        config: Lfm3Config, device=None, layer_type: str | None = None, **kwargs
+        config: Lfm3Config, layer_type: str | None = None, **kwargs
     ) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
@@ -106,7 +106,7 @@ class Lfm3RotaryEmbedding(nn.Module):
         attention_factor = 1.0  # Unused in this type of RoPE
         # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids, layer_type):
@@ -142,7 +142,6 @@ def rotate_half(x):
     return torch.cat((-x2, x1), dim=-1)
 
 
-@use_kernel_forward_from_hub("rotary_pos_emb")
 def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     """Applies Rotary Position Embedding to the query and key tensors.
 
@@ -323,10 +322,11 @@ def causal_conv1d_fn(
     weight: nn.Parameter,
     bias: nn.Parameter | None = None,
     activation: str | None = None,
+    dilation: int = 1,
     **kwargs,
 ):
     _, hidden_size, seq_len = hidden_states.shape
-    padding = weight.shape[-1] - 1
+    padding = (weight.shape[-1] - 1) * dilation
 
     out = F.conv1d(
         hidden_states.to(weight.dtype),
@@ -334,6 +334,7 @@ def causal_conv1d_fn(
         bias=bias,
         padding=padding,
         groups=hidden_size,
+        dilation=dilation,
     )[:, :, :seq_len]
     if activation is not None:
         out = ACT2FN[activation](out)
@@ -380,6 +381,7 @@ def causal_conv1d_forward(
 
     # Single-token cached decode: the fused per-step kernel updates the conv state in-place.
     if conv_state is not None and seq_len == 1 and not cache.is_recording_past(layer_idx):
+        cache.increase_count(layer_idx, state_idx)
         return causal_conv1d_update(hidden_states, conv_state, weight, conv1d.bias, activation=activation)
 
     if cache is not None:

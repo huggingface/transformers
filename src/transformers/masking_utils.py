@@ -11,14 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from collections import defaultdict
 from collections.abc import Callable
-from functools import partial
 
 import torch
 import torch.nn.functional as F
 from torch._dynamo._trace_wrapped_higher_order_op import TransformGetItemToIndex
 
-from .cache_utils import Cache
+from .cache_utils import ALL_COMPRESSED_CACHES, Cache
 from .configuration_utils import PreTrainedConfig
 from .generation.continuous_batching.cache import PagedAttentionCache
 from .utils import is_torch_xpu_available, logging
@@ -26,6 +26,7 @@ from .utils.deprecation import deprecate_kwarg
 from .utils.generic import GeneralInterface, is_flash_attention_requested
 from .utils.import_utils import (
     is_torch_flex_attn_available,
+    is_torchdynamo_compiling,
     is_torchdynamo_exporting,
     is_tracing,
 )
@@ -122,9 +123,11 @@ def blockwise_overlay(block_sequence_ids: torch.Tensor) -> Callable:
 
     def inner_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
         # Unmask if the q and kv come from same group which is not -1 (i.e. non-text)
-        q_group = block_sequence_ids[batch_idx, q_idx]
-        kv_group = block_sequence_ids[batch_idx, kv_idx]
-        return (q_group == kv_group) & (q_group >= 0)
+        # Note that q_idx and kv_idx can overflow the block_sequence_ids tensor, which is why we clamp and restrict on range as well
+        length = block_sequence_ids.shape[-1]
+        q_group = block_sequence_ids[batch_idx, q_idx.clamp(max=length - 1)]
+        kv_group = block_sequence_ids[batch_idx, kv_idx.clamp(max=length - 1)]
+        return (q_idx < length) & (kv_idx < length) & (q_group == kv_group) & (q_group >= 0)
 
     return inner_mask
 
@@ -192,6 +195,20 @@ def packed_sequence_mask_function(packed_sequence_mask: torch.Tensor) -> Callabl
     return inner_mask
 
 
+def restrict_negative_kv_positions(mask_function: Callable) -> Callable:
+    """
+    This function makes sure negative kv positions (which can arise from sliding window circular buffer) are not taking part in
+    the attention.
+    """
+
+    def inner_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
+        # Note that torch comparison does not short-circuit, so we need to clamp the other branch to avoid crashing even though
+        # the final result will always be False if kv_idx < 0
+        return (kv_idx >= 0) & mask_function(batch_idx, head_idx, q_idx, kv_idx.clamp(min=0))
+
+    return inner_mask
+
+
 def remap_positions_for_packed_sequence(mask_function: Callable, position_ids: torch.Tensor) -> Callable:
     """
     This function remaps the monotonically increasing `q_idx` and `kv_idx` to their actual per-sequence indices when we detect
@@ -207,41 +224,35 @@ def remap_positions_for_packed_sequence(mask_function: Callable, position_ids: t
     return inner_mask
 
 
-def add_offsets_to_mask_function(mask_function: Callable, q_offset: int, kv_offset: int) -> Callable:
+def add_offsets_to_mask_function(mask_function: Callable, q_offset: int, kv_offset: int | torch.Tensor) -> Callable:
     """
     This function adds the correct offsets to the `q_idx` and `kv_idx` as the torch API can only accept lengths,
     not start and end indices.
     """
 
     def inner_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
+        # A kv tensor offset has one value per key, but it's guaranteed to have the correct size
+        if isinstance(kv_offset, torch.Tensor):
+            return mask_function(batch_idx, head_idx, q_idx + q_offset, kv_idx + kv_offset[kv_idx])
         return mask_function(batch_idx, head_idx, q_idx + q_offset, kv_idx + kv_offset)
 
     return inner_mask
 
 
-def prepare_padding_mask(attention_mask: torch.Tensor | None, kv_length: int, kv_offset: int) -> torch.Tensor | None:
+def prepare_padding_mask(
+    attention_mask: torch.Tensor | None, kv_length: int, kv_offset: int | torch.Tensor
+) -> torch.Tensor | None:
     """
     From the 2D attention mask, prepare the correct padding mask to use by potentially padding it.
     """
     local_padding_mask = attention_mask
-    if attention_mask is not None:
+    # If the offset is a tensor, the potential overflowing positions are negative, not positive beyond the size of the mask, so we
+    # don't ned to pad (we can keep mask smaller than kv_length)
+    if attention_mask is not None and not isinstance(kv_offset, torch.Tensor):
         # Pad it if necessary
         if (padding_length := kv_length + kv_offset - attention_mask.shape[-1]) > 0:
             local_padding_mask = torch.nn.functional.pad(attention_mask, (0, padding_length))
     return local_padding_mask
-
-
-def maybe_pad_block_sequence_ids(
-    block_sequence_ids: torch.Tensor, attention_mask: torch.Tensor | None, kv_length: int, kv_offset: int
-) -> torch.Tensor:
-    """
-    Pads the `block_sequence_ids` in case the total length is less than `kv_length`.
-    Usually that happens with `StaticCache` generation or generating without cache.
-    Pads to the right with `-1`.
-    """
-    if (padding_length := kv_length + kv_offset - block_sequence_ids.shape[-1]) > 0:
-        block_sequence_ids = F.pad(block_sequence_ids, pad=(0, padding_length), value=-1)
-    return block_sequence_ids
 
 
 def fast_all(tensor: torch.BoolTensor) -> torch.BoolTensor:
@@ -253,8 +264,8 @@ def _ignore_causal_mask_sdpa(
     padding_mask: torch.Tensor | None,
     q_length: int,
     kv_length: int,
-    q_offset: int,
-    kv_offset: int,
+    q_offset: int | torch.Tensor,
+    kv_offset: int | torch.Tensor,
     local_attention_size: int | None = None,
 ) -> bool:
     """
@@ -518,7 +529,11 @@ def sdpa_mask(
         padding_mask, q_length, kv_length, q_offset, kv_offset, local_size
     ):
         return None
-    if allow_is_bidirectional_skip and _ignore_bidirectional_mask_sdpa(padding_mask, kv_length, local_size):
+    if (
+        allow_is_bidirectional_skip
+        and not isinstance(kv_offset, torch.Tensor)
+        and _ignore_bidirectional_mask_sdpa(padding_mask, kv_length, local_size)
+    ):
         return None
 
     # Potentially add the padding 2D mask
@@ -529,6 +544,10 @@ def sdpa_mask(
     head_arange = torch.arange(1, device=device)
     q_arange = torch.arange(q_length, device=device) + q_offset
     kv_arange = torch.arange(kv_length, device=device) + kv_offset
+
+    # We may need to exclude negative indices if the kv offset is a tensor
+    if isinstance(kv_offset, torch.Tensor):
+        mask_function = restrict_negative_kv_positions(mask_function)
 
     # Actual mask creation
     # Option 1: Fast non-vmap mask creation (default)
@@ -649,14 +668,25 @@ def flash_attention_mask(
         attention_mask (`torch.Tensor`, optional):
             The 2D attention mask corresponding to padded tokens of shape (batch_size, number_of_seen_tokens+q_length)
     """
-    if attention_mask is not None:
-        # Here we need to slice from the right if using sliding or chunked (for full attention, this is equivalent to doing nothing)
+    # StaticSlidingWindowLayer gives one offset per key, so key `i` is at position `i + kv_offset[i]`, negative for the slots
+    # not written yet, so the padding mask is read at those positions
+    if isinstance(kv_offset, torch.Tensor):
+        positions = torch.arange(kv_length, device=kv_offset.device) + kv_offset
+        position_mask = (positions >= 0)[None, :].expand(batch_size, -1)
+        if attention_mask is not None:
+            # Note that we `clamp` here because we actually do not care about the values where positions < 0 since the result will be
+            # False anyway for them due to the position_mask
+            position_mask = position_mask & attention_mask[:, positions.clamp(min=0)]
+        attention_mask = position_mask
+    elif attention_mask is not None:
+        # Here we need to slice from the right if using sliding or chunked (for full attention, this is a no-op)
         attention_mask = attention_mask[:, -kv_length:]
-        # We only return an actual mask if there is at least 1 padding token OR the mask length is different from the kv_length (it
-        # can only be smaller, if and only if we use a StaticCache, in which case we need a mask to properly slice k/v), otherwise we
-        # return `None` and use `is_causal` in FA2 (note that the attention_mask is of boolean dtype here)
-        if attention_mask.shape[1] == kv_length and attention_mask.all():
-            attention_mask = None
+
+    # We only return an actual mask if there is at least 1 padding token OR the mask length is different from the kv_length (it
+    # can only be smaller, if and only if we use a StaticCache, in which case we need a mask to properly slice k/v), otherwise we
+    # return `None` and use `is_causal` in FA2 (note that the attention_mask is of boolean dtype here)
+    if attention_mask is not None and attention_mask.shape[1] == kv_length and attention_mask.all():
+        return None
 
     return attention_mask
 
@@ -698,19 +728,24 @@ def flex_attention_mask(
     if attention_mask is not None and not fast_all(attention_mask):
         padding_mask = prepare_padding_mask(attention_mask, kv_length, kv_offset)
         mask_function = and_masks(mask_function, padding_mask_function(padding_mask))
+    # We may need to exclude negative indices if the kv offset is a tensor
+    if isinstance(kv_offset, torch.Tensor):
+        mask_function = restrict_negative_kv_positions(mask_function)
 
-    # Add the offsets on top (because flex interface only allows length, not start and end indices)
+    # Add the offsets on top (because flex interface only allows length, not start and end indices). The mask is only
+    # evaluated in attention, after the cache update, so its offsets must not be the cache's own counter
+    q_offset = q_offset.clone() if isinstance(q_offset, torch.Tensor) else q_offset
     mask_function = add_offsets_to_mask_function(mask_function, q_offset, kv_offset)
 
     # Finally create the block mask
-    block_mask = create_block_mask(
+    block_mask_fn = create_block_mask if is_torchdynamo_compiling() else torch.compile(create_block_mask)
+    block_mask = block_mask_fn(
         mask_mod=mask_function,
         B=batch_size,
         H=None,
         Q_LEN=q_length,
         KV_LEN=kv_length,
         device=device,
-        _compile=True,
     )
     return block_mask
 
@@ -762,6 +797,18 @@ def find_packed_sequence_indices(position_ids: torch.Tensor) -> torch.Tensor | N
         return None
 
     return packed_sequence_mask
+
+
+def _raise_if_flash_attention_drops_overlays(config: PreTrainedConfig, *overlays: Callable | torch.Tensor | None):
+    """
+    Raise if Flash Attention is requested with a mask overlay: Flash Attention only receives the padding mask, so it
+    would silently ignore it (see https://github.com/huggingface/transformers/issues/51561).
+    """
+    if is_flash_attention_requested(config) and any(overlay is not None for overlay in overlays):
+        raise ValueError(
+            "Flash Attention cannot handle mask overlays (e.g. `or_mask_function`, `and_mask_function`, `block_sequence_ids`, etc.), "
+            "so the attention pattern cannot be respected. Please use another attn implementation!"
+        )
 
 
 def _preprocess_mask_arguments(
@@ -838,10 +885,11 @@ def _preprocess_mask_arguments(
     # If using a cache, it can give all information about mask sizes based on seen tokens
     if cache is not None:
         q_offset = cache.get_query_offset(layer_idx)
-        # To avoid graph breaks, StaticLayer returns a tensor instead of an int -> this has no impact on the ops, but
-        # we need the correct device
-        q_offset = q_offset.to(inputs_embeds.device) if isinstance(q_offset, torch.Tensor) else q_offset
         kv_length, kv_offset = cache.get_mask_sizes(q_length, layer_idx)
+        # To avoid graph breaks, static layers return q_offset as a tensor of 1 element, while kv_offset may be a tensor
+        # of size kv_length with static sliding window layer. We need to move the device here
+        q_offset = q_offset.to(inputs_embeds.device) if isinstance(q_offset, torch.Tensor) else q_offset
+        kv_offset = kv_offset.to(inputs_embeds.device) if isinstance(kv_offset, torch.Tensor) else kv_offset
     # Otherwise, we infer based on our input
     else:
         q_offset = 0
@@ -961,6 +1009,7 @@ def create_causal_mask(
     )
     if early_exit:
         return attention_mask
+    _raise_if_flash_attention_drops_overlays(config, or_mask_function, and_mask_function, block_sequence_ids)
 
     batch_size, dtype, device = inputs_embeds.shape[0], inputs_embeds.dtype, inputs_embeds.device
     mask_factory_function = causal_mask_function
@@ -995,7 +1044,6 @@ def create_causal_mask(
         )
         allow_is_causal_skip = False
     if block_sequence_ids is not None:
-        block_sequence_ids = maybe_pad_block_sequence_ids(block_sequence_ids, attention_mask, kv_length, kv_offset)
         mask_factory_function = or_masks(mask_factory_function, blockwise_overlay(block_sequence_ids))
         allow_is_causal_skip = False
     if packed_sequence_mask is not None:
@@ -1074,6 +1122,7 @@ def create_bidirectional_mask(
     )
     if early_exit:
         return attention_mask
+    _raise_if_flash_attention_drops_overlays(config, or_mask_function, and_mask_function)
 
     embeds = encoder_hidden_states if encoder_hidden_states is not None else inputs_embeds
     batch_size, dtype = embeds.shape[0], embeds.dtype
@@ -1206,6 +1255,7 @@ def create_sliding_window_causal_mask(
     )
     if early_exit:
         return attention_mask
+    _raise_if_flash_attention_drops_overlays(config, or_mask_function, and_mask_function, block_sequence_ids)
 
     sliding_window = getattr(config, "sliding_window", None)
     if sliding_window is None:
@@ -1243,7 +1293,6 @@ def create_sliding_window_causal_mask(
         )
         allow_is_causal_skip = False
     if block_sequence_ids is not None:
-        block_sequence_ids = maybe_pad_block_sequence_ids(block_sequence_ids, attention_mask, kv_length, kv_offset)
         mask_factory_function = or_masks(mask_factory_function, blockwise_overlay(block_sequence_ids))
         allow_is_causal_skip = False
     if packed_sequence_mask is not None:
@@ -1326,6 +1375,7 @@ def create_bidirectional_sliding_window_mask(
     )
     if early_exit:
         return attention_mask
+    _raise_if_flash_attention_drops_overlays(config, or_mask_function, and_mask_function)
 
     sliding_window = getattr(config, "sliding_window", None)
     if sliding_window is None:
@@ -1442,17 +1492,26 @@ def create_chunked_causal_mask(
     )
     if early_exit:
         return attention_mask
+    _raise_if_flash_attention_drops_overlays(config, or_mask_function, and_mask_function, block_sequence_ids)
 
     chunk_size = getattr(config, "attention_chunk_size", None)
     if chunk_size is None:
         raise ValueError("Could not find an `attention_chunk_size` argument in the config, or it is not set")
 
     # Raise if using chunked attention on context too large with FA
-    if is_flash_attention_requested(config) and kv_length + kv_offset > chunk_size:
-        raise ValueError(
-            "Flash attention cannot handle chunked attention, and the key-value length is larger than the chunk size so the "
-            "chunked pattern cannot be respected. You should use another `attn_implementation` when instantiating the model"
+    if is_flash_attention_requested(config):
+        # StaticSlidingWindowLayer gives one offset per key, so key `i` is at position `i + kv_offset[i]`
+        exceeds_chunk_size = (
+            (torch.arange(kv_length, device=kv_offset.device) + kv_offset >= chunk_size).any()
+            if isinstance(kv_offset, torch.Tensor)
+            # Note that here it's not `>=` as kv_length is the number of kv while arange starts at 0 in indexing space
+            else kv_length + kv_offset > chunk_size
         )
+        if exceeds_chunk_size:
+            raise ValueError(
+                "Flash attention cannot handle chunked attention, and the key-value length is larger than the chunk size so the "
+                "chunked pattern cannot be respected. You should use another `attn_implementation` when instantiating the model"
+            )
 
     batch_size, dtype, device = inputs_embeds.shape[0], inputs_embeds.dtype, inputs_embeds.device
     # For chunked attention and batched inputs, we need to take the number of left padding tokens into account
@@ -1493,7 +1552,6 @@ def create_chunked_causal_mask(
         )
         allow_is_causal_skip = False
     if block_sequence_ids is not None:
-        block_sequence_ids = maybe_pad_block_sequence_ids(block_sequence_ids, attention_mask, kv_length, kv_offset)
         mask_factory_function = or_masks(mask_factory_function, blockwise_overlay(block_sequence_ids))
         allow_is_causal_skip = False
     if packed_sequence_mask is not None:
@@ -1552,20 +1610,261 @@ def create_recurrent_attention_mask(
     return attention_mask[:, -inputs_embeds.shape[1] :].contiguous()
 
 
+def build_selection_mask(
+    topk_indices: torch.Tensor,
+    kv_length: int,
+) -> torch.Tensor:
+    """Convert selected indices into a boolean mask, ignoring unavailable entries."""
+    # -1 is invalid as per convention
+    topk_valid = topk_indices.ge(0) & topk_indices.lt(kv_length)
+
+    # Map invalid indices to an extra dummy column so scatter has a legal index
+    safe_indices = torch.where(topk_valid, topk_indices, kv_length)
+    selection_mask = torch.zeros(
+        *topk_indices.shape[:-1],
+        kv_length + 1,
+        dtype=torch.bool,
+        device=topk_indices.device,
+    )
+    selection_mask.scatter_(-1, safe_indices.long(), True)
+
+    # Drop the dummy column
+    return selection_mask[..., :kv_length].contiguous()
+
+
+def build_attention_mask_from_topk(
+    config,
+    topk_indices: torch.Tensor,
+    query_states: torch.Tensor,
+    kv_length: int,
+) -> torch.Tensor | None:
+    """
+    Convert topk_indices into the mask expected by the active backend.
+    SDPA and Eager return a full 4D mask while FA(4) can consume the indices directly (no mask).
+
+    NOTE: Causality and padding are accounted for by previous modules, e.g. an indexer.
+    """
+    if is_flash_attention_requested(config):
+        return None
+
+    mask = build_selection_mask(topk_indices, kv_length)
+    if mask.ndim == 3:
+        mask = mask.unsqueeze(1)
+
+    # SDPA
+    if config._attn_implementation == "sdpa":
+        return mask
+
+    # Eager
+    min_dtype = torch.finfo(query_states.dtype).min
+    # we need 0s where the tokens should be taken into account, and -inf otherwise (mask is already of boolean type)
+    mask = torch.where(mask, torch.full((), 0.0, device=query_states.device, dtype=query_states.dtype), min_dtype)
+    return mask
+
+
+def _create_varlen_compression_mask(
+    inputs_embeds: torch.Tensor,
+    cu_seq_lens_q: torch.IntTensor,
+    group_size: int,
+) -> torch.Tensor:
+    """
+    Create cumulative valid-token counts aligned to compression group boundaries.
+
+    Example with group_size=4:
+        Packed tokens:   [A, B, C, D, E]
+        cu_seq_lens_q:   [0, 3, 5]
+        Cumulative mask: [-4, -3, -2, -1, 0, 1, 2, 3, 5, 6]
+
+    Each sequence starts at a new group, leaving at least one unused slot between
+    sequences so that sequence boundaries can be recovered from jumps in the counts.
+    Negative entries reserve additional capacity for alignment.
+    """
+    query_length = inputs_embeds.shape[1]
+    device = inputs_embeds.device
+
+    cu_seq_lens_q = cu_seq_lens_q.to(device=device, dtype=torch.long)
+    lengths = cu_seq_lens_q.diff()
+
+    # Align each sequence to the next compression group boundary
+    offsets = F.pad((lengths // group_size + 1).cumsum(0), (1, 0)) * group_size - cu_seq_lens_q
+
+    positions = torch.arange(query_length, device=device)
+    sequence_ids = torch.searchsorted(cu_seq_lens_q[1:], positions, right=True)
+    counts = positions + offsets[sequence_ids] + 1
+
+    # Each sequence boundary may introduce up to group_size unused slots
+    capacity = (cu_seq_lens_q.numel() - 2) * group_size
+    return torch.cat((torch.arange(-capacity, 1, device=device), counts))
+
+
+def create_compression_mask(
+    config: PreTrainedConfig,
+    inputs_embeds: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    cache: Cache | None = None,
+    layer_idx: int | None = None,
+    group_size: int | None = None,
+    cu_seq_lens_q: torch.IntTensor | None = None,
+    **kwargs,
+) -> torch.Tensor:
+    """
+    Create right-aligned cumulative valid-token counts.
+
+    Example with five tokens:
+        Padding mask: [0, 0, 1, 1, 1]
+        Dynamic:      [0, 0, 0, 1, 2, 3]
+        Static (8):   [-3, -2, -1, 0, 0, 0, 1, 2, 3]
+
+    The last query_length (+1) entries describe the current query boundaries.
+    NOTE: Negative entries represent unused static capacity.
+    """
+    if cu_seq_lens_q is not None:
+        group_size = config.get_text_config().index_group_size if group_size is None else group_size
+        return _create_varlen_compression_mask(inputs_embeds, cu_seq_lens_q, group_size)
+
+    batch_size, query_length = inputs_embeds.shape[:2]
+    device = inputs_embeds.device
+
+    q_offset = 0
+    kv_length = query_length
+    if cache is not None:
+        if layer_idx is None:
+            layer_idx = next(
+                i
+                for i, layer_type in enumerate(config.get_text_config().layer_types)
+                if layer_type in ALL_COMPRESSED_CACHES
+            )
+
+        q_offset = cache.get_query_offset(layer_idx)
+        q_offset = q_offset.to(device) if isinstance(q_offset, torch.Tensor) else q_offset
+        kv_length, kv_offset = cache.get_mask_sizes(query_length, layer_idx)
+
+        # Compression requires the full history even for SWA
+        kv_length += kv_offset
+
+        if layer_idx < len(cache.layers):
+            kv_length = getattr(cache.layers[layer_idx], "max_compression_len", kv_length)
+
+    positions = torch.arange(-kv_length, 1, device=device) + q_offset + query_length
+
+    if attention_mask is None:
+        return positions.expand(batch_size, -1).contiguous()
+
+    prefix = F.pad(attention_mask.to(device=device).cumsum(-1, dtype=torch.long), (1, 0))
+    return torch.where(positions < 0, positions, prefix.index_select(1, positions.clamp_min(0)))
+
+
 LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING = {
     "full_attention": create_causal_mask,
     "sliding_attention": create_sliding_window_causal_mask,
     "chunked_attention": create_chunked_causal_mask,
-    "compressed_sparse_attention": create_sliding_window_causal_mask,
-    "heavily_compressed_attention": create_sliding_window_causal_mask,
-    "minimax_m3_sparse": create_causal_mask,
-    # Indexers always needs to materialize the mask to account for causality (no SDPA `is_causal` shortcut)
-    "indexed_attention": partial(create_causal_mask, allow_is_causal_skip=False),
+    "compressed_sparse_attention": {
+        "sliding_attention": create_sliding_window_causal_mask,
+        "compression": create_compression_mask,
+    },
+    "heavily_compressed_attention": {
+        "sliding_attention": create_sliding_window_causal_mask,
+        "compression": create_compression_mask,
+    },
+    "indexed_attention": create_compression_mask,
     "linear_attention": create_recurrent_attention_mask,
     "conv": create_recurrent_attention_mask,
     "hybrid": {"full_attention": create_causal_mask, "linear_attention": create_recurrent_attention_mask},
-    "hybrid_sliding": {"sliding_attention": create_causal_mask, "linear_attention": create_recurrent_attention_mask},
+    "hybrid_sliding": {
+        "sliding_attention": create_sliding_window_causal_mask,
+        "linear_attention": create_recurrent_attention_mask,
+    },
 }
+
+# The config attribute that sets the mask of a layer type: layers of that type with different values need different masks
+LAYER_PATTERN_TO_MASK_ATTRIBUTE = {
+    "sliding_attention": "sliding_window",
+    "chunked_attention": "attention_chunk_size",
+}
+
+
+def _group_layers_by_mask(config: PreTrainedConfig) -> dict[str, list[list[int]]]:
+    """
+    Groups the layer indices of each layer type by the mask they need, i.e. by their `sliding_window` or
+    `attention_chunk_size` for the layer types that use one, e.g. `{"full_attention": [[0, 4]], "sliding_attention":
+    [[1, 2, 3], [5]]}`. A layer type with more than one group needs masks keyed by layer index.
+    """
+    groups = defaultdict(list)
+    for layer_type in set(config.layer_types):
+        attribute = LAYER_PATTERN_TO_MASK_ATTRIBUTE.get(layer_type)
+        # Without such an attribute, all the layers of the type share their mask
+        indices_by_value = (
+            config.get_layer_indices_by_value(attribute) if attribute else {"": range(len(config.layer_types))}
+        )
+        for indices in indices_by_value.values():
+            group = [layer_idx for layer_idx in indices if config.layer_types[layer_idx] == layer_type]
+            if group:
+                groups[layer_type].append(group)
+    return groups
+
+
+def create_masks_per_layer(
+    config: PreTrainedConfig,
+    inputs_embeds: torch.Tensor,
+    attention_mask: torch.Tensor | dict | None,
+    cache: Cache | None,
+    position_ids: torch.Tensor | None = None,
+    **kwargs,
+) -> dict[int, torch.Tensor | BlockMask | None]:
+    """
+    Create the masks keyed by layer index, for configs where `sliding_window` or `attention_chunk_size` differ between
+    layers of the same type. Layers needing the same mask share it.
+
+    Args:
+        config (`PreTrainedConfig`):
+            The model config.
+        inputs_embeds (`torch.Tensor`):
+            The input embeddings of shape (batch_size, query_length, hidden_dim). This is used only to infer the
+            batch size, query length and dtype.
+        attention_mask (`torch.Tensor` or `dict`, optional):
+            The 2D attention mask corresponding to padded tokens of shape (batch_size, number_of_seen_tokens+q_length).
+            It can also be an already prepared 4D mask, or a dict of already prepared masks keyed by layer index, or by
+            layer type when the layers of each type share their mask.
+        cache (`Cache`, optional):
+            The past key values, if we use a cache.
+        position_ids (`torch.Tensor`, optional)
+            A 2D tensor of shape (batch_size, query_length) indicating the positions of each token in the sequences.
+        kwargs:
+            Other arguments forwarded to the mask creation functions, e.g. `or_mask_function`.
+    """
+    groups = _group_layers_by_mask(config)
+    for layer_type in groups:
+        if isinstance(LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING[layer_type], dict):
+            raise ValueError(f"`{layer_type}` layers need several masks, so they can't have one mask per layer.")
+
+    if isinstance(attention_mask, dict):
+        # The masks were already prepared correctly per layers
+        if all(isinstance(key, int) for key in attention_mask) and len(attention_mask) == len(config.layer_types):
+            return attention_mask
+        # There is a mixup that we cannot recover from, as we don't know which value was used to create the mask
+        if any(len(layer_groups) > 1 for layer_groups in groups.values()):
+            raise ValueError(
+                "The masks were prepared per layer type, but layers of the same type need different masks here."
+            )
+        # The masks were prepared per layer type, but we don't have any groups, so simply reorganize per layers
+        return {layer_idx: attention_mask[layer_type] for layer_idx, layer_type in enumerate(config.layer_types)}
+
+    mask_kwargs = {
+        "inputs_embeds": inputs_embeds,
+        "attention_mask": attention_mask,
+        "cache": cache,
+        "position_ids": position_ids,
+        **kwargs,
+    }
+    causal_masks = {}
+    for layer_type, layer_groups in groups.items():
+        mask_function = LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING[layer_type]
+        for layer_indices in layer_groups:
+            # The first layer of the group stands for all of them, also in the cache
+            layer_idx = layer_indices[0]
+            mask = mask_function(config=config.per_layer_config[layer_idx], layer_idx=layer_idx, **mask_kwargs)
+            causal_masks.update(dict.fromkeys(layer_indices, mask))
+    return causal_masks
 
 
 @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache", expose_in_signature=True)
@@ -1628,6 +1927,9 @@ def create_masks_for_generate(
         # Without a registered attention-mask function, defer to the model by returning the raw attention mask
         if any(layer_type not in LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING for layer_type in layer_patterns):
             return attention_mask
+        # Layers of the same type with different windows or chunk sizes need masks keyed by layer index
+        if any(x in (effective_config.per_layer_attributes or ()) for x in LAYER_PATTERN_TO_MASK_ATTRIBUTE.values()):
+            return create_masks_per_layer(**mask_kwargs)
         causal_masks = {}
         for layer_pattern in layer_patterns:
             mask_function = LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING[layer_pattern]

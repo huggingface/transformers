@@ -41,10 +41,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -169,7 +171,7 @@ class Idefics2VisionText2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Idefics2ModelTest(ModelTesterMixin, unittest.TestCase):
+class Idefics2ModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Model tester for `Idefics2`.
     """
@@ -235,7 +237,7 @@ class Idefics2ModelTest(ModelTesterMixin, unittest.TestCase):
 
 
 @require_torch
-class Idefics2ForConditionalGenerationModelTest(GenerationTesterMixin, ModelTesterMixin, unittest.TestCase):
+class Idefics2ForConditionalGenerationModelTest(GenerationTesterMixin, ModelTesterMixin, UnittestCompatMixin):
     """
     Model tester for `Idefics2ForConditionalGeneration`.
     """
@@ -393,13 +395,15 @@ class Idefics2ForConditionalGenerationIntegrationTest(unittest.TestCase):
         text = "<image>In this image, we see"
         images = self.image1
         inputs = self.processor(text=text, images=images, return_tensors="pt", padding=True)
-        inputs.to(torch_device)
+        # flash attention only supports half precision
+        inputs = inputs.to(torch_device, dtype=torch.float16)
 
         # Eager model
         model_eager = Idefics2ForConditionalGeneration.from_pretrained(
             "HuggingFaceM4/idefics2-8b-base",
             attn_implementation="eager",
             quantization_config=BitsAndBytesConfig(load_in_4bit=True),
+            dtype=torch.float16,
         )
         generated_ids_eager = model_eager.generate(**inputs, max_new_tokens=10)
         generated_texts_eager = self.processor.batch_decode(generated_ids_eager, skip_special_tokens=True)
@@ -411,6 +415,7 @@ class Idefics2ForConditionalGenerationIntegrationTest(unittest.TestCase):
             "HuggingFaceM4/idefics2-8b-base",
             attn_implementation="flash_attention_2",
             quantization_config=BitsAndBytesConfig(load_in_4bit=True),
+            dtype=torch.float16,
         )
         generated_ids_flash_attention_2 = model_flash_attention_2.generate(**inputs, max_new_tokens=10)
         generated_texts_flash_attention_2 = self.processor.batch_decode(

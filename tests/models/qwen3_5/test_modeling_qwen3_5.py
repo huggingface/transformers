@@ -30,16 +30,14 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -86,7 +84,7 @@ class Qwen3_5TextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Qwen3_5TextModelTest(CausalLMModelTest, unittest.TestCase):
+class Qwen3_5TextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen3_5TextModelTester
     config_class = Qwen3_5TextConfig
     model_split_percents = [0.5, 0.8, 0.9]
@@ -381,7 +379,7 @@ class Qwen3_5VisionText2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Qwen3_5ModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class Qwen3_5ModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     """
     Model tester for `Qwen3_5ForConditionalGeneration`.
     """

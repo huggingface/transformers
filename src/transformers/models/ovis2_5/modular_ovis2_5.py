@@ -30,7 +30,7 @@ from ...processing_utils import Unpack, VideosKwargs
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, torch_compilable_check
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import accepts_precomputed_kwargs, get_max_seqlen, merge_with_config_defaults
-from ...utils.output_capturing import capture_outputs
+from ...utils.output_capturing import capture_outputs, select_hidden_states
 from ...vision_utils import (
     get_vision_attention_seqlens,
     get_vision_interpolation_indices_and_weights,
@@ -198,17 +198,17 @@ class Ovis2_5VideoProcessor(Glm4vVideoProcessor):
         if num_frames <= 0:
             raise ValueError(f"`num_frames` must be positive, got {num_frames}.")
 
-        videos_kwargs = videos_kwargs or {}
-        patch_size = videos_kwargs.get("patch_size", self.patch_size)
-        temporal_patch_size = videos_kwargs.get("temporal_patch_size", self.temporal_patch_size)
-        merge_size = videos_kwargs.get("merge_size", self.merge_size)
-        do_resize = videos_kwargs.get("do_resize", self.do_resize)
+        videos_kwargs = self._merge_and_standardize_kwargs(**(videos_kwargs or {}))
+        patch_size = videos_kwargs["patch_size"]
+        temporal_patch_size = videos_kwargs["temporal_patch_size"]
+        merge_size = videos_kwargs["merge_size"]
+        do_resize = videos_kwargs["do_resize"]
 
         resized_height, resized_width = height, width
         if do_resize:
-            size = videos_kwargs.get("size", self.size)
-            min_pixels = size["shortest_edge"] if isinstance(size, dict) else size.shortest_edge
-            max_pixels = size["longest_edge"] if isinstance(size, dict) else size.longest_edge
+            size = videos_kwargs["size"]
+            min_pixels = size.shortest_edge
+            max_pixels = size.longest_edge
 
             # Mirror `resize` so the estimate matches the processed video grid.
             resized_height, resized_width = smart_resize(
@@ -539,6 +539,7 @@ class Ovis2_5Model(PerceptionLMModel):
 
     @accepts_precomputed_kwargs(modality="image")
     @can_return_tuple
+    @select_hidden_states(lambda self: -1)
     @auto_docstring(custom_intro="Encodes images into Ovis2.5 visual embeddings.")
     def get_image_features(
         self,
@@ -546,7 +547,6 @@ class Ovis2_5Model(PerceptionLMModel):
         image_grid_thw: torch.LongTensor,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
-        kwargs["output_hidden_states"] = kwargs.get("output_hidden_states") or -1
         vision_outputs = self.vision_tower(
             pixel_values=pixel_values,
             grid_thw=image_grid_thw,
@@ -610,6 +610,7 @@ class Ovis2_5Model(PerceptionLMModel):
                 boundary_mask = (inputs_embeds == boundary_embedding).all(dim=-1)
             else:
                 boundary_mask = input_ids == boundary_token_id
+            boundary_mask = boundary_mask.to(inputs_embeds.device)
             num_boundary_tokens = boundary_mask.sum()
             torch_compilable_check(
                 num_boundary_tokens == num_visual_inputs,

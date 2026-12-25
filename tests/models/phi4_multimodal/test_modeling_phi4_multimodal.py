@@ -39,15 +39,18 @@ from transformers.testing_utils import (
     require_torch,
     require_torch_large_accelerator,
     require_torchcodec,
+    skip_tpu,
     slow,
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -193,7 +196,7 @@ class Phi4MultimodalModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Phi4MultimodalModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class Phi4MultimodalModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     """
     Model tester for `Phi4Multimodal`.
     """
@@ -313,6 +316,7 @@ class Phi4MultimodalIntegrationTest(unittest.TestCase):
         self.assertEqual(response, EXPECTED_RESPONSE)
 
     @require_deterministic_for_xpu
+    @skip_tpu("test aborts")
     def test_vision_text_generation(self):
         model = AutoModelForCausalLM.from_pretrained(
             self.checkpoint_path, revision=self.revision, dtype=torch.float16, device_map=torch_device

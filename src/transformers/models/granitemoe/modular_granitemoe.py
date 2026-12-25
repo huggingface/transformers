@@ -20,6 +20,7 @@ from torch import nn
 from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
 from ...masking_utils import create_causal_mask
+from ...modeling_layers import GenericForSequenceClassification
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -27,8 +28,12 @@ from ...utils import TransformersKwargs, auto_docstring
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import can_return_tuple, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
-from ..granite.modeling_granite import GraniteRotaryEmbedding
-from ..llama.modeling_llama import LlamaAttention, LlamaPreTrainedModel, LlamaRMSNorm
+from ..llama.modeling_llama import (
+    LlamaAttention,
+    LlamaPreTrainedModel,
+    LlamaRMSNorm,
+    LlamaRotaryEmbedding,
+)
 from ..mixtral.modeling_mixtral import (
     MixtralDecoderLayer,
     MixtralExperts,
@@ -43,7 +48,7 @@ class GraniteMoeRMSNorm(LlamaRMSNorm):
     pass
 
 
-class GraniteMoeRotaryEmbedding(GraniteRotaryEmbedding):
+class GraniteMoeRotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 
@@ -243,7 +248,6 @@ class GraniteMoeForCausalLM(MixtralForCausalLM):
         cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
-        output_router_logits: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs,
     ) -> tuple | MoeCausalLMOutputWithPast:
@@ -264,9 +268,6 @@ class GraniteMoeForCausalLM(MixtralForCausalLM):
         >>> tokenizer.batch_decode(generate_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
         "Hey, are you conscious? Can you talk to me?\nI'm not conscious, but I can talk to you."
         ```"""
-        output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.output_router_logits
-        )
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs = self.model(
             input_ids=input_ids,
@@ -274,7 +275,6 @@ class GraniteMoeForCausalLM(MixtralForCausalLM):
             position_ids=position_ids,
             cache=cache,
             inputs_embeds=inputs_embeds,
-            output_router_logits=output_router_logits,
             **kwargs,
         )
 
@@ -295,7 +295,7 @@ class GraniteMoeForCausalLM(MixtralForCausalLM):
             )
 
         aux_loss = None
-        if output_router_logits:
+        if outputs.router_logits is not None:
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.num_experts,
@@ -315,4 +315,13 @@ class GraniteMoeForCausalLM(MixtralForCausalLM):
         )
 
 
-__all__ = ["GraniteMoeForCausalLM", "GraniteMoeModel", "GraniteMoePreTrainedModel"]
+class GraniteMoeForSequenceClassification(GenericForSequenceClassification, GraniteMoePreTrainedModel):
+    pass
+
+
+__all__ = [
+    "GraniteMoeForCausalLM",
+    "GraniteMoeForSequenceClassification",
+    "GraniteMoeModel",
+    "GraniteMoePreTrainedModel",
+]

@@ -31,6 +31,7 @@ from transformers.testing_utils import (
 
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -67,19 +68,13 @@ class GlmAsrModelTester(ALMModelTester):
 
 
 @require_torch
-class GlmAsrForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class GlmAsrForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     """
     Model tester for `GlmAsrForConditionalGeneration`.
     """
 
     model_tester_class = GlmAsrModelTester
     pipeline_model_mapping = {"audio-text-to-text": GlmAsrForConditionalGeneration} if is_torch_available() else {}
-
-    @unittest.skip(
-        reason="This test does not apply to GlmAsr since inputs_embeds corresponding to audio tokens are replaced when input features are provided."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
 
 
 @require_torch

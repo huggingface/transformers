@@ -150,9 +150,11 @@ class SentencePieceExtractor:
 
         # control tokens are special
         # user defined symbols are not
-        # both user and control tokens are AddedTokens
+        # both user and control tokens are AddedTokens, but user defined symbols only for BPE: Unigram emits them
+        # whole like SentencePiece, while an AddedToken splits the raw text and restarts the dummy prefix after it
         # Add user defined symbols (type == 4) from sentencepiece (https://github.com/google/sentencepiece/blob/6225e08edb2577757163b3f5dbba4c0b670ef445/src/sentencepiece_model.proto#L299C29-L299C33)
-        spm_added_tokens = [(id, p.piece, p.type == 3) for id, p in enumerate(self.proto.pieces) if p.type in [3, 4]]
+        types = [3, 4] if model_type.__name__ == "BPE" else [3]
+        spm_added_tokens = [(id, p.piece, p.type == 3) for id, p in enumerate(self.proto.pieces) if p.type in types]
         kwargs["additional_special_tokens"] = [
             AddedToken(token, normalized=False, special=special)
             for id, token, special in sorted(spm_added_tokens, key=lambda x: x[0])
@@ -843,6 +845,16 @@ class AlbertConverter(SpmConverter):
             for piece in proto.pieces
         ]
 
+    @classmethod
+    def convert_from_spm(cls, vocab=None, **kwargs):
+        # The original tokenizer splits a trailing comma off a number ("13," -> "13", ","). We get the same result
+        # from Unigram by making the number-comma pieces too unlikely to ever be picked, as `vocab()` does above.
+        if vocab is not None:
+            kwargs["vocab"] = [
+                (piece, score) if check_number_comma(piece) else (piece, score - 100) for piece, score in vocab
+            ]
+        return kwargs
+
     def normalizer(self, proto):
         list_normalizers = [
             normalizers.Replace("``", '"'),
@@ -1217,6 +1229,16 @@ class XLNetConverter(SpmConverter):
             (piece.piece, piece.score) if check_number_comma(piece.piece) else (piece.piece, piece.score - 100)
             for piece in proto.pieces
         ]
+
+    @classmethod
+    def convert_from_spm(cls, vocab=None, **kwargs):
+        # The original tokenizer splits a trailing comma off a number ("13," -> "13", ","). We get the same result
+        # from Unigram by making the number-comma pieces too unlikely to ever be picked, as `vocab()` does above.
+        if vocab is not None:
+            kwargs["vocab"] = [
+                (piece, score) if check_number_comma(piece) else (piece, score - 100) for piece, score in vocab
+            ]
+        return kwargs
 
     def normalizer(self, proto):
         list_normalizers = [
