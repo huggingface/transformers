@@ -1786,7 +1786,7 @@ class RTDetrForObjectDetection(RTDetrPreTrainedModel):
         Examples:
 
         ```python
-        >>> from transformers import RTDetrImageProcessor, RTDetrForObjectDetection
+        >>> from transformers import AutoImageProcessor, RTDetrForObjectDetection
         >>> from PIL import Image
         >>> from huggingface_hub.utils import httpx
         >>> from io import BytesIO
@@ -1796,7 +1796,7 @@ class RTDetrForObjectDetection(RTDetrPreTrainedModel):
         >>> with httpx.stream("GET", url) as response:
         ...     image = Image.open(BytesIO(response.read()))
 
-        >>> image_processor = RTDetrImageProcessor.from_pretrained("PekingU/rtdetr_r50vd")
+        >>> image_processor = AutoImageProcessor.from_pretrained("PekingU/rtdetr_r50vd")
         >>> model = RTDetrForObjectDetection.from_pretrained("PekingU/rtdetr_r50vd")
 
         >>> # prepare image for the model
