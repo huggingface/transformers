@@ -464,9 +464,11 @@ class Chronos3Attention(nn.Module):
                     attention_mask.float().clamp_min(torch.finfo(query_states.dtype).min).to(query_states.dtype)
                 )
 
-        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, eager_attention_forward
-        )
+        # Group attention uses dense masks (small batch axis), so dispatch via sdpa instead of flex_attention.
+        impl = self.config._attn_implementation  # trf-ignore: TRF051
+        if rotation is not None and not is_block_mask and impl == "flex_attention":
+            impl = "sdpa"
+        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(impl, eager_attention_forward)
         # scaling=1.0 because QK-norm and optional logn_gain are already applied above.
         attn_output, attn_weights = attention_interface(
             self,
@@ -909,20 +911,6 @@ def _build_flex_time_mask(keep_mask: torch.Tensor, num_queries: int) -> "BlockMa
     )
 
 
-@torch.compiler.disable
-def _build_flex_group_mask(
-    group_ids: torch.Tensor, keep_mask: torch.Tensor, num_time_steps: int, start_time: int = 0
-) -> "BlockMask":
-    batch_size = group_ids.shape[0]
-
-    def group_mask_mod(t_idx, head_idx, q_idx, kv_idx):
-        return (group_ids[q_idx] == group_ids[kv_idx]) & keep_mask[kv_idx, start_time + t_idx]
-
-    return create_block_mask(
-        group_mask_mod, B=num_time_steps, H=None, Q_LEN=batch_size, KV_LEN=batch_size, device=keep_mask.device
-    )
-
-
 @auto_docstring
 class Chronos3Model(Chronos3PreTrainedModel):
     """Chronos-3 encoder backbone returning hidden states and instance normalization statistics."""
@@ -1116,25 +1104,18 @@ class Chronos3Model(Chronos3PreTrainedModel):
                 if num_output_positions is not None and num_output_positions < seq_len
                 else time_mask
             )
-            group_time_mask = None
-            last_group_time_mask = None
-            if not singleton_groups:
-                group_time_mask = _build_flex_group_mask(group_ids, keep_mask, seq_len)
-                last_group_time_mask = (
-                    _build_flex_group_mask(group_ids, keep_mask, num_output_positions, seq_len - num_output_positions)
-                    if num_output_positions is not None and num_output_positions < seq_len
-                    else group_time_mask
-                )
         else:
             time_mask = ((1.0 - attention_mask.to(dtype)) * torch.finfo(dtype).min)[:, None, None, :]
             last_time_mask = time_mask
-            group_time_mask = None
-            if not singleton_groups:
-                same_group = (group_ids[:, None] == group_ids[None, :]).to(attention_mask.dtype)
-                group_time_mask = torch.einsum("qb,bt->tqb", same_group, attention_mask).contiguous()[:, None]
-                mask_dtype = group_time_mask.dtype if torch.is_floating_point(group_time_mask) else dtype
-                group_time_mask = (1.0 - group_time_mask) * torch.finfo(mask_dtype).min
-            last_group_time_mask = group_time_mask
+
+        # Group attention always uses dense masks + sdpa/eager (BlockMask hurts at typical batch sizes < 128).
+        group_time_mask = None
+        if not singleton_groups:
+            same_group = (group_ids[:, None] == group_ids[None, :]).to(attention_mask.dtype)
+            group_time_mask = torch.einsum("qb,bt->tqb", same_group, attention_mask).contiguous()[:, None]
+            mask_dtype = group_time_mask.dtype if torch.is_floating_point(group_time_mask) else dtype
+            group_time_mask = (1.0 - group_time_mask) * torch.finfo(mask_dtype).min
+        last_group_time_mask = group_time_mask
         time_logn, group_logn = _compute_query_logn(
             group_ids, attention_mask, num_output_patches, self.config.logn_ref_time, self.config.logn_ref_group
         )
