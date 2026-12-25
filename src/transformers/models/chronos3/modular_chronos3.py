@@ -22,6 +22,7 @@ import torch.nn.functional as F
 from huggingface_hub.dataclasses import strict
 
 from ... import initialization as init
+from ...activations import ACT2FN
 from ...configuration_utils import PreTrainedConfig
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput
@@ -32,14 +33,12 @@ from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..apertus.modeling_apertus import ApertusAttention
-from ..clip.modeling_clip import CLIPMLP
 from ..llama.modeling_llama import (
     LlamaRMSNorm,
     LlamaRotaryEmbedding,
     eager_attention_forward,
     rotate_half,
 )
-from ..timesfm.modeling_timesfm import TimesFmResidualBlock
 
 
 logger = logging.get_logger(__name__)
@@ -393,10 +392,10 @@ class Chronos3RMSNorm(LlamaRMSNorm):
     pass
 
 
-class Chronos3MLP(CLIPMLP):
+class Chronos3MLP(nn.Module):
     def __init__(self, config: Chronos3Config):
-        super().__init__(config)
-        # Key difference from CLIPMLP: no linear biases and dropout between projections.
+        super().__init__()
+        self.activation_fn = ACT2FN[config.hidden_act]
         self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
         self.fc2 = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
         self.dropout = nn.Dropout(config.hidden_dropout)
@@ -409,7 +408,7 @@ class Chronos3MLP(CLIPMLP):
         return hidden_states
 
 
-class Chronos3ResidualBlock(TimesFmResidualBlock):
+class Chronos3ResidualBlock(nn.Module):
     """Residual SiLU block with optional dropout matching Chronos-3 patch/head projections."""
 
     def __init__(

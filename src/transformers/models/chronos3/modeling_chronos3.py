@@ -180,9 +180,7 @@ class Chronos3RMSNorm(nn.Module):
 class Chronos3MLP(nn.Module):
     def __init__(self, config: Chronos3Config):
         super().__init__()
-        self.config = config
         self.activation_fn = ACT2FN[config.hidden_act]
-        # Key difference from CLIPMLP: no linear biases and dropout between projections.
         self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
         self.fc2 = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
         self.dropout = nn.Dropout(config.hidden_dropout)
