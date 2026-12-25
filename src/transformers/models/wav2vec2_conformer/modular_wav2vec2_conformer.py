@@ -130,8 +130,7 @@ class Wav2Vec2ConformerRotaryEmbedding(nn.Module):
     def forward(self, hidden_states):
         sequence_length = hidden_states.shape[1]
 
-        # Under torch.compile the embedding is a graph output that CUDA graphs overwrite on a later replay, so the
-        # cache is neither read nor written
+        # Skip the cache under torch.compile, CUDA graphs overwrite graph outputs on replay
         if (
             not is_torchdynamo_compiling()
             and sequence_length == self.cached_sequence_length
