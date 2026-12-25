@@ -117,7 +117,7 @@ class Emu3Text2TextModelTester(ModelTesterConfigMixin):
 
 @require_torch
 class Emu3Text2TextModelTest(
-    ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, TensorParallelTesterMixin, unittest.TestCase
+    ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, TensorParallelTesterMixin, UnittestCompatMixin
 ):
     model_tester_class = Emu3Text2TextModelTester
 

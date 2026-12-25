@@ -54,6 +54,7 @@ from ...test_tensor_parallel_mixin import (
     _load_tp_and_reference_models,
     _reference_grad_shard,
 )
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -131,7 +132,7 @@ class MllamaText2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class MllamaForCausalLMModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class MllamaForCausalLMModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     """
     Model tester for `MllamaForConditionalGeneration`.
     """
@@ -311,7 +312,7 @@ def _test_tp_image_forward_backward_impl(rank, model_path, inputs, atol, rtol):
 
 @require_torch
 class MllamaForConditionalGenerationModelTest(
-    ModelTesterMixin, GenerationTesterMixin, TensorParallelTesterMixin, unittest.TestCase
+    ModelTesterMixin, GenerationTesterMixin, TensorParallelTesterMixin, UnittestCompatMixin
 ):
     """
     Model tester for `MllamaForConditionalGeneration`.

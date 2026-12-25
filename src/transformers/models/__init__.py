@@ -598,10 +598,13 @@ if TYPE_CHECKING:
     from .yoso import *
     from .youtu import *
     from .yue2_acoustic_tokenizer import *
+    from .zac import *
     from .zamba import *
     from .zamba2 import *
     from .zaya import *
     from .zoedepth import *
+    from .zonos3_mini import *
+    from .zonos3_small import *
 else:
     import sys
 

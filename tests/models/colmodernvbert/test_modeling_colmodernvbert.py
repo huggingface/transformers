@@ -22,6 +22,7 @@ from PIL import Image
 from tests._helpers import floats_tensor, ids_tensor
 from tests.test_configuration_common import ConfigTester
 from tests.test_modeling_common import ModelTesterMixin
+from tests.unittest_compat import UnittestCompatMixin
 from transformers import (
     is_torch_available,
 )
@@ -152,7 +153,7 @@ class ColModernVBertForRetrievalModelTester:
 
 
 @require_torch
-class ColModernVBertForRetrievalModelTest(ModelTesterMixin, unittest.TestCase):
+class ColModernVBertForRetrievalModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Model tester for `ColModernVBertForRetrieval`.
     """

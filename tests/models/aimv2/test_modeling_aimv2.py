@@ -43,6 +43,7 @@ from ...test_modeling_common import (
     _test_eager_matches_sdpa_inference,
 )
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -163,7 +164,7 @@ class Aimv2ModelTesterMixin(ModelTesterMixin):
 
 
 @require_torch
-class Aimv2VisionModelTest(Aimv2ModelTesterMixin, unittest.TestCase):
+class Aimv2VisionModelTest(Aimv2ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as Aimv2 does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -287,7 +288,7 @@ class Aimv2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Aimv2TextModelTest(Aimv2ModelTesterMixin, unittest.TestCase):
+class Aimv2TextModelTest(Aimv2ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = Aimv2TextModelTester
 
     all_model_classes = (Aimv2TextModel,) if is_torch_available() else ()
@@ -374,7 +375,7 @@ class Aimv2ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Aimv2ModelTest(Aimv2ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Aimv2ModelTest(Aimv2ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = Aimv2ModelTester
 
     additional_model_inputs = ["pixel_values"]
