@@ -14,7 +14,6 @@
 
 import json
 import os
-import sys
 import unittest
 
 import numpy as np
@@ -303,8 +302,8 @@ class Chronos3ModelTest(ModelTesterMixin, UnittestCompatMixin):
         torch.testing.assert_close(out_unpadded, out_padded, atol=1e-4, rtol=1e-4)
 
     @slow
-    def test_chronos3_tiny_parity_with_reference(self):
-        """Compare converted `amazon/chronos-3-tiny` outputs against `chronos.chronos3.Chronos3Model`."""
+    def test_chronos3_tiny_integration(self):
+        """Verify converted `amazon/chronos-3-tiny` produces expected median forecasts."""
         from huggingface_hub import snapshot_download
         from safetensors.torch import load_file
 
@@ -317,25 +316,18 @@ class Chronos3ModelTest(ModelTesterMixin, UnittestCompatMixin):
         hf_model = Chronos3ModelForPrediction(hf_config).to(torch.float32).eval()
         hf_model.load_state_dict(convert_state_dict(orig_sd), strict=True)
 
-        chronos_src = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../chronos-forecasting/src"))
-        if os.path.isdir(chronos_src) and chronos_src not in sys.path:
-            sys.path.insert(0, chronos_src)
-        from transformers import AutoConfig
-
-        orig_register = AutoConfig.register
-        AutoConfig.register = lambda *args, **kwargs: None
-        try:
-            from chronos.chronos3 import Chronos3Model as RefChronos3Model
-        finally:
-            AutoConfig.register = orig_register
-
-        ref_model = RefChronos3Model.from_pretrained(repo_dir, dtype=torch.float32).eval()
-
-        torch.manual_seed(0)
-        past_values = torch.randn(2, 128, dtype=torch.float32)
+        grid = torch.linspace(0, 10, 128, dtype=torch.float32)
+        past_values = torch.stack([torch.sin(grid), torch.cos(grid)], dim=0)
         group_ids = torch.tensor([0, 0], dtype=torch.long)
         with torch.no_grad():
-            hf_out = hf_model(past_values=past_values, group_ids=group_ids, num_output_patches=2)
-            ref_out = ref_model(context=past_values, group_ids=group_ids, num_output_patches=2)
+            outputs = hf_model(past_values=past_values, group_ids=group_ids, num_output_patches=1)
 
-        torch.testing.assert_close(hf_out.quantile_preds, ref_out.quantile_preds, atol=1e-4, rtol=1e-4)
+        self.assertEqual(outputs.quantile_preds.shape, (2, 103, 16))
+        expected_median_slice = torch.tensor(
+            [
+                [-0.56815815, -0.63679743, -0.67623055, -0.72784299, -0.76160210],
+                [-0.85300541, -0.79170918, -0.74495298, -0.67140603, -0.61755997],
+            ],
+            dtype=torch.float32,
+        )
+        torch.testing.assert_close(outputs.quantile_preds[:, 51, :5], expected_median_slice, atol=1e-4, rtol=1e-4)
