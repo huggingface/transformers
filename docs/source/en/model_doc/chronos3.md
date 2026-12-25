@@ -73,6 +73,16 @@ with torch.no_grad():
 quantile_preds = outputs.quantile_preds
 ```
 
+To compute the training loss (for fine-tuning), pass `future_values` (and optionally `aggregation_mask` when `use_aggregation_head=True`):
+
+```python
+model.train()
+future_values = torch.randn(1, 32)  # num_output_patches * patch_size
+outputs = model(past_values=past_values, num_output_patches=2, future_values=future_values)
+loss = outputs.loss
+loss.backward()
+```
+
 ## Chronos3Config
 
 [[autodoc]] Chronos3Config
