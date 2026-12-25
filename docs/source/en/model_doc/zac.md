@@ -48,9 +48,8 @@ from transformers import AutoFeatureExtractor, AutoModel
 
 
 model_id = "Zyphra/ZAC-1"
-revision = "refs/pr/1"  # TODO: drop at release
-feature_extractor = AutoFeatureExtractor.from_pretrained(model_id, revision=revision)
-model = AutoModel.from_pretrained(model_id, revision=revision, device_map="auto")
+feature_extractor = AutoFeatureExtractor.from_pretrained(model_id)
+model = AutoModel.from_pretrained(model_id, device_map="auto")
 
 dataset = load_dataset("hf-internal-testing/librispeech_asr_dummy", "clean", split="validation")
 dataset = dataset.cast_column("audio", Audio(sampling_rate=feature_extractor.sampling_rate))

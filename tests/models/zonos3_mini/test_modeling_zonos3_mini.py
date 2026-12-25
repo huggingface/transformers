@@ -606,9 +606,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     SPEAKER_EMBEDDING_ATOL = 5e-6
     WAVEFORM_ATOL = 5e-7
 
-    # TODO: at release, "Zyphra/ZONOS3-Mini" without a revision
     checkpoint = "Zyphra/ZONOS3-Mini"
-    revision = "refs/pr/7"
     # the checkpoint's `config.silence_frame`
     silence_frame = [1918, 746, 3544, 234, 1267, 2914, 3944, 2849, 326, 1337]
 
@@ -617,8 +615,8 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         with open(FIXTURES_PATH, encoding="utf-8") as f:
             cls.expected = json.load(f)
         cls._dataset = None
-        cls.processor = AutoProcessor.from_pretrained(cls.checkpoint, revision=cls.revision)
-        cls.voice = load_file(hf_hub_download(cls.checkpoint, "voices/Savannah.safetensors", revision=cls.revision))
+        cls.processor = AutoProcessor.from_pretrained(cls.checkpoint)
+        cls.voice = load_file(hf_hub_download(cls.checkpoint, "voices/Savannah.safetensors"))
 
     @classmethod
     def _load_datasamples(cls, row=0, seconds=5.0):
@@ -677,7 +675,6 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         expected = self.expected["logits"]
         model = Zonos3MiniForConditionalGeneration.from_pretrained(
             self.checkpoint,
-            revision=self.revision,
             device_map=torch_device,
             dtype=torch.float32,
             use_kernels=False,
@@ -703,9 +700,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zonos3_mini/reproducer_generate.py
         """
         expected = self.expected["generate"]
-        model = Zonos3MiniForConditionalGeneration.from_pretrained(
-            self.checkpoint, revision=self.revision, dtype=torch.float32
-        )
+        model = Zonos3MiniForConditionalGeneration.from_pretrained(self.checkpoint, dtype=torch.float32)
 
         inputs = self.processor(
             text=prompt(self.expected["prompt"]["text"], voice=True),
@@ -741,7 +736,6 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         expected = self.expected["batch"]
         model = Zonos3MiniForConditionalGeneration.from_pretrained(
             self.checkpoint,
-            revision=self.revision,
             device_map=torch_device,
             dtype=torch.float32,
             use_kernels=False,
@@ -778,9 +772,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zonos3_mini/reproducer_speaker_embedding.py
         """
         expected = self.expected["speaker_embedding"]
-        model = Zonos3MiniForConditionalGeneration.from_pretrained(
-            self.checkpoint, revision=self.revision, device_map=torch_device
-        )
+        model = Zonos3MiniForConditionalGeneration.from_pretrained(self.checkpoint, device_map=torch_device)
 
         features = self.processor.feature_extractor(
             self._load_datasamples().numpy(), sampling_rate=44100, return_tensors="pt"
@@ -810,7 +802,6 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         expected = self.expected["guidance"]
         model = Zonos3MiniForConditionalGeneration.from_pretrained(
             self.checkpoint,
-            revision=self.revision,
             device_map=torch_device,
             dtype=torch.float32,
             use_kernels=False,
@@ -850,7 +841,6 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         expected = self.expected["embedding"]
         model = Zonos3MiniForConditionalGeneration.from_pretrained(
             self.checkpoint,
-            revision=self.revision,
             device_map=torch_device,
             dtype=torch.float32,
             use_kernels=False,
@@ -881,7 +871,6 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         expected = self.expected["conditions"]
         model = Zonos3MiniForConditionalGeneration.from_pretrained(
             self.checkpoint,
-            revision=self.revision,
             device_map=torch_device,
             dtype=torch.float32,
             use_kernels=False,
