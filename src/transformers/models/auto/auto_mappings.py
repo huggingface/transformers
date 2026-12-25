@@ -679,6 +679,7 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("qwen4_vision", "Qwen4VisionConfig"),
         ("radio", "RadioConfig"),
         ("rag", "RagConfig"),
+        ("raon1_mini", "Raon1MiniConfig"),
         ("recurrent_gemma", "RecurrentGemmaConfig"),
         ("reformer", "ReformerConfig"),
         ("regnet", "RegNetConfig"),

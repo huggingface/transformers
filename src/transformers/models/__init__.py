@@ -467,6 +467,7 @@ if TYPE_CHECKING:
     from .qwen4_moe import *
     from .radio import *
     from .rag import *
+    from .raon1_mini import *
     from .recurrent_gemma import *
     from .reformer import *
     from .regnet import *
