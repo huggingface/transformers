@@ -88,6 +88,14 @@ loss.backward()
 
 [[autodoc]] Chronos3Config
 
+## Chronos3Output
+
+[[autodoc]] Chronos3Output
+
+## Chronos3OutputForPrediction
+
+[[autodoc]] Chronos3OutputForPrediction
+
 ## Chronos3Model
 
 [[autodoc]] Chronos3Model
