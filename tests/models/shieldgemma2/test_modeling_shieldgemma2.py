@@ -31,6 +31,7 @@ from transformers.testing_utils import (
 )
 
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -114,7 +115,7 @@ class ShieldGemma2ModelTester(VLMModelTester):
 
 
 @require_torch
-class ShieldGemma2ModelTest(VLMModelTest, unittest.TestCase):
+class ShieldGemma2ModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = ShieldGemma2ModelTester
     all_model_classes = (ShieldGemma2ForImageClassification,) if is_torch_available() else ()
     pipeline_model_mapping = {}

@@ -1452,7 +1452,7 @@ class BartStandaloneDecoderModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class BartStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class BartStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = BartStandaloneDecoderModelTester
 
     all_model_classes = (BartDecoder, BartForCausalLM) if is_torch_available() else ()

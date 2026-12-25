@@ -28,3 +28,8 @@ class SplinterTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
     integration_expected_token_ids = [1188, 1110, 170, 2774, 100, 146, 1108, 1255, 1107, 5556, 7629, 1568, 117, 1105, 1142, 1110, 175, 7264, 2744, 119, 1056, 100, 100, 1061, 100, 100, 8790, 8667, 8790, 8667, 8667, 133, 188, 135, 20844, 133, 188, 135, 1175, 1109, 1378, 5101, 1431, 1129, 7513, 12544, 131, 8667, 119, 1252, 178, 2956, 1105, 100, 178, 2956, 100, 4403, 1293, 1132, 1128, 1833]  # fmt: skip
     expected_tokens_from_ids = ['This', 'is', 'a', 'test', '[UNK]', 'I', 'was', 'born', 'in', '92', '##00', '##0', ',', 'and', 'this', 'is', 'f', '##als', '##é', '.', '生', '[UNK]', '[UNK]', '真', '[UNK]', '[UNK]', 'Hi', 'Hello', 'Hi', 'Hello', 'Hello', '<', 's', '>', 'hi', '<', 's', '>', 'there', 'The', 'following', 'string', 'should', 'be', 'properly', 'encoded', ':', 'Hello', '.', 'But', 'i', '##rd', 'and', '[UNK]', 'i', '##rd', '[UNK]', 'Hey', 'how', 'are', 'you', 'doing']  # fmt: skip
     integration_expected_decoded_text = "This is a test [UNK] I was born in 92000, and this is falsé. 生 [UNK] [UNK] 真 [UNK] [UNK] Hi Hello Hi Hello Hello < s > hi < s > there The following string should be properly encoded : Hello. But ird and [UNK] ird [UNK] Hey how are you doing"
+
+    def test_pair_returns_token_type_ids(self):
+        tokenizer = self.get_tokenizer()
+        encoding = tokenizer("Test this method.", "With these inputs.")
+        self.assertEqual(encoding["token_type_ids"], [0] * 8 + [1] * 5)

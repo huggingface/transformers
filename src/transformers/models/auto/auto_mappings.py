@@ -880,6 +880,7 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("zonos3_mini_speaker_encoder", "Zonos3MiniSpeakerEncoderConfig"),
         ("zonos3_small", "Zonos3SmallConfig"),
         ("zonos3_small_audio_encoder", "Zonos3SmallAudioEncoderConfig"),
+        ("zonos3_small_wave_encoder", "Zonos3SmallWaveEncoderConfig"),
     ]
 )
 
@@ -1216,6 +1217,7 @@ SPECIAL_MODEL_TYPE_TO_MODULE_NAME = OrderedDict(
         ("zac_encoder", "zac"),
         ("zonos3_mini_speaker_encoder", "zonos3_mini"),
         ("zonos3_small_audio_encoder", "zonos3_small"),
+        ("zonos3_small_wave_encoder", "zonos3_small"),
     ]
 )
 

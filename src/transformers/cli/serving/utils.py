@@ -16,18 +16,22 @@ Shared types, constants, and utilities for the serving layer.
 """
 
 import asyncio
+import base64
 import collections
+import contextlib
 import contextvars
 import copy
 import enum
 import gc
 import itertools
 import json
+import math
 import multiprocessing
 import os
 import queue
 import secrets
 import signal
+import tempfile
 import threading
 import time
 import uuid
@@ -36,6 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from huggingface_hub import scan_cache_dir
 from tqdm import tqdm
@@ -1040,7 +1045,7 @@ class CBGenerateRunner(GenerateRunner):
     A `GenerateRunner` that generates text with continuous batching: each request joins the running batch as it
     arrives, and leaves it once it ends. The batching manager starts with the runner, with the model's generation
     config. Each request has its own ``max_new_tokens`` and end of sequence tokens, and its own temperature, top-k and
-    top-p when the model's config sets them. The other settings are the model's.
+    top-p. The other settings are the model's.
     """
 
     def __init__(
@@ -1085,10 +1090,15 @@ class CBGenerateRunner(GenerateRunner):
 
     def _build_continuous_batching_kwargs(self, generation_kwargs: dict) -> dict:
         """What the batching manager takes from a request's `generation_kwargs`."""
-        if generation_kwargs["do_sample"] and generation_kwargs["temperature"] != 0:
-            sampling = {name: generation_kwargs[name] for name in ("temperature", "top_k", "top_p")}
+        if generation_kwargs["do_sample"]:
+            # Every request sends the three: without a top-k or a top-p, what `generate` samples with
+            sampling = {
+                "temperature": generation_kwargs["temperature"],
+                "top_k": 50 if generation_kwargs["top_k"] is None else generation_kwargs["top_k"],
+                "top_p": 1.0 if generation_kwargs["top_p"] is None else generation_kwargs["top_p"],
+            }
         else:
-            sampling = {"top_k": 1}
+            sampling = {"temperature": 1.0, "top_k": 1, "top_p": 1.0}  # greedy: only the most likely token is left
         # Only the sampling settings the manager can set per request (those of the model's config), with its types
         supported = self.manager.logit_processor.supported_keys
         ignored = [name for name, value in sampling.items() if name not in supported and value is not None]
@@ -1121,6 +1131,21 @@ class CBGenerateRunner(GenerateRunner):
         self.send_results([], [], [(request_id, error)])
         return True
 
+    def _sampling_generation_config(self, model: "PreTrainedModel") -> "GenerationConfig":
+        """The model's generation config, set to sample with a temperature, a top-k and a top-p: the batching manager
+        only samples, and only lets a request set the three, if the config it starts with has them. The values here
+        are never used, as every request sends its own (see `_build_continuous_batching_kwargs`), but the manager
+        skips the ones that change nothing (a temperature of 1, a top-k of 0, a top-p of 1).
+
+        TODO: remove once the batching manager has the three for every request, whatever its generation config.
+        """
+        generation_config = copy.deepcopy(model.generation_config)
+        generation_config.do_sample = True
+        generation_config.temperature = 0.5
+        generation_config.top_k = 50
+        generation_config.top_p = 0.5
+        return generation_config
+
     def _start_continuous_batching(
         self, model: "PreTrainedModel", cb_config: "ContinuousBatchingConfig | None", context_length: int | None
     ) -> "ContinuousBatchingManager":
@@ -1132,7 +1157,11 @@ class CBGenerateRunner(GenerateRunner):
             cb_config = ContinuousBatchingConfig()
         cb_config.per_request_processors = True  # each request sets its own temperature, top-k and top-p
         hints = WorkloadHints(max_prompt_length=context_length) if context_length else None
-        manager = model.init_continuous_batching(continuous_batching_config=cb_config, workload_hints=hints)
+        manager = model.init_continuous_batching(
+            generation_config=self._sampling_generation_config(model),
+            continuous_batching_config=cb_config,
+            workload_hints=hints,
+        )
         manager.warmup()
         manager.start()
 
@@ -1311,6 +1340,9 @@ class BaseHandler:
             How the models generate.
         chat_template_kwargs (`dict`, *optional*):
             The chat template's arguments for every request (a request's own override them).
+        allowed_media_domains (`list[str]`, *optional*):
+            Hosts whose image, audio and video URLs are fetched even when they resolve to a non-public address
+            (`--allowed-media-domains`).
     """
 
     _valid_params_class: type | None = None
@@ -1323,10 +1355,12 @@ class BaseHandler:
         model_manager: "ModelManager",
         generation_state: GenerationState,
         chat_template_kwargs: dict | None = None,
+        allowed_media_domains: list[str] | None = None,
     ):
         self.model_manager = model_manager
         self.generation_state = generation_state
         self.chat_template_kwargs = chat_template_kwargs or {}
+        self.allowed_media_domains = tuple(allowed_media_domains or ())
 
     def _validate_request(self, body: dict) -> None:
         """Validate request fields against the handler's params class and unused fields."""
@@ -1430,7 +1464,7 @@ class BaseHandler:
         What the request generates with, on top of `model_generation_config` (see `GenerateRunner.generate`). It
         always has ``max_new_tokens`` (at least 1024), ``eos_token_id``, ``do_sample``, ``temperature``, ``top_k`` and
         ``top_p``. Here, the params all the endpoints take (temperature, top_p, seed, and `generation_config`, a JSON
-        of generation settings).
+        of generation settings). It samples unless the temperature is 0.
 
         Subclasses call ``super()._build_generation_kwargs(...)`` then add theirs (``max_tokens``, ``stop``, etc.).
         """
@@ -1447,10 +1481,18 @@ class BaseHandler:
                 raise HTTPException(status_code=422, detail="`trust_remote_code` can't be set by a request.")
             generation_kwargs.update(requested)
 
-        if body.get("temperature") is not None:
-            generation_kwargs["temperature"] = float(body["temperature"])
-            if generation_kwargs["temperature"] == 0.0:
-                generation_kwargs["do_sample"] = False
+        # Which temperature: the request's, else the model's generation config's, else 1.0
+        temperature = body.get("temperature")
+        if temperature is None:
+            temperature = generation_kwargs["temperature"]
+        if temperature is None:
+            temperature = 1.0
+        temperature = float(temperature)
+        if not math.isfinite(temperature) or temperature < 0:
+            raise HTTPException(status_code=422, detail="`temperature` must be a finite number, 0 or more.")
+        generation_kwargs["temperature"] = temperature
+        # Sample unless the temperature is 0. `generate` ignores the temperature when `do_sample` is off.
+        generation_kwargs["do_sample"] = temperature > 0
         if body.get("top_p") is not None:
             generation_kwargs["top_p"] = float(body["top_p"])
         if body.get("seed") is not None:
@@ -1478,16 +1520,18 @@ class BaseHandler:
         # 32 video frames (Gemma 4's default) unless the template's arguments set it: some processors load them all
         kwargs: dict = {"num_frames": 32} if has_video else {}
         kwargs.update(self._chat_template_kwargs(body))
-        return engine.processor.apply_chat_template(
-            processor_inputs,
-            add_generation_prompt=True,
-            tools=self._normalize_tools(body.get("tools")),
-            return_tensors=None if engine.use_cb else "pt",
-            return_dict=True,
-            tokenize=True,
-            load_audio_from_video=engine.modality == Modality.MULTIMODAL and has_video,
-            **kwargs,
-        )
+        with tempfile.TemporaryDirectory() if has_video else contextlib.nullcontext() as video_dir:
+            self._resolve_media(processor_inputs, video_dir)
+            return engine.processor.apply_chat_template(
+                processor_inputs,
+                add_generation_prompt=True,
+                tools=self._normalize_tools(body.get("tools")),
+                return_tensors=None if engine.use_cb else "pt",
+                return_dict=True,
+                tokenize=True,
+                load_audio_from_video=engine.modality == Modality.MULTIMODAL and has_video,
+                **kwargs,
+            )
 
     @staticmethod
     def _normalize_tools(tools: list[dict] | None) -> list[dict] | None:
@@ -1501,6 +1545,56 @@ class BaseHandler:
             {"type": "function", "function": {k: v for k, v in t.items() if k != "type"}} if "function" not in t else t
             for t in tools
         ]
+
+    def fetch_safe_media(self, url: str) -> bytes:
+        """Downloads a media URL sent in a request with `safehttpx`, which only connects to public addresses and checks
+        every redirect the same way."""
+        import httpx2
+        import safehttpx
+        from fastapi import HTTPException
+
+        # Hugging Face hosts resolve to internal addresses inside its infrastructure (e.g. on Spaces)
+        trusted_hosts = ["hf.co", "huggingface.co", "*.hf.co", "*.huggingface.co", *self.allowed_media_domains]
+        try:
+            response = safehttpx.get_sync(url, domain_whitelist=trusted_hosts, follow_redirects=True, timeout=10)
+            response.raise_for_status()
+        except (ValueError, httpx2.HTTPError) as e:
+            raise HTTPException(status_code=400, detail=f"Could not fetch the media URL: {e}") from e
+        return response.content
+
+    @staticmethod
+    def _as_data_uri(media: str, media_type: str) -> str:
+        """Base64 media (or already a `data:` URI) as a `data:` URI, which the loading helpers only ever decode."""
+        if media.startswith("data:"):
+            return media
+        return f"data:{media_type}/;base64,{media}"
+
+    def _resolve_media(self, processor_inputs: list[dict], video_dir: str | None) -> None:
+        """Resolves the media of a request to their content, so that the processor's loading helpers don't: they
+        download a URL wherever it points and open a bare string as a local file when one exists at that path. A URL
+        is downloaded here, with `fetch_safe_media`: images and audios are passed as `data:` URIs, videos as files in
+        `video_dir`."""
+        from fastapi import HTTPException
+
+        for message in processor_inputs:
+            parts = message["content"] if isinstance(message["content"], list) else []
+            for part in parts:
+                if part["type"] not in ("image", "audio", "video"):
+                    continue
+                media = part.pop("url")
+                is_url = media.startswith(("http://", "https://"))
+                if part["type"] == "video":
+                    if not is_url:
+                        raise HTTPException(status_code=400, detail="A video must be an http(s) URL.")
+                    # The loaders pick a decoder from the extension
+                    extension = os.path.splitext(urlparse(media).path)[1]
+                    with tempfile.NamedTemporaryFile(dir=video_dir, suffix=extension, delete=False) as video_file:
+                        video_file.write(self.fetch_safe_media(media))
+                    part["path"] = video_file.name
+                    continue
+                if is_url:
+                    media = base64.b64encode(self.fetch_safe_media(media)).decode("ascii")
+                part["url"] = self._as_data_uri(media, part["type"])
 
     @staticmethod
     def get_processor_inputs_from_messages(messages: list[dict], modality: Modality) -> list[dict]:
