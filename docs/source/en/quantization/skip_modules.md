@@ -64,9 +64,11 @@ The argument's name depends on the method.
 
 Most methods match each entry in the skip list against the full module names from `model.named_modules()`, such as `model.layers.3.mlp.down_proj`. [HQQ](./hqq) is the exception and matches layer names exactly. An entry matches in one of three ways.
 
-- As a suffix. `mlp.down_proj` matches the down projection in every layer.
+- As a suffix of the module's name or of a module that contains it. `mlp.down_proj` matches the down projection in every layer, and `visual` matches every layer inside `model.visual`.
 - As a prefix that ends at a module boundary. `model.layers.1` matches `model.layers.1.mlp` but not `model.layers.11.mlp`.
 - As a regular expression with the same boundary. `model\.layers\.(0|1)` matches the first two layers.
+
+A suffix doesn't have to start at a `.`, so `gate` also matches `shared_expert_gate`. Use a longer name, like `model.visual.merger`, to narrow a match.
 
 Print the module names to find the right entries.
 
