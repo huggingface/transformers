@@ -514,6 +514,29 @@ def _find_state_pairs(ov_model: openvino.Model, sample_inputs: MutableMapping[st
     return pairs
 
 
+def _keep_sliding_window_states_whole(ov_model: openvino.Model, pairs: dict[str, str]) -> None:
+    """Return each sliding-window cache whole, instead of cut to the window.
+
+    The CPU plugin fuses a cache into SDPA only when the cache `Concat` feeds its state directly
+    (https://github.com/openvinotoolkit/openvino/issues/41300). Attention already reads the whole `Concat`, and the mask
+    takes the cached length from the state, so outputs are unchanged and sliding states grow like full ones.
+    """
+    for output_name in pairs.values():
+        cut = ov_model.output(output_name).get_node().input_value(0)
+        if (
+            cut.get_node().get_type_name() != "Gather"
+            or cut.get_node().input_value(0).get_node().get_type_name() != "Concat"
+        ):
+            continue
+        whole = cut.get_node().input_value(0)
+        whole.get_tensor().add_names(cut.get_names())
+        cut.get_tensor().set_names(set())
+        for target in list(cut.get_target_inputs()):
+            if target.get_node().get_type_name() == "Result":
+                target.replace_source_output(whole)
+    ov_model.validate_nodes_and_infer_types()
+
+
 def _fuse_state_reorder(ov_model: openvino.Model, state_input_names: list[str]) -> None:
     """Insert a ``beam_idx`` parameter and a batch-dim ``Gather`` in front of every state input.
 
@@ -529,6 +552,9 @@ def _fuse_state_reorder(ov_model: openvino.Model, state_input_names: list[str]) 
     ov_model.add_parameters([beam_idx])
     for input_name in state_input_names:
         state_port = ov_model.input(input_name)
+        # A scalar state, e.g. a sliding layer's token count, is shared by every beam
+        if state_port.get_partial_shape().rank.get_length() == 0:
+            continue
         consumers = state_port.get_target_inputs()
         gather = ov_ops.gather(state_port, beam_idx, ov_ops.constant(np.int64(_STATE_BATCH_DIM)))
         for consumer in consumers:
@@ -598,7 +624,7 @@ def _freeze_config_states(
     """Bake config-derived round-tripped tensors in as constants, removing them from ``pairs``.
 
     They are not per-sequence state, so there is nothing to reorder between beams or reset between prompts:
-    - tensors without a batch dim, e.g. Cohere2's scalar ``_sliding_window_tensor``
+    - tensors without a batch dim the graph returns unchanged, e.g. Cohere2's scalar ``_sliding_window_tensor``
     - tensors the graph returns unchanged whose leading dim is not the batch, e.g. a ring buffer's ``slots``
     """
     sample_leaves = get_leaf_tensors(sample_inputs)
@@ -611,13 +637,15 @@ def _freeze_config_states(
         sample = sample_leaves.get(input_name.partition(".")[2])
         if sample is None:
             continue
-        if sample.ndim > _STATE_BATCH_DIM:
-            # The frontend can put a `Convert` or `ConvertLike` between a returned input and its output
-            source = ov_model.output(pairs[input_name]).get_node().input_value(0).get_node()
-            while source.get_type_name() in ("Convert", "ConvertLike"):
-                source = source.input_value(0).get_node()
-            if source != parameter or batch is None or sample.shape[_STATE_BATCH_DIM] == batch:
-                continue
+        # The frontend can put a `Convert` or `ConvertLike` between a returned input and its output
+        source = ov_model.output(pairs[input_name]).get_node().input_value(0).get_node()
+        while source.get_type_name() in ("Convert", "ConvertLike"):
+            source = source.input_value(0).get_node()
+        # A tensor the graph updates, like a dynamic sliding layer's token count, is real state
+        if source != parameter:
+            continue
+        if sample.ndim > _STATE_BATCH_DIM and (batch is None or sample.shape[_STATE_BATCH_DIM] == batch):
+            continue
         constant = ov_ops.constant(sample.cpu().numpy())
         for consumer in port.get_target_inputs():
             consumer.replace_source_output(constant.output(0))
@@ -662,8 +690,19 @@ def _build_state_initializers(ov_model: openvino.Model, init_dims: dict[str, lis
         if update_is_static:
             dims = [update_shape[axis].get_length() if d == "batch" else d for axis, d in enumerate(dims)]
         info = variables[op.get_variable_id()].get_info()
-        info.data_shape = openvino.PartialShape([-1 if d in ("batch", "grow") else d for d in dims])
+        # A sliding layer's cache, cut back to the window from a dynamic-length concat, has a dynamic update the CPU
+        # plugin can't reorder into a static variable: keep such dims dynamic
+        info.data_shape = openvino.PartialShape(
+            [
+                -1 if d in ("batch", "grow") or (update_shape is not None and update_shape[axis].is_dynamic) else d
+                for axis, d in enumerate(dims)
+            ]
+        )
         variables[op.get_variable_id()].update(info)
+        if not dims:
+            # A scalar state, e.g. a sliding layer's token count, starts at zero
+            op.set_arguments([ov_ops.constant(0, dtype=op.get_output_element_type(0))])
+            continue
         # The growing dim's zero length is emitted as ``batch - batch`` rather than a literal
         # ``[0]``: the CPU plugin fuses single-consumer init subgraphs into
         # ``ReadValueWithSubgraph`` and re-infers the state descriptor from the init's static
@@ -740,6 +779,7 @@ def _make_stateful(
         return
 
     _align_state_pair_types(ov_model, pairs)
+    _keep_sliding_window_states_whole(ov_model, pairs)
     _fuse_state_reorder(ov_model, list(pairs))
     apply_make_stateful_transformation(ov_model, pairs)
     _build_state_initializers(ov_model, init_dims)
