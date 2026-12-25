@@ -733,8 +733,6 @@ class Sam3TrackerVideoProcessor(ProcessorMixin):
             inference_session.add_point_inputs(obj_idx, frame_idx, point_inputs)
             inference_session.remove_mask_inputs(obj_idx, frame_idx)  # Clear any mask inputs
 
-        inference_session.obj_with_new_inputs = obj_ids
-
     def process_new_mask_for_video_frame(
         self,
         inference_session: Sam3TrackerVideoInferenceSession,
@@ -796,8 +794,6 @@ class Sam3TrackerVideoProcessor(ProcessorMixin):
 
             inference_session.add_mask_inputs(obj_idx, frame_idx, mask_inputs)
             inference_session.remove_point_inputs(obj_idx, frame_idx)  # Clear any point inputs
-
-        inference_session.obj_with_new_inputs = obj_ids
 
 
 __all__ = ["Sam3TrackerVideoProcessor"]

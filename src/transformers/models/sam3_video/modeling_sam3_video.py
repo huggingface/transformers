@@ -177,6 +177,7 @@ class Sam3VideoInferenceSession:
 
         self.mask_inputs_per_obj = {}
         self.point_inputs_per_obj = {}
+        self.pending_inputs: set[tuple[int, int]] = set()
 
         # Persistent model outputs/history
         self.output_dict_per_obj = {}
@@ -257,10 +258,12 @@ class Sam3VideoInferenceSession:
         self.mask_inputs_per_obj[obj_idx][frame_idx] = inputs.to(
             self.inference_device, dtype=self.dtype, non_blocking=True
         )
+        self.pending_inputs.add((self.obj_idx_to_id(obj_idx), frame_idx))
 
     def remove_mask_inputs(self, obj_idx: int, frame_idx: int):
         """Remove mask inputs."""
         self.mask_inputs_per_obj[obj_idx].pop(frame_idx, None)
+        self.pending_inputs.discard((self.obj_idx_to_id(obj_idx), frame_idx))
 
     def remove_object(self, obj_id: int, strict: bool = False):
         """
@@ -282,6 +285,7 @@ class Sam3VideoInferenceSession:
 
         # Clean up prompt mapping
         self.obj_id_to_prompt_id.pop(obj_id, None)
+        self.pending_inputs = {key for key in self.pending_inputs if key[0] != obj_id}
 
         # If this is the only remaining object id, we simply reset the state.
         if len(self._obj_id_to_idx) == 1:
@@ -408,6 +412,7 @@ class Sam3VideoInferenceSession:
         self.obj_ids.clear()
         self.output_dict_per_obj.clear()
         self.frames_tracked_per_obj.clear()
+        self.pending_inputs.clear()
         # Note: cache and video data are preserved
 
         # Reset prompt mappings for objects (but keep prompts themselves)
@@ -420,6 +425,7 @@ class Sam3VideoInferenceSession:
         self.obj_ids.clear()
         self.output_dict_per_obj.clear()
         self.frames_tracked_per_obj.clear()
+        self.pending_inputs.clear()
         self.cache.clear_all()
 
         # Reset prompt mappings for objects (but keep prompts themselves)
@@ -432,6 +438,7 @@ class Sam3VideoInferenceSession:
         self.obj_ids = []
         self.output_dict_per_obj = {}
         self.frames_tracked_per_obj = {}
+        self.pending_inputs.clear()
 
         # Reset detection-tracking fusion state
         self.obj_id_to_score = {}
@@ -1457,8 +1464,6 @@ class Sam3VideoModel(Sam3VideoPreTrainedModel):
         for obj_id, mask in zip(new_obj_ids, new_obj_masks):
             obj_idx = inference_session.obj_id_to_idx(obj_id)
             inference_session.add_mask_inputs(obj_idx, frame_idx, mask.unsqueeze(0).unsqueeze(0))
-
-        inference_session.obj_with_new_inputs = list(new_obj_ids)
 
         self.tracker_model(
             inference_session=inference_session,
