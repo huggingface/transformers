@@ -1246,6 +1246,12 @@ def is_decord_available() -> bool:
 
 @lru_cache
 @_make_compile_constant
+def is_codec_video_prep_available() -> bool:
+    return _is_package_available("codec_video_prep")[0] and all(shutil.which(tool) for tool in ("ffmpeg", "ffprobe"))
+
+
+@lru_cache
+@_make_compile_constant
 def is_torchcodec_available() -> bool:
     return _is_package_available("torchcodec")[0]
 
@@ -2148,6 +2154,11 @@ pip install decord
 Please note that you may need to restart your runtime after installation.
 """
 
+CODEC_VIDEO_PREP_IMPORT_ERROR = """
+{0} requires `codec-video-prep` and the FFmpeg command-line tools. Install `codec-video-prep` with pip
+and make sure both `ffmpeg` and `ffprobe` are on PATH.
+"""
+
 TORCHCODEC_IMPORT_ERROR = """
 {0} requires the TorchCodec library, but it was not found in your environment. See https://github.com/meta-pytorch/torchcodec#installing-torchcodec to install it.
 Please note that you may need to restart your runtime after installation.
@@ -2487,6 +2498,7 @@ BACKENDS_MAPPING = OrderedDict(
         ("audio", (is_audio_available, AUDIO_IMPORT_ERROR)),
         ("av", (is_av_available, AV_IMPORT_ERROR)),
         ("bs4", (is_bs4_available, BS4_IMPORT_ERROR)),
+        ("codec_video_prep", (is_codec_video_prep_available, CODEC_VIDEO_PREP_IMPORT_ERROR)),
         ("cv2", (is_cv2_available, CV2_IMPORT_ERROR)),
         ("datasets", (is_datasets_available, DATASETS_IMPORT_ERROR)),
         ("decord", (is_decord_available, DECORD_IMPORT_ERROR)),
