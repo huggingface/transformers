@@ -17,12 +17,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import torch
 
 from ...decision import Question
 from ...decision.span_utils import DecisionSpanProcessor, _split_decision_spans
+from ...decision.target_utils import _prepare_target
 from ...feature_extraction_utils import BatchFeature
 
 
@@ -33,7 +34,7 @@ class ClmProcessor(DecisionSpanProcessor):
     def prepare_batch(
         prompts: Sequence[tuple[dict, list[Question]]],
         *,
-        targets: Sequence[Sequence[float]] | None = None,
+        targets: Sequence[Mapping[str, float] | Sequence[float]] | None = None,
         max_state_length: int | None = None,
         max_option_length: int | None = None,
         truncation: str = "error",
@@ -43,7 +44,8 @@ class ClmProcessor(DecisionSpanProcessor):
         Args:
             prompts (`Sequence[tuple[dict, list[Question]]]`):
                 One marked state and its marked options per prompt, from [`DecisionConfig.prepare_inputs`].
-            targets (`Sequence[Sequence[float]]`, *optional*):
+            targets (`Sequence[Mapping[str, float] | Sequence[float]]`, *optional*):
+                Supply option names mapped to probabilities (omitted options receive zero), or use the sequence format below.
                 One target distribution per question, with zero null probability first. Supplying targets builds a
                 pool of distinct candidates for the batch and returns labels and a mask of each question's options.
             max_state_length (`int`, *optional*):
@@ -90,6 +92,7 @@ class ClmProcessor(DecisionSpanProcessor):
             labels = input_ids.new_zeros((len(spans), len(pool)), dtype=torch.float32)
             option_mask = torch.zeros_like(labels, dtype=torch.bool)
             for row, (target, columns) in enumerate(zip(targets, option_columns, strict=True)):
+                target = _prepare_target(target, spans[row][2])
                 if len(target) != len(columns) + 1 or target[0] != 0:
                     raise ValueError("Expected zero null probability followed by one probability per option.")
                 indices = input_ids.new_tensor(columns)

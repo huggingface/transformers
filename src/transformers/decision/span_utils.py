@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
@@ -36,10 +36,10 @@ class DecisionSpanProcessor:
         self,
         requests: dict[str, Any] | str | Sequence[dict[str, Any] | str],
         *,
-        targets: Sequence[Sequence[float]] | None = None,
+        targets: Sequence[Mapping[str, float] | Sequence[float]] | None = None,
         **kwargs,
     ) -> BatchFeature:
-        """Prepare one forward batch. Supply null-first target distributions to include training labels."""
+        """Prepare one forward batch. Supply named or null-first target distributions to include training labels."""
         if isinstance(requests, (dict, str)):
             requests = [requests]
 
@@ -50,7 +50,7 @@ class DecisionSpanProcessor:
     def prepare_batch(
         prompts: Sequence[tuple[dict, list[Question]]],
         *,
-        targets: Sequence[Sequence[float]] | None = None,
+        targets: Sequence[Mapping[str, float] | Sequence[float]] | None = None,
     ) -> BatchFeature:
         """Build model inputs from rendered prompts and optional target distributions."""
         raise NotImplementedError
