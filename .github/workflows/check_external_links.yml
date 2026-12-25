@@ -1,0 +1,66 @@
+name: Check external links
+
+# Checks every external link in the docs on PRs that change the docs. A broken
+# link shows up as a warning and never fails the PR, because an external site
+# can break a link that the PR didn't touch.
+
+on:
+  pull_request:
+    paths:
+      - "docs/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check-external-links:
+    name: External links (warnings only, not caused by this PR)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version-file: .python-version
+
+      - name: Install doc-builder
+        run: |
+          pip install git+https://github.com/huggingface/doc-builder.git@main
+
+      - name: Check external links
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          status=0
+          doc-builder check-links docs/source/en --check-external --format list > link-report.txt || status=$?
+          cat link-report.txt
+
+          # Turn each broken external link into a warning on its file and line.
+          broken=0
+          while IFS= read -r line; do
+            file=${line%%:*}
+            rest=${line#*:}
+            message=${rest#* - }
+            message=${message//%/%25}
+            echo "::warning file=$file,line=${rest%% - *},title=Broken external link::$message"
+            broken=$((broken + 1))
+          done < <(sed '/Could not verify/q' link-report.txt | grep -E '^[^ ]+:[0-9]+ - https?://' || true)
+
+          {
+            echo '## External link check'
+            echo '```'
+            cat link-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$status" -ne 0 ] && [ "$broken" -eq 0 ]; then
+            echo "::error::check-links failed without listing a broken external link. See the log above."
+            exit 1
+          fi

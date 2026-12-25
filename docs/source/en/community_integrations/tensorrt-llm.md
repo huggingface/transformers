@@ -33,7 +33,7 @@ from tensorrt_llm._torch.auto_deploy import LLM
 llm = LLM(model="meta-llama/Llama-3.2-1B")
 ```
 
-TensorRT-LLM extracts the model graph with `torch.export` and applies optimizations. It replaces Transformers attention with TensorRT-LLM [attention kernels](https://github.com/NVIDIA/TensorRT-LLM/tree/main/tensorrt_llm/_torch/attention_backend) and compiles the model into an optimized execution backend.
+TensorRT-LLM extracts the model graph with `torch.export` and applies optimizations. It replaces Transformers attention with TensorRT-LLM [attention kernels](https://github.com/NVIDIA/TensorRT-LLM/tree/main/tensorrt_llm/_torch/attention/backends) and compiles the model into an optimized execution backend.
 
 ## Resources
 
