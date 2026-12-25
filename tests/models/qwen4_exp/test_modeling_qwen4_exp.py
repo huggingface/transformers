@@ -18,6 +18,7 @@ import os
 import tempfile
 import unittest
 
+import pytest
 from huggingface_hub.errors import StrictDataclassClassValidationError
 
 from transformers import DataCollatorWithFlattening, is_torch_available
@@ -658,3 +659,14 @@ class Qwen4ExpVisionText2TextModelTest(VLMModelTest, UnittestCompatMixin):
             expected = base_model(input_ids=input_ids, use_cache=False).last_hidden_state
             actual = conditional_model.model(input_ids=input_ids, use_cache=False).last_hidden_state
         torch.testing.assert_close(actual, expected)
+
+    @pytest.mark.torch_compile_test
+    def test_vision_tower_no_repeat_interleave_graph_break(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Qwen4ExpModel(config).to(torch_device).eval()
+        with torch.no_grad():
+            explanation = torch._dynamo.explain(model.visual)(
+                inputs_dict["pixel_values"], grid_thw=inputs_dict["image_grid_thw"]
+            )
+        frames = [b.user_stack[-1].name for b in explanation.break_reasons]
+        self.assertNotIn("get_vision_interpolation_indices_and_weights", frames)

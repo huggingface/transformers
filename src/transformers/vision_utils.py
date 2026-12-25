@@ -235,6 +235,8 @@ def get_vision_interpolation_indices_and_weights(
     align_corners: bool = False,
     spatial_merge_size: int = 1,
     padding: str = "border",
+    num_patches: int | None = None,
+    *,
     kwargs: dict | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-patch gather indices/weights that resample a square learned `(num_grid_per_side,
@@ -255,6 +257,7 @@ def get_vision_interpolation_indices_and_weights(
         mode: `"bilinear"` or `"bicubic"`.
         align_corners: matches the corresponding `F.interpolate` flag.
         spatial_merge_size: merge block size; `1` keeps raster patch order.
+        num_patches: optional total `sum(t * h * w)`.
         kwargs: optional caller kwargs — if it contains both `"interp_indices"` and `"interp_weights"`
             they are popped and returned.
 
@@ -273,11 +276,12 @@ def get_vision_interpolation_indices_and_weights(
     device = grid_thw.device
 
     counts = grid_thw[:, 0] * grid_thw[:, 1] * grid_thw[:, 2]
-    heights = torch.repeat_interleave(grid_thw[:, 1], counts)
-    widths = torch.repeat_interleave(grid_thw[:, 2], counts)
-    starts = torch.repeat_interleave(F.pad(counts.cumsum(0)[:-1], (1, 0)), counts)
+    heights = torch.repeat_interleave(grid_thw[:, 1], counts, output_size=num_patches)
+    widths = torch.repeat_interleave(grid_thw[:, 2], counts, output_size=num_patches)
+    starts = torch.repeat_interleave(F.pad(counts.cumsum(0)[:-1], (1, 0)), counts, output_size=num_patches)
     # Position within a single frame's flat patch sequence (0 .. h*w-1), repeating across the t frames.
-    within = (torch.arange(counts.sum(), device=device) - starts) % (heights * widths)
+    total = counts.sum() if num_patches is None else num_patches
+    within = (torch.arange(total, device=device) - starts) % (heights * widths)
     # Decode `within` into (row, col): raster order when merge == 1, else spatial-merge-block order
     # (block_row, block_col, in_row, in_col) — the inverse of qwen/glm-style merge reordering.
     blocks_w = widths // merge
