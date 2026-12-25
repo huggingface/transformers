@@ -625,17 +625,19 @@ class T5ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, 
 
     def test_resize_embeddings_keeps_separate_lm_head(self):
         # Like the flan-t5 checkpoints, whose `lm_head` has other values than the embeddings
-        config = self.model_tester.get_config()
-        model = T5ForConditionalGeneration(config)
+        model = T5ForConditionalGeneration(self.model_tester.get_config())
         model.lm_head.weight = torch.nn.Parameter(model.shared.weight + 1)
         lm_head = model.lm_head.weight.detach().clone()
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             model.save_pretrained(tmp_dir)
-            model = T5ForConditionalGeneration.from_pretrained(tmp_dir)
+            loaded_model = T5ForConditionalGeneration.from_pretrained(tmp_dir)
+        # The other way to have a separate `lm_head`: untie it by hand
+        model.config.tie_word_embeddings = False
 
-        model.resize_token_embeddings(config.vocab_size + 2)
-        torch.testing.assert_close(model.lm_head.weight[: config.vocab_size], lm_head)
+        for model in (loaded_model, model):
+            model.resize_token_embeddings(len(lm_head) + 2)
+            torch.testing.assert_close(model.lm_head.weight[: len(lm_head)], lm_head)
 
     def test_with_lm_head(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()

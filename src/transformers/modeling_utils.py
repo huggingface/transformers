@@ -2569,13 +2569,11 @@ class PreTrainedModel(
         `source` is missing in the checkpoint while `target` exists, we *swap* source and target so we can still
         tie everything to the parameter that actually exists.
         """
-        # In this case, the keys stored in `all_tied_weights_keys` are already correct
-        if not recompute_mapping:
-            tied_keys = self.all_tied_weights_keys
-        else:
-            tied_keys = self.get_expanded_tied_weights_keys(all_submodels=True)
+        # Otherwise, the keys stored in `all_tied_weights_keys` are already correct
+        if recompute_mapping:
+            self.all_tied_weights_keys = self.get_expanded_tied_weights_keys(all_submodels=True)
 
-        tied_keys = list(tied_keys.items())
+        tied_keys = list(self.all_tied_weights_keys.items())
         for i, (target_param_name, source_param_name) in enumerate(tied_keys):
             # This is `from_pretrained` -> let's check symmetrically in case the source key is not present
             if missing_keys is not None:
@@ -2714,8 +2712,10 @@ class PreTrainedModel(
         self.config.get_text_config().vocab_size = vocab_size
         self.vocab_size = vocab_size
 
-        # Tie weights again if needed. Do not recompute the mapping, as the config may ask to tie an `lm_head` that
-        # `from_pretrained` kept separate because its values differ in the checkpoint (e.g. flan-t5)
+        # Tie weights again if the config still asks for it, but not an `lm_head` that `from_pretrained` kept separate
+        # because its values differ in the checkpoint (e.g. flan-t5)
+        config_tied_keys = self.get_expanded_tied_weights_keys(all_submodels=True)
+        self.all_tied_weights_keys = {k: v for k, v in self.all_tied_weights_keys.items() if k in config_tied_keys}
         self.tie_weights(recompute_mapping=False)
 
         return model_embeds
