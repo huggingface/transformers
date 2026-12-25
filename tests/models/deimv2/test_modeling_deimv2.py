@@ -334,6 +334,25 @@ class Deimv2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_deimv2_object_detection_head_model(*config_and_inputs)
 
+    @parameterized.expand([True, False])
+    def test_auxiliary_box_and_corner_alignment(self, use_dense_one_to_one):
+        config, pixel_values, _, labels = self.model_tester.prepare_config_and_inputs()
+        config.use_dense_one_to_one = use_dense_one_to_one
+        config.num_denoising = 10
+        model = Deimv2ForObjectDetection(config).to(torch_device).train()
+        outputs = model(pixel_values=pixel_values, labels=labels)
+
+        num_denoising = outputs.denoising_meta_values["dn_num_split"][0]
+        first_layer = outputs.auxiliary_outputs[0]
+        torch.testing.assert_close(
+            first_layer["pred_boxes"], outputs.intermediate_reference_points[:, 1, num_denoising:].clamp(0, 1)
+        )
+        torch.testing.assert_close(
+            first_layer["pred_corners"], outputs.intermediate_predicted_corners[:, 0, num_denoising:]
+        )
+        self.assertIn(f"loss_mal_dn_{config.decoder_layers}", outputs.loss_dict)
+        self.assertNotIn(f"loss_fgl_dn_{config.decoder_layers}", outputs.loss_dict)
+
     @unittest.skip(
         reason="Deimv2 is a vision model but inputs_embeds is in the forward signature (inherited from D-FINE)"
     )
