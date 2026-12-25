@@ -102,7 +102,7 @@ Understanding these saves everyone time — most of what we close as not-a-vulne
 - pinning a specific, reviewed revision,
 - enabling remote-code execution (`trust_remote_code=True`) only for repositories whose modeling files you have inspected.
 
-We *will* treat as a vulnerability anything that breaks one of these protections — e.g. code executing despite `safetensors`-only loading, or a pinned revision being bypassed.
+We *will* treat as a vulnerability anything that breaks one of these protections — e.g. code executing despite `safetensors`-only loading.
 
 **Chat templates are rendered in a sandbox.** `apply_chat_template` renders templates in a sandboxed Jinja environment so that a template from an untrusted repository cannot run code on your machine. An escape from that sandbox (running code, reading files, or reaching Python objects outside the template's inputs) is in scope. A template that renders a misleading prompt, loops, or uses excessive memory is not.
 
@@ -113,7 +113,7 @@ We *will* treat as a vulnerability anything that breaks one of these protections
 We treat as vulnerabilities issues in the **published package code** — the library's own API surface — that an attacker can trigger without the victim having opted into a documented risk. For example:
 
 - code execution, memory corruption, or file access reachable through a normal API call on input that is **not** an untrusted model/artifact the user chose to load;
-- a control we advertise being bypassed (e.g. code running despite `safetensors`-only loading, an escape from the chat-template sandbox, or a pinned revision being ignored);
+- a control we advertise being bypassed (e.g. code running despite `safetensors`-only loading, an escape from the chat-template sandbox);
 - exposure or mishandling of credentials, tokens, or another user's data by the library;
 - CI/CD or supply-chain issues in this repository.
 
