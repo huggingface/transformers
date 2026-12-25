@@ -27,7 +27,7 @@ from ...modeling_outputs import (
     ModelOutput,
 )
 from ...modeling_utils import PreTrainedModel
-from ...utils import auto_docstring, logging
+from ...utils import auto_docstring, is_torchdynamo_compiling, logging
 from .configuration_levit import LevitConfig
 
 
@@ -185,7 +185,8 @@ class LevitAttention(nn.Module):
             self.attention_bias_cache = {}  # clear ab cache
 
     def get_attention_biases(self, device):
-        if self.training:
+        # Under torch.compile the cached tensor would be a graph output, which CUDA graphs overwrite on the next replay
+        if self.training or is_torchdynamo_compiling():
             return self.attention_biases[:, self.attention_bias_idxs]
         else:
             device_key = str(device)
@@ -264,7 +265,8 @@ class LevitAttentionSubsample(nn.Module):
             self.attention_bias_cache = {}  # clear ab cache
 
     def get_attention_biases(self, device):
-        if self.training:
+        # Under torch.compile the cached tensor would be a graph output, which CUDA graphs overwrite on the next replay
+        if self.training or is_torchdynamo_compiling():
             return self.attention_biases[:, self.attention_bias_idxs]
         else:
             device_key = str(device)
