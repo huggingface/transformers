@@ -23,6 +23,7 @@ Chronos-3 also supports optional text steering by prepending precomputed text em
 
 ## Usage tips
 
+- Original `amazon/chronos-3-*` checkpoints use non-canonical config/weight names. Convert a checkpoint first with `src/transformers/models/chronos3/convert_chronos3_original_to_hf.py` (and pass `--output_dir` to `from_pretrained(...)`) until converted Hub checkpoints are published.
 - For text-conditioned forecasting, compute embeddings externally and pass them via `text_embeds`, `text_mask`, `scale_hints`, and `row_tags`. The text encoder is not bundled inside the Chronos-3 checkpoint.
 - Use `group_ids` to group target and covariate series that should attend to each other through group self-attention.
 - Pass `aggregation_mask` on models with `use_aggregation_head=True` to obtain sum, max, and min quantile forecasts over subsets of forecast steps.
