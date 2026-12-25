@@ -16,7 +16,7 @@
 # Copyright 2026 Qi Li and Xinchao Wang.
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -30,6 +30,7 @@ from ...activations import ACT2FN
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...decision import DecisionConfig, DecisionMixin, Question, process_scores
 from ...decision.span_utils import DecisionSpanProcessor, _split_decision_spans
+from ...decision.target_utils import _prepare_target
 from ...feature_extraction_utils import BatchFeature
 from ...modeling_utils import PreTrainedModel
 from ...utils import ModelOutput, auto_docstring, can_return_tuple
@@ -435,7 +436,7 @@ class JevaProcessor(DecisionSpanProcessor):
     def prepare_batch(
         prompts: Sequence[tuple[dict, list[Question]]],
         *,
-        targets: Sequence[Sequence[float]] | None = None,
+        targets: Sequence[Mapping[str, float] | Sequence[float]] | None = None,
         max_state_length: int | None = None,
         max_option_length: int | None = None,
         truncation: str = "error",
@@ -447,7 +448,8 @@ class JevaProcessor(DecisionSpanProcessor):
         Args:
             prompts (`Sequence[tuple[dict, list[Question]]]`):
                 One marked state and its marked options per prompt, from [`DecisionConfig.prepare_inputs`].
-            targets (`Sequence[Sequence[float]]`, *optional*):
+            targets (`Sequence[Mapping[str, float] | Sequence[float]]`, *optional*):
+                Supply option names mapped to probabilities (omitted options receive zero), or use the sequence format below.
                 One target distribution per question, with null probability first. Supplies labels and coverage flags.
             max_state_length (`int`, *optional*):
                 Maximum length of each state span, in tokens.
@@ -475,6 +477,7 @@ class JevaProcessor(DecisionSpanProcessor):
             num_options = batch["num_options"]
             labels = []
             for target, question in zip(targets, questions, strict=True):
+                target = _prepare_target(target, question)
                 if len(target) != len(question.options) + 1:
                     raise ValueError("Expected a null probability followed by one probability per option.")
                 if target[0] != 0 and not question.allow_null:
