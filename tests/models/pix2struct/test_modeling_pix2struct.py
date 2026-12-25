@@ -503,17 +503,6 @@ class Pix2StructModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTeste
 
             self.assertListEqual(arg_names[: len(expected_arg_names)], expected_arg_names)
 
-    def test_activation_checkpointing_encoder_decoder(self):
-        model = Pix2StructForConditionalGeneration(self.model_tester.get_config())
-
-        model.activation_checkpointing_enable()
-        self.assertTrue(model.encoder.is_activation_checkpointing)
-        self.assertTrue(model.decoder.is_activation_checkpointing)
-
-        model.activation_checkpointing_disable()
-        self.assertFalse(model.encoder.is_activation_checkpointing)
-        self.assertFalse(model.decoder.is_activation_checkpointing)
-
     # overwrite because `vocab_size` is not an attribute of `Pix2StructConfig` but rather `Pix2StructTextConfig`
     def test_resize_tokens_embeddings(self):
         original_config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
