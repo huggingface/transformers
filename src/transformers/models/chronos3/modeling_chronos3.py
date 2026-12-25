@@ -28,14 +28,13 @@ import torch.nn.functional as F
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
+from ...integrations import use_kernel_forward_from_hub
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple
-from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from .configuration_chronos3 import Chronos3Config
@@ -334,32 +333,6 @@ def rotate_half(x):
     return torch.cat((-x2, x1), dim=-1)
 
 
-@use_kernel_forward_from_hub("rotary_pos_emb")
-def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
-    """Applies Rotary Position Embedding to the query and key tensors.
-
-    Args:
-        q (`torch.Tensor`): The query tensor.
-        k (`torch.Tensor`): The key tensor.
-        cos (`torch.Tensor`): The cosine part of the rotary embedding.
-        sin (`torch.Tensor`): The sine part of the rotary embedding.
-        unsqueeze_dim (`int`, *optional*, defaults to 1):
-            The 'unsqueeze_dim' argument specifies the dimension along which to unsqueeze cos[position_ids] and
-            sin[position_ids] so that they can be properly broadcasted to the dimensions of q and k. For example, note
-            that cos[position_ids] and sin[position_ids] have the shape [batch_size, seq_len, head_dim]. Then, if q and
-            k have the shape [batch_size, heads, seq_len, head_dim], then setting unsqueeze_dim=1 makes
-            cos[position_ids] and sin[position_ids] broadcastable to the shapes of q and k. Similarly, if q and k have
-            the shape [batch_size, seq_len, heads, head_dim], then set unsqueeze_dim=2.
-    Returns:
-        `tuple(torch.Tensor)` comprising of the query and key tensors rotated using the Rotary Position Embedding.
-    """
-    cos = cos.unsqueeze(unsqueeze_dim)
-    sin = sin.unsqueeze(unsqueeze_dim)
-    q_embed = (q * cos) + (rotate_half(q) * sin)
-    k_embed = (k * cos) + (rotate_half(k) * sin)
-    return q_embed, k_embed
-
-
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     """
     This is the equivalent of torch.repeat_interleave(x, dim=1, repeats=n_rep). The hidden states go from (batch,
@@ -397,39 +370,28 @@ def eager_attention_forward(
     return attn_output, attn_weights
 
 
-@use_kernelized_func(apply_rotary_pos_emb)
 class Chronos3Attention(nn.Module):
-    """Multi-head attention with QK-RMSNorm, no `1/sqrt(head_dim)` scaling, and optional LogN query scaling."""
+    """Multi-head attention with QK-RMSNorm, unit scale, and optional LogN query scaling."""
 
     def __init__(self, config: Chronos3Config, layer_idx: int | None = None, use_logn: bool = True):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
-        self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
-        self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
-        self.scaling = 1.0
-        self.attention_dropout = config.attention_dropout
-        # Key difference from ApertusAttention: non-causal encoder attention with unit scale (folded into QK-norm).
-        self.is_causal = False
-
-        self.q_proj = nn.Linear(
-            config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
-        )
-        self.k_proj = nn.Linear(
-            config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
-        )
-        self.v_proj = nn.Linear(
-            config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
-        )
-        self.o_proj = nn.Linear(
-            config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
-        )
-        self.q_norm = Chronos3RMSNorm(self.head_dim, config.rms_norm_eps)
-        self.k_norm = Chronos3RMSNorm(self.head_dim, config.rms_norm_eps)
+        self.head_dim = config.head_dim
         self.num_heads = config.num_attention_heads
+        self.attention_dropout = config.attention_dropout
+        self.is_causal = False
+        self.scaling = 1.0
+
+        inner_dim = self.num_heads * self.head_dim
+        self.q_proj = nn.Linear(config.hidden_size, inner_dim, bias=config.attention_bias)
+        self.k_proj = nn.Linear(config.hidden_size, inner_dim, bias=config.attention_bias)
+        self.v_proj = nn.Linear(config.hidden_size, inner_dim, bias=config.attention_bias)
+        self.o_proj = nn.Linear(inner_dim, config.hidden_size, bias=config.attention_bias)
+        self.q_norm = Chronos3RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = Chronos3RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.logn_gain = nn.Parameter(torch.ones(self.num_heads)) if use_logn else None
 
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,

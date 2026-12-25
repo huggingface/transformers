@@ -32,7 +32,6 @@ from ...processing_utils import Unpack
 from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple, logging
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
-from ..apertus.modeling_apertus import ApertusAttention
 from ..llama.modeling_llama import (
     LlamaRMSNorm,
     LlamaRotaryEmbedding,
@@ -504,15 +503,26 @@ class Chronos3SeriesPhase(nn.Module):
             return torch.cat((cos, cos), dim=-1), torch.cat((sin, sin), dim=-1)
 
 
-class Chronos3Attention(ApertusAttention):
-    """Multi-head attention with QK-RMSNorm, no `1/sqrt(head_dim)` scaling, and optional LogN query scaling."""
+class Chronos3Attention(nn.Module):
+    """Multi-head attention with QK-RMSNorm, unit scale, and optional LogN query scaling."""
 
     def __init__(self, config: Chronos3Config, layer_idx: int | None = None, use_logn: bool = True):
-        super().__init__(config, layer_idx=layer_idx)
-        # Key difference from ApertusAttention: non-causal encoder attention with unit scale (folded into QK-norm).
+        super().__init__()
+        self.config = config
+        self.layer_idx = layer_idx
+        self.head_dim = config.head_dim
+        self.num_heads = config.num_attention_heads
+        self.attention_dropout = config.attention_dropout
         self.is_causal = False
         self.scaling = 1.0
-        self.num_heads = config.num_attention_heads
+
+        inner_dim = self.num_heads * self.head_dim
+        self.q_proj = nn.Linear(config.hidden_size, inner_dim, bias=config.attention_bias)
+        self.k_proj = nn.Linear(config.hidden_size, inner_dim, bias=config.attention_bias)
+        self.v_proj = nn.Linear(config.hidden_size, inner_dim, bias=config.attention_bias)
+        self.o_proj = nn.Linear(inner_dim, config.hidden_size, bias=config.attention_bias)
+        self.q_norm = Chronos3RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = Chronos3RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.logn_gain = nn.Parameter(torch.ones(self.num_heads)) if use_logn else None
 
     def forward(
