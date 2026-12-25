@@ -107,8 +107,19 @@ class JevaForDecisionTest(DecisionHeadTesterMixin, unittest.TestCase):
 
     def test_option_chunking(self):
         model = JevaForDecision(self.config).eval()
-        output = model(**self.inputs)
-        chunked = model(**self.inputs, option_chunk_size=2)
+        processor = JevaProcessor(self.tokenizer, self.decision_config)
+        options = ["short", "a much longer candidate description", "medium length"]
+        request = {
+            "state": "An invoice",
+            "questions": {"intent": {"type": "choice", "criteria": dict.fromkeys(options)}},
+        }
+        inputs = processor(request, targets=[{"short": 0.6, "medium length": 0.4}])
+        output = model(**inputs)
+        chunked = model(**inputs, option_chunk_size=2)
+        weight = model.option_proj.weight
+        torch.testing.assert_close(
+            torch.autograd.grad(chunked.loss, weight)[0], torch.autograd.grad(output.loss, weight)[0]
+        )
         torch.testing.assert_close(chunked.loss, output.loss)
         torch.testing.assert_close(chunked.logits, output.logits)
         torch.testing.assert_close(chunked.coverage_logits, output.coverage_logits)

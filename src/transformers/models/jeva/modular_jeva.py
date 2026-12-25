@@ -380,12 +380,17 @@ class JevaForDecision(DecisionMixin, JevaPreTrainedModel):
         if option_position_ids is not None:
             option_inputs["position_ids"] = option_position_ids
         state = self._encode(state_inputs, **kwargs)
-        chunk_size = option_chunk_size or option_inputs["input_ids"].shape[0]
-        option_embeddings = []
-        for start in range(0, option_inputs["input_ids"].shape[0], chunk_size):
-            chunk = {key: value[start : start + chunk_size] for key, value in option_inputs.items()}
-            option_embeddings.append(self._encode(chunk, **kwargs))
-        flat_options = torch.cat(option_embeddings)
+        if option_chunk_size is None or option_chunk_size >= option_input_ids.shape[0]:
+            flat_options = self._encode(option_inputs, **kwargs)
+        else:
+            # Group similar lengths, trim only right padding, then restore the original candidate order.
+            lengths, order = option_attention_mask.sum(-1).sort(descending=True)
+            widths = lengths[::option_chunk_size].tolist()
+            option_embeddings = []
+            for indices, width in zip(order.split(option_chunk_size), widths):
+                chunk = {key: value[:, :width].index_select(0, indices) for key, value in option_inputs.items()}
+                option_embeddings.append(self._encode(chunk, **kwargs))
+            flat_options = torch.cat(option_embeddings).index_select(0, order.argsort())
         offsets = num_options.cumsum(0) - num_options
         indices = offsets[:, None] + torch.arange(option_mask.shape[1], device=num_options.device)[None, :]
         options = flat_options[indices.clamp(max=flat_options.shape[0] - 1)]
