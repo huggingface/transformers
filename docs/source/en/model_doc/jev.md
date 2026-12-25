@@ -91,7 +91,8 @@ half the ranked probability score for ordered Score questions.
 
 Call [`JevProcessor`] with one target distribution per question. JEV accepts one rendered prompt per batch.
 If the template renders a separate prompt for each question, train on one question at a time.
-Start each target with zero for the null option, followed by the probabilities in the order the options appear.
+Pass a dictionary keyed by option name. The processor orders the probabilities and assigns zero to omitted options.
+You can also pass a sequence starting with zero for the null option, followed by probabilities in option order.
 For yes/no questions, the checkpoint sets this order in `config.noul_options`.
 
 ```python
@@ -99,8 +100,7 @@ refund_request = {"state": request["state"], "questions": {"refund": request["qu
 
 model.train()
 probabilities = {"true": 0.9, "false": 0.1}
-target = [0.0] + [probabilities[option] for option in config.noul_options]
-batch = decision_processor(refund_request, targets=[target])
+batch = decision_processor(refund_request, targets=[probabilities])
 outputs = model(**batch.to(model.device))
 outputs.loss.backward()
 ```

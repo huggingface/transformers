@@ -11,9 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from ...decision import DecisionProcessor, Question
+from ...decision.target_utils import _prepare_target
 from ...feature_extraction_utils import BatchFeature
 from ...utils import is_torch_available
 
@@ -29,7 +30,7 @@ class JevProcessor(DecisionProcessor):
     def prepare_batch(
         prompts: Sequence[tuple[dict, list[Question]]],
         *,
-        targets: Sequence[Sequence[float]] | None = None,
+        targets: Sequence[Mapping[str, float] | Sequence[float]] | None = None,
     ) -> BatchFeature:
         """Prepare a batch of rendered prompts for the model's forward pass.
 
@@ -37,7 +38,8 @@ class JevProcessor(DecisionProcessor):
             prompts (`Sequence[tuple[dict, list[Question]]]`):
                 Tokenized prompts and their parsed questions, as returned by
                 [`DecisionConfig.prepare_inputs`]. JEV takes one prompt, which can contain several questions.
-            targets (`Sequence[Sequence[float]]`, *optional*):
+            targets (`Sequence[Mapping[str, float] | Sequence[float]]`, *optional*):
+                Supply option names mapped to probabilities (omitted options receive zero), or use the sequence format below.
                 One probability distribution per question in prompt order. Each starts with the null probability,
                 followed by the probabilities of the options in question order. JEV requires zero null probability.
                 If omitted, the returned inputs contain no labels.
@@ -61,7 +63,8 @@ class JevProcessor(DecisionProcessor):
                 raise ValueError("Expected one target distribution per question.")
 
             labels = []
-            for target, count in zip(targets, counts):
+            for target, question, count in zip(targets, questions, counts):
+                target = _prepare_target(target, question)
                 if len(target) != count + 1:
                     raise ValueError("Expected a null probability followed by one probability per option.")
                 if target[0] != 0:

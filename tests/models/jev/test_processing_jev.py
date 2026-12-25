@@ -47,3 +47,12 @@ class JevProcessorTest(unittest.TestCase):
             batch.question_type_ids.tolist(), [[Question.questions_types.index(kind) for kind in ("choice", "score")]]
         )
         torch.testing.assert_close(batch.labels, torch.tensor([[1.0, 0.0, 0.25, 0.75, 0.0]]))
+
+        named = processor(request, targets=[{"tracking": 0.42, "refund": 0.58}, [0.0, 0.25, 0.75, 0.0]])
+        torch.testing.assert_close(named.labels, torch.tensor([[0.58, 0.42, 0.25, 0.75, 0.0]]))
+        sparse = processor(request, targets=[{"refund": 1.0}, [0.0, 0.25, 0.75, 0.0]])
+        torch.testing.assert_close(sparse.labels, batch.labels)
+
+        for target in ({"typo": 1.0}, {"refund": 0.5}, {"refund": -0.1, "tracking": 1.1}, {"refund": float("nan")}):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                processor(request, targets=[target, [0.0, 0.25, 0.75, 0.0]])

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ..feature_extraction_utils import BatchFeature
@@ -44,7 +44,7 @@ class DecisionProcessor(ABC):
     def prepare_batch(
         prompts: Sequence[tuple[dict, list[Question]]],
         *,
-        targets: Sequence[Sequence[float]] | None = None,
+        targets: Sequence[Mapping[str, float] | Sequence[float]] | None = None,
     ) -> BatchFeature:
         """Build model inputs from rendered prompts and optional targets in question order."""
         raise NotImplementedError
@@ -53,10 +53,15 @@ class DecisionProcessor(ABC):
         self,
         requests: dict[str, Any] | str | Sequence[dict[str, Any] | str],
         *,
-        targets: Sequence[Sequence[float]] | None = None,
+        targets: Sequence[Mapping[str, float] | Sequence[float]] | None = None,
         **kwargs,
     ) -> BatchFeature:
-        """Render requests and prepare a batch. Pass targets to include training labels."""
+        """Render requests and prepare a batch.
+
+        Supply one target per rendered question, either a mapping from option names to probabilities
+        or a sequence starting with the null probability followed by probabilities in option order.
+        Missing options in a mapping receive zero probability.
+        """
         if isinstance(requests, (dict, str)):
             requests = [requests]
 
