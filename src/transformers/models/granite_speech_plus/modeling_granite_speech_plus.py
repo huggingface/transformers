@@ -97,6 +97,7 @@ class GraniteSpeechPlusPreTrainedModel(PreTrainedModel):
     _supports_flash_attn = False  # `blip_2_qformer` dependency does not allow for this
     _supports_sdpa = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
 
     def _init_weights(self, module: nn.Module):
         """Initialize the weights."""

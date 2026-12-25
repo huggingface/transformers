@@ -392,6 +392,7 @@ class Lfm3VlPreTrainedModel(PreTrainedModel):
     _can_compile_fullgraph = True
     _supports_flex_attn = True
     _supports_attention_backend = True
+    _supports_continuous_batching = False
     _no_split_modules = ["Lfm3VlVisionLayer"]
 
 

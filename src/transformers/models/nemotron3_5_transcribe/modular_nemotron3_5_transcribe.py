@@ -331,6 +331,7 @@ class Nemotron3_5TranscribeAudioModelOutput(BaseModelOutputWithPooling):
 
 
 class Nemotron3_5TranscribePreTrainedModel(AudioFlamingo3PreTrainedModel):
+    _supports_continuous_batching = False
     _no_split_modules = None
     _keys_to_ignore_on_load_unexpected = [
         r"^llm\.mtp\.",

@@ -214,6 +214,8 @@ class KyutaiSpeechToTextFeatureExtractor(EncodecFeatureExtractor):
 
 
 class KyutaiSpeechToTextPreTrainedModel(MoshiPreTrainedModel):
+    _supports_continuous_batching = False
+
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, KyutaiSpeechToTextEmbeddings):

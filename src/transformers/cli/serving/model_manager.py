@@ -92,7 +92,8 @@ class EngineClient:
 
     - the requests queue, shared by all the API servers;
     - its own results queue;
-    - its API server's id: its requests' ids carry it, so the model's process knows which results queue to use.
+    - its API server's id: its requests' ids carry it, so the model's process knows which results queue to use;
+    - whether the model generates with continuous batching, as its process decided once it loaded.
 
         API server 0 --+                                   +--> results 0 --> API server 0
         API server 1 --+--> requests --> model's process --+--> results 1 --> API server 1
@@ -104,7 +105,8 @@ class EngineClient:
         generation_state (`GenerationState`, *optional*): How the model generates.
         timeout (`float`, *optional*, defaults to -1): Seconds without requests before the process stops. -1: never.
         connection (`tuple`, *optional*): With several API servers, this one's connection to their shared process
-            (see above): the requests queue, its results queue, and its id.
+            (see above): the requests queue, its results queue, its id, and whether the model generates with
+            continuous batching.
     """
 
     def __init__(
@@ -119,6 +121,7 @@ class EngineClient:
         self.results_queue: Any = None
         self.api_server_id = 0
         self.managed_process: multiprocessing.process.BaseProcess | None = None
+        self.use_cb = False  # whether the model generates with continuous batching: its process says once it loaded
         self.is_dead = False
         self.fatal_error: str | None = None
         # The requests in progress, by id: the future of their result, and the streamer of those that stream
@@ -137,7 +140,7 @@ class EngineClient:
 
         self.externally_managed = connection is not None
         if self.externally_managed:
-            self.requests_queue, self.results_queue, self.api_server_id = connection
+            self.requests_queue, self.results_queue, self.api_server_id, self.use_cb = connection
             self._start_reading_results()
 
     def start(self, on_progress: Callable[[dict], None] | None = None) -> None:
@@ -147,7 +150,7 @@ class EngineClient:
                 return
             if self.is_dead:
                 raise EngineDeadError(self.fatal_error)
-            process, requests, results = self.start_process(
+            process, requests, results, self.use_cb = self.start_process(
                 self.model_id, self.loader, self.generation_state, on_progress=on_progress
             )
             self.requests_queue, self.results_queue = requests, results[0]
@@ -158,6 +161,8 @@ class EngineClient:
 
     async def load(self, on_progress: Callable[[dict], None] | None = None) -> None:
         """`start`, from the event loop, which then runs its idle timer."""
+        if self.process_running:
+            return
         self._loop = asyncio.get_running_loop()
         await asyncio.to_thread(self.start, on_progress)
 
@@ -216,8 +221,7 @@ class EngineClient:
     async def _send_request(self, method: str, args: tuple, streamer: Detokenizer | None = None) -> Any:
         """Sends a request to the engine, to call `method(*args)` on its runner, and returns its result. With a
         `streamer`, the request streams: its tokens go to it as they come. Raises the error that failed it."""
-        if not self.process_running:
-            await self.load()
+        await self.load()
 
         self._loop = asyncio.get_running_loop()
         request_id = make_request_id(self.api_server_id, next(self._request_counter))
@@ -344,11 +348,6 @@ class EngineClient:
             raise ValueError(f"Unknown modality for: {self.model_config.architectures}")
         return modality
 
-    @cached_property
-    def use_cb(self) -> bool:
-        """Whether text generation uses continuous batching."""
-        return self.generation_state.use_continuous_batching(self.model_config, self.processor)
-
     @property
     def process_running(self) -> bool:
         """Whether the model's process is running."""
@@ -361,9 +360,9 @@ class EngineClient:
         generation_state: "GenerationState",
         api_servers: int = 1,
         on_progress: Callable[[dict], None] | None = None,
-    ) -> tuple[multiprocessing.process.BaseProcess, Any, list]:
-        """Starts a model's process, and waits for the model to load. Returns the process, its requests queue, and its
-        results queues (one per API server)."""
+    ) -> tuple[multiprocessing.process.BaseProcess, Any, list, bool]:
+        """Starts a model's process, and waits for the model to load. Returns the process, its requests queue, its
+        results queues (one per API server), and whether the model generates with continuous batching."""
         load = partial(loader.load_model_and_processor, canonical_model_id(model))
         context = multiprocessing.get_context("spawn")
         requests, results = context.Queue(), [context.Queue() for _ in range(api_servers)]
@@ -395,10 +394,10 @@ class EngineClient:
                 message = reader.recv()
         except EOFError:
             raise RuntimeError("The model's process stopped while loading the model.") from None
-        if message is not None:
+        if isinstance(message, Exception):
             process.join(60)
             raise message
-        return process, requests, results
+        return process, requests, results, message
 
     @staticmethod
     def run_engine(
@@ -432,7 +431,8 @@ class EngineClient:
             model, processor = load(on_progress=writer.send if report_progress else None)
             set_torch_threads_for_serving(model.device)  # after loading, which uses them all
             context_length = generation_state.context_length(model.config)  # fails on a `--max-model-len` too long
-            if generation_state.use_continuous_batching(model.config, processor):
+            use_cb = generation_state.use_continuous_batching(model)
+            if use_cb:
                 runner = CBGenerateRunner(model, processor, send_results, generation_state.cb_config, context_length)
             else:
                 runner = GenerateRunner(model, processor, send_results)
@@ -440,7 +440,7 @@ class EngineClient:
             logger.exception("Loading the model failed")
             writer.send(RuntimeError(f"{type(error).__name__}: {error}"))
             return
-        writer.send(None)  # loaded
+        writer.send(use_cb)  # loaded
         writer.close()
         # In a thread of its own: it reports for as long as the process runs, and must never fail it
         usage_args = (model, isinstance(runner, CBGenerateRunner), len(results))
@@ -532,6 +532,14 @@ class ModelManager:
             # `/load_model` runs this in a thread: another request may have added the model meanwhile, keep that one
             self.engines.setdefault(model_id, engine)
         return self.engines[model_id]
+
+    async def get_loaded_engine(self, model: str | None) -> EngineClient:
+        """`get_engine`, from the event loop, with the model loaded: how a prompt is tokenized depends on how the model
+        generates (`EngineClient.use_cb`), which its process only says once it loaded."""
+        # In a thread: a model's first time, it downloads its config and processor, which would stall the event loop
+        engine = await asyncio.to_thread(self.get_engine, model)
+        await engine.load()
+        return engine
 
     async def load_model_streaming(self, model: str):
         """Load a model and stream progress as SSE events.

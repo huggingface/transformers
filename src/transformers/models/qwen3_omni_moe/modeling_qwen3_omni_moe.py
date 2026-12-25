@@ -129,6 +129,7 @@ class Qwen3OmniMoePreTrainedModel(PreTrainedModel):
     _supports_sdpa = True
     _can_compile_fullgraph = False
     _supports_attention_backend = True
+    _supports_continuous_batching = True
 
     def _init_weights(self, module):
         super()._init_weights(module)
@@ -1573,6 +1574,7 @@ class Qwen3OmniMoeThinkerTextPreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _can_record_outputs = {
         "router_logits": OutputRecorder(Qwen3OmniMoeThinkerTextTopKRouter, index=0),
         "hidden_states": Qwen3OmniMoeThinkerTextDecoderLayer,
@@ -3943,6 +3945,7 @@ class Qwen3OmniMoeCode2Wav(Qwen3OmniMoePreTrainedModel):
 
 
 class Qwen3OmniMoeForConditionalGeneration(Qwen3OmniMoePreTrainedModel, GenerationMixin):
+    _supports_continuous_batching = False
     config: Qwen3OmniMoeConfig
     output_modalities = ("text", "audio")
 

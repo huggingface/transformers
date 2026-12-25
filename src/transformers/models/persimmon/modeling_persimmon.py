@@ -356,6 +356,7 @@ class PersimmonPreTrainedModel(PreTrainedModel):
     _supports_sdpa = True
     _supports_flash_attn = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _can_record_outputs = {
         "hidden_states": PersimmonDecoderLayer,
         "attentions": PersimmonAttention,

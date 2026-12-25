@@ -867,6 +867,7 @@ class DeepseekV4DecoderLayer(GradientCheckpointingLayer):
 
 
 class DeepseekV4PreTrainedModel(MixtralPreTrainedModel):
+    _supports_continuous_batching = False
     config: DeepseekV4Config
     base_model_prefix = "model"
     _no_split_modules = ["DeepseekV4DecoderLayer"]

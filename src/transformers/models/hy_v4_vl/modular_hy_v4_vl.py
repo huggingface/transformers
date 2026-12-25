@@ -176,6 +176,7 @@ class HYV4VLAttention(HYV4Attention):
 
 @auto_docstring
 class HYV4VLPreTrainedModel(HYV4PreTrainedModel):
+    _supports_continuous_batching = False
     config: HYV4VLConfig
     input_modalities = ("image", "video", "text")
     _no_split_modules = ["HYV4VLDecoderLayer", "HYV4VLVisionBlock"]

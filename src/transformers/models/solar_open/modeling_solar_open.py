@@ -375,6 +375,7 @@ class SolarOpenPreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _can_record_outputs = {
         "hidden_states": SolarOpenDecoderLayer,
         "attentions": SolarOpenAttention,
