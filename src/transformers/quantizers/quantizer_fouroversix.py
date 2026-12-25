@@ -26,6 +26,10 @@ class FourOverSixHfQuantizer(HfQuantizer):
     requires_calibration = False
     quantization_config: "FourOverSixConfig"
 
+    @property
+    def quantized_element_size(self) -> float:
+        return 0.5
+
     def validate_environment(self, *args, **kwargs):
         if not is_fouroversix_available():
             raise ImportError(
