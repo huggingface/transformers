@@ -85,6 +85,10 @@ class SystemOneHandler(BaseHandler):
         except ValueError as error:
             detail = [{"loc": ("body", "questions"), "msg": str(error), "type": "value_error"}]
             raise HTTPException(status_code=422, detail=detail) from error
+        # `load_image` would fetch or open a bare string that is a URL or a path
+        for asset in request.assets.values():
+            if isinstance(asset.get("data_base64"), str):
+                asset["data_base64"] = self._as_data_uri(asset["data_base64"], "image")
         return request
 
     async def handle_request(self, body: dict, request_id: str) -> "JSONResponse":

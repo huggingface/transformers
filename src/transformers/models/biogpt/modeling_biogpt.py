@@ -370,11 +370,6 @@ class BioGptModel(BioGptPreTrainedModel):
         batch_size, seq_length = inputs_embeds.size()[:-1]
         cache_length = cache.get_seq_length() if cache is not None else 0
 
-        if attention_mask is None:
-            # required mask seq length can be calculated via length of past cache
-            mask_seq_length = cache_length + seq_length
-            attention_mask = torch.ones(batch_size, mask_seq_length, device=inputs_embeds.device)
-
         self_attn_cache = cache
 
         causal_mask = create_causal_mask(
@@ -382,7 +377,13 @@ class BioGptModel(BioGptPreTrainedModel):
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
             cache=self_attn_cache,
+            position_ids=position_ids,
         )
+
+        if attention_mask is None:
+            # required mask seq length can be calculated via length of past cache
+            mask_seq_length = cache_length + seq_length
+            attention_mask = torch.ones(batch_size, mask_seq_length, device=inputs_embeds.device)
 
         # embed positions
         if position_ids is None:

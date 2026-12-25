@@ -49,6 +49,7 @@ from transformers.testing_utils import (
 )
 from transformers.utils import WEIGHTS_NAME
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...generation.test_utils import GenerationTesterMixin, assert_similar_generate_outputs
 from ...model_tester_config import ModelTesterConfigMixin
@@ -57,10 +58,9 @@ from ...test_modeling_common import (
     TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
     ModelTesterMixin,
     _test_eager_matches_sdpa_inference,
-    floats_tensor,
-    ids_tensor,
 )
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -144,7 +144,7 @@ class Gemma3nAudioModelTester(ModelTesterConfigMixin):
 
 @unittest.skip("Skipped for now!")
 @require_torch
-class Gemma3nAudioModelTest(ModelTesterMixin, unittest.TestCase):
+class Gemma3nAudioModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = Gemma3nAudioModelTester
 
     all_model_classes = (Gemma3nAudioEncoder,) if is_torch_available() else ()
@@ -302,7 +302,7 @@ class Gemma3nTextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Gemma3nTextModelTest(CausalLMModelTest, unittest.TestCase):
+class Gemma3nTextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Gemma3nTextModelTester
     model_split_percents = [0.5, 0.6]
     training_overfit_steps = 400

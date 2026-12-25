@@ -25,8 +25,10 @@ from transformers import (
     GenerationConfig,
     GgufConfig,
     Lfm2ForCausalLM,
+    Qwen2ForCausalLM,
     Qwen3_5ForCausalLM,
     Qwen3_5MoeForCausalLM,
+    Qwen3ForCausalLM,
 )
 from transformers.testing_utils import (
     require_gguf,
@@ -549,6 +551,44 @@ class Lfm2GgufModelTest(GgufModelIntegrationTesterMixin, unittest.TestCase):
     quantized_gguf_file = "LFM2.5-230M-Q4_K_M.gguf"
     reference_repo = "LiquidAI/LFM2.5-230M"
     model_class = Lfm2ForCausalLM
+
+    prompt = "The capital of France is Paris. The capital of Germany is"
+    expected_completion = " Berlin"
+
+
+@require_torch_accelerator
+@slow
+class Qwen2GgufModelTest(GgufModelIntegrationTesterMixin, unittest.TestCase):
+    gguf_repo = "bartowski/Qwen2.5-0.5B-Instruct-GGUF"
+    gguf_file = "Qwen2.5-0.5B-Instruct-f16.gguf"
+    quantized_gguf_file = "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
+    reference_repo = "Qwen/Qwen2.5-0.5B-Instruct"
+    model_class = Qwen2ForCausalLM
+
+    prompt = "The capital of France is Paris. The capital of Germany is"
+    expected_completion = " Berlin"
+    # bartowski's unquantized GGUF is stored in float16 while the reference checkpoint is bfloat16, so
+    # tiny weights and biases near float16's subnormal floor differ by up to 2^-25 (~2.98e-8 abs, ~3.61e-7 rel).
+    inexact_params = {"weight": 1e-6, "bias": 1e-6}
+
+    def test_config_matches_transformers(self):
+        # Qwen2.5-0.5B-Instruct's config.json sets max_window_layers=21 even though
+        # use_sliding_window=False; GGUF does not record that unused field.
+        self.assertFalse(self.model.config.use_sliding_window)
+        self.assertIsNone(self.model.config.sliding_window)
+        ref_max_window = AutoConfig.from_pretrained(self.reference_repo).max_window_layers
+        with unittest.mock.patch.object(self.model.config, "max_window_layers", ref_max_window):
+            super().test_config_matches_transformers()
+
+
+@require_torch_accelerator
+@slow
+class Qwen3GgufModelTest(GgufModelIntegrationTesterMixin, unittest.TestCase):
+    gguf_repo = "unsloth/Qwen3-0.6B-GGUF"
+    gguf_file = "Qwen3-0.6B-BF16.gguf"
+    quantized_gguf_file = "Qwen3-0.6B-Q4_K_M.gguf"
+    reference_repo = "Qwen/Qwen3-0.6B"
+    model_class = Qwen3ForCausalLM
 
     prompt = "The capital of France is Paris. The capital of Germany is"
     expected_completion = " Berlin"

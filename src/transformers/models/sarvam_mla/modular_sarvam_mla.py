@@ -87,6 +87,8 @@ class SarvamMLAConfig(DeepseekV3Config):
             del kwargs["rope_scaling"]
             self.rope_parameters = {k: v for k, v in rope_scaling.items() if k != "type"} | {"rope_type": "yarn"}
             legacy_keys.append("rope_scaling.type='deepseek_yarn'")
+        if self.rope_parameters["rope_type"] == "deepseek_yarn":
+            self.rope_parameters["rope_type"] = "yarn"
         if legacy_keys:
             logger.warning_once(
                 f"Loading a SarvamMLA config in the deprecated format (found {', '.join(legacy_keys)}). It has been "

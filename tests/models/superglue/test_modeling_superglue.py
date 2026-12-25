@@ -21,8 +21,10 @@ from transformers.models.superglue.configuration_superglue import SuperGlueConfi
 from transformers.testing_utils import require_torch, require_vision, slow, torch_device
 from transformers.utils import is_torch_available, is_vision_available
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -117,7 +119,7 @@ class SuperGlueModelTester:
 
 
 @require_torch
-class SuperGlueModelTest(ModelTesterMixin, unittest.TestCase):
+class SuperGlueModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (SuperGlueForKeypointMatching,) if is_torch_available() else ()
 
     test_resize_embeddings = False
