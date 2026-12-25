@@ -195,7 +195,7 @@ args = TrainingArguments(
 pip install -U "torch>=2.9"
 ```
 
-[Muon](https://kellerjordan.github.io/posts/muon/) orthogonalizes the momentum update of each 2-D weight matrix with a Newton-Schulz iteration. `optim="muon"` uses PyTorch's `torch.optim.Muon` for the hidden weight matrices and AdamW for the embeddings, the output head, norms and biases, wrapped in a single optimizer so learning-rate schedulers and checkpointing work as usual.
+[Muon](https://kellerjordan.github.io/posts/muon/) orthogonalizes the momentum update of each 2-D weight matrix with a Newton-Schulz iteration. `optim="muon"` uses PyTorch's `torch.optim.Muon` for 2-D hidden weights in the base model and AdamW for the remaining parameters, including embeddings and task heads. Both use the default [`Trainer`] weight decay rules and share a single optimizer interface for learning-rate scheduling and checkpointing.
 
 Both optimizers use `learning_rate`. Muon's update is scaled with `adjust_lr_fn="match_rms_adamw"` so a learning rate tuned for AdamW is a reasonable starting point. `adam_beta1`, `adam_beta2` and `adam_epsilon` apply to the AdamW part.
 

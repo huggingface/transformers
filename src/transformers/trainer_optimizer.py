@@ -28,7 +28,7 @@ from packaging import version
 from torch import nn
 
 from .optimization import Adafactor
-from .trainer_pt_utils import LayerWiseDummyOptimizer
+from .trainer_pt_utils import LayerWiseDummyOptimizer, get_parameter_names
 from .trainer_utils import check_target_module_exists
 from .training_args import OptimizerNames, ParallelMode
 from .utils import (
@@ -50,6 +50,8 @@ if TYPE_CHECKING:
     from .training_args import TrainingArguments
 
 logger = logging.getLogger(__name__)
+
+_WEIGHT_DECAY_EXCLUDE_PATTERNS = (r"bias", r"layernorm", r"rmsnorm", r"(?:^|\.)norm(?:$|\.)", r"_norm(?:$|\.)")
 
 
 @dataclass
@@ -618,9 +620,8 @@ class _MuonFactory:
     """
     Builds a [`MuonWithAdamW`] optimizer from the model, following the factory contract of `Trainer.create_optimizer`.
 
-    Trainable 2-D parameters go to Muon, except those of embedding layers and of the output embeddings (`lm_head`).
-    All other trainable parameters go to AdamW. Weight decay is applied to parameters with at least 2 dimensions, which
-    leaves out biases and norm weights.
+    Muon handles trainable 2-D weights in the base model, excluding embeddings. AdamW handles the remaining
+    parameters, including task heads. Both optimizers use the Trainer's default weight decay rule.
     """
 
     def __call__(
@@ -643,23 +644,31 @@ class _MuonFactory:
                 excluded_modules.append(module)
         excluded_ids = {id(param) for module in excluded_modules for param in module.parameters()}
 
-        muon_params, adamw_decay_params, adamw_no_decay_params = [], [], []
-        for param in model.parameters():
-            if not param.requires_grad:
-                continue
-            if param.ndim == 2 and id(param) not in excluded_ids:
-                muon_params.append(param)
-            elif param.ndim >= 2:
-                adamw_decay_params.append(param)
-            else:
-                adamw_no_decay_params.append(param)
+        base_model = getattr(model, "base_model", None)
+        # T5ForQuestionAnswering exposes the encoder, decoder and task head on the model itself.
+        encoder, decoder = getattr(model, "encoder", None), getattr(model, "decoder", None)
+        if base_model is model and isinstance(encoder, nn.Module) and isinstance(decoder, nn.Module):
+            base_modules = (encoder, decoder)
+        else:
+            base_modules = (base_model if base_model is not None else model,)
+        muon_ids = {id(p) for module in base_modules for p in module.parameters() if p.ndim == 2} - excluded_ids
+
+        decay_names = set(get_parameter_names(model, [nn.LayerNorm], _WEIGHT_DECAY_EXCLUDE_PATTERNS))
+        muon_params, adamw_params = [], []
+        for name, param in model.named_parameters():
+            if param.requires_grad:
+                params = muon_params if id(param) in muon_ids else adamw_params
+                params.append((name, param))
+
+        def group_by_decay(named_params):
+            return [
+                {"params": [p for n, p in named_params if n in decay_names], "weight_decay": weight_decay},
+                {"params": [p for n, p in named_params if n not in decay_names], "weight_decay": 0.0},
+            ]
 
         return MuonWithAdamW(
-            muon_param_groups=[{"params": muon_params, "weight_decay": weight_decay}],
-            adamw_param_groups=[
-                {"params": adamw_decay_params, "weight_decay": weight_decay},
-                {"params": adamw_no_decay_params, "weight_decay": 0.0},
-            ],
+            muon_param_groups=group_by_decay(muon_params),
+            adamw_param_groups=group_by_decay(adamw_params),
             muon_kwargs=muon_kwargs,
             adamw_kwargs=adamw_kwargs,
         )

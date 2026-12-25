@@ -30,6 +30,9 @@ from transformers import (
     GPT2LMHeadModel,
     LlamaConfig,
     LlamaForCausalLM,
+    T5Config,
+    T5ForQuestionAnswering,
+    T5ForSequenceClassification,
     Trainer,
     TrainingArguments,
     is_torch_available,
@@ -512,6 +515,8 @@ class TrainerOptimizerIntegrationTest(TestCasePlus, TrainerIntegrationCommon):
         from transformers.trainer_optimizer import MuonWithAdamW
 
         tiny_llama, train_dataset = self._get_llama_and_dataset()
+        # Like CLIP's logit_scale, a scalar can still receive weight decay.
+        tiny_llama.logit_scale = nn.Parameter(torch.ones(()))
         args = TrainingArguments(self.get_auto_remove_tmp_dir(), optim="muon", weight_decay=0.01)
         trainer = Trainer(tiny_llama, args, train_dataset=train_dataset)
         trainer.create_optimizer_and_scheduler(num_training_steps=10)
@@ -523,17 +528,32 @@ class TrainerOptimizerIntegrationTest(TestCasePlus, TrainerIntegrationCommon):
         self.assertFalse(muon_ids & adamw_ids)
         self.assertEqual(muon_ids | adamw_ids, {id(p) for p in tiny_llama.parameters()})
 
-        # Embeddings and the output head go to AdamW, every other 2-D weight goes to Muon
+        decay_names = set(trainer.get_decay_parameter_names(tiny_llama))
+        decay = {id(p): group["weight_decay"] for group in optimizer.param_groups for p in group["params"]}
         for name, param in tiny_llama.named_parameters():
             if param.ndim == 2 and "embed_tokens" not in name and "lm_head" not in name:
                 self.assertIn(id(param), muon_ids, name)
             else:
                 self.assertIn(id(param), adamw_ids, name)
+            self.assertEqual(decay[id(param)], args.weight_decay if name in decay_names else 0.0, name)
 
-        # Weight decay is applied to 2-D parameters only
-        for group in optimizer.param_groups:
-            expected_weight_decay = args.weight_decay if group["params"][0].ndim >= 2 else 0.0
-            self.assertEqual(group["weight_decay"], expected_weight_decay)
+    @parameterized.expand(
+        [(T5ForSequenceClassification, "classification_head"), (T5ForQuestionAnswering, "qa_outputs")]
+    )
+    @require_torch_greater_or_equal("2.9")
+    def test_muon_task_heads(self, model_cls, head_name):
+        model = model_cls(T5Config(vocab_size=32, d_model=16, d_ff=32, d_kv=8, num_layers=1, num_heads=2))
+        args = TrainingArguments(self.get_auto_remove_tmp_dir(), optim="muon", weight_decay=0.01)
+        trainer = Trainer(model, args)
+        optimizer = trainer.create_optimizer()
+
+        adamw_decay = {id(p): group["weight_decay"] for group in optimizer.adamw.param_groups for p in group["params"]}
+        for param in getattr(model, head_name).parameters():
+            self.assertIn(id(param), adamw_decay)
+
+        # T5's relative attention bias is a 2-D embedding, but its name excludes it from weight decay.
+        bias = model.get_encoder().block[0].layer[0].SelfAttention.relative_attention_bias.weight
+        self.assertEqual(adamw_decay[id(bias)], 0.0)
 
     @require_torch_greater_or_equal("2.9")
     def test_muon_lr_scheduler_reaches_both_optimizers(self):
