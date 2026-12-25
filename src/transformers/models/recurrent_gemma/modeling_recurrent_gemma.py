@@ -471,7 +471,7 @@ class RecurrentGemmaRecurrentBlock(nn.Module):
         # recurrent_states always computed in full precision
         self.rg_lru.recurrent_states = torch.zeros((batch, self.lru_width), device=device, dtype=torch.float32)
         self.conv1d_state = torch.zeros((batch, self.lru_width, self.conv1d_width - 1), device=device, dtype=dtype)
-        # Let compiled graphs update the states in place instead of copying them as inputs
+        # Static addresses let CUDA graphs update the states in place (unsupported during tracing)
         if not is_torchdynamo_compiling():
             torch._dynamo.mark_static_address(self.rg_lru.recurrent_states)
             torch._dynamo.mark_static_address(self.conv1d_state)
