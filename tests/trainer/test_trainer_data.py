@@ -29,6 +29,7 @@ from torch import nn
 from transformers import (
     GPT2Config,
     GPT2LMHeadModel,
+    Qwen3MoeForCausalLM,
     Trainer,
     TrainingArguments,
 )
@@ -280,6 +281,20 @@ class TrainerDataloaderTest(TestCasePlus):
 @require_torch
 class TrainerLabelSmoothingTest(unittest.TestCase):
     """Tests for label smoothing and its interaction with multi-label classification."""
+
+    @require_accelerate
+    def test_label_smoothing_preserves_router_aux_loss(self):
+        from ..models.qwen3_moe.test_modeling_qwen3_moe import Qwen3MoeModelTester
+
+        config, inputs = Qwen3MoeModelTester(self, output_router_logits=True).prepare_config_and_inputs_for_common()
+        model = Qwen3MoeForCausalLM(config)
+        labels = inputs["input_ids"]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            trainer = Trainer(model=model, args=TrainingArguments(tmp_dir, label_smoothing_factor=0.1))
+            loss, outputs = trainer.compute_loss(model, {**inputs, "labels": labels}, return_outputs=True)
+
+        smoothed_loss = trainer.label_smoother(outputs, labels, shift_labels=True)
+        torch.testing.assert_close(loss, smoothed_loss + config.router_aux_loss_coef * outputs.aux_loss)
 
     def test_label_smoothing(self):
         epsilon = 0.1
