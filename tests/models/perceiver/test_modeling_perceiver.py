@@ -839,7 +839,7 @@ class PerceiverModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCas
     @require_torch_accelerator
     @require_kernels
     def test_kernels_can_run_without_crashing_inference(self):
-        """Overriden to accomodate unique input preparation"""
+        """Overridden to accommodate unique input preparation"""
 
         def move_to_device(value, device):
             if isinstance(value, torch.Tensor):
