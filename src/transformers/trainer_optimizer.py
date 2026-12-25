@@ -28,7 +28,7 @@ from packaging import version
 from torch import nn
 
 from .optimization import Adafactor
-from .trainer_pt_utils import LayerWiseDummyOptimizer
+from .trainer_pt_utils import LayerWiseDummyOptimizer, get_parameter_names
 from .trainer_utils import check_target_module_exists
 from .training_args import OptimizerNames, ParallelMode
 from .utils import (
@@ -38,6 +38,7 @@ from .utils import (
     is_grokadamw_available,
     is_lomo_available,
     is_schedulefree_available,
+    is_torch_greater_or_equal,
     is_torch_optimi_available,
     is_torchao_available,
     strtobool,
@@ -49,6 +50,8 @@ if TYPE_CHECKING:
     from .training_args import TrainingArguments
 
 logger = logging.getLogger(__name__)
+
+_WEIGHT_DECAY_EXCLUDE_PATTERNS = (r"bias", r"layernorm", r"rmsnorm", r"(?:^|\.)norm(?:$|\.)", r"_norm(?:$|\.)")
 
 
 @dataclass
@@ -549,6 +552,158 @@ def _get_stable_adamw(ctx: OptimizerContext) -> tuple[Any, dict[str, Any]]:
     return StableAdamW, ctx.optimizer_kwargs
 
 
+class MuonWithAdamW(torch.optim.Optimizer):
+    """
+    A single optimizer that runs `torch.optim.Muon` on some parameter groups and `torch.optim.AdamW` on the others.
+
+    Muon only supports 2-D parameters and is meant for hidden weight matrices, so embeddings, the output head, norms
+    and biases are handed to AdamW. The two inner optimizers share this optimizer's `param_groups` and `state`, so
+    learning-rate schedulers, `zero_grad`, `state_dict` and `load_state_dict` work as they do for any optimizer.
+
+    Args:
+        muon_param_groups (`list[dict]`):
+            Parameter groups optimized by Muon. Every parameter must be 2-D.
+        adamw_param_groups (`list[dict]`):
+            Parameter groups optimized by AdamW. May be empty.
+        muon_kwargs (`dict`, *optional*):
+            Keyword arguments passed to `torch.optim.Muon`.
+        adamw_kwargs (`dict`, *optional*):
+            Keyword arguments passed to `torch.optim.AdamW`.
+    """
+
+    def __init__(
+        self,
+        muon_param_groups: list[dict[str, Any]],
+        adamw_param_groups: list[dict[str, Any]],
+        muon_kwargs: dict[str, Any] | None = None,
+        adamw_kwargs: dict[str, Any] | None = None,
+    ):
+        muon_param_groups = [group for group in muon_param_groups if len(group["params"]) > 0]
+        adamw_param_groups = [group for group in adamw_param_groups if len(group["params"]) > 0]
+        if not muon_param_groups:
+            raise ValueError(
+                "Muon found no trainable 2-D weight matrices to optimize. Use another optimizer for this model."
+            )
+        self.muon = torch.optim.Muon(muon_param_groups, **(muon_kwargs or {}))
+        self.adamw = torch.optim.AdamW(adamw_param_groups, **(adamw_kwargs or {})) if adamw_param_groups else None
+        inner_param_groups = self.muon.param_groups + (self.adamw.param_groups if self.adamw is not None else [])
+        super().__init__(inner_param_groups, {"lr": self.muon.defaults["lr"]})
+        self._link_inner_optimizers()
+
+    def _link_inner_optimizers(self):
+        # Point the inner optimizers at this optimizer's group dicts and state, so changes made through
+        # `self.param_groups` (e.g. by a scheduler) or restored by `load_state_dict` reach them.
+        num_muon_groups = len(self.muon.param_groups)
+        self.muon.param_groups = self.param_groups[:num_muon_groups]
+        self.muon.state = self.state
+        if self.adamw is not None:
+            self.adamw.param_groups = self.param_groups[num_muon_groups:]
+            self.adamw.state = self.state
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        self.muon.step()
+        if self.adamw is not None:
+            self.adamw.step()
+        return loss
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        super().load_state_dict(state_dict)
+        self._link_inner_optimizers()
+
+
+class _MuonFactory:
+    """
+    Builds a [`MuonWithAdamW`] optimizer from the model, following the factory contract of `Trainer.create_optimizer`.
+
+    Muon handles trainable 2-D weights in the base model, excluding embeddings. AdamW handles the remaining
+    parameters, including task heads. Both optimizers use the Trainer's default weight decay rule.
+    """
+
+    def __call__(
+        self,
+        model: torch.nn.Module,
+        weight_decay: float = 0.0,
+        muon_kwargs: dict[str, Any] | None = None,
+        adamw_kwargs: dict[str, Any] | None = None,
+    ) -> MuonWithAdamW:
+        excluded_modules = [module for module in model.modules() if isinstance(module, torch.nn.Embedding)]
+        for getter_name in ("get_input_embeddings", "get_output_embeddings"):
+            getter = getattr(model, getter_name, None)
+            if getter is None:
+                continue
+            try:
+                module = getter()
+            except NotImplementedError:
+                module = None
+            if module is not None:
+                excluded_modules.append(module)
+        excluded_ids = {id(param) for module in excluded_modules for param in module.parameters()}
+
+        base_model = getattr(model, "base_model", None)
+        # T5ForQuestionAnswering exposes the encoder, decoder and task head on the model itself.
+        encoder, decoder = getattr(model, "encoder", None), getattr(model, "decoder", None)
+        if base_model is model and isinstance(encoder, nn.Module) and isinstance(decoder, nn.Module):
+            base_modules = (encoder, decoder)
+        elif base_model is model and getattr(model, "input_modalities", None) == ("image",):
+            base_modules = (model.get_encoder(modality="image"),)
+        else:
+            base_modules = (base_model if base_model is not None else model,)
+        muon_ids = {id(p) for module in base_modules for p in module.parameters() if p.ndim == 2} - excluded_ids
+
+        decay_names = set(get_parameter_names(model, [nn.LayerNorm], _WEIGHT_DECAY_EXCLUDE_PATTERNS))
+        muon_params, adamw_params = [], []
+        for name, param in model.named_parameters():
+            if param.requires_grad:
+                params = muon_params if id(param) in muon_ids else adamw_params
+                params.append((name, param))
+
+        def group_by_decay(named_params):
+            return [
+                {"params": [p for n, p in named_params if n in decay_names], "weight_decay": weight_decay},
+                {"params": [p for n, p in named_params if n not in decay_names], "weight_decay": 0.0},
+            ]
+
+        return MuonWithAdamW(
+            muon_param_groups=group_by_decay(muon_params),
+            adamw_param_groups=group_by_decay(adamw_params),
+            muon_kwargs=muon_kwargs,
+            adamw_kwargs=adamw_kwargs,
+        )
+
+
+def _get_muon(ctx: OptimizerContext) -> tuple[Any, dict[str, Any]]:
+    """Get Muon for 2-D hidden weight matrices combined with AdamW for all other parameters."""
+    if not is_torch_greater_or_equal("2.9"):
+        raise ImportError(
+            "`optim='muon'` requires `torch>=2.9`, which provides `torch.optim.Muon`. "
+            "Upgrade it with `pip install -U torch`."
+        )
+
+    muon_kwargs = {"lr": ctx.args.learning_rate, "adjust_lr_fn": "match_rms_adamw"}
+    parsers = {
+        "momentum": float,
+        "nesterov": lambda value: bool(strtobool(value)),
+        "ns_steps": int,
+        "adjust_lr_fn": str,
+    }
+    for key, value in ctx.optim_args.items():
+        if key not in parsers:
+            raise ValueError(f"Unsupported `optim_args` key for Muon: {key}. Supported keys: {', '.join(parsers)}.")
+        muon_kwargs[key] = parsers[key](value)
+
+    optimizer_kwargs = {
+        "weight_decay": ctx.args.weight_decay,
+        "muon_kwargs": muon_kwargs,
+        "adamw_kwargs": {"lr": ctx.args.learning_rate, **ctx.adam_kwargs},
+    }
+    return _MuonFactory, optimizer_kwargs
+
+
 # =============================================================================
 # Dispatch table
 # =============================================================================
@@ -612,6 +767,7 @@ _OPTIMIZER_HANDLERS: dict[str, OptimizerHandler] = {
     OptimizerNames.RMSPROP: _get_rmsprop,
     OptimizerNames.GROKADAMW: _get_grokadamw,
     OptimizerNames.STABLE_ADAMW: _get_stable_adamw,
+    OptimizerNames.MUON: _get_muon,
     OptimizerNames.LOMO: _get_lomo_optimizer,
     OptimizerNames.ADALOMO: _get_lomo_optimizer,
     **dict.fromkeys(_BITSANDBYTES_OPTIMIZERS, _get_bitsandbytes_optimizer),
