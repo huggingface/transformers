@@ -212,8 +212,9 @@ def _dequant_mxfp4(blocks: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     e = blocks[:, :1].to(torch.int32)
     bits = torch.where(e < 2, torch.full_like(e, 0x00200000) << e, (e - 1) << 23)
     nibbles = _shifted(blocks[:, 1:17], (0, 4), 16).reshape(-1, 32) & 0xF
-    levels = torch.tensor(_MXFP4_LEVELS, device=blocks.device, dtype=dtype)
-    return bits.view(torch.float32).to(dtype) * levels[nibbles.long()]
+    # Cast after multiplying: most scales on their own are outside the float16 range.
+    levels = torch.tensor(_MXFP4_LEVELS, device=blocks.device, dtype=torch.float32)
+    return (bits.view(torch.float32) * levels[nibbles.long()]).to(dtype)
 
 
 # The fixed codebooks the IQ types index. An IQ block stores indices rather than values: each names a
