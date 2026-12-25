@@ -24,6 +24,7 @@ from huggingface_hub.dataclasses import strict
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...configuration_utils import PreTrainedConfig
+from ...masking_utils import create_bidirectional_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput
 from ...modeling_rope_utils import RopeParameters
@@ -48,10 +49,9 @@ from ..llama.modeling_llama import (
 
 
 if is_torch_flex_attn_available():
-    from torch.nn.attention.flex_attention import BlockMask, create_block_mask
+    from torch.nn.attention.flex_attention import BlockMask
 else:
     BlockMask = None
-    create_block_mask = None
 
 
 logger = logging.get_logger(__name__)
@@ -323,18 +323,6 @@ def _masked_aggregates(values: torch.Tensor, mask: torch.Tensor, use_arcsinh: bo
     largest = torch.where(has_any, torch.where(active, values, -torch.inf).amax(-1), 0.0)
     smallest = torch.where(has_any, torch.where(active, values, torch.inf).amin(-1), 0.0)
     return torch.stack([mean, largest, smallest], dim=-2)
-
-
-@torch.compiler.disable
-def _build_flex_time_mask(keep_mask: torch.Tensor, num_queries: int) -> "BlockMask":
-    batch_size, key_len = keep_mask.shape
-
-    def mask_mod(batch_idx, head_idx, q_idx, kv_idx):
-        return keep_mask[batch_idx, kv_idx]
-
-    return create_block_mask(
-        mask_mod, B=batch_size, H=None, Q_LEN=num_queries, KV_LEN=key_len, device=keep_mask.device
-    )
 
 
 def _aggregate_loss(
@@ -1140,21 +1128,19 @@ class Chronos3Model(Chronos3PreTrainedModel):
 
         dtype = inputs_embeds.dtype
         seq_len = attention_mask.shape[1]
-        use_flex = (
-            self.config._attn_implementation == "flex_attention"
-            and create_block_mask is not None  # trf-ignore: TRF051
+        time_mask = create_bidirectional_mask(
+            config=self.config, inputs_embeds=inputs_embeds, attention_mask=attention_mask
         )
-        if use_flex:
-            keep_mask = attention_mask > 0
-            time_mask = _build_flex_time_mask(keep_mask, seq_len)
-            last_time_mask = (
-                _build_flex_time_mask(keep_mask, num_output_positions)
-                if num_output_positions is not None and num_output_positions < seq_len
-                else time_mask
+        last_time_mask = (
+            create_bidirectional_mask(
+                config=self.config,
+                inputs_embeds=inputs_embeds[:, -num_output_positions:],
+                attention_mask=attention_mask,
+                encoder_hidden_states=inputs_embeds,
             )
-        else:
-            time_mask = ((1.0 - attention_mask.to(dtype)) * torch.finfo(dtype).min)[:, None, None, :]
-            last_time_mask = time_mask
+            if num_output_positions is not None and num_output_positions < seq_len
+            else time_mask
+        )
 
         # Group attention always uses dense masks + sdpa/eager (BlockMask hurts at typical batch sizes < 128).
         group_time_mask = None

@@ -46,7 +46,7 @@ from transformers import AutoModel, AutoModelForTimeSeriesPrediction, AutoTokeni
 
 encoder_id = "Qwen/Qwen3-Embedding-0.6B"
 tokenizer = AutoTokenizer.from_pretrained(encoder_id)
-text_encoder = AutoModel.from_pretrained(encoder_id).eval()
+text_encoder = AutoModel.from_pretrained(encoder_id)
 
 instruction = (
     "Instruct: Represent the description of a time series' augmentation "
@@ -67,7 +67,7 @@ k = sum(0 < ends[i] <= anchor_end for i in tokens)
 text_embeds = torch.stack([hidden[tokens[:k]].mean(0), hidden[tokens[k:]].mean(0)]).unsqueeze(0)
 text_mask = torch.ones(1, text_embeds.shape[1], dtype=torch.bool)
 
-model = AutoModelForTimeSeriesPrediction.from_pretrained("amazon/chronos-3-base").eval()
+model = AutoModelForTimeSeriesPrediction.from_pretrained("amazon/chronos-3-base")
 past_values = torch.randn(1, 128)
 with torch.no_grad():
     outputs = model(past_values=past_values, num_output_patches=2, text_embeds=text_embeds, text_mask=text_mask)
