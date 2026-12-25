@@ -434,8 +434,13 @@ class RecurrentGemmaRecurrentBlock(nn.Module):
         x_branch = x_branch.transpose(1, 2)
 
         if use_cache:
-            # Check if cache needs initialization (None or batch size mismatch)
-            if self.conv1d_state is None or self.conv1d_state.shape[0] != batch_size:
+            # Check if cache needs initialization (None or batch size, dtype or device mismatch)
+            if (
+                self.conv1d_state is None
+                or self.conv1d_state.shape[0] != batch_size
+                or self.conv1d_state.dtype != input_states.dtype
+                or self.conv1d_state.device != input_states.device
+            ):
                 self._setup_cache(batch_size, input_states.device, input_states.dtype)
 
             if position_ids.shape[1] != 1:  # prefill
