@@ -1095,6 +1095,8 @@ class MistralCommonBackend(PreTrainedTokenizerBase):
             return_dict (`bool`, defaults to `False`):
                 Whether to return a dictionary with named outputs. Has no effect if tokenize is `False`.
                 If at least one conversation contains an image, its pixel values will be returned in the `pixel_values` key and image sizes in the `image_sizes` key.
+                Tensor outputs pad images on the bottom and right to the largest height and width in the batch.
+                `image_sizes` records each processed image size before padding.
             reasoning_effort (`ReasoningEffort`, *optional*):
                 The reasoning effort to use for the chat completion for models that support it. Possible values are:
                 - `ReasoningEffort.none`: The model will not reason.
@@ -1222,21 +1224,27 @@ class MistralCommonBackend(PreTrainedTokenizerBase):
             if return_dict:
                 if images:
                     pixel_values: list[np.ndarray] | np.ndarray | torch.Tensor
-                    if return_tensors == "pt":
-                        if not is_torch_available():
+                    if return_tensors in ("pt", "np"):
+                        if return_tensors == "pt" and not is_torch_available():
                             raise ImportError(
                                 "Unable to convert output to PyTorch tensors format, PyTorch is not installed."
                             )
 
-                        pixel_values = torch.from_numpy(np.stack(images))
-                    elif return_tensors == "np":
-                        pixel_values = np.array(images)
+                        if all(image.shape == images[0].shape for image in images):
+                            batch = np.stack(images)
+                        else:
+                            # Pixtral crops the patch grid using the original image sizes.
+                            height = max(image.shape[-2] for image in images)
+                            width = max(image.shape[-1] for image in images)
+                            batch = np.zeros((len(images), images[0].shape[0], height, width), dtype=images[0].dtype)
+                            for i, image in enumerate(images):
+                                batch[i, :, : image.shape[-2], : image.shape[-1]] = image
+                        pixel_values = torch.from_numpy(batch) if return_tensors == "pt" else batch
                     elif return_tensors is None:
                         pixel_values = images
                     else:
                         raise ValueError(f"Unsupported return_tensors type: {return_tensors}")
                     out.data["pixel_values"] = pixel_values
-                if images:
                     out.data["image_sizes"] = self._get_image_sizes_for_tensor(images, return_tensors)
                 if audios:
                     if return_tensors is not None:
