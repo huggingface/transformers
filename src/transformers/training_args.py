@@ -276,6 +276,9 @@ class TrainingArguments:
             Label smoothing factor to prevent overconfidence. Replaces hard 0/1 targets with soft
             targets: 0 becomes `ε/num_labels` and 1 becomes `1 - ε + ε/num_labels`, where
             ε = `label_smoothing_factor`. Zero means no smoothing. Typical range: 0.0 to 0.1.
+            For multi-label classification (labels with the same shape as the logits), the smoothing
+            keeps the sum of each row of targets: with `n` active labels, 0 becomes `ε * n / num_labels`
+            and 1 becomes `1 - ε + ε * n / num_labels`. Not supported for regression.
 
         > Mixed Precision Training
 
@@ -418,8 +421,8 @@ class TrainingArguments:
             The Hugging Face Space ID to use for static Space created after training is complete. Should be a full
             Space name like `'username/reponame'` or `'orgname/reponame'`, or just `'reponame'` (the Space is created in
             the currently logged-in user's namespace). If False, no static Space will be created. If None, and model is pushed to the Hub,
-            a static Space will be created with a default name and this will be linked from the model card. The Space will be public
-            unless you set `hub_private_repo=True` or your organization's default is to create private Spaces.
+            a static Space will be created with a default name and this will be linked from the model card. Static Spaces are
+            always public, so none is created when `hub_private_repo=True`.
 
         > Evaluation
 
@@ -708,6 +711,12 @@ class TrainingArguments:
                 - min_num_params (`int`, *optional*, defaults to `0`):
                     Minimum number of parameters per module for size-based auto-wrapping (used with
                     `auto_wrap_policy="SIZE_BASED_WRAP"`).
+                - ignored_modules (`str`, *optional*):
+                    Regex selecting the modules to ignore during sharding (leaves them unsharded). It must
+                    match the full module name as listed by `model.named_modules()`: `"lm_head"` or
+                    `".*head"` match `lm_head`, `"head"` matches nothing. Freeze the ignored modules
+                    (`requires_grad_(False)`): with FSDP2 the optimizer step fails when trainable parameters
+                    mix sharded and unsharded tensors.
                 - xla (`bool`, *optional*, defaults to `False`):
                     Whether to use PyTorch/XLA Fully Sharded Data Parallel Training. Experimental.
                 - xla_fsdp_settings (`dict`, *optional*):
@@ -1097,7 +1106,7 @@ class TrainingArguments:
                 "Static read-only Trackio Space over the Bucket (stable model-card links). False: no static sync on Hub "
                 "push and no freeze after training. None/str: allow static Space; for local-only logging, Hub push runs "
                 "sync(static); after training, freeze runs only if trackio_space_id was set (Gradio Space). str sets "
-                "explicit static Space id. Public unless hub_private_repo=True or org default."
+                "explicit static Space id. Static Spaces are public, so none is created when hub_private_repo=True."
             )
         },
     )
@@ -2852,6 +2861,9 @@ class TrainingArguments:
         # Shared (v1 + v2) plugin args.
         if self.fsdp_config.get("cpu_offload", False):
             fsdp_plugin_args["cpu_offload"] = True
+
+        if "ignored_modules" in self.fsdp_config:
+            fsdp_plugin_args["ignored_modules"] = self.fsdp_config["ignored_modules"]
 
         auto_wrap_policy = self.fsdp_config.get("auto_wrap_policy", FSDP_AUTO_WRAP_POLICY[0])
         if auto_wrap_policy not in FSDP_AUTO_WRAP_POLICY:
