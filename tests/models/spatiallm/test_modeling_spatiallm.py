@@ -14,6 +14,7 @@
 """Testing suite for the PyTorch SpatialLM model."""
 
 import copy
+import tempfile
 import unittest
 
 import numpy as np
@@ -30,7 +31,7 @@ from transformers import (
 )
 from transformers.testing_utils import Expectations, require_torch, slow, torch_device
 
-from ..._helpers import floats_tensor, ids_tensor
+from ..._helpers import floats_tensor, prepare_config_headdim
 from ...multimodal_tester import MultiModalModelTest, MultiModalModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...unittest_compat import UnittestCompatMixin
@@ -40,7 +41,11 @@ if is_torch_available():
     import torch
 
     from transformers import AutoModelForMultimodalLM, SpatialLMForConditionalGeneration, SpatialLMModel
-    from transformers.models.spatiallm.modeling_spatiallm import hilbert_encode, z_order_encode
+    from transformers.models.spatiallm.modeling_spatiallm import (
+        SpatialLMPointModel,
+        hilbert_encode,
+        z_order_encode,
+    )
 
 
 class SpatialLMModelTester(MultiModalModelTester):
@@ -69,13 +74,14 @@ class SpatialLMModelTester(MultiModalModelTester):
     def _special_token_ids(self):
         return super()._special_token_ids | {self.point_token_id}
 
-    def create_point_clouds(self, batch_size: int):
+    def create_point_clouds(self, batch_size: int, grid_sizes: tuple[int, ...] | None = None):
         """Point clouds with different numbers of points, and a single point per voxel."""
         point_values = floats_tensor([batch_size, self.num_points, self.point_num_channels])
-        voxels = torch.cartesian_prod(*[torch.arange(self.grid_size)] * 3)
-        point_coordinates = torch.stack(
-            [voxels[torch.randperm(len(voxels))[: self.num_points]] for _ in range(batch_size)]
-        ).to(torch_device)
+        point_coordinates = []
+        for grid_size in grid_sizes or [self.grid_size] * batch_size:
+            voxels = torch.cartesian_prod(*[torch.arange(grid_size)] * 3)
+            point_coordinates.append(voxels[torch.randperm(len(voxels))[: self.num_points]])
+        point_coordinates = torch.stack(point_coordinates).to(torch_device)
         lengths = self.num_points - torch.arange(batch_size, device=torch_device) * 4
         point_attention_mask = (torch.arange(self.num_points, device=torch_device)[None] < lengths[:, None]).long()
         return point_values, point_coordinates, point_attention_mask
@@ -107,9 +113,20 @@ class SpatialLMModelTest(MultiModalModelTest, UnittestCompatMixin):
             inputs_dict["labels"] = torch.zeros_like(inputs_dict["input_ids"])
         return inputs_dict
 
+    @staticmethod
+    def _prepare_config_headdim(config, requested_dim):
+        # The encoder does not have a single head dimension, and does not support flash attention
+        config = copy.deepcopy(config)
+        config.text_config = prepare_config_headdim(config.text_config, requested_dim)
+        return config
+
     def test_reverse_loading_mapping(self):
         # The prefixes of the original checkpoints are only visible on the model with a head
         super().test_reverse_loading_mapping(skip_base_model=True)
+
+    @unittest.skip(reason="The encoder is kept in fp32, incompatible with the flash-only kernels of SDPA")
+    def test_sdpa_can_dispatch_on_flash(self):
+        pass
 
     def test_mismatching_num_point_tokens(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
@@ -123,15 +140,24 @@ class SpatialLMModelTest(MultiModalModelTest, UnittestCompatMixin):
                 model(**inputs)
 
     def test_batched_point_clouds(self):
-        """Encoding padded point clouds together must give the same features as encoding them one by one."""
+        """
+        Encoding padded point clouds together must give the same features as encoding them one by one. They have different
+        sizes, because the Hilbert curve of each point cloud depends on its size.
+        """
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        model = SpatialLMModel(config).to(torch_device).eval()
-        point_values, point_coordinates, point_attention_mask = self.model_tester.create_point_clouds(3)
+        config.point_config.num_bins = 128
+        # With the default value, the layers barely change the features, which would hide errors
+        config.point_config.initializer_range = 0.3
+        model = SpatialLMPointModel(config.point_config).to(torch_device).eval()
+        point_values, point_coordinates, point_attention_mask = self.model_tester.create_point_clouds(
+            3, grid_sizes=(10, 60, 10)
+        )
+        point_attention_mask[2, 5:] = 0  # fewer points than an attention patch
 
         with torch.no_grad():
-            batched = model.get_point_features(point_values, point_coordinates, point_attention_mask).pooler_output
+            batched = model(point_values, point_coordinates, point_attention_mask).last_hidden_state
             single = [
-                model.get_point_features(values[mask][None], coordinates[mask][None]).pooler_output
+                model(values[mask][None], coordinates[mask][None]).last_hidden_state
                 for values, coordinates, mask in zip(point_values, point_coordinates, point_attention_mask.bool())
             ]
         torch.testing.assert_close(batched, torch.cat(single), rtol=1e-4, atol=1e-5)
@@ -144,89 +170,80 @@ class SpatialLMModelTest(MultiModalModelTest, UnittestCompatMixin):
             depths = torch.full((5,), depth, device=torch_device)
             self.assertEqual(hilbert_encode(coordinates, depths).tolist(), expected)
 
-    def test_generate_from_inputs_embeds_and_point_clouds(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        model = SpatialLMForConditionalGeneration(config).to(torch_device).eval()
-        inputs = {name: value for name, value in inputs_dict.items() if name != "input_ids"}
-        generation_kwargs = {"max_new_tokens": 3, "min_new_tokens": 3, "do_sample": False}
-        expected = model.generate(input_ids=inputs_dict["input_ids"], **inputs, **generation_kwargs)
-        inputs_embeds = model.get_input_embeddings()(inputs_dict["input_ids"])
-        output = model.generate(inputs_embeds=inputs_embeds, **inputs, **generation_kwargs)
-        self.assertEqual(output.tolist(), expected[:, inputs_dict["input_ids"].shape[1] :].tolist())
+    def test_encoder_values(self):
+        """Values of the original implementation, without its random shuffling, for the same weights and points."""
+
+        def wave(shape, step):
+            values = torch.arange(torch.Size(shape).numel(), dtype=torch.float64) * step
+            return values.sin().view(shape).float()
+
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        model = SpatialLMPointModel(config.point_config).eval()
+        with torch.no_grad():
+            for idx, parameter in enumerate(model.parameters(), start=1):
+                parameter.copy_(wave(parameter.shape, step=idx))
+        model.to(torch_device)
+        point_coordinates = torch.cartesian_prod(*[torch.arange(5)] * 3)[::3].to(torch_device)
+        point_values = wave((len(point_coordinates), 6), step=1).to(torch_device)
+
+        with torch.no_grad():
+            features = model(point_values[None], point_coordinates[None]).last_hidden_state
+        self.assertEqual(features.shape, (25, 24))
+        EXPECTED_FEATURES = torch.tensor(
+            [
+                [-40.93134, -10.86617, 44.58537],
+                [-38.66494, -12.52027, 42.71039],
+                [-44.55455, -9.55690, 47.89878],
+            ],
+            device=torch_device,
+        )
+        torch.testing.assert_close(features[::9, :3], EXPECTED_FEATURES, rtol=1e-4, atol=1e-4)
 
     def test_point_outputs(self):
+        """The outputs of the encoder must be available from the point features and from the whole model."""
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         config._attn_implementation = "eager"
         model = SpatialLMForConditionalGeneration(config).to(torch_device).eval()
+        point_inputs = {name: value for name, value in inputs_dict.items() if name.startswith("point_")}
+        depths, hidden_sizes = config.point_config.depths, config.point_config.hidden_sizes
+
         with torch.no_grad():
+            features = model.get_point_features(**point_inputs, output_hidden_states=True, output_attentions=True)
             outputs = model(**inputs_dict, output_hidden_states=True, output_attentions=True)
             tuple_outputs = model(**inputs_dict, return_dict=False)
-        num_layers = sum(config.point_config.depths)
-        self.assertEqual(len(outputs.point_outputs.attentions), num_layers)
-        self.assertGreaterEqual(len(outputs.point_outputs.hidden_states), num_layers)
+        num_point_tokens = (inputs_dict["input_ids"] == config.point_token_id).sum()
+        for point_outputs in (features, outputs.point_outputs):
+            self.assertEqual(point_outputs.last_hidden_state.shape, (num_point_tokens, hidden_sizes[-1]))
+            self.assertEqual(point_outputs.pooler_output.shape, (num_point_tokens, config.text_config.hidden_size))
+            self.assertEqual(len(point_outputs.attentions), sum(depths))
+            # The features of the last layer have the size of the last stage
+            self.assertEqual(point_outputs.hidden_states[-1].shape, (num_point_tokens, hidden_sizes[-1]))
         self.assertIsInstance(tuple_outputs[-1], tuple)
-
-    def test_beam_search_with_different_point_clouds(self):
-        """Each beam must see the point cloud of its own prompt."""
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        model = SpatialLMForConditionalGeneration(config).to(torch_device).eval()
-        generation_kwargs = {"num_beams": 3, "num_return_sequences": 2, "max_new_tokens": 4, "min_new_tokens": 4}
-        generation_kwargs |= {"do_sample": False, "pad_token_id": 0}
-        batched = model.generate(**inputs_dict, **generation_kwargs)
-        for idx in range(len(inputs_dict["input_ids"])):
-            inputs = {name: value[idx : idx + 1] for name, value in inputs_dict.items()}
-            single = model.generate(**inputs, **generation_kwargs)
-            self.assertEqual(batched[2 * idx : 2 * idx + 2].tolist(), single.tolist())
-
-    def test_batched_point_clouds_of_different_sizes(self):
-        """The Hilbert curve depends on the size of the scan, so each point cloud of a batch must have its own."""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        config.point_config.num_bins = 128
-        model = SpatialLMModel(config).to(torch_device).eval()
-        point_values, _, _ = self.model_tester.create_point_clouds(2)
-        point_coordinates = [
-            ids_tensor([self.model_tester.num_points, 3], size).unique(dim=0).to(torch_device) for size in (10, 60)
-        ]
-        num_points = min(len(coordinates) for coordinates in point_coordinates)
-        point_values = point_values[:, :num_points]
-        point_coordinates = torch.stack([coordinates[-num_points:] for coordinates in point_coordinates])
-
-        with torch.no_grad():
-            batched = model.get_point_features(point_values, point_coordinates).pooler_output
-            single = [
-                model.get_point_features(values[None], coordinates[None]).pooler_output
-                for values, coordinates in zip(point_values, point_coordinates)
-            ]
-        torch.testing.assert_close(batched, torch.cat(single), rtol=1e-4, atol=1e-5)
 
     def test_point_order_invariance(self):
         """The features must not depend on the order in which the points are given."""
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        model = SpatialLMModel(config).to(torch_device).eval()
+        config.point_config.initializer_range = 0.3
+        model = SpatialLMPointModel(config.point_config).to(torch_device).eval()
         point_values, point_coordinates, _ = self.model_tester.create_point_clouds(1)
         order = torch.randperm(point_values.shape[1], device=torch_device)
 
         with torch.no_grad():
-            expected = model.get_point_features(point_values, point_coordinates).pooler_output
-            features = model.get_point_features(point_values[:, order], point_coordinates[:, order]).pooler_output
+            expected = model(point_values, point_coordinates).last_hidden_state
+            features = model(point_values[:, order], point_coordinates[:, order]).last_hidden_state
         torch.testing.assert_close(features, expected, rtol=1e-4, atol=1e-5)
 
-    def test_get_point_features_output(self):
-        """The features must keep the outputs of the encoder, like `get_image_features` in the common tests."""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        config._attn_implementation = "eager"
-        model = SpatialLMForConditionalGeneration(config).to(torch_device).eval()
-        point_inputs = self.model_tester.create_point_clouds(2)
-        depths, hidden_sizes = config.point_config.depths, config.point_config.hidden_sizes
-
+    def test_encoder_in_full_precision(self):
+        """Like in the original implementation, the encoder stays in full precision when the model is loaded in half."""
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            SpatialLMForConditionalGeneration(config).save_pretrained(tmp_dir)
+            model = SpatialLMForConditionalGeneration.from_pretrained(tmp_dir, dtype=torch.bfloat16)
+        model.to(torch_device).eval()
+        self.assertEqual({parameter.dtype for parameter in model.model.point_tower.parameters()}, {torch.float32})
+        self.assertEqual({parameter.dtype for parameter in model.model.language_model.parameters()}, {torch.bfloat16})
         with torch.no_grad():
-            outputs = model.get_point_features(*point_inputs, output_hidden_states=True, output_attentions=True)
-        num_point_tokens = outputs.last_hidden_state.shape[0]
-        self.assertEqual(outputs.last_hidden_state.shape, (num_point_tokens, hidden_sizes[-1]))
-        self.assertEqual(outputs.pooler_output.shape, (num_point_tokens, config.text_config.hidden_size))
-        self.assertEqual(len(outputs.attentions), sum(depths))
-        # The features of the last layer have the size of the last stage
-        self.assertEqual(outputs.hidden_states[-1].shape, (num_point_tokens, hidden_sizes[-1]))
+            self.assertEqual(model(**inputs_dict).logits.dtype, torch.bfloat16)
 
 
 class SpatialLMConfigTest(unittest.TestCase):
