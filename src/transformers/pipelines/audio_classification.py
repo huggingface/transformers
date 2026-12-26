@@ -216,13 +216,13 @@ class AudioClassificationPipeline(Pipeline):
                     torch.from_numpy(inputs) if isinstance(inputs, np.ndarray) else inputs,
                     in_sampling_rate,
                     self.feature_extractor.sampling_rate,
-                ).numpy()
+                )
 
         if is_torch_available():
             import torch
 
             if isinstance(inputs, torch.Tensor):
-                inputs = inputs.cpu().numpy()
+                inputs = inputs.detach().cpu().numpy()
 
         if not isinstance(inputs, np.ndarray):
             raise TypeError("We expect a numpy ndarray or torch tensor as input")

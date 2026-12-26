@@ -152,11 +152,13 @@ class AudioClassificationPipelineTests(unittest.TestCase):
         expected = classifier(audio.numpy())
         self.assertEqual(classifier(audio), expected)
 
+        audio.requires_grad_()
         for key in ("array", "raw"):
             with self.subTest(key=key):
                 inputs = {key: audio, "sampling_rate": classifier.feature_extractor.sampling_rate}
                 self.assertEqual(classifier(inputs), expected)
                 self.assertIs(inputs[key], audio)
+                self.assertTrue(audio.requires_grad)
                 self.assertEqual(inputs["sampling_rate"], classifier.feature_extractor.sampling_rate)
 
     @require_torch
