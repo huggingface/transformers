@@ -472,11 +472,7 @@ class ResponseHandler(BaseHandler):
                 continue
 
             if "role" in item:
-                msg = {"role": item["role"], "content": item.get("content", "")}
-                if pending_reasoning is not None and item["role"] == "assistant":
-                    msg["reasoning_content"] = pending_reasoning
-                    pending_reasoning = None
-                messages.append(msg)
+                messages.append({"role": item["role"], "content": item.get("content", "")})
 
             elif item_type == "function_call":
                 tc = {
@@ -499,6 +495,11 @@ class ResponseHandler(BaseHandler):
 
             else:
                 raise HTTPException(status_code=422, detail=f"Unsupported input item type: {item_type!r}")
+
+            # A tool call can create the assistant turn without an explicit message.
+            if pending_reasoning is not None and messages[-1]["role"] == "assistant":
+                messages[-1]["reasoning_content"] = pending_reasoning
+                pending_reasoning = None
 
         return messages
 

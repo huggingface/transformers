@@ -1582,6 +1582,12 @@ class TestResponseInputConversion(unittest.TestCase):
             ],
         )
 
+        reasoning = {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Check order status."}]}
+        reply = {"role": "assistant", "content": "Refunded."}
+        replay = self._make_handler()._normalize_input({"input": [reasoning, *history, reply]})
+        self.assertEqual(replay, [{**msgs[0], "reasoning_content": "Check order status."}, msgs[1], reply])
+        self.assertEqual(self._make_handler()._normalize_input({"input": history[1:]}), [msgs[1]])
+
 
 @require_serve
 class TestResponseValidation(unittest.TestCase):
