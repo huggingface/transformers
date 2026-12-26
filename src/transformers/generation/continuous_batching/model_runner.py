@@ -21,6 +21,7 @@ from torch import nn
 
 from ...configuration_utils import PreTrainedConfig
 from ...generation.configuration_utils import ContinuousBatchingConfig
+from ...integrations.hub_kernels import lazy_load_kernel
 from .cache import PagedAttentionCache
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .input_outputs import ContinuousBatchingAsyncIOs, ContinuousBatchingIOs
@@ -76,6 +77,8 @@ class ModelRunner:
         self.return_logprobs = return_logprobs
         self.use_cuda_graph_varlen, self.use_cuda_graph_decode = self.cb_config.cuda_graph_booleans
         self.cache = cache
+        # Picks the next tokens without a softmax over the vocabulary. None when it has no build for this hardware
+        self.sampling_kernel = lazy_load_kernel("sampling") if do_sample else None
         self._model_supports_logits_to_keep: bool | None = None  # resolved on first forward
 
         # A batch is only padded if its kind (varlen or decode) uses CUDA graphs or compile
@@ -237,6 +240,9 @@ class ModelRunner:
         # Convert to fp32 to match generate
         logits = logits.float()  # shape [1, num_logits, vocab_size]
 
+        # Whether every request of the batch is greedy. A graph is recorded for each of the two cases
+        is_greedy = self.inputs_and_outputs.current_batch.is_greedy
+
         # Process logits if there are any logit processors
         if self.logit_processor.do_processing:
             # Handle shape inconsistency between generate and continuous batching (dummy_dim is always 1)
@@ -244,33 +250,45 @@ class ModelRunner:
             logits_2d = logits.view(dummy_dim * num_logits, vocab_size)
             sliced_input_ids_2d = batch_data["input_ids"][0, logits_indices]  # shape [num_logits]
             # Process with 2D tensors
-            logits_2d = self.logit_processor(sliced_input_ids_2d, logits_2d, batch_data["logits_processor_args"])
+            logits_2d = self.logit_processor(
+                sliced_input_ids_2d, logits_2d, batch_data["logits_processor_args"], is_greedy
+            )
             # Reshape back to 3D
             scores = logits_2d.view(dummy_dim, num_logits, vocab_size)
         else:
             scores = logits
 
         # Sample next tokens
-        self._sample(scores, output_ids)
+        self._sample(scores, output_ids, is_greedy)
 
-    def _sample(self, scores: torch.Tensor, output_ids: torch.Tensor) -> None:
-        """Private method to sample next tokens from the scores."""
-        # Apply softmax if we are sampling or if we are generating log probabilities
-        if self.do_sample or self.return_logprobs:
-            probs = nn.functional.softmax(scores[0], dim=-1)  # shape [num_logits, vocab_size]
+    def _sample(self, scores: torch.Tensor, output_ids: torch.Tensor, is_greedy: bool = False) -> None:
+        """Private method to sample next tokens from the scores. A greedy batch takes the largest score of each row."""
+        do_sample = self.do_sample and not is_greedy
+        kernel = self.sampling_kernel if do_sample else None
+
+        # The kernel draws the tokens, and gives their log probabilities, without a softmax over the vocabulary
+        if kernel is not None and self.return_logprobs:
+            next_tokens, logprobs = kernel.random_sample(scores[0], return_logprobs=True)
+            next_tokens = next_tokens.unsqueeze(-1)  # shape [num_logits, 1]
+        elif kernel is not None:
+            next_tokens = kernel.random_sample(scores[0]).unsqueeze(-1)  # shape [num_logits, 1]
         else:
-            probs = scores.squeeze(0)  # shape [num_logits, vocab_size]
+            # Apply softmax if we are sampling or if we are generating log probabilities
+            if self.return_logprobs or do_sample:
+                probs = nn.functional.softmax(scores[0], dim=-1)  # shape [num_logits, vocab_size]
+            else:
+                probs = scores.squeeze(0)  # shape [num_logits, vocab_size]
 
-        # Retrieve next tokens through sampling or argmax
-        if self.do_sample:
-            next_tokens = torch.multinomial(probs, num_samples=1)  # shape [num_logits, 1]
-        else:
-            next_tokens = torch.argmax(probs, dim=-1, keepdim=True)  # shape [num_logits, 1]
+            # Retrieve next tokens through sampling or argmax
+            if do_sample:
+                next_tokens = torch.multinomial(probs, num_samples=1)  # shape [num_logits, 1]
+            else:
+                next_tokens = torch.argmax(probs, dim=-1, keepdim=True)  # shape [num_logits, 1]
 
-        # Maybe retrieve log probabilities
-        if self.return_logprobs:
-            per_token_probs = probs.gather(dim=1, index=next_tokens).squeeze(-1)
-            logprobs = per_token_probs.log()  # shape [num_logits]
+            # Maybe retrieve log probabilities
+            if self.return_logprobs:
+                per_token_probs = probs.gather(dim=1, index=next_tokens).squeeze(-1)
+                logprobs = per_token_probs.log()  # shape [num_logits]
 
         # Always remove the extra dimension for the gather
         next_tokens = next_tokens.squeeze(-1)  # shape [num_logits]

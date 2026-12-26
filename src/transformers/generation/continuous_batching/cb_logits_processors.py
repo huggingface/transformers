@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from abc import ABC, abstractmethod
+from typing import Any
 
 import torch
 
+from ...integrations.hub_kernels import lazy_load_kernel
 from ..logits_process import (
     LogitsProcessorList,
     TemperatureLogitsWarper,
@@ -32,6 +34,8 @@ class ContinuousBatchingLogitsProcessor(ABC):
     supported_kwargs: dict[str, type]
     # Kwargs that this processor recognizes but ignores
     ignored_kwargs: tuple[str, ...]
+    # Number of per-request arguments this processor reads, one row of the arguments tensor each
+    tensors_required: int = 1
 
     @abstractmethod
     def fill_defaults(self, int32_tensor: torch.Tensor) -> None:
@@ -47,9 +51,9 @@ class ContinuousBatchingLogitsProcessor(ABC):
         """Applies the logits processor in a per-token manner.
         Args:
             - scores (torch.Tensor): The scores to process, with shape [num_tokens, vocab_size]
-            - tensor_arg (torch.Tensor): The tensor argument to use for the logits processor, with shape
-                [max_num_tokens] and dtype torch.int32. The dtype might not be representative of the actual data, for
-                instance it's common to have a float32 tensor viewed as int32 (eg. temperature)
+            - tensor_arg (torch.Tensor): The tensor arguments to use for the logits processor, with shape
+                [tensors_required, max_num_tokens] and dtype torch.int32. The dtype might not be representative of the
+                actual data, for instance it's common to have a float32 tensor viewed as int32 (eg. temperature)
         Returns:
             - torch.Tensor: The processed scores, with shape [num_tokens, vocab_size]
         """
@@ -60,35 +64,29 @@ class ContinuousBatchingLogitsProcessor(ABC):
 class ContinuousBatchingLogitsProcessorList:
     """A class to hold logits processors for continuous batching (CB).
 
-    Each processor has a base class, which is the one used in regular `generate` and some have a per-request version
-    adapted for CB. The list of logits processors present is generated using  the `_get_logits_processor` method from
-    the model, which will only include processors if their presence is required by the generation config. For instance,
-    if you want to use temperature scaling, you need to specify a temperature that's neither None nor 1.0. Otherwise
-    no processors will be created for temperature, and per-request temperature scaling will not be available.
+    The list of logits processors is generated using the `_get_logits_processor` method from the model, which only
+    includes the processors the generation config requires.
 
     On support of base processors:
         Some base processors are not supported by CB and will be dropped when this class is instantiated. Some
         processors have not yet been categorized as supported or not and will be kept but with a warning. All processors
         can be kept by setting the flag `drop_unsupported_processors` to False.
     On per-request processors:
-        Some base processors have a per-request version adapted for CB and will be converted to their per-request
-        version when this class is instantiated. This is the default behavior unless the flag `per_request_processors`
-        is set to False.
+        Temperature, top-k and top-p are replaced by one processor, `ContinuousBatchingFusedSamplingLogitsWarper`,
+        which reads them per request. It is always there: a request can set them whatever the generation config,
+        which only gives their default values.
     """
 
     def __init__(
         self,
         logits_processor: LogitsProcessorList,
-        per_request_processors: bool = False,
         drop_unsupported_processors: bool = True,
     ) -> None:
         self.logits_processor = logits_processor
         self.tensors_required = 0  # number of tensors required to store CB logits processors arguments
-        # If needed, convert compatible logits processors to their per-request versions
-        if per_request_processors:
-            self._convert_to_per_request_processors()
         # Validate and optionally filter processors based on their CB support
         self._validate_processors(drop_unsupported_processors)
+        self._fuse_sampling_processors()
         self._retrieve_processors_kwargs()
         # Static boolean to know if there is any logits processing to do. Helps with torch.compile().
         self.do_processing = len(self.logits_processor) > 0
@@ -102,15 +100,25 @@ class ContinuousBatchingLogitsProcessorList:
         self.supported_keys = {}
         self.ignored_keys = set()
         self.do_processing = False
+        self.sampling_processor = None
 
-    def _convert_to_per_request_processors(self) -> None:
-        """Replaces the compatible logits processors with their per-request versions."""
-        for i, processor in enumerate(self.logits_processor):
-            for regular_cls, cb_cls in CLASSIC_TO_CB_PROCESSORS_MAP.items():
-                if isinstance(processor, regular_cls):
-                    self.logits_processor[i] = cb_cls(processor)
-                    self.tensors_required += 1  # in the future, this might be more than 1 (will be stored in mapping)
-                    break
+    def _fuse_sampling_processors(self) -> None:
+        """Replaces the temperature, top-k and top-p processors by one that does the work of the three for each
+        request, with their values as its defaults. It is always there, so that a request can always set them, and
+        comes after the other processors.
+
+        Example: [repetition penalty, temperature, top-k, top-p] becomes [repetition penalty, fused]."""
+        replaced_processors = ContinuousBatchingFusedSamplingLogitsWarper.replaced_processors
+        fused = {}
+        kept = []
+        for processor in self.logits_processor:
+            if type(processor) in replaced_processors:
+                fused[replaced_processors[type(processor)]] = processor
+            else:
+                kept.append(processor)
+        self.sampling_processor = ContinuousBatchingFusedSamplingLogitsWarper(fused)
+        self.logits_processor = LogitsProcessorList([*kept, self.sampling_processor])
+        self.tensors_required = self.sampling_processor.tensors_required
 
     def _validate_processors(self, drop_unsupported: bool) -> None:
         """Validates the logits processors and optionally removes unsupported ones. When drop_unsupported is True,
@@ -171,8 +179,6 @@ class ContinuousBatchingLogitsProcessorList:
         if unknown_keys:
             raise ValueError(
                 f"Unknown logit_processor_kwargs: {unknown_keys}. {self.supported_keys = } and {self.ignored_keys = }"
-                "If you expect a key to not be ignored, make sure its default value (in the generation config) is not "
-                "None. Eg. if temperature is None or 1.0 at creation time, no processor will be created for temperature"
             )
         # If there are none, throw a warning about the ignored keys
         logger.warning(
@@ -184,8 +190,17 @@ class ContinuousBatchingLogitsProcessorList:
         i = 0
         for processor in self.logits_processor:
             if isinstance(processor, ContinuousBatchingLogitsProcessor):
-                processor.fill_defaults(int32_tensor[i])
-                i += 1
+                processor.fill_defaults(int32_tensor[i : i + processor.tensors_required])
+                i += processor.tensors_required
+
+    def is_greedy(self, requests_in_batch: list[FutureRequestState]) -> bool:
+        """Whether every request of the batch is greedy, in which case the batch needs neither the sampling processor
+        nor a random pick."""
+        if self.sampling_processor is None:
+            return False
+        return all(
+            self.sampling_processor.is_greedy(request.state.logit_processor_kwargs) for request in requests_in_batch
+        )
 
     def prepare_tensor_args(
         self, requests_in_batch: list[FutureRequestState], arg_storage: torch.Tensor
@@ -194,136 +209,157 @@ class ContinuousBatchingLogitsProcessorList:
         requests_with_new_token = [request for request in requests_in_batch if request.has_new_token]
         current_arg_id = 0
         for processor in self.logits_processor:
-            if isinstance(processor, ContinuousBatchingLogitsProcessor):
-                tensorized_arg = processor.prepare_tensor_args(requests_with_new_token)
-                # TODO: FIXME: investigate if this does slow down sync generation
-                arg_storage[current_arg_id, : tensorized_arg.size(0)] = tensorized_arg.to(arg_storage.device)
-                current_arg_id += 1
+            if not isinstance(processor, ContinuousBatchingLogitsProcessor):
+                continue
+            num_rows = processor.tensors_required
+            # One row per setting the processor reads, one column per request
+            tensorized_arg = processor.prepare_tensor_args(requests_with_new_token)
+            tensorized_arg = tensorized_arg.reshape(num_rows, len(requests_with_new_token))
+            # TODO: FIXME: investigate if this does slow down sync generation
+            arg_storage[current_arg_id : current_arg_id + num_rows, : tensorized_arg.size(1)] = tensorized_arg.to(
+                arg_storage.device
+            )
+            current_arg_id += num_rows
         return arg_storage
 
     def __call__(
-        self, input_ids: torch.LongTensor, scores: torch.Tensor, logits_processor_args: torch.Tensor
+        self,
+        input_ids: torch.LongTensor,
+        scores: torch.Tensor,
+        logits_processor_args: torch.Tensor,
+        is_greedy: bool = False,
     ) -> torch.Tensor:
         current_arg_id = 0
         for processor in self.logits_processor:
             if isinstance(processor, ContinuousBatchingLogitsProcessor):
-                scores = processor(scores, logits_processor_args[current_arg_id])
-                current_arg_id += 1
+                rows = logits_processor_args[current_arg_id : current_arg_id + processor.tensors_required]
+                # A greedy batch takes its largest scores, whatever the sampling processor would keep
+                if not (is_greedy and processor is self.sampling_processor):
+                    scores = processor(scores, rows)
+                current_arg_id += processor.tensors_required
             else:
                 scores = processor(input_ids, scores)
         return scores
 
 
 # Here are all the continuous batching logits processors that are supported
-class ContinuousBatchingTemperatureLogitsWarper(ContinuousBatchingLogitsProcessor):
-    supported_kwargs: dict[str, type] = {"temperature": float}
-    ignored_kwargs: tuple[str, ...] = ()
+class ContinuousBatchingFusedSamplingLogitsWarper(ContinuousBatchingLogitsProcessor):
+    """Temperature, top-k and top-p of each request in one processor, which avoids sorting the vocabulary when it can.
+    A request sets any of the three. The others are the ones of the processors it replaces (`processors`, by the name
+    of their setting), or are off. There is no limit on the top-k or on the top-p.
 
-    def __init__(self, temperature_processor: TemperatureLogitsWarper) -> None:
-        self.temperature = temperature_processor.temperature
+    A request samples as soon as one of the three has a value, its own or one of `processors`. It is greedy when
+    none has, or with a temperature of 0 or a top-k of 1: it keeps its largest score only. When every request of a
+    batch is greedy, this processor is skipped.
 
-    def fill_defaults(self, int32_tensor: torch.Tensor) -> None:
-        """Fills the given tensor int32 tensor with the default temperature."""
-        default = torch.empty_like(int32_tensor, dtype=torch.float32)
-        default.fill_(self.temperature)
-        int32_tensor.copy_(default.view(dtype=torch.int32))
+    - On CUDA, the `kernels-community/sampling` kernel, if it loads, finds what to keep without a sort.
+    - Elsewhere, when every row has a top-k, only the largest scores of each row are looked at: `num_candidates` of
+      them, or more for a large top-k. Without a top-k on every row, the vocabulary is sorted once.
+    - On CUDA without the kernel, and in a compiled step, the vocabulary is always sorted once.
+    """
 
-    def prepare_tensor_args(self, requests_with_new_token: list[FutureRequestState]) -> torch.Tensor:
-        data = []
-        for request in requests_with_new_token:
-            temp = request.state.logit_processor_kwargs.get("temperature", self.temperature)
-            data.append(temp)
-        tensorized = torch.tensor(data, dtype=torch.float32, device="cpu")
-        # View the output with the bulk storage dtype (int32) but keeps the underlying data the same
-        return tensorized.view(dtype=torch.int32)
-
-    def __call__(self, scores: torch.Tensor, tensor_arg: torch.Tensor) -> torch.Tensor:
-        temperatures = tensor_arg[: scores.size(0)].view(dtype=torch.float32)  # shape [B]
-        return scores / temperatures.unsqueeze(-1)  # broadcast [B, 1] over [B, V]
-
-
-class ContinuousBatchingTopKLogitsWarper(ContinuousBatchingLogitsProcessor):
-    supported_kwargs: dict[str, type] = {"top_k": int}
+    supported_kwargs: dict[str, type] = {"temperature": float, "top_k": int, "top_p": float}
     ignored_kwargs: tuple[str, ...] = ("filter_value", "min_tokens_to_keep")
+    tensors_required: int = 3
+    # Without the kernel, the top-k and the top-p are first looked for among this many of the largest scores of each
+    # row, which is faster than sorting the vocabulary. A row that needs more is sorted, so the result is the same
+    num_candidates: int = 1024
+    # Temperature, top-k and top-p of a greedy request
+    greedy_settings: tuple[float, int, float] = (1.0, 1, 1.0)
+    # The processors this one replaces, with the name of their setting
+    replaced_processors: dict[type, str] = {
+        TemperatureLogitsWarper: "temperature",
+        TopKLogitsWarper: "top_k",
+        TopPLogitsWarper: "top_p",
+    }
 
-    def __init__(self, top_k_processor: TopKLogitsWarper):
-        self.top_k = top_k_processor.top_k
-        self.filter_value = top_k_processor.filter_value
-        self.min_tokens_to_keep = top_k_processor.min_tokens_to_keep
+    def __init__(self, processors: dict[str, Any]) -> None:
+        # Without a processor to replace, a request that sets nothing is greedy
+        self.samples_by_default = len(processors) > 0
+        # A top-k of 0 and a top-p of 1 are off
+        self.defaults = {"temperature": 1.0, "top_k": 0, "top_p": 1.0}
+        self.filter_value = -float("inf")
+        for name, processor in processors.items():
+            self.defaults[name] = getattr(processor, name)
+            self.filter_value = getattr(processor, "filter_value", self.filter_value)
+        # None when the kernel has no build for this hardware
+        self.kernel = lazy_load_kernel("sampling")
+
+    def request_settings(self, kwargs: dict) -> tuple[float, int, float]:
+        """Temperature, top-k and top-p of a request with these `logit_processor_kwargs`."""
+        temperature, top_k, top_p = (kwargs.get(name, default) for name, default in self.defaults.items())
+        samples = self.samples_by_default or any(name in kwargs for name in self.defaults)
+        if not samples or temperature == 0:
+            return self.greedy_settings
+        return temperature, top_k, top_p
+
+    def is_greedy(self, kwargs: dict) -> bool:
+        """Whether a request with these `logit_processor_kwargs` keeps its largest score only."""
+        top_k = self.request_settings(kwargs)[1]
+        return top_k == 1
+
+    def _to_tensor(self, settings: list[tuple[float, int, float]]) -> torch.Tensor:
+        """One row per setting, one column per request, with the floats viewed as int32."""
+        temperature = torch.tensor([setting[0] for setting in settings], dtype=torch.float32)
+        top_k = torch.tensor([setting[1] for setting in settings], dtype=torch.int32)
+        top_p = torch.tensor([setting[2] for setting in settings], dtype=torch.float32)
+        return torch.stack([temperature.view(dtype=torch.int32), top_k, top_p.view(dtype=torch.int32)])
 
     def fill_defaults(self, int32_tensor: torch.Tensor) -> None:
-        """Fills the given tensor int32 tensor with the default top_k."""
-        int32_tensor.fill_(self.top_k)
+        int32_tensor.copy_(self._to_tensor([self.request_settings({})]))
 
     def prepare_tensor_args(self, requests_with_new_token: list[FutureRequestState]) -> torch.Tensor:
-        top_ks = []
-        for request in requests_with_new_token:
-            top_k = request.state.logit_processor_kwargs.get("top_k", self.top_k)
-            top_k = max(top_k, self.min_tokens_to_keep)
-            top_ks.append(top_k)
-        # Prepare tensor arg with int32 as the main type
-        tensor_args = torch.tensor(top_ks, dtype=torch.int32, device="cpu")
-        return tensor_args
+        settings = [self.request_settings(request.state.logit_processor_kwargs) for request in requests_with_new_token]
+        return self._to_tensor(settings)
 
-    def __call__(self, scores: torch.Tensor, tensor_arg: torch.Tensor) -> torch.Tensor:
-        """Applies top-k selection to the scores tensor (shape [B, V])."""
-        top_k = tensor_arg[: scores.size(0)].clamp(max=scores.size(-1))  # shape [B]
-        # Sort descending, get threshold at position (top_k - 1) which is the k-th largest
-        sorted_scores = torch.sort(scores, dim=-1, descending=True)[0]  # [B, V]
-        top_k_indices = (top_k - 1).unsqueeze(-1).to(dtype=torch.int64)  # [B, 1]
-        thresholds = sorted_scores.gather(dim=-1, index=top_k_indices)  # [B, 1]
-        return scores.masked_fill(scores < thresholds, self.filter_value)
+    def __call__(self, scores: torch.Tensor, tensor_args: torch.Tensor) -> torch.Tensor:
+        num_rows, vocab_size = scores.shape
+        temperature = tensor_args[0, :num_rows].view(dtype=torch.float32)
+        top_k = tensor_args[1, :num_rows]
+        top_k = torch.where(top_k < 1, vocab_size, top_k).clamp(max=vocab_size)
+        top_p = tensor_args[2, :num_rows].view(dtype=torch.float32)
 
+        if self.kernel is not None and scores.is_cuda:
+            return self.kernel.apply_temp_top_k_top_p(scores, temperature, top_k, top_p, self.filter_value)
 
-class ContinuousBatchingTopPLogitsWarper(ContinuousBatchingLogitsProcessor):
-    supported_kwargs: dict[str, type] = {"top_p": float}
-    ignored_kwargs: tuple[str, ...] = ("filter_value", "min_tokens_to_keep")
+        scores = scores / temperature.unsqueeze(-1)
+        num_candidates = vocab_size
+        # Looking at fewer scores is a choice made from the settings of the batch, which a step recorded in a CUDA
+        # graph or compiled cannot make: on CUDA without the kernel, and when compiling, the vocabulary is sorted
+        can_choose = not scores.is_cuda and not torch.compiler.is_compiling()
+        if can_choose and (top_k < vocab_size).all():
+            # Twice the largest top-k, to also hold the scores equal to a k-th largest one, which a top-k keeps
+            num_candidates = min(vocab_size, max(self.num_candidates, 2 * int(top_k.max())))
+        return self._apply_top_k_top_p(scores, top_k, top_p, num_candidates)
 
-    def __init__(self, top_p_processor: TopPLogitsWarper):
-        self.top_p = top_p_processor.top_p
-        self.filter_value = top_p_processor.filter_value
-        self.min_tokens_to_keep = top_p_processor.min_tokens_to_keep
+    def _apply_top_k_top_p(
+        self, scores: torch.Tensor, top_k: torch.Tensor, top_p: torch.Tensor, num_candidates: int
+    ) -> torch.Tensor:
+        """Applies the top-k then the top-p of each row, and returns the filtered scores.
 
-    def fill_defaults(self, int32_tensor: torch.Tensor) -> None:
-        """Fills the given tensor int32 tensor with the default top_p."""
-        default = torch.empty_like(int32_tensor, dtype=torch.float32)
-        default.fill_(self.top_p)
-        int32_tensor.copy_(default.view(dtype=torch.int32))
+        Only the `num_candidates` largest scores of each row are looked at. When they do not hold every score a row
+        has to keep, the whole vocabulary is looked at instead, which is what llama.cpp's top-k and top-p samplers
+        do."""
+        vocab_size = scores.size(-1)
+        if num_candidates == vocab_size:
+            values, indices = torch.sort(scores, dim=-1, descending=True)
+        else:
+            values, indices = torch.topk(scores, num_candidates, dim=-1)  # [B, num_candidates], descending
 
-    def prepare_tensor_args(self, requests_with_new_token: list[FutureRequestState]) -> torch.Tensor:
-        top_ps = []
-        for request in requests_with_new_token:
-            # Retrieve config for this request
-            top_p = request.state.logit_processor_kwargs.get("top_p", self.top_p)
-            top_ps.append(top_p)
-        # Store top_p as float32 viewed as int32 to match the bulk storage dtype
-        tensorized = torch.tensor(top_ps, dtype=torch.float32, device="cpu")
-        return tensorized.view(dtype=torch.int32)
+        # Keep the scores at or above the k-th largest
+        last_candidate = values[:, -1:]
+        kth_id = top_k.clamp(max=num_candidates).to(dtype=torch.int64).unsqueeze(-1) - 1
+        kth = values.gather(dim=-1, index=kth_id)  # [B, 1]
+        if num_candidates < vocab_size:
+            # The candidates hold every score at or above the k-th largest if it is one of them and not the last
+            # one, which may be equal to scores that are not candidates
+            has_all_kept = (top_k.unsqueeze(-1) <= num_candidates) & (kth > last_candidate)
+            if not has_all_kept.all():
+                return self._apply_top_k_top_p(scores, top_k, top_p, vocab_size)
+        values = values.masked_fill(values < kth, self.filter_value)
 
-    def __call__(self, scores: torch.Tensor, tensor_arg: torch.Tensor) -> torch.Tensor:
-        """Applies top-p (nucleus) sampling to the scores tensor (shape [B, V])."""
-        top_p = tensor_arg[: scores.size(0)].view(dtype=torch.float32)  # shape [B]
-
-        # Sort logits in ascending order
-        sorted_logits, sorted_indices = torch.sort(scores, descending=False, dim=-1)  # [B, V]
-        cumulative_probs = sorted_logits.softmax(dim=-1).cumsum(dim=-1)  # [B, V]
-
-        # Remove tokens with cumulative probability <= (1 - top_p)
-        threshold = (1 - top_p).unsqueeze(-1)  # [B, 1]
-        sorted_indices_to_remove = cumulative_probs <= threshold  # [B, V]
-
-        # Keep at least min_tokens_to_keep (always keep the last tokens in sorted order = highest prob)
-        sorted_indices_to_remove[..., -self.min_tokens_to_keep :] = False
-
-        # Scatter sorted mask back to original indexing
-        indices_to_remove = sorted_indices_to_remove.scatter(-1, sorted_indices, sorted_indices_to_remove)
-        return scores.masked_fill(indices_to_remove, self.filter_value)
-
-
-# TODO: add non-per-request CB variants so the memory-efficient warpers work when `per_request_processors=False`.
-# TODO: fuse temperature + top-k + top-p into a single pass to reuse the softmax/sort and cut activation peak.
-CLASSIC_TO_CB_PROCESSORS_MAP = {
-    TemperatureLogitsWarper: ContinuousBatchingTemperatureLogitsWarper,
-    TopKLogitsWarper: ContinuousBatchingTopKLogitsWarper,
-    TopPLogitsWarper: ContinuousBatchingTopPLogitsWarper,
-}
+        cumulative_probs = values.flip(-1).softmax(dim=-1).cumsum(dim=-1)  # ascending, as the top-p processor
+        to_remove = (cumulative_probs <= (1 - top_p.unsqueeze(-1))).flip(-1) & (top_p.unsqueeze(-1) < 1)
+        to_remove[:, 0] = False
+        values = values.masked_fill(to_remove, self.filter_value)
+        return torch.full_like(scores, self.filter_value).scatter_(-1, indices, values)

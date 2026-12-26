@@ -389,7 +389,10 @@ class ContinuousBatchProcessor:
         self.distributed_helper = distributed_helper
 
         # Generation-related attributes
-        self.do_sample = getattr(generation_config, "do_sample", True)
+        # With the sampling processor, a request can sample whatever the config says, by setting one of its values
+        self.do_sample = (
+            getattr(generation_config, "do_sample", True) or logit_processor.sampling_processor is not None
+        )
         self.return_logprobs = continuous_batching_config.return_logprobs
 
         # Get an integer seed for the TP group. Also work for no TP.
@@ -794,7 +797,6 @@ class ContinuousBatchingManager:
         # Turn the classic logits processors into a CB-friendly version
         self.logit_processor = ContinuousBatchingLogitsProcessorList(
             logits_processor=self.model._get_logits_processor(generation_config),
-            per_request_processors=continuous_batching_config.per_request_processors,
             drop_unsupported_processors=continuous_batching_config.drop_unsupported_processors,
         )
 
