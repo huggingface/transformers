@@ -149,6 +149,7 @@ class VideoClassificationPipelineTests(unittest.TestCase):
                 video_file_path,
                 video_file_path,
             ],
+            batch_size=2,
             top_k=2,
         )
         self.assertEqual(
