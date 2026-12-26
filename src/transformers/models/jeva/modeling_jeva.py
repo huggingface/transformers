@@ -22,6 +22,7 @@
 # Copyright 2026 Qi Li and Xinchao Wang.
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -30,8 +31,7 @@ from torch import nn
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...decision import DecisionConfig, DecisionMixin, process_scores
-from ...decision.span_utils import _split_decision_spans
+from ...decision import DecisionConfig, DecisionMixin, Question, process_scores
 from ...modeling_utils import PreTrainedModel
 from ...utils import ModelOutput, auto_docstring, can_return_tuple
 from ..auto import AutoModel
@@ -204,6 +204,42 @@ JEVA_TEMPLATE = r"""
 """
 
 
+def _split_jeva_spans(
+    prompts: Sequence[tuple[dict, list[Question]]],
+    max_state_length: int | None = None,
+    max_option_length: int | None = None,
+    truncation: str = "error",
+) -> list[tuple[torch.Tensor, tuple[torch.Tensor, ...], Question]]:
+    """Split marked decision prompts into state and candidate token sequences."""
+    if not prompts:
+        raise ValueError("Expected at least one rendered decision prompt.")
+    if truncation not in {"error", "left", "right"}:
+        raise ValueError("truncation must be 'error', 'left', or 'right'.")
+    if any(limit is not None and limit < 1 for limit in (max_state_length, max_option_length)):
+        raise ValueError("State and option length limits must be positive.")
+
+    batch = []
+    for inputs, questions in prompts:
+        marks = inputs["marks"]
+        if len(questions) != 1 or len(marks) != len(questions[0].options) + 1:
+            raise ValueError("Expected one state span followed by one span per option for each question.")
+
+        lengths = marks.diff(prepend=marks.new_zeros(1)).tolist()
+        segments = inputs["input_ids"][0, : int(marks[-1])].split(lengths)
+        trimmed = []
+        for index, segment in enumerate(segments):
+            limit = max_state_length if index == 0 else max_option_length
+            if limit is not None and len(segment) > limit:
+                if truncation == "error":
+                    raise ValueError(f"Decision span exceeds its {limit} token limit.")
+                segment = segment[-limit:] if truncation == "left" else segment[:limit]
+            trimmed.append(segment)
+
+        batch.append((trimmed[0], tuple(trimmed[1:]), questions[0]))
+
+    return batch
+
+
 def _pad_jeva_inputs(states, options, pad_token_id):
     def pad_segments(segments):
         ids = nn.utils.rnn.pad_sequence(segments, batch_first=True, padding_value=pad_token_id)
@@ -344,7 +380,7 @@ class JevaForDecision(DecisionMixin, JevaPreTrainedModel):
         """Return conditional option scores for a question rendered with the Jeva decision template."""
         decision_config = decision_config or self.decision_config
         prompts = [({"input_ids": input_ids, "marks": marks}, decision_questions)]
-        states, options, _ = zip(*_split_decision_spans(prompts))
+        states, options, _ = zip(*_split_jeva_spans(prompts))
         inputs = _pad_jeva_inputs(states, options, self.config.get_text_config().pad_token_id or 0)
 
         output = self(**{key: value.to(self.device) for key, value in inputs.items()}, return_dict=True)
