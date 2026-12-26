@@ -725,7 +725,7 @@ def flex_attention_mask(
             An optional device to create the mask on.
     """
     # Potentially add the padding 2D mask
-    if attention_mask is not None and not fast_all(attention_mask):
+    if attention_mask is not None and (is_tracing(attention_mask) or not fast_all(attention_mask)):
         padding_mask = prepare_padding_mask(attention_mask, kv_length, kv_offset)
         mask_function = and_masks(mask_function, padding_mask_function(padding_mask))
     # We may need to exclude negative indices if the kv offset is a tensor
