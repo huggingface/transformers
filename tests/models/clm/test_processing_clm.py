@@ -28,18 +28,34 @@ if is_torch_available():
 
 @require_torch
 class ClmProcessorTest(unittest.TestCase):
-    def test_shared_candidates_with_named_targets(self):
+    @classmethod
+    def setUpClass(cls):
         tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
         config = ClmConfig(
             text_config=tiny_qwen2(tokenizer).config, hidden_size=24, projection_dim=8, num_hidden_layers=3
         )
-        processor = ClmProcessor(tokenizer, ClmForDecision(config).decision_config)
+        cls.tokenizer = tokenizer
+        cls.processor = ClmProcessor(tokenizer, ClmForDecision(config).decision_config)
+
+    def test_shared_candidates_with_named_targets(self):
         requests = [
             {"state": state, "questions": {"team": {"type": "choice", "criteria": dict.fromkeys(options)}}}
             for state, options in (("An invoice", ["billing", "delivery"]), ("A parcel", ["delivery", "returns"]))
         ]
-        self.assertNotIn("labels", processor(requests))
-        batch = processor(requests, targets=[{"delivery": 0.25, "billing": 0.75}, {"returns": 1.0}])
+        self.assertNotIn("labels", self.processor(requests))
+        batch = self.processor(requests, targets=[{"delivery": 0.25, "billing": 0.75}, {"returns": 1.0}])
         self.assertEqual(batch.num_options.tolist(), [[2, 1]])
         self.assertEqual(batch.option_mask.tolist(), [[True, True, False], [False, True, True]])
         torch.testing.assert_close(batch.labels, torch.tensor([[0.75, 0.25, 0.0], [0.0, 0.0, 1.0]]))
+
+    def test_duplicate_descriptions_combine_target_mass(self):
+        criteria = {"A": "billing", "B": "delivery", "C": "billing"}
+        request = {"state": "An invoice", "questions": {"team": {"type": "choice", "criteria": criteria}}}
+        batch = self.processor(request, targets=[{"C": 0.5, "B": 0.3, "A": 0.2}])
+
+        self.assertEqual(batch.num_options.tolist(), [[2]])
+        self.assertEqual(batch.marks.shape, (1, 3))
+        state_end, first_end, second_end = batch.marks[0].tolist()
+        self.assertEqual(self.tokenizer.decode(batch.input_ids[0, state_end:first_end]), "billing")
+        self.assertEqual(self.tokenizer.decode(batch.input_ids[0, first_end:second_end]), "delivery")
+        torch.testing.assert_close(batch.labels, torch.tensor([[0.7, 0.3]]))
