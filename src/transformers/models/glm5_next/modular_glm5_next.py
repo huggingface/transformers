@@ -148,6 +148,12 @@ class Glm5NextTextConfig(GlmMoeDsaConfig):
 
     model_type = "glm5_next_text"
     base_config_key = "text_config"
+    base_model_pp_plan = {
+        "embed_tokens": (["input_ids"], ["inputs_embeds"]),
+        "layers": (["hidden_states", "attention_mask"], ["hidden_states"]),
+        "hc_head": (["hidden_states"], ["hidden_states"]),
+        "norm": (["hidden_states"], ["hidden_states"]),
+    }
 
     num_hidden_layers: int = 45
     hidden_size: int = 4096
