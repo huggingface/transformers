@@ -391,18 +391,6 @@ class HYV4Indexer(nn.Module):
         return self.selector(q, k, hidden_states, attention_mask, **kwargs)
 
 
-def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
-    """
-    This is the equivalent of torch.repeat_interleave(x, dim=1, repeats=n_rep). The hidden states go from (batch,
-    num_key_value_heads, seqlen, head_dim) to (batch, num_attention_heads, seqlen, head_dim)
-    """
-    batch, num_key_value_heads, slen, head_dim = hidden_states.shape
-    if n_rep == 1:
-        return hidden_states
-    hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)
-    return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
-
-
 def eager_attention_forward(
     module: nn.Module,
     query: torch.Tensor,
@@ -413,9 +401,9 @@ def eager_attention_forward(
     dropout: float | int = 0.0,
     **kwargs,
 ):
-    key_states = repeat_kv(key, module.num_key_value_groups)
-    value_states = repeat_kv(value, module.num_key_value_groups)
-    attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
+    packed_query = pack_gqa(query, module.num_key_value_groups)
+    attn_weights = torch.matmul(packed_query, key.transpose(2, 3))
+    attn_weights = unpack_gqa(attn_weights, module.num_key_value_groups) * scaling
     if attention_mask is not None:
         attn_weights = attn_weights + attention_mask
 
@@ -428,10 +416,30 @@ def eager_attention_forward(
     combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values
     probs = F.softmax(combined_logits, dim=-1, dtype=combined_logits.dtype)
     scores = probs[..., :-1]  # we drop the sink here
-    attn_weights = nn.functional.dropout(scores, p=dropout, training=module.training).to(value_states.dtype)
-    attn_output = torch.matmul(attn_weights, value_states)
+    attn_weights = nn.functional.dropout(scores, p=dropout, training=module.training).to(value.dtype)
+    packed_weights = pack_gqa(attn_weights, module.num_key_value_groups)
+    attn_output = torch.matmul(packed_weights, value)
+    attn_output = unpack_gqa(attn_output, module.num_key_value_groups)
     attn_output = attn_output.transpose(1, 2).contiguous()
     return attn_output, attn_weights
+
+
+def unpack_gqa(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
+    """
+    Undoes `pack_gqa`: (batch, num_key_value_heads, n_rep * seq_len, dim) -> (batch, num_attention_heads, seq_len, dim)
+    """
+    batch, num_key_value_heads, rows, dim = hidden_states.shape
+    return hidden_states.reshape(batch, num_key_value_heads * n_rep, rows // n_rep, dim)
+
+
+def pack_gqa(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
+    """
+    The query heads sharing a key/value head become its rows: (batch, num_attention_heads, seq_len, dim) ->
+    (batch, num_key_value_heads, n_rep * seq_len, dim), so that a matmul with the key/value states doesn't need them
+    repeated for every query head.
+    """
+    batch, num_attention_heads, seq_len, dim = hidden_states.shape
+    return hidden_states.reshape(batch, num_attention_heads // n_rep, n_rep * seq_len, dim)
 
 
 class HYV4Attention(nn.Module):
