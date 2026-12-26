@@ -34,19 +34,14 @@ class MiniCPMV2_6ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     @staticmethod
     def prepare_processor_dict():
-        # Renders images like the converted checkpoints' chat templates: `<image_id>N</image_id><unk>`
+        # ChatML with the checkpoints' image placeholder
         chat_template = (
-            "{%- set ns = namespace(image_count=0) -%}"
             "{%- for message in messages -%}"
-            "{%- if message['content'] is string -%}{%- set content = message['content'] -%}"
-            "{%- else -%}{%- set parts = namespace(items=[]) -%}"
+            "{{- '<|im_start|>' + message['role'] + '\n' -}}"
+            "{%- if message['content'] is string -%}{{- message['content'] -}}{%- else -%}"
             "{%- for item in message['content'] -%}"
-            "{%- if item['type'] == 'image' -%}"
-            "{%- set parts.items = parts.items + ['<image_id>' ~ ns.image_count ~ '</image_id><unk>'] -%}"
-            "{%- set ns.image_count = ns.image_count + 1 -%}"
-            "{%- elif item['type'] == 'text' -%}{%- set parts.items = parts.items + [item['text']] -%}{%- endif -%}"
-            "{%- endfor -%}{%- set content = parts.items | join('\n') -%}{%- endif -%}"
-            "{{- '<|im_start|>' + message['role'] + '\n' + content + '<|im_end|>\n' -}}"
+            "{%- if item['type'] == 'image' -%}{{- '<unk>' -}}{%- else -%}{{- item['text'] -}}{%- endif -%}"
+            "{%- endfor -%}{%- endif -%}{{- '<|im_end|>\n' -}}"
             "{%- endfor -%}"
             "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}"
         )
@@ -63,17 +58,17 @@ class MiniCPMV2_6ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     def test_sliced_image_placeholder(self):
         processor = self.get_processor()
-        processor.image_processor.max_slice_nums = 4
-        # 200 x 200 px is ~10x scale_resolution**2 and square -> 2 rows x 2 columns of slices
-        image = np.random.randint(255, size=(3, 200, 200), dtype=np.uint8)
+        processor.image_processor.max_slice_nums = 6
+        # 200 x 300 px is ~15x scale_resolution**2 -> 2 rows x 3 columns of slices
+        image = np.random.randint(255, size=(3, 200, 300), dtype=np.uint8)
         inputs = processor(text=processor.image_token, images=[image], return_tensors="pt")
 
-        self.assertEqual(inputs["pixel_values"].shape[0], 5)  # overview + 4 slices
+        self.assertEqual(inputs["pixel_values"].shape[0], 7)  # overview + 6 slices
         image_tokens = processor.image_token * 4
         one_slice = f"<slice>{image_tokens}</slice>"
-        expected = processor.tokenizer(f"<image>{image_tokens}</image>{one_slice * 2}\n{one_slice * 2}")
+        expected = processor.tokenizer(f"<image>{image_tokens}</image>{one_slice * 3}\n{one_slice * 3}")
         self.assertListEqual(inputs["input_ids"][0].tolist(), expected["input_ids"])
 
-        num_tokens = processor._get_num_multimodal_tokens(image_sizes=[(200, 200)])
-        self.assertListEqual(num_tokens["num_image_patches"], [5])
-        self.assertListEqual(num_tokens["num_image_tokens"], [20])
+        num_tokens = processor._get_num_multimodal_tokens(image_sizes=[(200, 300)])
+        self.assertListEqual(num_tokens["num_image_patches"], [7])
+        self.assertListEqual(num_tokens["num_image_tokens"], [28])
