@@ -671,6 +671,43 @@ class DeepGemmForwardTest(unittest.TestCase):
                     process_group=types.SimpleNamespace(size=lambda: 1, group_name="ep"),
                 )
 
+    @require_torch_greater_or_equal("2.7")  # torch.float8_e8m0fnu (UE8M0) landed in 2.7
+    def test_linear_fp8_ue8m0_sm90_keeps_block_sf_and_sm100_handles_unaligned_n(self):
+        # SM90 expects unexpanded `(ceil(N/128), ceil(K/128))` float32 weight SFs (`sm90_sfb_check`).
+        # Expanding UE8M0 block SFs along dim -2 on SM90 causes DeepGEMM's layout check to fail.
+        input = torch.randn(4, 512, dtype=torch.bfloat16, device=torch_device)
+        for out_features, expected_blocks in ((512, 4), (576, 5), (192, 2)):
+            weight = torch.randn(out_features, 512, device=torch_device).to(torch.float8_e4m3fn)
+            sf_vals = (2.0 ** torch.arange(expected_blocks, dtype=torch.float32, device=torch_device))[:, None].repeat(
+                1, 4
+            )
+            weight_scale = sf_vals.to(torch.float8_e8m0fnu)
+
+            with self._bundle(is_sm100=False) as captured:
+                deepgemm_fp8_fp4_linear(input, weight, weight_scale, block_size=(128, 128))
+            (_, _), (_, w_sf_sm90) = captured["matmul"][0]["lhs"], captured["matmul"][0]["rhs"]
+            self.assertEqual(w_sf_sm90.dtype, torch.float32)
+            self.assertEqual(w_sf_sm90.shape, (expected_blocks, 4))
+            self.assertTrue(torch.equal(w_sf_sm90, sf_vals))
+
+            # SM100 expands blockwise UE8M0 SFs by `gran_mn=128` and slices to `out_features`
+            # rather than dividing `out_features // sf.size(-2)` (which gave wrong row count for
+            # N=576 and shifted block boundaries for N=192).
+            with self._bundle(is_sm100=True) as captured:
+                deepgemm_fp8_fp4_linear(input, weight, weight_scale, block_size=(128, 128))
+            (_, _), (_, w_sf_sm100) = captured["matmul"][0]["lhs"], captured["matmul"][0]["rhs"]
+            self.assertEqual(w_sf_sm100.dtype, torch.int32)
+            self.assertEqual(w_sf_sm100.shape, (out_features, 1))
+            unpacked = (
+                w_sf_sm100.clone(memory_format=torch.contiguous_format)
+                .view(-1)
+                .view(torch.float8_e8m0fnu)
+                .view(out_features, 4)
+                .float()
+            )
+            expected_per_row = sf_vals.repeat_interleave(128, dim=0)[:out_features]
+            self.assertTrue(torch.equal(unpacked, expected_per_row))
+
     @staticmethod
     def _megamoe_flag_set(module):
         return getattr(module, "_megamoe_transformed", False)
