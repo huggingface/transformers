@@ -15,7 +15,6 @@
 import unittest
 
 import numpy as np
-from parameterized import parameterized
 
 from transformers.testing_utils import require_torch, require_torchvision, require_vision
 from transformers.utils import is_torchvision_available, is_vision_available
@@ -39,20 +38,16 @@ class MiniCPMV4_5ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     @staticmethod
     def prepare_processor_dict():
-        # The converted checkpoint's chat template, without the thinking and tool parts
+        # ChatML with the checkpoint's placeholders
         chat_template = (
-            "{%- set ns = namespace(image_count=0) -%}"
             "{%- for message in messages -%}"
-            "{%- if message['content'] is string -%}{%- set content = message['content'] -%}"
-            "{%- else -%}{%- set parts = namespace(items=[]) -%}"
+            "{{- '<|im_start|>' + message['role'] + '\n' -}}"
+            "{%- if message['content'] is string -%}{{- message['content'] -}}{%- else -%}"
             "{%- for item in message['content'] -%}"
-            "{%- if item['type'] == 'image' -%}"
-            "{%- set parts.items = parts.items + ['<image_id>' ~ ns.image_count ~ '</image_id><unk>'] -%}"
-            "{%- set ns.image_count = ns.image_count + 1 -%}"
-            "{%- elif item['type'] == 'video' -%}{%- set parts.items = parts.items + ['<|video_pad|>'] -%}"
-            "{%- elif item['type'] == 'text' -%}{%- set parts.items = parts.items + [item['text']] -%}{%- endif -%}"
-            "{%- endfor -%}{%- set content = parts.items | join('\n') -%}{%- endif -%}"
-            "{{- '<|im_start|>' + message['role'] + '\n' + content + '<|im_end|>\n' -}}"
+            "{%- if item['type'] == 'image' -%}{{- '<unk>' -}}"
+            "{%- elif item['type'] == 'video' -%}{{- '<|video_pad|>' -}}"
+            "{%- else -%}{{- item['text'] -}}{%- endif -%}"
+            "{%- endfor -%}{%- endif -%}{{- '<|im_end|>\n' -}}"
             "{%- endfor -%}"
             "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}"
         )
@@ -79,41 +74,29 @@ class MiniCPMV4_5ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             {"do_sample_frames": True, "num_frames": 3, "fps": None, "expected_dim": 0, "output_length": 3},
         ]
 
-    @parameterized.expand([(1, "pt")])
-    @unittest.skip("MiniCPM can't sample already decoded videos, have to turn off sampling!")
-    def test_apply_chat_template_decoded_video(self, batch_size: int, return_tensors: str):
-        pass
-
-    @parameterized.expand([(1, "pt"), (2, "pt")])
-    @unittest.skip("The frames of all videos are concatenated: `pixel_values_videos` has one row per frame slice")
-    def test_apply_chat_template_video(self, batch_size: int, return_tensors: str):
-        pass
+    def _test_apply_chat_template(self, modality, *args):
+        if modality == "video":
+            self.skipTest("The videos' frames are concatenated: `pixel_values_videos` has one row per frame slice")
+        super()._test_apply_chat_template(modality, *args)
 
     def test_video_placeholder(self):
         processor = self.get_processor()
+        # Square frames aren't sliced; frames twice as wide as `scale_resolution` get an overview and 1 x 2 slices
+        videos = [np.random.randint(255, size=(7, 64, width, 3), dtype=np.uint8) for width in (64, 128)]
         # 7 frames of a 100 s video: packed 3 per group -> groups of 3, 3 and 1 frames
-        video = np.random.randint(255, size=(7, 64, 64, 3), dtype=np.uint8)
         metadata = VideoMetadata(total_num_frames=1000, fps=10.0, duration=100.0, frames_indices=list(range(7)))
-        inputs = processor(text=processor.video_token, videos=[video], video_metadata=[metadata], return_tensors="pt")
-
-        self.assertEqual(inputs["pixel_values_videos"].shape[0], 7)
-        self.assertListEqual(inputs["temporal_ids"].tolist(), [[0, 1, 2], [3, 4, 5], [6, -1, -1]])
-        group = f"<image>{processor.video_token * 4}</image>"
-        expected = processor.tokenizer("\n".join([group] * 3))
-        self.assertListEqual(inputs["input_ids"][0].tolist(), expected["input_ids"])
-
-        # Frames twice as wide as `scale_resolution` get an overview and 1 x 2 slices each
-        video = np.random.randint(255, size=(7, 64, 128, 3), dtype=np.uint8)
         inputs = processor(
-            text=processor.video_token,
-            videos=[video],
-            video_metadata=[metadata],
+            text=processor.video_token * 2,
+            videos=videos,
+            video_metadata=[metadata, metadata],
             max_slice_nums=2,
             return_tensors="pt",
         )
 
-        self.assertEqual(inputs["pixel_values_videos"].shape[0], 7 * 3)
-        self.assertListEqual(inputs["temporal_ids"].tolist(), [[0, 1, 2]] * 3 + [[3, 4, 5]] * 3 + [[6, -1, -1]] * 3)
+        self.assertEqual(inputs["pixel_values_videos"].shape[0], 7 + 7 * 3)
+        groups = [[0, 1, 2], [3, 4, 5], [6, -1, -1]]
+        self.assertListEqual(inputs["temporal_ids"].tolist(), groups + [ids for ids in groups for _ in range(3)])
+        overview = f"<image>{processor.video_token * 4}</image>"
         slices = f"<slice>{processor.video_token * 4}</slice>" * 2
-        expected = processor.tokenizer("\n".join([group + slices] * 3))
+        expected = processor.tokenizer("\n".join([overview] * 3) + "\n".join([overview + slices] * 3))
         self.assertListEqual(inputs["input_ids"][0].tolist(), expected["input_ids"])
