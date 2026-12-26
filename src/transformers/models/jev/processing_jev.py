@@ -20,7 +20,6 @@
 from collections.abc import Mapping, Sequence
 
 from ...decision import DecisionProcessor, Question
-from ...decision.target_utils import _prepare_target
 from ...feature_extraction_utils import BatchFeature
 from ...utils import is_torch_available
 
@@ -70,7 +69,7 @@ class JevProcessor(DecisionProcessor):
 
             labels = []
             for target, question, count in zip(targets, questions, counts):
-                target = _prepare_target(target, question)
+                target = DecisionProcessor.prepare_target(target, question)
                 if len(target) != count + 1:
                     raise ValueError("Expected a null probability followed by one probability per option.")
                 if target[0] != 0:

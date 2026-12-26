@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -38,6 +39,23 @@ class DecisionProcessor(ABC):
     def render(self, request: dict[str, Any] | str) -> list[tuple[dict, list[Question]]]:
         """Render and tokenize a request so callers can inspect its parsed questions."""
         return self.decision_config.prepare_inputs(request, self.processor)
+
+    @staticmethod
+    def prepare_target(target: Mapping[str, float] | Sequence[float], question: Question) -> Sequence[float]:
+        """Order named probabilities by the rendered options and prepend zero null mass."""
+        if not isinstance(target, Mapping):
+            return target
+
+        unknown = set(target) - set(question.options)
+        if unknown:
+            raise ValueError(f"Target for question {question.name!r} contains unknown options: {unknown}")
+        probabilities = [target.get(option, 0.0) for option in question.options]
+        total = sum(probabilities)
+        if any(not math.isfinite(p) or p < 0 for p in probabilities) or not math.isclose(
+            total, 1.0, rel_tol=0, abs_tol=1e-5
+        ):
+            raise ValueError("Target probabilities must be finite, nonnegative and sum to one.")
+        return [0.0, *(p / total for p in probabilities)]
 
     @staticmethod
     @abstractmethod
