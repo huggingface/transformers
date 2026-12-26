@@ -140,9 +140,8 @@ def sdpa_attention_forward(
     # Quirks on the conditionals:
     # - We avoid inline passing this to the SDPA function directly to support both torch.compile's dynamic shapes and
     #   full graph options. Otherwise, dynamic shapes are prevented from compiling.
-    #
-    # Order matters: `is_causal` first as `q_length` can be data-dependent,
-    # and the shape check not last as SDPA needs a bool, not a SymBool.
+    # - `is_causal` must be checked first, as `q_length` can be data-dependent and evaluating it breaks the graph.
+    # - The shape check must not be last, otherwise SDPA can receive a SymBool instead of a bool for `is_causal`.
     is_causal = is_causal and q_length > 1 and attention_mask is None
 
     # Shapes (e.g. query.shape[2]) are tensors during jit tracing, resulting in `is_causal` being a tensor.
