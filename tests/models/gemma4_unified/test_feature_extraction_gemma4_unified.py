@@ -157,3 +157,39 @@ class Gemma4UnifiedAudioFeatureExtractionTest(SequenceFeatureExtractionTestMixin
 
         self.assertTrue(np.array_equal(result_np.input_features, result_pt.input_features.numpy()))
         self.assertTrue(np.array_equal(result_np.input_features_mask, result_pt.input_features_mask.numpy()))
+
+    def test_single_list_waveform_matches_numpy_array(self):
+        """A single waveform given as a list of floats matches the equivalent 1-D array."""
+        feature_extractor = self.feature_extraction_class(**self.feat_extract_tester.prepare_feat_extract_dict())
+        waveform = np.random.RandomState(0).rand(1000).astype(np.float32)
+
+        result_np = feature_extractor(waveform, return_tensors="np")
+        result_list = feature_extractor(waveform.tolist(), return_tensors="np")
+
+        self.assertTrue(np.array_equal(result_np.input_features, result_list.input_features))
+        self.assertTrue(np.array_equal(result_np.input_features_mask, result_list.input_features_mask))
+
+    def test_batched_list_waveforms_match_numpy_arrays(self):
+        """A list of variable-length list waveforms matches the equivalent list of arrays."""
+        feature_extractor = self.feature_extraction_class(**self.feat_extract_tester.prepare_feat_extract_dict())
+        rng = np.random.RandomState(0)
+        waveforms = [rng.rand(1000).astype(np.float32), rng.rand(1300).astype(np.float32)]
+
+        result_np = feature_extractor(waveforms, padding="longest", return_tensors="np")
+        result_list = feature_extractor(
+            [waveform.tolist() for waveform in waveforms], padding="longest", return_tensors="np"
+        )
+
+        self.assertTrue(np.array_equal(result_np.input_features, result_list.input_features))
+        self.assertTrue(np.array_equal(result_np.input_features_mask, result_list.input_features_mask))
+
+    def test_batched_2d_numpy_matches_list_of_arrays(self):
+        """A 2-D (batch, time) array matches the equivalent list of 1-D arrays."""
+        feature_extractor = self.feature_extraction_class(**self.feat_extract_tester.prepare_feat_extract_dict())
+        waveforms = np.random.RandomState(0).rand(2, 1000).astype(np.float32)
+
+        result_2d = feature_extractor(waveforms, return_tensors="np")
+        result_list = feature_extractor([waveforms[0], waveforms[1]], return_tensors="np")
+
+        self.assertTrue(np.array_equal(result_2d.input_features, result_list.input_features))
+        self.assertTrue(np.array_equal(result_2d.input_features_mask, result_list.input_features_mask))
