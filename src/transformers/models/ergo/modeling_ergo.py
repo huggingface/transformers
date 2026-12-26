@@ -446,10 +446,9 @@ class ErgoDecoderLayer(GradientCheckpointingLayer):
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         attention_mask: torch.Tensor | None = None,
         cache: Cache | None = None,
+        branch_dtype: torch.dtype | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
-        branch_dtype = self.self_attn.o_proj.weight.dtype
-
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states).to(branch_dtype)
         hidden_states, _ = self.self_attn(
@@ -587,6 +586,7 @@ class ErgoModel(ErgoPreTrainedModel):
             }
 
         hidden_states = inputs_embeds
+        branch_dtype = self.config.dtype if self.dtype == torch.float32 else self.dtype
         position_embeddings = {
             layer_type: self.rotary_emb(hidden_states, position_ids, layer_type)
             for layer_type in self.rotary_emb.rope_type
@@ -598,6 +598,7 @@ class ErgoModel(ErgoPreTrainedModel):
                 attention_mask=causal_mask_mapping[layer_type],
                 position_embeddings=position_embeddings.get(layer_type),
                 cache=cache,
+                branch_dtype=branch_dtype,
                 position_ids=position_ids,
                 **kwargs,
             )
