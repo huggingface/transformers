@@ -1,0 +1,52 @@
+name: Tensor Parallel CPU Nightly
+
+# The per-model tensor parallel tests are CPU-only (they skip on GPU runners) and PR CI runs them only for a few
+# representative models (`TP_DISTRIBUTED_TEST_MODEL_TYPES`). With RUN_SLOW, every model with a TP plan runs them.
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+  push:
+    branches:
+      - run_tp_cpu_ci*
+
+permissions: {}
+
+jobs:
+  tensor-parallel-tests:
+    name: Tensor parallel tests (all models, CPU)
+    permissions:
+      contents: read
+    runs-on:
+      group: aws-m8i-8xl-cache
+    timeout-minutes: 240
+    container:
+      image: huggingface/transformers-torch-light
+      options: "--shm-size=16gb"
+    env:
+      RUN_SLOW: "yes"
+      RUN_TENSOR_PARALLEL_TESTS: "yes"
+    steps:
+      - name: Checkout Transformers
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install
+        run: |
+          uv pip install .
+          uv pip install torchao
+
+      - name: Environment
+        run: python3 utils/print_env.py
+
+      # Each test spawns 2 rank processes
+      - name: Run tensor parallel tests
+        run: python3 -m pytest -n 16 --dist=load -rsfE tests/models -m is_tensor_parallel_test --make-reports=tensor_parallel_cpu
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: tensor_parallel_cpu_test_reports
+          path: reports/tensor_parallel_cpu
