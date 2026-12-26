@@ -47,8 +47,14 @@ from transformers.exporters.auto import EXPORT_BACKENDS, get_exporter_class
 from transformers.exporters.base import ExportedComponent, ExportedModel, HfExporter
 from transformers.exporters.configs import DynamoConfig, ExecutorchConfig, ExportFormat, OnnxConfig
 from transformers.exporters.metadata import ExportMetadata
-from transformers.testing_utils import require_executorch, require_onnx, require_onnxscript, require_torch
-from transformers.utils.import_utils import is_torch_available
+from transformers.testing_utils import (
+    require_executorch,
+    require_onnx,
+    require_onnxscript,
+    require_openvino,
+    require_torch,
+)
+from transformers.utils.import_utils import is_openvino_greater_or_equal, is_torch_available
 
 
 if is_torch_available():
@@ -340,6 +346,82 @@ class PatchRegistryEdgeCasesTest(unittest.TestCase):
                 pass
         finally:
             exporter_utils._PATCHES.pop(backend, None)
+
+    @require_openvino
+    def test_openvino_native_scatter_reduce_sum(self):
+        import openvino as ov
+
+        from transformers.exporters.exporter_openvino import _convert_to_openvino
+
+        class _ScatterReduceMod(nn.Module):
+            def __init__(self, *, reduce: str, include_self: bool, inplace: bool):
+                super().__init__()
+                self.reduce = reduce
+                self.include_self = include_self
+                self.inplace = inplace
+
+            def forward(self, x, index, src):
+                if self.inplace:
+                    out = x.clone()
+                    return out.scatter_reduce_(0, index, src, reduce=self.reduce, include_self=self.include_self)
+                return x.scatter_reduce(0, index, src, reduce=self.reduce, include_self=self.include_self)
+
+        # Untouched index 2 stays non-zero so include_self=False distinguishes native semantics.
+        x = torch.tensor([10.0, 20.0, 30.0, 40.0])
+        index = torch.tensor([0, 1, 1, 3], dtype=torch.int64)
+        src = torch.tensor([1.0, 2.0, 3.0, 4.0])
+
+        if is_openvino_greater_or_equal("2026.5", accept_dev=True):
+            for include_self in (True, False):
+                for inplace in (False, True):
+                    with self.subTest(include_self=include_self, inplace=inplace):
+                        mod = _ScatterReduceMod(reduce="sum", include_self=include_self, inplace=inplace).eval()
+                        with exporter_utils.apply_patches("openvino"):
+                            ep = torch.export.export(mod, (x, index, src))
+                        exporter_utils.apply_fx_node_fixes("openvino", ep.graph_module)
+                        targets = [n.target for n in ep.graph_module.graph.nodes if n.op == "call_function"]
+                        expected_op = (
+                            torch.ops.aten.scatter_reduce_.two if inplace else torch.ops.aten.scatter_reduce.two
+                        )
+                        self.assertIn(expected_op, targets)
+
+                        ov_model = _convert_to_openvino(ep.graph_module, stateful=False)
+                        compiled = ov.Core().compile_model(ov_model, "CPU")
+                        got = torch.from_numpy(compiled([x.numpy(), index.numpy(), src.numpy()])[0])
+                        torch.testing.assert_close(got, mod(x, index, src), atol=0.0, rtol=0.0)
+
+        # Older OpenVINO (< 2026.5) must keep the scatter_add fallback.
+        mod_sum = _ScatterReduceMod(reduce="sum", include_self=True, inplace=False).eval()
+        with (
+            mock.patch(
+                "transformers.exporters.exporter_openvino.is_openvino_greater_or_equal",
+                return_value=False,
+            ),
+            mock.patch(
+                "transformers.exporters.utils.is_openvino_greater_or_equal",
+                return_value=False,
+            ),
+        ):
+            with exporter_utils.apply_patches("openvino"):
+                ep_old = torch.export.export(mod_sum, (x, index, src))
+            exporter_utils.apply_fx_node_fixes("openvino", ep_old.graph_module)
+            old_targets = [n.target for n in ep_old.graph_module.graph.nodes if n.op == "call_function"]
+            self.assertNotIn(torch.ops.aten.scatter_reduce.two, old_targets)
+
+        # Non-sum reductions and the ONNX backend must keep the FX decomposition.
+        mod_amax = _ScatterReduceMod(reduce="amax", include_self=False, inplace=False).eval()
+        with exporter_utils.apply_patches("openvino"):
+            ep_amax = torch.export.export(mod_amax, (x, index, src))
+        exporter_utils.apply_fx_node_fixes("openvino", ep_amax.graph_module)
+        amax_targets = [n.target for n in ep_amax.graph_module.graph.nodes if n.op == "call_function"]
+        self.assertNotIn(torch.ops.aten.scatter_reduce.two, amax_targets)
+
+        with exporter_utils.apply_patches("onnx"):
+            ep_onnx = torch.export.export(mod_sum, (x, index, src))
+        exporter_utils.apply_fx_node_fixes("onnx", ep_onnx.graph_module)
+        onnx_targets = [n.target for n in ep_onnx.graph_module.graph.nodes if n.op == "call_function"]
+        self.assertIn(torch.ops.aten.scatter_add.default, onnx_targets)
+        self.assertNotIn(torch.ops.aten.scatter_reduce.two, onnx_targets)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
