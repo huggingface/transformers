@@ -229,6 +229,8 @@ def add_offsets_to_mask_function(mask_function: Callable, q_offset: int, kv_offs
     This function adds the correct offsets to the `q_idx` and `kv_idx` as the torch API can only accept lengths,
     not start and end indices.
     """
+    # Flex evaluates `mask_function` lazily, after the static cache has advanced its counter in place
+    q_offset, kv_offset = (o.clone() if isinstance(o, torch.Tensor) else o for o in (q_offset, kv_offset))
 
     def inner_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
         # A kv tensor offset has one value per key, but it's guaranteed to have the correct size
@@ -725,7 +727,9 @@ def flex_attention_mask(
             An optional device to create the mask on.
     """
     # Potentially add the padding 2D mask
-    if attention_mask is not None and not fast_all(attention_mask):
+    # Reading the mask's values is data-dependent control flow, which `torch.export` can't trace
+    tracing = is_torchdynamo_exporting() or (attention_mask is not None and is_tracing(attention_mask))
+    if attention_mask is not None and (tracing or not fast_all(attention_mask)):
         padding_mask = prepare_padding_mask(attention_mask, kv_length, kv_offset)
         mask_function = and_masks(mask_function, padding_mask_function(padding_mask))
     # We may need to exclude negative indices if the kv offset is a tensor
