@@ -1104,26 +1104,26 @@ def spectrogram(
 
     # rfft is faster than fft
     fft_func = np.fft.rfft if onesided else np.fft.fft
-    buffer = np.zeros(fft_length)
+    # Bound the temporary FFT workspace independently of the duration of the audio.
+    frames_per_batch = max(1, 32768 // fft_length)
+    if num_frames:
+        frames = np.lib.stride_tricks.sliding_window_view(waveform, frame_length)[::hop_length]
+        for start in range(0, num_frames, frames_per_batch):
+            # Overlapping windows share samples, so preprocess a private copy of each batch.
+            batch = frames[start : start + frames_per_batch].copy()
 
-    timestep = 0
-    for frame_idx in range(num_frames):
-        buffer[:frame_length] = waveform[timestep : timestep + frame_length]
+            if dither != 0.0:
+                batch += dither * np.random.randn(*batch.shape)
 
-        if dither != 0.0:
-            buffer[:frame_length] += dither * np.random.randn(frame_length)
+            if remove_dc_offset:
+                batch -= batch.mean(axis=1, keepdims=True)
 
-        if remove_dc_offset:
-            buffer[:frame_length] = buffer[:frame_length] - buffer[:frame_length].mean()
+            if preemphasis is not None:
+                batch[:, 1:] -= preemphasis * batch[:, :-1]
+                batch[:, 0] *= 1 - preemphasis
 
-        if preemphasis is not None:
-            buffer[1:frame_length] -= preemphasis * buffer[: frame_length - 1]
-            buffer[0] *= 1 - preemphasis
-
-        buffer[:frame_length] *= window
-
-        spectrogram[frame_idx] = fft_func(buffer)
-        timestep += hop_length
+            batch *= window
+            spectrogram[start : start + len(batch)] = fft_func(batch, n=fft_length)
 
     # note: ** is much faster than np.power
     if power is not None:
