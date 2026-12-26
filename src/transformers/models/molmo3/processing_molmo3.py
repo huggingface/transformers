@@ -134,7 +134,8 @@ class Molmo3Processor(ProcessorMixin):
         # Each pattern captures the tag name, its `coords` and its label. Boxes and tracks may hold nested tags.
         self.grounding_tag_patterns = (
             re.compile(
-                r'<(tracks|bboxes|box3d) coords="([^"]+)">(.*?)</(?:tracks|bboxes|seg|point|box3d)>', re.DOTALL
+                r'<(tracks|bboxes|box3d) coords="([^"]+)"(?:/>|>(.*?)</(?:tracks|bboxes|seg|point|box3d)>)',
+                re.DOTALL,
             ),
             re.compile(r'<(points|trace) coords="([^"]+)"(?:/>|>(?:([^<]*)</(?:points?|trace)>)?)'),
             re.compile(r'<(seg|points3d|pointsn) coords="([^"]+)"(?:/>|>(?:([^<]*)</\1>)?)'),
@@ -803,12 +804,18 @@ class Molmo3Processor(ProcessorMixin):
             start = text.count(marker, 0, tag.start())
             end = start + coords.count(marker)
 
-            if kind == "seg":
+            if kind == "tracks" and tokenizer.center_patch_token in coords:
+                kind = "box3d"
+
+            if coords.strip() in (tokenizer.point_patch_token, tokenizer.center_patch_token):
+                # The model found nothing: the list ends before its first point or mask
+                is_video = any(visual["timestamps"] is not None for visual in visuals)
+                decoded = [self._empty_element(kind, is_video, fovs)]
+            elif kind == "seg":
                 decoded = self._decode_masks(
                     grounding.mask_scores[start:end], grounding.mask_indices[start:end], visuals, mask_threshold
                 )
-            elif kind == "box3d" or (kind == "tracks" and tokenizer.center_patch_token in coords):
-                kind = "box3d"
+            elif kind == "box3d":
                 decoded = self._decode_boxes(coords, grounding.point_indices[start:end], visuals, fovs)
             else:
                 decoded = self._decode_points(kind, coords, grounding.point_indices[start:end], visuals)
@@ -827,6 +834,35 @@ class Molmo3Processor(ProcessorMixin):
             )
 
         return elements
+
+    def _empty_element(self, kind: str, is_video: bool, fovs: list[tuple[float, float]]) -> dict:
+        """The fields of a tag the model found nothing for, with no rows."""
+        if kind == "seg":
+            return {"image_index": torch.zeros(0, dtype=torch.long), "masks": []}
+
+        element = {"points": torch.zeros(0, 2)}
+        if kind == "box3d":
+            element.update(
+                depth=torch.zeros(0),
+                sizes=torch.zeros(0, 3),
+                rotations=torch.zeros(0, 3, 3),
+                reference_points=torch.zeros(0, 2),
+            )
+        elif kind == "points3d":
+            element["depth"] = torch.zeros(0)
+        elif kind == "pointsn":
+            element.update(normals=torch.zeros(0, 3), flags=torch.zeros(0, dtype=torch.long))
+
+        if is_video and kind not in ("points3d", "pointsn"):
+            element["timestamps"] = torch.zeros(0)
+            if kind in ("tracks", "box3d"):
+                element["object_ids"] = torch.zeros(0, dtype=torch.long)
+        else:
+            element["image_index"] = torch.zeros(0, dtype=torch.long)
+            if kind == "box3d" and fovs:
+                element["centers"] = torch.zeros(0, 3)
+
+        return element
 
     def _decode_points(self, kind: str, coords: str, point_indices: list, visuals: list[dict]) -> list[dict]:
         points = []
