@@ -164,9 +164,12 @@ class ErgoRMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
         # The weight is applied in float32 as well, before rounding to the input dtype
-        output = F.rms_norm(hidden_states.float(), self.weight.shape, self.weight.float(), self.eps)
-        return output.to(hidden_states.dtype)
+        return (self.weight.float() * hidden_states).to(input_dtype)
 
     def extra_repr(self):
         return f"{tuple(self.weight.shape)}, eps={self.eps}"
@@ -304,8 +307,11 @@ class ErgoExpertNorm(nn.Module):
     def forward(self, hidden_states: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
         # Dispatch supplies local expert ids. FSDP has already gathered this rank's EP shard.
         weight = self.weight.to_local() if is_dtensor(self.weight) else self.weight
-        normalized = F.rms_norm(hidden_states.float(), (hidden_states.shape[-1],), eps=self.eps)
-        return (normalized * weight[expert_ids]).to(hidden_states.dtype)
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
+        return (hidden_states * weight[expert_ids]).to(input_dtype)
 
 
 @use_experts_implementation(has_gate=False, is_transposed=True, has_post_expert_norm=True)
