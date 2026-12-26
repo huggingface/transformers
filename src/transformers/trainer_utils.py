@@ -1072,6 +1072,30 @@ class RemoveColumnsCollator:
         return self.data_collator(features)
 
 
+class PadRemainderCollator:
+    def __init__(self, data_collator: Callable, num_processes: int, batch_size: int):
+        self.data_collator = data_collator
+        self.num_processes = num_processes
+        self.batch_size = batch_size
+        self._first_features: list[Any] | None = None
+
+    def __call__(self, features: list[Any]):
+        if not features:
+            return self.data_collator(features)
+        if self._first_features is None:
+            self._first_features = copy.deepcopy(features[: self.num_processes])
+        if len(features) < self.batch_size:
+            first_features = self._first_features
+            self._first_features = None
+            if len(features) % self.num_processes != 0:
+                padded = list(features)
+                while len(padded) % self.num_processes != 0:
+                    needed = self.num_processes - (len(padded) % self.num_processes)
+                    padded.extend(copy.deepcopy(first_features[:needed]))
+                features = padded
+        return self.data_collator(features)
+
+
 def check_target_module_exists(optim_target_modules, key: str, return_is_regex: bool = False):
     """A helper method to check if the passed module's key name matches any of the target modules in the optim_target_modules.
 
