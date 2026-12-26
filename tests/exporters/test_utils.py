@@ -409,3 +409,56 @@ class DecomposePrefillDecodeGuardTest(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "captured 1"):
             decompose_prefill_decode(_FakeGenerator(), {"input_ids": torch.zeros(1, 1, dtype=torch.long)})
+
+
+@require_executorch
+class ExecutorchSymPowFixTest(unittest.TestCase):
+    def _build_pow_graph(self, exp: int = 2):
+        import operator
+
+        import torch.fx
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        out = graph.call_function(operator.pow, (x, exp))
+        out.meta["val"] = 4
+        graph.output(out)
+        return torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    def test_skips_sym_pow_rewrite_when_executorch_supports_pow(self):
+        import operator
+        from unittest.mock import patch
+
+        from executorch.exir.dialects._ops import ops as exir_ops
+
+        from transformers.exporters import exporter_executorch  # noqa: F401
+        from transformers.exporters.utils import apply_fx_node_fixes
+
+        gm = self._build_pow_graph(2)
+        with patch.dict(
+            "transformers.exporters.exporter_executorch._PYTHON_SYM_OPS_TO_EXECUTORCH_SYM_OPS",
+            {operator.pow: exir_ops.edge.executorch_prim.pow.Scalar},
+        ):
+            apply_fx_node_fixes("executorch", gm)
+        targets = [n.target for n in gm.graph.nodes if n.op == "call_function"]
+        self.assertEqual(targets, [operator.pow])
+
+    def test_rewrites_sym_pow_when_executorch_lacks_pow(self):
+        import operator
+        from unittest.mock import patch
+
+        from executorch.exir.passes.executorch_prim_ops_registry import _PYTHON_SYM_OPS_TO_EXECUTORCH_SYM_OPS
+
+        from transformers.exporters import exporter_executorch  # noqa: F401
+        from transformers.exporters.utils import apply_fx_node_fixes
+
+        gm = self._build_pow_graph(2)
+        without_pow = {k: v for k, v in _PYTHON_SYM_OPS_TO_EXECUTORCH_SYM_OPS.items() if k is not operator.pow}
+        with patch(
+            "transformers.exporters.exporter_executorch._PYTHON_SYM_OPS_TO_EXECUTORCH_SYM_OPS",
+            without_pow,
+        ):
+            apply_fx_node_fixes("executorch", gm)
+        targets = [n.target for n in gm.graph.nodes if n.op == "call_function"]
+        self.assertNotIn(operator.pow, targets)
+        self.assertEqual(len(targets), 1)
