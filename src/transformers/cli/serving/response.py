@@ -431,8 +431,12 @@ class ResponseHandler(BaseHandler):
         if isinstance(inp, str):
             messages = [{"role": "user", "content": inp}]
         elif isinstance(inp, list):
-            if inp and "role" not in inp[0]:
-                # Flat content list (single-turn, e.g. input_text/input_image)
+            # A replay can start with a tool call, tool result, or reasoning item, all of which omit the role.
+            if (
+                inp
+                and "role" not in inp[0]
+                and inp[0].get("type") not in {"function_call", "function_call_output", "reasoning"}
+            ):
                 messages = [{"role": "user", "content": inp}]
             else:
                 messages = ResponseHandler._normalize_response_items(inp)
@@ -468,11 +472,7 @@ class ResponseHandler(BaseHandler):
                 continue
 
             if "role" in item:
-                msg = {"role": item["role"], "content": item.get("content", "")}
-                if pending_reasoning is not None and item["role"] == "assistant":
-                    msg["reasoning_content"] = pending_reasoning
-                    pending_reasoning = None
-                messages.append(msg)
+                messages.append({"role": item["role"], "content": item.get("content", "")})
 
             elif item_type == "function_call":
                 tc = {
@@ -495,6 +495,11 @@ class ResponseHandler(BaseHandler):
 
             else:
                 raise HTTPException(status_code=422, detail=f"Unsupported input item type: {item_type!r}")
+
+            # A tool call can create the assistant turn without an explicit message.
+            if pending_reasoning is not None and messages[-1]["role"] == "assistant":
+                messages[-1]["reasoning_content"] = pending_reasoning
+                pending_reasoning = None
 
         return messages
 
