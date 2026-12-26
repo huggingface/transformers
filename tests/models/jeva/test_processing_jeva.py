@@ -28,10 +28,14 @@ if is_torch_available():
 
 @require_torch
 class JevaProcessorTest(unittest.TestCase):
-    def test_nullable_and_named_targets(self):
+    @classmethod
+    def setUpClass(cls):
         tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
         config = JevaConfig(text_config=tiny_qwen2(tokenizer).config, projection_dim=16, decision_num_heads=2)
-        processor = JevaProcessor(tokenizer, JevaForDecision(config).decision_config)
+        cls.tokenizer = tokenizer
+        cls.processor = JevaProcessor(tokenizer, JevaForDecision(config).decision_config)
+
+    def test_nullable_and_named_targets(self):
         request = {
             "state": "My card was charged twice.",
             "questions": {
@@ -39,9 +43,26 @@ class JevaProcessorTest(unittest.TestCase):
                 "urgency": {"type": "score", "criteria": ["Low", "Medium", "High"]},
             },
         }
-        self.assertNotIn("labels", processor(request))
-        batch = processor(request, targets=[[0.2, 0.3, 0.5], {"2": 0.6, "0": 0.1, "1": 0.3}])
+        self.assertNotIn("labels", self.processor(request))
+        batch = self.processor(request, targets=[[0.2, 0.3, 0.5], {"2": 0.6, "0": 0.1, "1": 0.3}])
         self.assertEqual(batch.num_options.tolist(), [2, 3])
         self.assertEqual(batch.allow_null.tolist(), [True, False])
         self.assertEqual(batch.option_mask.tolist(), [[True, True, False], [True, True, True]])
         torch.testing.assert_close(batch.labels, torch.tensor([[0.2, 0.3, 0.5, 0.0], [0.0, 0.1, 0.3, 0.6]]))
+
+    def test_option_padding_preserves_full_descriptions(self):
+        criteria = {"A": "Short", "B": "A longer description with a distinct final word."}
+        request = {"state": "Route this question.", "questions": {"route": {"type": "choice", "criteria": criteria}}}
+        expected = self.tokenizer(
+            [f"Option for choice: {key}: {text}" for key, text in criteria.items()],
+            add_special_tokens=False,
+            padding=True,
+            return_tensors="pt",
+        )
+        width = expected.input_ids.shape[1]
+        batch = self.processor(request, pad_token_id=self.tokenizer.pad_token_id, max_option_length=width)
+        torch.testing.assert_close(batch.option_input_ids, expected.input_ids)
+        torch.testing.assert_close(batch.option_attention_mask, expected.attention_mask)
+
+        with self.assertRaisesRegex(ValueError, "Decision span exceeds"):
+            self.processor(request, max_option_length=width - 1)
