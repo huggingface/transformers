@@ -104,6 +104,7 @@ from transformers.utils.import_utils import (
     is_torch_distributed_available,
     is_torch_npu_available,
 )
+from transformers.utils.quantization_config import QuantizationConfigMixin
 
 from .._helpers import compare_state_dicts
 from ..test_memory_cleanup_mixin import MemoryCleanupMixin
@@ -2276,6 +2277,18 @@ class ModelUtilsTest(TestCasePlus):
             model.save_pretrained(tmpdir)
             with self.assertLogs("transformers", level="WARNING") as cm:
                 BertModel.from_pretrained(tmpdir)
+            self.assertEqual(len(cm.records), 1)
+            self.assertTrue(cm.records[0].message.startswith("Unknown quantization type, got"))
+
+    def test_unknown_quantization_config_object(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = BertConfig(
+                vocab_size=99, hidden_size=32, num_hidden_layers=5, num_attention_heads=4, intermediate_size=37
+            )
+            BertModel(config).save_pretrained(tmpdir)
+            config.quantization_config = QuantizationConfigMixin(quant_method="unknown")
+            with self.assertLogs("transformers", level="WARNING") as cm:
+                BertModel.from_pretrained(tmpdir, config=config)
             self.assertEqual(len(cm.records), 1)
             self.assertTrue(cm.records[0].message.startswith("Unknown quantization type, got"))
 
