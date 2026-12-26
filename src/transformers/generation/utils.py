@@ -1379,6 +1379,7 @@ class GenerationMixin(ContinuousMixin):
                 assistant_model=assistant_model,
                 target_model_input_embeddings=self.get_input_embeddings(),
                 generation_config=generation_config,
+                logits_processor=logits_processor,
             )
         elif generation_config.speculation_type == "dflash":
             candidate_generator = DFlashTokenCandidateGenerator(
