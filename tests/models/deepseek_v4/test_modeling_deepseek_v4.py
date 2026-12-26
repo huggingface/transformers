@@ -373,6 +373,17 @@ class DeepseekV4IntegrationTest(unittest.TestCase):
     model_id = "deepseek-ai/DeepSeek-V4-Flash"
     prompt = "Pipeline parallelism in ai is "
 
+    @classmethod
+    def setUpClass(cls):
+        # `device_map="auto"` plans the tail of this ~700 GB MoE checkpoint onto "disk", and the
+        # dequantized FP8 weights have to be re-saved there, which requires an `offload_folder`.
+        cls.offload_dir = tempfile.TemporaryDirectory()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.offload_dir.cleanup()
+        super().tearDownClass()
+
     @is_flaky(
         description=(
             "Greedy decoding of 64 tokens on the FP8-dequantized checkpoint across `device_map='auto'` "
@@ -390,6 +401,7 @@ class DeepseekV4IntegrationTest(unittest.TestCase):
             config=config,
             dtype="auto",
             device_map="auto",
+            offload_folder=self.offload_dir.name,
             attn_implementation="eager",
             quantization_config=quantization_config,
         )
@@ -508,6 +520,7 @@ class DeepseekV4IntegrationTest(unittest.TestCase):
             config=config,
             dtype="auto",
             device_map="auto",
+            offload_folder=self.offload_dir.name,
             attn_implementation="eager",
             quantization_config=quantization_config,
         )
