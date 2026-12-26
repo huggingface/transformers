@@ -3450,6 +3450,34 @@ class TestAttentionImplementation(unittest.TestCase):
             attn_output, _ = sdpa_attention_forward(module, query, key, value, attention_mask=attention_mask)
         self.assertEqual(attn_output.shape, (1, 16, 8, value_head_dim))
 
+    def test_sdpa_non_causal_compiles_with_data_dependent_length(self):
+        from transformers.integrations.sdpa_attention import sdpa_attention_forward
+
+        module = torch.nn.Module()
+
+        def forward(hidden_states, lengths):
+            chunks = torch.split(hidden_states, lengths.tolist(), dim=2)
+            return torch.cat([sdpa_attention_forward(module, x, x, x, None, is_causal=False)[0] for x in chunks], dim=1)
+
+        hidden_states = torch.randn(1, 2, 12, 8, device=torch_device)
+        lengths = torch.tensor([4, 8])
+        compiled = torch.compile(forward, fullgraph=True, backend="eager")
+        torch.testing.assert_close(compiled(hidden_states, lengths), forward(hidden_states, lengths))
+
+    def test_sdpa_is_causal_is_bool_with_dynamic_length(self):
+        from transformers.integrations.sdpa_attention import sdpa_attention_forward
+
+        class Attention(torch.nn.Module):
+            def forward(self, hidden_states):
+                return sdpa_attention_forward(self, hidden_states, hidden_states, hidden_states, None, is_causal=True)[0]
+
+        sdpa = torch.nn.functional.scaled_dot_product_attention
+        hidden_states = torch.randn(1, 2, 5, 8, device=torch_device)
+        dynamic_shapes = ({2: torch.export.Dim.DYNAMIC},)
+        with patch("torch.nn.functional.scaled_dot_product_attention", wraps=sdpa) as mock_sdpa:
+            torch.export.export(Attention(), (hidden_states,), dynamic_shapes=dynamic_shapes, strict=False)
+        self.assertIs(mock_sdpa.call_args.kwargs["is_causal"], True)
+
     @parameterized.expand([(False,), (True,)])
     def test_gqa_in_sdpa_decoding_packs_query_heads(self, use_position_bias):
         from transformers.integrations.sdpa_attention import repeat_kv, sdpa_attention_forward
