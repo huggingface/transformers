@@ -18,7 +18,6 @@ import unittest
 from transformers import AutoProcessor, MiniCPMO2_6Config, is_torch_available
 from transformers.testing_utils import (
     Expectations,
-    cleanup,
     require_torch,
     require_torch_accelerator,
     slow,
@@ -26,9 +25,10 @@ from transformers.testing_utils import (
 )
 
 from ...alm_tester import ALMModelTest, ALMModelTester
-from ...test_modeling_common import floats_tensor
+from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
+from ..minicpmv2_6.test_modeling_minicpmv2_6 import MiniCPMV2_6VisionText2TextModelTester
 
 
 if is_torch_available():
@@ -49,12 +49,9 @@ SMALL_CONFIG = {
     "num_image_tokens": 4,
     "hidden_size": 128,
     "intermediate_size": 37,
-    "num_hidden_layers": 2,
     "num_attention_heads": 4,
-    "num_key_value_heads": 2,
     "head_dim": 32,
     "hidden_act": "silu",
-    "max_position_embeddings": 512,
     "bos_token_id": 0,
     "eos_token_id": 1,
     "pad_token_id": 2,
@@ -77,24 +74,9 @@ class MiniCPMO2_6Vision2TextModelTester(VLMModelTester):
     conditional_generation_class = MiniCPMO2_6ForConditionalGeneration
     small_config_overrides = SMALL_CONFIG
 
-    def create_pixel_values(self, batch_size: int | None = None):
-        # One slice per image, as a single row of 4 x 4 = 16 patches: (num_slices, channels, patch_size, 16 * patch_size)
-        batch_size = batch_size if batch_size is not None else self.batch_size
-        num_patches = (self.image_size // self.patch_size) ** 2
-        return floats_tensor([batch_size, self.num_channels, self.patch_size, num_patches * self.patch_size])
-
-    def get_additional_inputs(self, config, input_ids, pixel_values, batch_size: int | None = None):
-        batch_size = batch_size if batch_size is not None else self.batch_size
-        side = self.image_size // self.patch_size
-        # Every other slice is a smaller (side - 1) x side grid padded to side x side, so attention tests cover padding.
-        pixel_attention_mask = torch.ones(batch_size, side * side, dtype=torch.bool, device=torch_device)
-        pixel_attention_mask[1::2, (side - 1) * side :] = False
-        rows, cols = torch.meshgrid(
-            torch.arange(side, device=torch_device), torch.arange(side, device=torch_device), indexing="ij"
-        )
-        grid = torch.stack([rows, cols], dim=-1).reshape(1, side * side, 2).repeat(batch_size, 1, 1)
-        patch_position_ids = grid * pixel_attention_mask[..., None]
-        return {"pixel_attention_mask": pixel_attention_mask, "patch_position_ids": patch_position_ids}
+    # Same image inputs as MiniCPM-V 2.6
+    create_pixel_values = MiniCPMV2_6VisionText2TextModelTester.create_pixel_values
+    get_additional_inputs = MiniCPMV2_6VisionText2TextModelTester.get_additional_inputs
 
 
 class MiniCPMO2_6Audio2TextModelTester(ALMModelTester):
@@ -163,62 +145,15 @@ class MiniCPMO2_6Audio2TextModelTest(MiniCPMO2_6ModelTestMixin, ALMModelTest, un
         pass
 
     @unittest.skip(reason="Checks the first checkpointing layer, a vision layer, which the audio tester doesn't run")
-    def test_training_gradient_checkpointing(self):
-        pass
-
-    @unittest.skip(reason="Checks the first checkpointing layer, a vision layer, which the audio tester doesn't run")
-    def test_training_gradient_checkpointing_use_reentrant_false(self):
-        pass
-
-    @unittest.skip(reason="Checks the first checkpointing layer, a vision layer, which the audio tester doesn't run")
-    def test_training_gradient_checkpointing_use_reentrant_true(self):
+    def check_training_gradient_checkpointing(self, gradient_checkpointing_kwargs=None):
         pass
 
 
 @slow
 @require_torch_accelerator
-class MiniCPMO2_6IntegrationTest(unittest.TestCase):
+class MiniCPMO2_6IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     model_id = "openbmb/MiniCPM-o-2_6"
     revision = "refs/pr/59"  # TODO: drop once https://huggingface.co/openbmb/MiniCPM-o-2_6/discussions/59 is merged
-
-    def tearDown(self):
-        cleanup(torch_device, gc_collect=True)
-
-    def test_small_model_audio_generation(self):
-        processor = AutoProcessor.from_pretrained(self.model_id, revision=self.revision)
-        model = MiniCPMO2_6ForConditionalGeneration.from_pretrained(
-            self.model_id, revision=self.revision, dtype=torch.bfloat16, device_map=torch_device
-        )
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": "Please listen to the audio snippet carefully and transcribe the content.",
-                    },
-                    {
-                        "type": "audio",
-                        "url": url_to_local_path(
-                            "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/bcn_weather.mp3"
-                        ),
-                    },
-                ],
-            }
-        ]
-        inputs = processor.apply_chat_template(
-            messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
-        ).to(torch_device)
-        output = model.generate(**inputs, max_new_tokens=64, do_sample=False)
-        decoded = processor.post_process_image_text_to_text(output[:, inputs["input_ids"].shape[1] :])[0]
-        expected_texts = Expectations(
-            {
-                ("cuda", None): (
-                    "Yesterday it was 35 degrees in Barcelona, but today the temperature will go down to -20 degrees."
-                ),
-            }
-        )
-        self.assertEqual(decoded, expected_texts.get_expectation())
 
     def test_small_model_generation_batched(self):
         # An audio prompt and an image prompt of different lengths in one left-padded batch

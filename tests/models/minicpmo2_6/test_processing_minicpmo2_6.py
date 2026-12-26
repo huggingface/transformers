@@ -39,20 +39,16 @@ class MiniCPMO2_6ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     @staticmethod
     def prepare_processor_dict():
-        # Renders images and audios like the converted checkpoint's chat template
+        # ChatML with the checkpoint's placeholders
         chat_template = (
-            "{%- set ns = namespace(image_count=0) -%}"
             "{%- for message in messages -%}"
-            "{%- if message['content'] is string -%}{%- set content = message['content'] -%}"
-            "{%- else -%}{%- set parts = namespace(items=[]) -%}"
+            "{{- '<|im_start|>' + message['role'] + '\n' -}}"
+            "{%- if message['content'] is string -%}{{- message['content'] -}}{%- else -%}"
             "{%- for item in message['content'] -%}"
-            "{%- if item['type'] == 'image' -%}"
-            "{%- set parts.items = parts.items + ['<image_id>' ~ ns.image_count ~ '</image_id><unk>'] -%}"
-            "{%- set ns.image_count = ns.image_count + 1 -%}"
-            "{%- elif item['type'] == 'audio' -%}{%- set parts.items = parts.items + ['<|audio|>'] -%}"
-            "{%- elif item['type'] == 'text' -%}{%- set parts.items = parts.items + [item['text']] -%}{%- endif -%}"
-            "{%- endfor -%}{%- set content = parts.items | join('\n') -%}{%- endif -%}"
-            "{{- '<|im_start|>' + message['role'] + '\n' + content + '<|im_end|>\n' -}}"
+            "{%- if item['type'] == 'image' -%}{{- '<unk>' -}}"
+            "{%- elif item['type'] == 'audio' -%}{{- '<|audio|>' -}}"
+            "{%- else -%}{{- item['text'] -}}{%- endif -%}"
+            "{%- endfor -%}{%- endif -%}{{- '<|im_end|>\n' -}}"
             "{%- endfor -%}"
             "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}"
         )
