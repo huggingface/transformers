@@ -194,7 +194,8 @@ class CohereAsrV2Processor(ProcessorMixin):
             the tokenizer's normalized text into words at it, and the decoder prompt starts with it.
         word_boundary_window_frames (`int`, *optional*, defaults to 48):
             How far, in spectrogram frames, the word boundary head may move a word's start or end from where the word
-            timestamp head puts it.
+            timestamp head puts it. A gap wider than twice this window within a word also triggers a check of its CTC
+            alignment, even without the word boundary head. Set to zero to disable both.
         word_boundary_penalty (`float`, *optional*, defaults to 0.05):
             Score subtracted per spectrogram frame that a start or end is moved, which keeps the boundaries near the
             word timestamp head's unless the word boundary head clearly disagrees.
@@ -580,7 +581,7 @@ class CohereAsrV2Processor(ProcessorMixin):
             (span.start * step, span.end * step)
             for span in merge_tokens(frame_labels[0], frame_scores[0], blank=blank_id)
         ]
-        timed, error = self._time_words(words, label_spans, [row], alignment_logits, attention_mask)
+        timed, error = self._time_words(words, label_spans, [row], alignment_logits, attention_mask, split=split)
         return timed, [], error
 
     def _align_text_across_chunks(
@@ -703,6 +704,65 @@ class CohereAsrV2Processor(ProcessorMixin):
         repeats = sum(label == next_label for label, next_label in zip(labels, labels[1:]))
         return words, labels, repeats
 
+    def _realign_word(
+        self,
+        labels: list[int],
+        spans: list[tuple[int, int]],
+        logits: "torch.Tensor",
+        rows: list[int],
+        lengths: list[int],
+    ) -> tuple[int, int]:
+        """Try the whole word on either side of a gap too wide for the boundary head to bridge."""
+        start, end = spans[0][0], spans[-1][1]
+        window = self.word_boundary_window_frames
+        gaps = [(a, b) for (_, a), (b, _) in zip(spans, spans[1:]) if b - a > 2 * window]
+        if len(gaps) != 1:
+            return start, end
+
+        # Omitted speech can attract the first or last labels. Only the word's classes and blank are needed.
+        blank_id = self.alignment_tokenizer.convert_tokens_to_ids(self.word_start_token)
+        classes, targets = torch.tensor(labels + [blank_id]).unique(return_inverse=True)
+        blank = len(classes) - 1
+        required = len(labels) + sum(a == b for a, b in zip(labels, labels[1:]))
+        step = self.subsampling_factor
+        offsets = np.cumsum([0] + lengths, dtype=int).tolist()
+        left, right = gaps[0]
+        candidates, scores, supported = [], [], []
+        for low, high in ((start, left + window), (right - window, end)):
+            # A chunk's final frame may be shorter than a full step. Exclude padding between chunks.
+            frames = [
+                (row, (t - offset) // step, t, min(t + step, limit))
+                for row, offset, limit in zip(rows, offsets, offsets[1:])
+                if offset < high and limit > low
+                for t in range(offset, limit, step)
+                if low <= t and min(t + step, limit) <= high
+            ]
+            if len(frames) < required:
+                return start, end
+            batch, frame, starts, ends = zip(*frames)
+            emissions = logits[torch.tensor(batch)[:, None], torch.tensor(frame)[:, None], classes]
+            emissions = emissions.detach().float().cpu()
+            path, values = forced_align(emissions.log_softmax(-1)[None], targets[None, :-1], blank=blank)
+            # Compare against blank on the same frames. Subtract before normalization to preserve ties.
+            gain = emissions[torch.arange(len(frames)), path[0]].double() - emissions[:, blank]
+            score = gain.sum().item()
+            tokens = merge_tokens(path[0], values[0], blank=blank)
+            if len(tokens) != len(labels) or not math.isfinite(score):
+                return start, end
+            if any(starts[b.start] - ends[a.end - 1] > 2 * window for a, b in zip(tokens, tokens[1:])):
+                return start, end
+            candidates.append((starts[tokens[0].start], ends[tokens[-1].end - 1]))
+            scores.append(score)
+            supported.append(sum((gain[t.start : t.end] > 0).any().item() for t in tokens))
+
+        if candidates[1][0] - candidates[0][1] <= 2 * window or scores[0] == scores[1]:
+            return start, end
+        best, other = (0, 1) if scores[0] > scores[1] else (1, 0)
+        # A pause can split a name or number. Require more supported labels and, if both paths beat blank, all of them.
+        if supported[best] <= supported[other] or (scores[other] > 0 and supported[best] < len(labels)):
+            return start, end
+        return candidates[best]
+
     def _time_words(
         self,
         words: list[tuple[str, list[int]]],
@@ -710,12 +770,12 @@ class CohereAsrV2Processor(ProcessorMixin):
         rows: list[int],
         alignment_logits: CohereAsrV2AlignmentLogits,
         attention_mask: "torch.Tensor",
+        split: int = 1,
     ) -> tuple[list[tuple[str, float, float]], str | None]:
         """
         Each word's start and end in seconds, from the spans of its labels on the spectrogram frames of `rows`, taken as
-        one sequence: its first label's start and its last label's end, capped at the end of the frames, or, given the
-        word boundary head's logits, where it places them near those. Also returns what went wrong (`None` if nothing
-        did).
+        one sequence. Check for labels aligned to omitted speech before refining the word's boundaries with the
+        optional word boundary head. Also returns what went wrong (`None` if nothing did).
         """
         hop_duration = self.feature_extractor.hop_length / self.feature_extractor.sampling_rate
         lengths = attention_mask[rows].sum(-1).tolist()
@@ -723,7 +783,10 @@ class CohereAsrV2Processor(ProcessorMixin):
         word_spans = []  # each word's first spectrogram frame and its end
         for word, word_labels in words:
             spans = [next(label_spans) for _ in word_labels]
-            if spans:
+            if len(spans) > 1 and split == 1 and self.word_boundary_window_frames > 0:
+                span = self._realign_word(word_labels, spans, alignment_logits.word_timestamp_logits, rows, lengths)
+                word_spans.append((word, *span))
+            elif spans:
                 word_spans.append((word, spans[0][0], spans[-1][1]))
         # the head's last frame can pass the end of the audio
         ctc_timed = [
