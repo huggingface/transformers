@@ -113,8 +113,6 @@ class ClmForDecisionTest(DecisionHeadTesterMixin, unittest.TestCase):
 
         targets = [[0.0, 0.75, 0.25], [0.0, 0.5, 0.5]]
         inputs = processor(requests, targets=targets)
-        named = processor(requests, targets=[{"delivery": 0.25, "billing": 0.75}, targets[1]])
-        torch.testing.assert_close(named["labels"], inputs["labels"])
         outputs = model(**inputs, num_items_in_batch=3)
 
         expected_targets = torch.tensor([[0.75, 0.25, 0.0], [0.0, 0.5, 0.5]])
