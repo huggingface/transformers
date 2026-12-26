@@ -1740,6 +1740,22 @@ class PrefixAndTruncationTest(unittest.TestCase):
         result, _ = stream.finalize()
         self.assertEqual(result, {"role": "assistant", "reasoning_content": "body"})
 
+    def test_smollm3_tokenizer_parses_thinking_response(self):
+        """SmolLM3 checkpoints ship without `response_template`, but `parse_response`
+        still needs it to split `<think>` traces out of assistant `content`."""
+        tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/tiny-random-gpt2")
+        prefix = "<|im_start|>assistant\n"
+        response = "<think>\nThe user wants a greeting.\n</think>\nHi<|im_end|>"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tokenizer.save_pretrained(tmpdir)
+            with open(f"{tmpdir}/config.json", "w", encoding="utf-8") as config_file:
+                json.dump({"model_type": "smollm3"}, config_file)
+            tokenizer = AutoTokenizer.from_pretrained(tmpdir)
+        parsed = tokenizer.parse_response(response, prefix=prefix)
+        self.assertEqual(parsed["role"], "assistant")
+        self.assertEqual(parsed["reasoning_content"].strip(), "The user wants a greeting.")
+        self.assertEqual(parsed["content"].strip(), "Hi")
+
 
 # xml-inline without a value_parser: parameter bodies stay raw strings until tools= coerces them.
 _XML_STRING_ARGS_TEMPLATE = {
