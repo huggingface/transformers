@@ -14,6 +14,7 @@
 """Resolves a `ContinuousBatchingConfig` into a fully-specified config ready for cache and runner creation. Each
 helper mutates the config in place; `resolve_continuous_batching_config` orchestrates them in the required order."""
 
+import functools
 import warnings
 from copy import deepcopy
 from math import ceil
@@ -23,7 +24,7 @@ import torch
 from ...configuration_utils import PretrainedConfig
 from ...generation.configuration_utils import CompileConfig, ContinuousBatchingConfig
 from ...modeling_flash_attention_utils import lazy_import_flash_attention
-from ...utils import is_torch_xpu_available
+from ...utils import is_pynvml_available, is_torch_xpu_available
 from ...utils.generic import is_flash_attention_requested
 from .cache import ATTN_TYPE_TO_ALLOCATOR, group_layers_by_attn_type
 from .utils import WorkloadHints, get_accelerator_graph_name, logger
@@ -258,21 +259,41 @@ def decide_use_cuda_graphs(cb_config: ContinuousBatchingConfig, is_attn_mask_nee
     logger.info(f"Using cuda graphs for (varlen, decode) paths: {cb_config.use_cuda_graph}")
 
 
+@functools.lru_cache(maxsize=1)
+def _is_confidential_computing_enabled() -> bool:
+    """Detect whether the CUDA GPU is running in NVIDIA Confidential Computing (CC) mode."""
+    if not torch.cuda.is_available() or not is_pynvml_available():
+        return False
+
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        try:
+            state = pynvml.nvmlSystemGetConfComputeState()
+            return bool(getattr(state, "ccFeature", 0))
+        finally:
+            pynvml.nvmlShutdown()
+    except Exception:
+        return False
+
+
 def decide_use_async_batching(cb_config: ContinuousBatchingConfig, is_attn_mask_needed: bool) -> None:
     """Returns whether or not to use asynchronous batching for continuous batching. If the user specified this in
     the config, we follow their choice. Otherwise, we turn on asynchronous batching if and only if CUDA graphs are
-    turned on and no attention mask is needed.
+    turned on, no attention mask is needed, and GPU confidential computing mode is not active.
 
     This function modifies the `use_async_batching` attribute of the config in place.
     """
     # If the user specifies to use async or not, no need to decide ourselves
     if cb_config.use_async_batching is None:
         use_cuda_graphs = any(cb_config.cuda_graph_booleans)
-        cb_config.use_async_batching = use_cuda_graphs and not is_attn_mask_needed
+        is_cc_enabled = _is_confidential_computing_enabled()
+        cb_config.use_async_batching = use_cuda_graphs and not is_attn_mask_needed and not is_cc_enabled
         logger.info(
             f"No behavior specified for use_async_batching, choosing {cb_config.use_async_batching = } because "
-            f"{use_cuda_graphs = } and {is_attn_mask_needed = }. If you want to save memory, you can "
-            "disable asynchronous batching but it will degrade performance."
+            f"{use_cuda_graphs = }, {is_attn_mask_needed = }, and {is_cc_enabled = }. If you want to save memory, "
+            "you can disable asynchronous batching but it will degrade performance."
         )
 
 
