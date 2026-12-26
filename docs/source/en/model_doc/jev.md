@@ -118,7 +118,7 @@ different numbers of questions correctly. The standard `Trainer` averages the mi
 
 ## JevProcessor
 
-See [decision processors](../main_classes/processors#decision-processors) for the shared rendering and batching API.
+See [`DecisionProcessor`] for the shared rendering and batching API.
 
 [[autodoc]] JevProcessor
     - prepare_batch
