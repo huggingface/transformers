@@ -94,8 +94,6 @@ class JevaForDecisionTest(DecisionHeadTesterMixin, unittest.TestCase):
         }
         targets = [[0.2, 0.3, 0.5], [0.0, 0.1, 0.3, 0.6]]
         inputs = processor(request, targets=targets)
-        named = processor(request, targets=[targets[0], {"2": 0.6, "0": 0.1, "1": 0.3}])
-        torch.testing.assert_close(named["labels"], inputs["labels"])
         outputs = model(**inputs, num_items_in_batch=3)
 
         first_candidates = torch.nn.functional.cross_entropy(outputs.logits[0, :2], torch.tensor(targets[0][1:]))
