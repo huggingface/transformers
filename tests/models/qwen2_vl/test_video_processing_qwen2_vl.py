@@ -314,8 +314,7 @@ class Qwen2VLVideoProcessingTest(VideoProcessingTestMixin, unittest.TestCase):
         for video_processing_class in self.video_processor_list:
             video_processing = video_processing_class(**self.video_processor_dict)
 
-            prev_num_frames = self.video_processor_tester.num_frames
-            self.video_processor_tester.num_frames = 8
+            video_processing.num_frames = 8
             video_inputs = self.video_processor_tester.prepare_video_inputs(
                 equal_resolution=False,
                 return_tensors="torch",
@@ -370,7 +369,7 @@ class Qwen2VLVideoProcessingTest(VideoProcessingTestMixin, unittest.TestCase):
                 ]
 
             # Assign back the actual num frames in tester
-            self.video_processor_tester.num_frames = prev_num_frames
+            video_processing.num_frames = 8
 
     def test_num_frames_equal_temporal_patch_size_plus_two(self):
         for video_processing_class in self.video_processor_list:
