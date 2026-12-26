@@ -37,6 +37,7 @@ from transformers import (
     DataCollatorForTokenClassification,
     DataCollatorWithFlattening,
     DataCollatorWithPadding,
+    PreTrainedTokenizerFast,
     default_data_collator,
     is_torch_available,
     set_seed,
@@ -1112,6 +1113,41 @@ class TestDataCollatorForLanguageModelingWholeWordMask(DataCollatorTestMixin, un
         batch = collator(features)
 
         self.assertEqual(batch["input_ids"].shape, torch.Size((2, 10)))
+
+    def test_offsets_that_include_the_space(self):
+        """Test that words are still found when a token's offsets include the space before it."""
+        from tokenizers import Tokenizer, models, pre_tokenizers, processors
+
+        # A byte-level BPE with a template post-processor, like ModernBERT. Nothing trims the offsets, so
+        # "ab ab" becomes "a", "b", "Ġa", "b" with offsets (0, 1), (1, 2), (2, 4), (4, 5) and no gaps at all.
+        vocab = {"[PAD]": 0, "[UNK]": 1, "[CLS]": 2, "[SEP]": 3, "[MASK]": 4, "a": 5, "b": 6, "Ġ": 7, "Ġa": 8}
+        backend = Tokenizer(models.BPE(vocab=vocab, merges=[("Ġ", "a")], unk_token="[UNK]"))
+        backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        backend.post_processor = processors.TemplateProcessing(
+            single="[CLS] $A [SEP]", special_tokens=[("[CLS]", 2), ("[SEP]", 3)]
+        )
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=backend,
+            pad_token="[PAD]",
+            unk_token="[UNK]",
+            cls_token="[CLS]",
+            sep_token="[SEP]",
+            mask_token="[MASK]",
+        )
+        features = [
+            tokenizer("ab ab ab ab", return_offsets_mapping=True, return_special_tokens_mask=True) for _ in range(8)
+        ]
+
+        collator = DataCollatorForLanguageModeling(
+            tokenizer, whole_word_mask=True, mlm_probability=0.5, seed=0, return_tensors="np"
+        )
+        # Drop [CLS] and [SEP], then split each row into its four two-token words
+        masked = (collator(features)["labels"] != -100)[:, 1:-1].reshape(8, 4, 2)
+
+        # Both tokens of a word are masked together
+        np.testing.assert_array_equal(masked[:, :, 0], masked[:, :, 1])
+        # If the whole row were treated as a single word, every row would be all masked or all unmasked
+        self.assertTrue((masked.any(axis=(1, 2)) & ~masked.all(axis=(1, 2))).any())
 
     def test_seed_reproducibility(self):
         """Test reproducibility with seed."""
