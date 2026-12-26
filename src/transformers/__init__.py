@@ -78,7 +78,7 @@ _import_structure = {
         "default_data_collator",
     ],
     "debug_utils": [],
-    "decision": ["DecisionConfig"],
+    "decision": ["DecisionConfig", "DecisionProcessor"],
     "dependency_versions_check": [],
     "dependency_versions_table": [],
     "distributed": ["DistributedConfig"],
@@ -509,6 +509,7 @@ if TYPE_CHECKING:
     from .data.data_collator import DefaultDataCollator as DefaultDataCollator
     from .data.data_collator import default_data_collator as default_data_collator
     from .decision import DecisionConfig as DecisionConfig
+    from .decision import DecisionProcessor as DecisionProcessor
     from .distributed import DistributedConfig as DistributedConfig
     from .feature_extraction_sequence_utils import SequenceFeatureExtractor as SequenceFeatureExtractor
 
