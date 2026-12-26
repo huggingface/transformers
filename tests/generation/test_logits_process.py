@@ -703,6 +703,19 @@ class LogitsProcessorTest(unittest.TestCase):
         self.assertListEqual(torch.isinf(small_window(input_ids, scores.clone())).tolist(), [[False, False, False]])
         self.assertListEqual(torch.isinf(full_window(input_ids, scores.clone())).tolist(), [[False, True, False]])
 
+    def test_encoder_no_repeat_ngram_unigrams_and_short_sequences(self):
+        encoder_ids = torch.tensor([[1, 2, 1]], device=torch_device)
+        input_ids = torch.tensor([[1]], device=torch_device)
+        scores = self._get_uniform_logits(1, 4)
+
+        unigrams = EncoderNoRepeatNGramLogitsProcessor(1, encoder_ids)
+        self.assertListEqual(torch.isneginf(unigrams(input_ids, scores)).tolist(), [[False, True, True, False]])
+
+        trigrams = EncoderNoRepeatNGramLogitsProcessor(3, encoder_ids)
+        torch.testing.assert_close(trigrams(input_ids, scores), scores)
+        short_encoder = EncoderNoRepeatNGramLogitsProcessor(2, input_ids)
+        torch.testing.assert_close(short_encoder(encoder_ids, scores), scores)
+
     def test_encoder_no_repeat_ngram_dist_processor(self):
         vocab_size = 3
         num_beams = 2
