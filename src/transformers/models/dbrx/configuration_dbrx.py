@@ -17,7 +17,23 @@ from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig
 from ...modeling_rope_utils import RopeParameters
-from ...utils import auto_docstring
+from ...utils import auto_docstring, logging
+
+
+logger = logging.get_logger(__name__)
+
+
+# Kept for BC because the model had subconfigs holding attn/ffn module params
+_ATTN_FIELDS = ("attn_pdrop", "clip_qkv", "kv_n_heads", "rope_theta")
+_FFN_FIELDS = (
+    "ffn_act_fn",
+    "ffn_hidden_size",
+    "moe_num_experts",
+    "moe_top_k",
+    "moe_jitter_eps",
+    "moe_loss_weight",
+    "moe_normalize_expert_weights",
+)
 
 
 @strict
@@ -25,30 +41,16 @@ from ...utils import auto_docstring
     custom_intro="This config is used to instantiate attention layers.",
     checkpoint="transformers-community/dbrx-instruct",
 )
-class DbrxAttentionConfig(PreTrainedConfig):
+class DbrxConfig(PreTrainedConfig):
     r"""
+    max_seq_len (`int`, *optional*, defaults to 2048):
+        The maximum sequence length of the model.
     attn_pdrop (`float`, *optional*, defaults to 0.0):
         The dropout probability for the attention layers.
     clip_qkv (`float`, *optional*):
         If set, clip the queries, keys, and values in the attention layer to this value.
     kv_n_heads (`int`, *optional*, defaults to 1):
         For grouped_query_attention only, allow user to specify number of kv heads.
-    """
-
-    base_config_key = "attn_config"
-
-    attn_pdrop: float | int = 0.0
-    clip_qkv: int | float | None = None
-    kv_n_heads: int = 1
-
-
-@strict
-@auto_docstring(
-    custom_intro="This config is used to instantiate feedforward layers.",
-    checkpoint="transformers-community/dbrx-instruct",
-)
-class DbrxFFNConfig(PreTrainedConfig):
-    r"""
     ffn_act_fn (`dict`, *optional*, defaults to `None`):
         A dict specifying activation function for the FFN.
         The dict should have a key 'name' with the value being the name of the activation function along with
@@ -65,35 +67,6 @@ class DbrxFFNConfig(PreTrainedConfig):
         The loss weight for the mixture of experts layer.
     moe_normalize_expert_weights (`float`, *optional*, defaults to 1.0):
         The normalization factor for the expert weights.
-    """
-
-    base_config_key = "ffn_config"
-
-    hidden_size: int = 6144
-    ffn_act_fn: dict | None = None
-    ffn_hidden_size: int = 3584
-    moe_num_experts: int = 4
-    moe_top_k: int = 1
-    moe_jitter_eps: float | int | None = None
-    moe_loss_weight: float = 0.01
-    moe_normalize_expert_weights: float | None = 1.0
-
-    def __post_init__(self, **kwargs):
-        if self.ffn_act_fn is None:
-            self.ffn_act_fn = {"name": "silu"}
-        super().__post_init__(**kwargs)
-
-
-@auto_docstring(checkpoint="transformers-community/dbrx-instruct")
-@strict
-class DbrxConfig(PreTrainedConfig):
-    r"""
-    max_seq_len (`int`, *optional*, defaults to 2048):
-        The maximum sequence length of the model.
-    attn_config (`dict`, *optional*):
-        A dictionary used to configure the model's attention module.
-    ffn_config (`dict`, *optional*):
-        A dictionary used to configure the model's FFN module.
 
     Example:
     ```python
@@ -111,7 +84,7 @@ class DbrxConfig(PreTrainedConfig):
     """
 
     model_type = "dbrx"
-    sub_configs = {"attn_config": DbrxAttentionConfig, "ffn_config": DbrxFFNConfig}
+    default_theta = 10000.0
     attribute_map = {
         "num_attention_heads": "n_heads",
         "hidden_size": "d_model",
@@ -126,8 +99,16 @@ class DbrxConfig(PreTrainedConfig):
     vocab_size: int = 32000
     resid_pdrop: float | None = 0.0
     emb_pdrop: float | None = 0.0
-    attn_config: DbrxAttentionConfig | dict | None = None
-    ffn_config: DbrxFFNConfig | dict | None = None
+    attn_pdrop: float | int = 0.0
+    clip_qkv: int | float | None = None
+    kv_n_heads: int = 1
+    ffn_act_fn: dict | None = None
+    ffn_hidden_size: int = 3584
+    moe_num_experts: int = 4
+    moe_top_k: int = 1
+    moe_jitter_eps: float | int | None = None
+    moe_loss_weight: float = 0.01
+    moe_normalize_expert_weights: float | None = 1.0
     use_cache: bool = True
     initializer_range: float = 0.02
     output_router_logits: bool | None = False
@@ -138,20 +119,50 @@ class DbrxConfig(PreTrainedConfig):
     tie_word_embeddings: bool = False
 
     def __post_init__(self, **kwargs):
-        if self.attn_config is None:
-            self.attn_config = DbrxAttentionConfig()
-        elif isinstance(self.attn_config, dict):
-            self.attn_config = DbrxAttentionConfig(**self.attn_config)
+        if self.ffn_act_fn is None:
+            self.ffn_act_fn = {"name": "silu"}
 
-        if self.ffn_config is None:
-            self.ffn_config = DbrxFFNConfig()
-        elif isinstance(self.ffn_config, dict):
-            self.ffn_config = DbrxFFNConfig(**self.ffn_config)
+        # Legacy nested configs in old checkpoints: flatten them. `rope_theta` used to live in
+        # `attn_config`; hand it to the standard rope conversion in the base class via `kwargs`.
+        self._flatten_subconfig(kwargs.pop("attn_config", None), _ATTN_FIELDS)
+        self._flatten_subconfig(kwargs.pop("ffn_config", None), _FFN_FIELDS)
 
-        # The experts read/write hidden states, so `ffn_config.hidden_size` must mirror the model's `hidden_size`.
-        self.ffn_config.hidden_size = self.d_model
-        self.num_key_value_heads = self.attn_config.kv_n_heads
+        # Attribute map can't be because some repo have mismatching `num_key_value_heads` saved
+        self.num_key_value_heads = self.kv_n_heads
         super().__post_init__(**kwargs)
+
+    def _flatten_subconfig(self, value, fields):
+        if value is not None:
+            value = dict(value.to_dict() if hasattr(value, "to_dict") else value)
+            for key in fields:
+                if key in value:
+                    setattr(self, key, value[key])
+
+    @property
+    def attn_config(self):
+        logger.warning_once(
+            "`self.attn_config` is deprecated and will be removed in v5.30. Its fields are now flat attributes of `DbrxConfig`."
+        )
+        return PreTrainedConfig(**{key: getattr(self, key) for key in _ATTN_FIELDS})
+
+    @attn_config.setter
+    def attn_config(self, value):
+        raise ValueError(
+            "`self.attn_config` is deprecated and will be removed in v5.30. Set the value as flat attribute in `DbrxConfig`."
+        )
+
+    @property
+    def ffn_config(self):
+        logger.warning_once(
+            "`self.ffn_config` is deprecated and will be removed in v5.30. Its fields are now flat attributes of `DbrxConfig`."
+        )
+        return PreTrainedConfig(**{key: getattr(self, key) for key in _FFN_FIELDS})
+
+    @ffn_config.setter
+    def ffn_config(self, value):
+        raise ValueError(
+            "`self.ffn_config` is deprecated and will be removed in v5.30. Set the value as flat attribute in `DbrxConfig`."
+        )
 
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Validates the architecture of the config."""
