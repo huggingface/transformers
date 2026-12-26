@@ -455,6 +455,15 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
         "MMGroundingDinoModel": "Same `bbox_embed` shared-head `KeyError` as `GroundingDinoModel`.",
         "MMGroundingDinoForObjectDetection": "Same `bbox_embed` shared-head `KeyError` as `GroundingDinoModel`.",
     },
+    # OpenVINO, every variant.
+    "openvino": {
+        "HyenaDNAModel": (
+            "`rfft(x, n=2 * seq_len)` zero-pads the input, but the `_dft` fallback of the OpenVINO FFT patches "
+            "builds an `n x n` basis without padding, so the matmul shapes do not match."
+        ),
+        "HyenaDNAForCausalLM": "Same `_dft` padding failure as `HyenaDNAModel`.",
+        "HyenaDNAForSequenceClassification": "Same `_dft` padding failure as `HyenaDNAModel`.",
+    },
     "openvino.exactness": {
         "FlaubertForQuestionAnswering": (
             "`end_top_index` is an index output chosen by `topk` over tied scores in the tiny test config, so "

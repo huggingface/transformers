@@ -238,6 +238,7 @@ SPECIAL_CASES_TO_ALLOW = {
         "global_attention_every_n_layers",  # used to derive layer_types
         "num_dense_blocks",  # used to derive mlp_layer_types
     ],
+    "HyenaDNAConfig": ["pad_vocab_size_multiple"],  # used to pad vocab_size
     "CsmConfig": ["tie_codebooks_embeddings"],
     "DeepseekV2Config": ["norm_topk_prob"],
     "DeepseekV4Config": [
