@@ -358,6 +358,34 @@ class AudioUtilsFunctionTester(unittest.TestCase):
         expected = np.array([[0.0, 0.0669873, 0.9330127, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
         self.assertTrue(np.allclose(spec, expected))
 
+    def test_spectrogram_overlapping_frames(self):
+        # Exercise multiple FFT blocks and a partial last block with the SeamlessM4T frame settings.
+        waveform = np.random.default_rng(0).standard_normal(41600)
+        window = np.hanning(400)
+        actual = spectrogram(
+            waveform,
+            window,
+            frame_length=400,
+            hop_length=160,
+            fft_length=512,
+            center=False,
+            remove_dc_offset=True,
+            preemphasis=0.97,
+            power=None,
+        )
+        expected = []
+        for start in range(0, len(waveform) - 399, 160):
+            frame = waveform[start : start + 400].copy()
+            frame -= frame.mean()
+            frame[1:] -= 0.97 * frame[:-1]
+            frame[0] *= 1 - 0.97
+            expected.append(np.fft.rfft(frame * window, n=512))
+        np.testing.assert_allclose(actual, np.asarray(expected, dtype=np.complex64).T, rtol=1e-6, atol=1e-6)
+
+    def test_spectrogram_no_complete_frames(self):
+        spec = spectrogram(np.ones(3), np.ones(4), frame_length=4, hop_length=1, center=False)
+        self.assertEqual(spec.shape, (3, 0))
+
     def test_spectrogram_batch_impulse(self):
         waveform1 = np.zeros(40)
         waveform1[9] = 1.0
