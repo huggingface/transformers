@@ -4194,6 +4194,19 @@ class PreTrainedModel(
             key_mapping (`dict[str, str], *optional*):
                 A potential mapping of the weight names if using a model on the Hub which is compatible to a Transformers
                 architecture, but was not converted accordingly.
+            use_kernels (`bool`, *optional*):
+                Whether to replace supported layers and functions with kernels from the Hub. Defaults to `True` unless
+                the `USE_HUB_KERNELS` environment variable disables Hub kernels, which takes precedence. Set to `False`
+                to use the PyTorch implementations.
+            kernel_config ([`KernelConfig`], *optional*):
+                Customizes which Hub kernels are loaded. Uses the default Transformers kernel mapping if not set.
+            kernels_mode (`kernels.Mode`, *optional*):
+                The mode to select kernels for, such as `Mode.INFERENCE` or `Mode.TRAINING | Mode.TORCH_COMPILE`.
+                Defaults to the mode matching `model.training` (inference after loading).
+            allow_all_kernels (`bool`, *optional*, defaults to `False`):
+                Whether to load kernels from repositories outside the trusted `kernels-community` organization, for
+                both `attn_implementation` and the entries in `kernel_config`. Loading a kernel runs code from its
+                repository on your machine.
             kwargs (remaining dictionary of keyword arguments, *optional*):
                 Can be used to update the configuration object (after it being loaded) and initiate the model (e.g.,
                 `output_attentions=True`). Behaves differently depending on whether a `config` is provided or
