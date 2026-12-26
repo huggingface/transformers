@@ -255,6 +255,21 @@ class RwkvModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_state_equivalency(*config_and_inputs)
 
+    @parameterized.expand([(False,), (True,)])
+    def test_activation_checkpointing_backward_with_use_cache(self, use_reentrant):
+        # `use_cache=True` is disabled under checkpointing, but RWKV used to allocate `state` first.
+        # The leftover cache is mutated in place, so `loss.backward()` failed for both reentrant modes.
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = RwkvForCausalLM(config)
+        model.to(torch_device)
+        model.train()
+        model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": use_reentrant})
+
+        input_ids = inputs_dict["input_ids"].to(torch_device)
+        loss = model(input_ids=input_ids, labels=input_ids, use_cache=True).loss
+        self.assertIsNotNone(loss)
+        loss.backward()
+
     def test_attention_outputs(self):
         r"""
         Overriding the test_attention_outputs test as the attention outputs of Rwkv are different from other models
