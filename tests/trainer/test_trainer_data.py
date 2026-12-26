@@ -897,6 +897,25 @@ class TrainerSamplerTest(unittest.TestCase):
         sampler = Trainer._get_train_sampler(build(per_device_train_batch_size=4, n_gpu=4, world_size=1))
         self.assertEqual(sampler.effective_batch_size, 32)
 
+    def test_batch_rebalance_order_follows_seed(self):
+        dataset = [{"input_ids": [0] * (5 + i % 7)} for i in range(64)]
+
+        def order(**kwargs):
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                args = TrainingArguments(
+                    tmp_dir,
+                    train_sampling_strategy="batch_rebalance",
+                    per_device_train_batch_size=4,
+                    report_to="none",
+                    **kwargs,
+                )
+                trainer = Trainer(model=RegressionModel(), args=args, train_dataset=dataset)
+                return list(trainer._get_train_sampler())
+
+        self.assertEqual(order(seed=1), order(seed=1))
+        self.assertNotEqual(order(seed=1), order(seed=2))
+        self.assertNotEqual(order(data_seed=1), order(data_seed=2))
+
 
 # ---------------------------------------------------------------------------
 # Batch size finder tests

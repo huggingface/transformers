@@ -1170,6 +1170,7 @@ class Trainer:
                 effective_batch_size=effective_batch_size,
                 dp_size=world_size,
                 grad_accum=grad_accum,
+                seed=self.args.data_seed if self.args.data_seed is not None else self.args.seed,
                 rank=rank,
                 drop_last=self.args.dataloader_drop_last,
             )
