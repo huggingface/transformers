@@ -144,17 +144,21 @@ def kernelize_ggml_layers(model) -> None:
     """Graft ggml's layer kernels onto a GGUF model, and nothing else."""
     from kernels import Mode, kernelize, register_kernel_mapping, use_kernel_mapping
 
+    device_type = model.device.type
+
     # Resolve first and keep what answers: `kernelize` stops at the first entry it cannot fetch.
     mapping = {}
     for layer_name, devices in get_ggml_layer_mapping().items():
+        modes = devices.get(device_type)
+        if not modes:
+            continue
         try:
-            for modes in devices.values():
-                for repo in modes.values():
-                    repo.load()
+            for repo in modes.values():
+                repo.load()
         except Exception as error:  # noqa: BLE001
             logger.info(f"no ggml kernel for {layer_name} ({error}); it keeps the model's own layer.")
             continue
-        mapping[layer_name] = devices
+        mapping[layer_name] = {device_type: modes}
     if not mapping:
         return
 
@@ -165,6 +169,6 @@ def kernelize_ggml_layers(model) -> None:
         # release -- so this would fetch and run kernels nobody asked it for, and a failure in any of them
         # would take ggml's own down with it.
         with use_kernel_mapping(mapping, inherit_mapping=False):
-            kernelize(model, mode=Mode.INFERENCE, device=model.device.type)
+            kernelize(model, mode=Mode.INFERENCE, device=device_type)
     except Exception as error:  # noqa: BLE001
         logger.info(f"ggml layer kernels not fully grafted ({error}); the rest keeps the model's own layers.")
