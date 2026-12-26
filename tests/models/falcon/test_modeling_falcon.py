@@ -88,6 +88,7 @@ class FalconModelTest(CausalLMModelTest, UnittestCompatMixin):
         """
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         config.alibi = True
+        config.bias = True  # falcon-rw layout
         model = FalconForCausalLM(config).to(torch_device).eval()
 
         with torch.no_grad():
@@ -115,6 +116,11 @@ class FalconModelTest(CausalLMModelTest, UnittestCompatMixin):
 
         torch.testing.assert_close(packed_logits[:, :split], logits_a, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(packed_logits[:, split:], logits_b, rtol=1e-4, atol=1e-4)
+
+    def test_bias_free_linears_are_plain_linear(self):
+        # bitsandbytes and fine-grained FP8 only quantize exact `nn.Linear` modules
+        model = FalconModel(self.model_tester.get_config())
+        assert {type(m) for m in model.modules() if isinstance(m, torch.nn.Linear)} == {torch.nn.Linear}
 
 
 @require_torch
