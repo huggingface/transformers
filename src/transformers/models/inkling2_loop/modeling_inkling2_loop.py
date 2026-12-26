@@ -1687,10 +1687,12 @@ class Inkling2LoopModel(Inkling2LoopPreTrainedModel):
         inputs_embeds: torch.Tensor,
         features: torch.Tensor,
         token_id: int,
+        num_features: torch.Tensor | int | None = None,
     ):
         """
         Obtains a multimodal placeholder mask from `input_ids` or `inputs_embeds` for the given `token_id`, and checks
         that the placeholder token count matches the length of `features`. If the lengths differ, an error is raised.
+        Pass `num_features` when `features` also holds trailing padding rows, to check against it instead.
         """
         if input_ids is None:
             special_mask = inputs_embeds == self.get_input_embeddings()(
@@ -1702,9 +1704,14 @@ class Inkling2LoopModel(Inkling2LoopPreTrainedModel):
 
         n_tokens = special_mask.sum()
         special_mask = special_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
+        if num_features is None:
+            num_features = features.shape[0]
+            features_match = n_tokens * inputs_embeds.shape[-1] == features.numel()
+        else:
+            features_match = n_tokens == num_features
         torch_compilable_check(
-            n_tokens * inputs_embeds.shape[-1] == features.numel(),
-            f"Multimodal features and placeholder tokens do not match, tokens: {n_tokens}, features: {features.shape[0]}",
+            features_match,
+            f"Multimodal features and placeholder tokens do not match, tokens: {n_tokens}, features: {num_features}",
         )
         return special_mask
 

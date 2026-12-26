@@ -2022,7 +2022,11 @@ def torch_compilable_check(cond: Any, msg: str | Callable[[], str], error_type: 
     # without msg (it only serves as a compiler hint in that case).
     if is_tracing():
         if isinstance(cond, torch.Tensor):
-            torch._check_tensor_all(cond)
+            # TODO: revert to a plain `torch._check_tensor_all(cond)` once torch fixes it
+            if cond.device.type in ("cpu", "cuda") and not is_exporting():
+                torch._assert_async(cond.all(), "A `torch_compilable_check` condition is not met.")
+            else:
+                torch._check_tensor_all(cond)
         else:
             torch._check(cond)
         return
