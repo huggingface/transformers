@@ -47,3 +47,13 @@ fields.
 [[autodoc]] VideosKwargs
 
 [[autodoc]] AudioKwargs
+
+## Decision processors
+
+Decision processors use a tokenizer or multimodal processor and a [`DecisionConfig`] to turn requests into model
+inputs. Pass `targets` to include labels for training. See the [JEV training example](../model_doc/jev#training).
+
+[[autodoc]] DecisionProcessor
+    - __call__
+    - render
+    - prepare_batch
