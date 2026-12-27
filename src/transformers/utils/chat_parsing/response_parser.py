@@ -64,17 +64,17 @@ def _matches_schema(value: Any, types: tuple[str, ...]) -> bool:
 def _coerce(raw: str, types: tuple[str, ...]) -> Any:
     for type_name in types:
         try:
-            if type_name == "integer":
+            if type_name in ("integer", "number"):
+                # Going through float first would round large integers, e.g. nanosecond timestamps.
                 try:
                     return int(raw)
                 except ValueError:
-                    # JSON Schema integers include whole numbers written as floats, e.g. "3.0"
                     number = float(raw)
+                if type_name == "integer":
+                    # JSON Schema integers include whole numbers written as floats, e.g. "3.0"
                     if not number.is_integer():
                         continue
                     return int(number)
-            if type_name == "number":
-                number = float(raw)
                 if number != number or number in (float("inf"), float("-inf")):
                     continue  # NaN / inf are not valid JSON numbers
                 # Preserve ints when the source text had no fractional part.
