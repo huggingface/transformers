@@ -161,13 +161,13 @@ Templates may be stored in any of the following formats.
 
 - `chat_template` field in `tokenizer_config.json`. A load-only legacy format used before standalone `.jinja` files. The template is embedded as a JSON string in `tokenizer_config.json`. When a model has multiple named templates, the field is a list of `{"name": ..., "template": ...}` dicts instead of a single string. Existing repositories that use this format continue to load, but [`~PreTrainedTokenizer.save_pretrained`] writes the modern `.jinja` format instead.
 
-- `chat_template.json`. A load-only legacy format used by older multimodal processor checkpoints. A JSON file of the form `{"chat_template": "<template string>"}`. Existing repositories that use this format continue to load, but [`~ProcessorMixin.save_pretrained`] writes the modern `.jinja` format instead. A processor repository that mixes a legacy `chat_template.json` with modern `.jinja` files raises an error on load.
+- `chat_template.json`. A load-only legacy format used by older multimodal processor checkpoints. A JSON file of the form `{"chat_template": "<template string>"}`. Existing repositories that use this format continue to load, but [`~ProcessorMixin.save_pretrained`] writes the modern `.jinja` format instead.
 
 ### Loading precedence
 
 When calling [`~PreTrainedTokenizer.from_pretrained`], Transformers resolves the storage formats with a fixed precedence. Standalone `.jinja` files take priority over templates embedded in the config. The loader:
 
-1. Reads any `chat_template` field present in `tokenizer_config.json` (or, for processors, the legacy `chat_template.json`).
+1. Reads any `chat_template` field present in `tokenizer_config.json`.
 2. Reads `chat_template.jinja` at the repo root if it exists, and uses it as the `default` template, overriding step 1.
 3. Reads every `.jinja` file in `additional_chat_templates/`, keyed by the filename stem, and merges them in.
 
@@ -181,9 +181,11 @@ There is no supported way to save a template in one of the legacy formats. They 
 
 ### Updating an older repository
 
-Migrate an embedded template in `tokenizer_config.json` or `chat_template.json` to the recommended `.jinja` format by loading and saving it again.
+For a multimodal processor, load the repository with [`AutoProcessor`] and call [`~ProcessorMixin.save_pretrained`]. Saving in place writes `chat_template.jinja` and leaves any existing `chat_template.json` untouched. On reload, the processor uses the root `chat_template.jinja` as the default and ignores the legacy JSON file.
 
-The load step normalizes whichever legacy format the repository uses in `chat_template`, and [`~PushToHubMixin.push_to_hub`] returns a `chat_template.jinja` file.
+Without a root `chat_template.jinja`, the processor falls back to `chat_template.json` if present. In this case, combining the legacy file with named templates in `additional_chat_templates/` raises an error.
+
+To migrate a template embedded in `tokenizer_config.json`, load and save the tokenizer.
 
 ```py
 from transformers import AutoTokenizer

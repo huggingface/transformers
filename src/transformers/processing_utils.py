@@ -1471,7 +1471,6 @@ class ProcessorMixin(PushToHubMixin):
                 )
 
                 # chat_template.json is a legacy file used by the processor class
-                # a raw chat_template.jinja is preferred in future
                 resolved_chat_template_file = cached_file(
                     pretrained_model_name_or_path,
                     LEGACY_PROCESSOR_CHAT_TEMPLATE_FILE,
@@ -1544,8 +1543,7 @@ class ProcessorMixin(PushToHubMixin):
                 )
 
         # Add chat template as kwarg before returning because most models don't have processor config
-        if resolved_chat_template_file is not None:
-            # This is the legacy path
+        if resolved_raw_chat_template_file is None and resolved_chat_template_file is not None:
             with open(resolved_chat_template_file, encoding="utf-8") as reader:
                 chat_template_json = json.loads(reader.read())
                 chat_templates = {"default": chat_template_json["chat_template"]}

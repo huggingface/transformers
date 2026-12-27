@@ -1285,6 +1285,12 @@ class ProcessorTesterMixin:
             reloaded_processor = self.processor_class.from_pretrained(tmpdirname)
             self.assertEqual(processor.chat_template, reloaded_processor.chat_template)
 
+            reloaded_processor.chat_template = "updated template"
+            reloaded_processor.save_pretrained(tmpdirname)
+            updated_processor = self.processor_class.from_pretrained(tmpdirname)
+            self.assertEqual(updated_processor.chat_template, "updated template")
+            self.assertEqual(updated_processor.tokenizer.chat_template, "updated template")
+
         with tempfile.TemporaryDirectory() as tmpdirname:
             processor.save_pretrained(tmpdirname)
             self.assertTrue(Path(tmpdirname, "chat_template.jinja").is_file())
