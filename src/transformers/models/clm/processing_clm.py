@@ -21,13 +21,47 @@ from collections.abc import Mapping, Sequence
 
 import torch
 
-from ...decision import Question
-from ...decision.span_utils import DecisionSpanProcessor, _split_decision_spans
-from ...decision.target_utils import _prepare_target
+from ...decision import DecisionProcessor, Question
 from ...feature_extraction_utils import BatchFeature
 
 
-class ClmProcessor(DecisionSpanProcessor):
+def _split_clm_spans(
+    prompts: Sequence[tuple[dict, list[Question]]],
+    max_state_length: int | None = None,
+    max_option_length: int | None = None,
+    truncation: str = "error",
+) -> list[tuple[torch.Tensor, tuple[torch.Tensor, ...], Question]]:
+    """Split marked decision prompts into state and candidate token sequences."""
+    if not prompts:
+        raise ValueError("Expected at least one rendered decision prompt.")
+    if truncation not in {"error", "left", "right"}:
+        raise ValueError("truncation must be 'error', 'left', or 'right'.")
+    if any(limit is not None and limit < 1 for limit in (max_state_length, max_option_length)):
+        raise ValueError("State and option length limits must be positive.")
+
+    batch = []
+    for inputs, questions in prompts:
+        marks = inputs["marks"]
+        if len(questions) != 1 or len(marks) != len(questions[0].options) + 1:
+            raise ValueError("Expected one state span followed by one span per option for each question.")
+
+        lengths = marks.diff(prepend=marks.new_zeros(1)).tolist()
+        segments = inputs["input_ids"][0, : int(marks[-1])].split(lengths)
+        trimmed = []
+        for index, segment in enumerate(segments):
+            limit = max_state_length if index == 0 else max_option_length
+            if limit is not None and len(segment) > limit:
+                if truncation == "error":
+                    raise ValueError(f"Decision span exceeds its {limit} token limit.")
+                segment = segment[-limit:] if truncation == "left" else segment[:limit]
+            trimmed.append(segment)
+
+        batch.append((trimmed[0], tuple(trimmed[1:]), questions[0]))
+
+    return batch
+
+
+class ClmProcessor(DecisionProcessor):
     """Prepare CLM inputs from a tokenizer and a decision config."""
 
     @staticmethod
@@ -55,7 +89,7 @@ class ClmProcessor(DecisionSpanProcessor):
             truncation (`str`, *optional*, defaults to `"error"`):
                 Use `"left"` or `"right"` to truncate overflowing spans on that side.
         """
-        spans = _split_decision_spans(prompts, max_state_length, max_option_length, truncation)
+        spans = _split_clm_spans(prompts, max_state_length, max_option_length, truncation)
         segments, counts = [], []
         pool, option_columns = {}, []
 
@@ -92,7 +126,7 @@ class ClmProcessor(DecisionSpanProcessor):
             labels = input_ids.new_zeros((len(spans), len(pool)), dtype=torch.float32)
             option_mask = torch.zeros_like(labels, dtype=torch.bool)
             for row, (target, columns) in enumerate(zip(targets, option_columns, strict=True)):
-                target = _prepare_target(target, spans[row][2])
+                target = DecisionProcessor.prepare_target(target, spans[row][2])
                 if len(target) != len(columns) + 1 or target[0] != 0:
                     raise ValueError("Expected zero null probability followed by one probability per option.")
                 indices = input_ids.new_tensor(columns)
