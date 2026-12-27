@@ -542,6 +542,7 @@ class Chronos3Attention(nn.Module):
         self.layer_idx = layer_idx
         self.head_dim = config.head_dim
         self.num_heads = config.num_attention_heads
+        self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
         self.attention_dropout = config.attention_dropout
         self.is_causal = False
         self.scaling = 1.0
@@ -1254,6 +1255,7 @@ class Chronos3ModelForPrediction(Chronos3PreTrainedModel):
     def __init__(self, config: Chronos3Config):
         super().__init__(config)
         self.model = Chronos3Model(config)
+        self.max_output_patches = config.max_output_patches
         self.num_quantiles = len(config.quantiles)
         self.median_index = list(config.quantiles).index(0.5)
         buffers = self.initial_buffers()
