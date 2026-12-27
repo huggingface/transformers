@@ -3457,7 +3457,9 @@ class TestAttentionImplementation(unittest.TestCase):
 
         def forward(hidden_states, lengths):
             chunks = torch.split(hidden_states, lengths.tolist(), dim=2)
-            return torch.cat([sdpa_attention_forward(module, x, x, x, None, is_causal=False)[0] for x in chunks], dim=1)
+            return torch.cat(
+                [sdpa_attention_forward(module, x, x, x, None, is_causal=False)[0] for x in chunks], dim=1
+            )
 
         hidden_states = torch.randn(1, 2, 12, 8, device=torch_device)
         lengths = torch.tensor([4, 8])
@@ -3469,7 +3471,9 @@ class TestAttentionImplementation(unittest.TestCase):
 
         class Attention(torch.nn.Module):
             def forward(self, hidden_states):
-                return sdpa_attention_forward(self, hidden_states, hidden_states, hidden_states, None, is_causal=True)[0]
+                return sdpa_attention_forward(self, hidden_states, hidden_states, hidden_states, None, is_causal=True)[
+                    0
+                ]
 
         sdpa = torch.nn.functional.scaled_dot_product_attention
         hidden_states = torch.randn(1, 2, 5, 8, device=torch_device)

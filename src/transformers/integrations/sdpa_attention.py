@@ -136,7 +136,7 @@ def sdpa_attention_forward(
     # - Not in decoding phase (otherwise we want full attention on the single query token)
     # - Attention mask is not to be provided (even if it is a causal pattern)
     # - Internally, we marked this as compatible with causal, i.e. it is a decoder attention type
-    #
+
     # Quirks on the conditionals:
     # - We avoid inline passing this to the SDPA function directly to support both torch.compile's dynamic shapes and
     #   full graph options. Otherwise, dynamic shapes are prevented from compiling.
