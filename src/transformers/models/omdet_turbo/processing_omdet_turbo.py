@@ -193,9 +193,13 @@ class OmDetTurboProcessor(ProcessorMixin):
         images: ImageInput | None = None,
         text: list[str] | list[list[str]] | None = None,
         task: str | list[str] | TextInput | PreTokenizedInput | None = None,
+        pad_classes: bool = False,
         **kwargs: Unpack[ProcessingKwargs],
     ) -> BatchFeature:
         r"""
+        pad_classes (`bool`, *optional*, defaults to `False`):
+            With `return_tensors="pt"`, pad class lists to the longest in the batch so that
+            `torch.nn.DataParallel` splits class tokens and images along the same batch dimension.
         task (`str`, `list[str]`, `TextInput`, or `PreTokenizedInput`, *optional*):
             The detection task description(s) to encode. If not provided, a default task description is generated
             from the `text` input (e.g., "Detect {text}."). Can be a single string, a list of strings (one per image),
@@ -236,6 +240,15 @@ class OmDetTurboProcessor(ProcessorMixin):
         classes_structure = torch.tensor([len(class_single) for class_single in classes], dtype=torch.long)
         classes_flattened = [class_single for class_batch in classes for class_single in class_batch]
         classes_encoding = self.tokenizer(text=classes_flattened, **output_kwargs["text_kwargs"])
+
+        if pad_classes:
+            if not isinstance(classes_encoding["input_ids"], torch.Tensor):
+                raise ValueError('Set return_tensors="pt" when using pad_classes=True.')
+            if len(classes) != len(encoding_image_processor["pixel_values"]) or len(task) != len(classes):
+                raise ValueError("Provide one class list and one task per image when using pad_classes=True.")
+            counts = classes_structure.tolist()
+            for key, value in classes_encoding.items():
+                classes_encoding[key] = torch.nn.utils.rnn.pad_sequence(value.split(counts), batch_first=True)
 
         encoding = BatchFeature()
         encoding.update({f"tasks_{key}": value for key, value in tasks_encoding.items()})

@@ -154,6 +154,27 @@ Detected statue with confidence 0.2 at location [428.1, 205.5, 767.3, 759.5] in 
 
 ```
 
+### Multi-GPU inference with DataParallel
+
+Use `pad_classes=True` to keep each image and its labels together when PyTorch splits the batch.
+This pads the class dimension to the same width on every GPU, even when the images have different
+numbers of labels. This mode bypasses the language embedding caches because replicas share them.
+
+Using the images and labels above, load the model on the first GPU before wrapping it.
+
+```python
+model = OmDetTurboForObjectDetection.from_pretrained("omlab/omdet-turbo-swin-tiny-hf").to("cuda:0")
+model = torch.nn.DataParallel(model)
+inputs = processor(
+    images=[image1, image2, image3],
+    text=[text_labels1, text_labels2, text_labels3],
+    pad_classes=True,
+    return_tensors="pt",
+)
+with torch.no_grad():
+    outputs = model(**inputs)
+```
+
 ## OmDetTurboConfig
 
 [[autodoc]] OmDetTurboConfig

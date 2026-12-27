@@ -1102,6 +1102,16 @@ class OmDetTurboPreTrainedModel(PreTrainedModel):
         tasks_attention_mask,
         classes_structure,
     ):
+        if classes_input_ids.ndim == 3:
+            # DataParallel replicas share the Python caches, but their embeddings live on different devices.
+            batch_size, max_classes, _ = classes_input_ids.shape
+            valid = torch.arange(max_classes, device=classes_structure.device) < classes_structure[:, None]
+            embeddings = self.language_backbone(classes_input_ids[valid], encode_type="class")
+            class_embeddings = embeddings.new_zeros(batch_size, max_classes, embeddings.shape[-1])
+            class_embeddings[valid] = embeddings
+            task_embeddings, task_mask = self.language_backbone(tasks_input_ids, mask=tasks_attention_mask)
+            return class_embeddings.transpose(0, 1), task_embeddings, task_mask
+
         batched_classes_embeddings = self.get_cached_class_embeddings(classes_input_ids, classes_attention_mask)
         # regroup class embeddings using saved structure
         max_class_size = torch.max(classes_structure)
@@ -1508,14 +1518,15 @@ class OmDetTurboForObjectDetection(OmDetTurboPreTrainedModel):
         r"""
         classes_input_ids (`torch.LongTensor` of shape `(total_classes (>= batch_size), sequence_length)`):
             Indices of input classes sequence tokens in the vocabulary of the language model.
-            Several classes can be provided for each tasks, thus the tokenized classes are flattened
-            and the structure of the classes is provided in the `classes_structure` argument.
+            Classes are flattened by default. With `pad_classes=True`, the processor returns
+            `(batch_size, max_classes, sequence_length)` instead. In both cases, `classes_structure`
+            gives the number of classes per image.
 
             Indices can be obtained using [`OmDetTurboProcessor`]. See [`OmDetTurboProcessor.__call__`] for
             details.
 
             [What are input IDs?](../glossary#input-ids)
-        classes_attention_mask (`torch.BoolTensor` of shape `(total_classes (>= batch_size), num_classes, sequence_length)`):
+        classes_attention_mask (`torch.BoolTensor` of the same shape as `classes_input_ids`):
             Attention mask for the classes. This is a binary mask that indicates which tokens should be attended to,
             and which should not.
         tasks_input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`):

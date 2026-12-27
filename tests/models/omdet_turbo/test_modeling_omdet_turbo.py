@@ -27,6 +27,7 @@ from transformers.testing_utils import (
     require_timm,
     require_torch,
     require_torch_accelerator,
+    require_torch_multi_gpu,
     require_vision,
     slow,
     torch_device,
@@ -223,6 +224,47 @@ class OmDetTurboModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatM
 
     def test_config(self):
         self.config_tester.run_common_tests()
+
+    def test_class_padding_across_replicas(self):
+        config, inputs = self.model_tester.prepare_config_and_inputs()
+        model = OmDetTurboForObjectDetection(config).to(torch_device).eval()
+        inputs.pop("pixel_values")
+        batch_size = self.model_tester.batch_size
+        # Only the second replica sees images with the maximum number of classes.
+        inputs["classes_structure"][: batch_size // 2] = 1
+        counts = inputs["classes_structure"].tolist()
+        for key in ("classes_input_ids", "classes_attention_mask"):
+            inputs[key] = inputs[key][: sum(counts)]
+
+        with torch.no_grad():
+            expected, _, _ = model.get_language_embedding(**inputs)
+            for key in ("classes_input_ids", "classes_attention_mask"):
+                inputs[key] = torch.nn.utils.rnn.pad_sequence(inputs[key].split(counts), batch_first=True)
+            shards = []
+            for shard in range(2):
+                local_inputs = {key: value.chunk(2)[shard] for key, value in inputs.items()}
+                features, _, _ = model.get_language_embedding(**local_inputs)
+                shards.append(features)
+            torch.testing.assert_close(torch.cat(shards, dim=1), expected)
+
+    @require_torch_multi_gpu
+    def test_multi_gpu_data_parallel(self):
+        from transformers import CLIPTokenizer, DetrImageProcessor, OmDetTurboProcessor
+
+        processor = OmDetTurboProcessor(DetrImageProcessor(do_resize=False), CLIPTokenizer())
+        model = OmDetTurboForObjectDetection(self.model_tester.get_config()).to("cuda:0").eval()
+        size = self.model_tester.image_size
+        inputs = processor(
+            images=torch.rand(3, 3, size, size),
+            text=[["cat"], ["car"], ["tree", "lake"]],
+            max_length=self.model_tester.max_text_len,
+            pad_classes=True,
+            return_tensors="pt",
+        )
+        with torch.no_grad():
+            outputs = torch.nn.DataParallel(model, device_ids=[0, 1])(**inputs)
+        self.assertEqual(outputs.decoder_class_logits.shape, (3, self.model_tester.num_queries, 2))
+        self.assertEqual(outputs.classes_structure.tolist(), [1, 1, 2])
 
     def test_object_detection_head_model(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs()
