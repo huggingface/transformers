@@ -128,25 +128,40 @@ class OutputRouter:
             self.output_queue.put(output)
 
     def deliver_batch(self, outputs: list[GenerationOutput]) -> None:
-        """Route a batch of outputs, using a single ``call_soon_threadsafe`` to minimize cross-thread overhead.
+        """Route a batch of outputs, scheduling each handler on the loop it was registered on.
 
-        Outputs without a registered handler fall back to the shared ``output_queue``.
+        Outputs without a registered handler fall back to the shared ``output_queue``. Callbacks registered on the
+        same loop are still delivered with a single ``call_soon_threadsafe`` to minimize cross-thread overhead. Each
+        callback failure is isolated and reported through its loop's exception handler, so one broken consumer cannot
+        block the other consumers of the batch, and the handler of a finished request is cleaned up even when its
+        callback raises.
         """
-        callbacks: list[tuple[Callable, GenerationOutput]] = []
-        loop = None
+        by_loop: dict[asyncio.AbstractEventLoop, list[tuple[Callable, GenerationOutput]]] = {}
         with self._lock:
             for output in outputs:
                 entry = self.result_handlers.get(output.request_id)
                 if entry is not None:
                     callback, loop = entry
-                    callbacks.append((callback, output))
+                    by_loop.setdefault(loop, []).append((callback, output))
                 else:
                     self.output_queue.put(output)
-        if callbacks and loop is not None:
+        for loop, batch in by_loop.items():
 
-            def _run_batch(batch=callbacks):
-                for cb, out in batch:
-                    cb(out)
+            def _run_batch(batch=batch, loop=loop):
+                for callback, output in batch:
+                    try:
+                        callback(output)
+                    except Exception as exception:
+                        loop.call_exception_handler(
+                            {
+                                "message": f"Exception in result handler of request {output.request_id}",
+                                "exception": exception,
+                            }
+                        )
+                    finally:
+                        if output.is_finished():
+                            with self._lock:
+                                self.result_handlers.pop(output.request_id, None)
 
             loop.call_soon_threadsafe(_run_batch)
 
