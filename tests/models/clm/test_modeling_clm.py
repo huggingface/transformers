@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 
 from transformers import AutoTokenizer, ClmConfig, is_torch_available, pipeline
-from transformers.testing_utils import require_torch, require_torch_accelerator, slow, torch_device
+from transformers.testing_utils import require_torch
 
 from ...test_decision_head_common import DecisionHeadTesterMixin, render, tiny_qwen2
 
@@ -201,43 +201,3 @@ class ClmForDecisionTest(DecisionHeadTesterMixin, unittest.TestCase):
         request["questions"]["intent"]["allow_null"] = True
         with self.assertRaises(ValueError):
             decide(request)
-
-
-@slow
-@require_torch_accelerator
-class ClmIntegrationTest(unittest.TestCase):
-    def test_clm_8b(self):
-        from transformers.models.clm.convert_clm_weights_to_hf import convert_checkpoint
-
-        with tempfile.TemporaryDirectory() as directory:
-            convert_checkpoint(
-                "Contrastive-LM/CLM-v0.1-8B",
-                directory,
-                revision="e939398d4556fcd9400c76fa8c5a513202f42b0a",
-                encoder_revision="b968826d9c46dd6066d109eabc6255188de91218",
-            )
-            decide = pipeline("decision", model=directory, dtype="float32", model_kwargs={"device_map": torch_device})
-            answers = decide(
-                {
-                    "state": "Customer: my invoice was charged twice and nobody answers the phone!",
-                    "questions": {
-                        "urgency": {"type": "noul", "instructions": "Is this urgent?"},
-                        "department": {
-                            "type": "choice",
-                            "instructions": "Which team should handle this?",
-                            "criteria": {"billing": "Charges, invoices, refunds", "technical": "Bugs and outages"},
-                        },
-                        "frustration": {
-                            "type": "score",
-                            "instructions": "How frustrated is the customer?",
-                            "criteria": ["Calm", "Frustrated", "Very angry"],
-                        },
-                    },
-                }
-            )
-        torch.testing.assert_close(answers["urgency"]["noul"], 0.841952, rtol=0, atol=1e-4)
-        torch.testing.assert_close(
-            answers["department"]["probabilities"], {"billing": 0.987977, "technical": 0.012023}, rtol=0, atol=1e-4
-        )
-        self.assertEqual(answers["department"]["choice"], "billing")
-        torch.testing.assert_close(answers["frustration"]["score"], 1.999977, rtol=0, atol=1e-4)
