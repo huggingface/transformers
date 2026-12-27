@@ -24,6 +24,7 @@ from huggingface_hub.dataclasses import strict
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...configuration_utils import PreTrainedConfig
+from ...loss.loss_chronos3 import masked_aggregates
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput
@@ -310,28 +311,6 @@ def _context_scale_features(context: torch.Tensor, scale: torch.Tensor) -> torch
         features.append(iqr)
     ratios = torch.stack(features, dim=-1) / denom
     return torch.log(ratios.clamp_min(1e-3))
-
-
-def _masked_aggregates(values: torch.Tensor, mask: torch.Tensor, use_arcsinh: bool) -> torch.Tensor:
-    """Compute mean, max, and min over each mask in `mask` `(B, K, H)` on normalized `values` `(B, C, H)`."""
-    values = torch.nan_to_num(values)[:, None]
-    active = mask[:, :, None] > 0
-    has_any = active.any(-1)
-    linear_values = torch.sinh(values.clamp(-80, 80)) if use_arcsinh else values
-    mean = torch.where(active, linear_values, 0.0).sum(-1) / active.sum(-1).clamp_min(1)
-    mean = torch.arcsinh(mean) if use_arcsinh else mean
-    largest = torch.where(has_any, torch.where(active, values, -torch.inf).amax(-1), 0.0)
-    smallest = torch.where(has_any, torch.where(active, values, torch.inf).amin(-1), 0.0)
-    return torch.stack([mean, largest, smallest], dim=-2)
-
-
-def _aggregate_loss(
-    preds: torch.Tensor, targets: torch.Tensor, num_steps: torch.Tensor, quantiles: torch.Tensor
-) -> torch.Tensor:
-    loss = 2.0 * torch.abs((targets - preds) * ((targets <= preds).float() - quantiles.to(preds)))
-    loss = loss.sum(-1).mean(-1)
-    aggregated = num_steps > 0
-    return torch.where(aggregated, loss, 0.0).sum() / aggregated.sum().clamp_min(1)
 
 
 class Chronos3Patch(nn.Module):
@@ -1293,32 +1272,6 @@ class Chronos3ModelForPrediction(Chronos3PreTrainedModel):
         lower = median - increments[:, :median_idx].flip(1).cumsum(dim=1).flip(1)
         return torch.cat([lower, median, upper], dim=1)
 
-    def _quantile_loss(
-        self,
-        quantile_preds: torch.Tensor,
-        future_values: torch.Tensor,
-        future_observed_mask: torch.Tensor | None,
-        loc_scale: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None],
-        covariates_mask: torch.Tensor,
-    ) -> torch.Tensor:
-        target, _ = self.model.instance_norm(future_values, loc_scale=loc_scale)
-        target = target.unsqueeze(1).to(self.device)
-        target_mask = (
-            future_observed_mask.unsqueeze(1).to(self.device)
-            if future_observed_mask is not None
-            else ~torch.isnan(target)
-        ).float()
-        target = torch.where(target_mask > 0.0, target, 0.0)
-
-        pad = quantile_preds.shape[-1] - target.shape[-1]
-        target = F.pad(target, (0, pad))
-        target_mask = F.pad(target_mask, (0, pad))
-
-        quantiles = self.quantiles.view(1, -1, 1)
-        loss = 2.0 * torch.abs((target - quantile_preds) * ((target <= quantile_preds).float() - quantiles))
-        loss_mask = target_mask * (1.0 - covariates_mask.reshape(covariates_mask.shape[0], 1, -1))
-        return (loss * loss_mask).mean(dim=-1).sum(dim=-1).mean()
-
     @can_return_tuple
     @auto_docstring
     def forward(
@@ -1394,21 +1347,17 @@ class Chronos3ModelForPrediction(Chronos3PreTrainedModel):
         raw_quantiles = raw_quantiles.permute(0, 2, 1, 3).reshape(batch_size, self.num_quantiles, -1)
         quantile_preds = self._monotone_quantiles(raw_quantiles)
 
-        loss = None
-        if future_values is not None:
-            loss = self._quantile_loss(quantile_preds, future_values, future_observed_mask, loc_scale, covariates_mask)
-            quantile_preds = quantile_preds.detach()
-
-        aggregate_preds = None
+        agg_mask = None
+        agg_norm = None
+        num_steps = None
         if aggregation_mask is not None:
             if self.aggregation_head is None:
                 raise ValueError("aggregation_mask requires use_aggregation_head=True")
 
             horizon = quantile_preds.shape[-1]
-            mask = F.pad((aggregation_mask > 0).float(), (0, horizon - aggregation_mask.shape[-1]))
-            mask = mask * (1.0 - covariates_mask.reshape(batch_size, 1, -1).float())
+            agg_mask = F.pad((aggregation_mask > 0).float(), (0, horizon - aggregation_mask.shape[-1]))
+            agg_mask = agg_mask * (1.0 - covariates_mask.reshape(batch_size, 1, -1).float())
 
-            target = None
             if future_values is not None:
                 target = future_values.to(device=self.device, dtype=torch.float32)
                 target = F.pad(target, (0, horizon - target.shape[-1]), value=torch.nan)
@@ -1417,19 +1366,33 @@ class Chronos3ModelForPrediction(Chronos3PreTrainedModel):
                         future_observed_mask.to(self.device) > 0, (0, horizon - future_observed_mask.shape[-1])
                     )
                     target = torch.where(obs_mask, target, torch.nan)
-                mask = mask * ~torch.isnan(target)[:, None]
+                agg_mask = agg_mask * ~torch.isnan(target)[:, None]
 
-            num_steps = mask.sum(-1)
-            per_step = _masked_aggregates(quantile_preds.detach(), mask, self.config.use_arcsinh)
-            agg_norm = self.aggregation_head(forecast_embeds, mask, per_step_aggregates=per_step)
+            num_steps = agg_mask.sum(-1)
+            per_step = masked_aggregates(quantile_preds.detach(), agg_mask, self.config.use_arcsinh)
+            agg_norm = self.aggregation_head(forecast_embeds, agg_mask, per_step_aggregates=per_step)
 
-            if target is not None:
-                norm_target, _ = self.model.instance_norm(target, loc_scale=loc_scale)
-                agg_targets = _masked_aggregates(norm_target[:, None], mask, self.config.use_arcsinh)
-                agg_loss = _aggregate_loss(agg_norm, agg_targets, num_steps, self.quantiles)
-                loss = agg_loss if loss is None else loss + agg_loss
+        loss = None
+        if future_values is not None:
+            loss = self.loss_function(
+                quantile_preds=quantile_preds,
+                future_values=future_values,
+                quantiles=self.quantiles,
+                covariates_mask=covariates_mask,
+                instance_norm=self.model.instance_norm,
+                loc_scale=loc_scale,
+                future_observed_mask=future_observed_mask,
+                agg_preds=agg_norm,
+                agg_mask=agg_mask,
+                use_arcsinh=self.config.use_arcsinh,
+                **kwargs,
+            )
+            quantile_preds = quantile_preds.detach()
+            if agg_norm is not None:
                 agg_norm = agg_norm.detach()
 
+        aggregate_preds = None
+        if agg_norm is not None:
             if not self.training:
                 mean_agg, largest_agg, smallest_agg = agg_norm.unbind(-2)
                 agg_norm = torch.stack(
