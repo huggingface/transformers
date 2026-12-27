@@ -453,9 +453,10 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
         if self.id2label is None:
             self.num_labels = kwargs.get("num_labels", self.num_labels if self.num_labels is not None else 2)
         else:
-            if kwargs.get("num_labels") is not None and len(self.id2label) != kwargs.get("num_labels"):
+            num_labels = kwargs.pop("num_labels", None)
+            if num_labels is not None and len(self.id2label) != num_labels:
                 logger.warning(
-                    f"You passed `num_labels={kwargs.get('num_labels')}` which is incompatible to "
+                    f"You passed `num_labels={num_labels}` which is incompatible to "
                     f"the `id2label` map of length `{len(self.id2label)}`."
                 )
             # Keys are always strings in JSON so convert ids to int
