@@ -144,88 +144,78 @@ messages = [
 
 ### Example: Passing decoded video objects
 
-```python
-import numpy as np
-
-video_object1 = np.random.randint(0, 255, size=(16, 224, 224, 3), dtype=np.uint8),
-
-messages = [
-    {
-        "role": "system",
-        "content": [{"type": "text", "text": "You are a friendly chatbot who always responds in the style of a pirate"}],
-    },
-    {
-        "role": "user",
-        "content": [
-            {"type": "video", "video": video_object1},
-            {"type": "text", "text": "What do you see in this video?"}
-        ],
-    },
-]
-```
-
-You can also use existing (`"load_video()"`) function to load a video, edit the video in memory and pass it in the messages.
-
-```python
-
-# Make sure a video backend library (torchcodec, pyav, or decord) is available.
-from transformers.video_utils import load_video
-
-# load a video file in memory for testing
-video_object2, _ = load_video(
-    "https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/720/Big_Buck_Bunny_720_10s_10MB.mp4"
-)
-
-messages = [
-    {
-        "role": "system",
-        "content": [{"type": "text", "text": "You are a friendly chatbot who always responds in the style of a pirate"}],
-    },
-    {
-        "role": "user",
-        "content": [
-            {"type": "video", "video": video_object2},
-            {"type": "text", "text": "What do you see in this video?"}
-        ],
-    },
-]
-```
-
-Pass `messages` to [`~ProcessorMixin.apply_chat_template`] to tokenize the input content. There are a few extra parameters to include in [`~ProcessorMixin.apply_chat_template`] that controls the sampling process.
+Pass decoded frames to [`~ProcessorMixin.apply_chat_template`] and choose a sampling method that fits your model and available memory. You can pass the resulting inputs to [`~GenerationMixin.generate`].
 
 <hfoptions id="sampling">
 <hfoption id="fixed number of frames">
 
-The `num_frames` parameter controls how many frames to uniformly sample from the video. Each checkpoint has a maximum frame count it was pretrained with and exceeding this count can significantly lower generation quality. It's important to choose a frame count that fits both the model capacity and your hardware resources. If `num_frames` isn't specified, the entire video is loaded without any frame sampling.
+Use `num_frames` when you don't know the source frame rate or want to limit how many frames the model processes. This example uniformly samples 8 of the 16 available frames.
 
 ```python
+import numpy as np
+
+frames = np.random.randint(0, 255, size=(16, 224, 224, 3), dtype=np.uint8)
+
+messages = [
+    {
+        "role": "system",
+        "content": [{"type": "text", "text": "You are a friendly chatbot who always responds in the style of a pirate"}],
+    },
+    {
+        "role": "user",
+        "content": [
+            {"type": "video", "video": frames},
+            {"type": "text", "text": "What do you see in this video?"}
+        ],
+    },
+]
+
 processed_chat = processor.apply_chat_template(
     messages,
     add_generation_prompt=True,
     tokenize=True,
     return_dict=True,
     return_tensors="pt",
-    num_frames=32,
+    processor_kwargs={"num_frames": 8},
 )
-print(processed_chat.keys())
+print(processed_chat["pixel_values_videos"][0].shape)
 ```
-
-These inputs are now ready to be used in [`~GenerationMixin.generate`].
 
 </hfoption>
 <hfoption id="fps">
 
-For longer videos, it may be better to sample more frames for better representation with the `fps` parameter. This determines how many frames per second to extract. As an example, if a video is 10 seconds long and `fps=2`, then the model samples 20 frames. In other words, 2 frames are uniformly sampled every 10 seconds.
+To sample decoded frames at a specific rate, keep the metadata returned by `load_video`. The processor needs the original frame rate to calculate how many frames to sample. Pass the frames in the message and the metadata in `processor_kwargs`, one entry per video.
 
-```py
+This example uses PyAV (`pip install av`) to decode a local file. If `fixture.mp4` contains 48 frames at 24 fps, sampling at 16 fps returns 32 frames.
+
+```python
+from transformers.video_utils import load_video
+
+frames, metadata = load_video("fixture.mp4")
+
+messages = [
+    {
+        "role": "system",
+        "content": [{"type": "text", "text": "You are a friendly chatbot who always responds in the style of a pirate"}],
+    },
+    {
+        "role": "user",
+        "content": [
+            {"type": "video", "video": frames},
+            {"type": "text", "text": "What do you see in this video?"}
+        ],
+    },
+]
+
 processed_chat = processor.apply_chat_template(
     messages,
     add_generation_prompt=True,
     tokenize=True,
     return_dict=True,
-    fps=16,
+    return_tensors="pt",
+    processor_kwargs={"fps": 16, "video_metadata": [metadata]},
 )
-print(processed_chat.keys())
+print(processed_chat["pixel_values_videos"][0].shape)
 ```
 
 </hfoption>
