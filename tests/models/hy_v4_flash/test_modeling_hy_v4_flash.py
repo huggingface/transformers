@@ -16,6 +16,8 @@
 import copy
 import tempfile
 import unittest
+import warnings
+from unittest import mock
 
 from transformers import (
     HYV4FlashConfig,
@@ -302,3 +304,46 @@ class HYV4FlashModelTest(VLMModelTest, unittest.TestCase):
         beyond = torch.tensor([[[table_size, table_size + 1, table_size + 2]]], device=torch_device)
         padding = torch.full_like(beyond, engram.pad_id)
         self.assertEqual(engram.hash_ngrams(beyond).tolist(), engram.hash_ngrams(padding).tolist())
+
+    def test_engram_load_state_dict(self):
+        """Direct `load_state_dict` redraws `hash_multipliers` whenever `lookup_table` is loaded."""
+        config = self.model_tester.get_config()
+        source = HYV4FlashForConditionalGeneration(config)
+        source_engram = next(layer.engram_layer for layer in source.model.language_model.layers if layer.engram_layer)
+        released = [81853575799317, 39690085502883, 24229915018165]
+        source_engram.lookup_table[0] = 92619
+        state_dict = source.state_dict()
+
+        target = HYV4FlashForConditionalGeneration(config)
+        target_engram = next(layer.engram_layer for layer in target.model.language_model.layers if layer.engram_layer)
+        self.assertNotEqual(target_engram.hash_multipliers.tolist(), released)
+        target.load_state_dict(state_dict)
+        self.assertEqual(target_engram.hash_multipliers.tolist(), released)
+        self.assertNotIn("hash_multipliers", "".join(target.state_dict()))
+
+        # Partial `strict=False` load without `lookup_table` must not redraw `hash_multipliers`.
+        with mock.patch.object(
+            target_engram, "draw_hash_multipliers", wraps=target_engram.draw_hash_multipliers
+        ) as draw_spy:
+            target.load_state_dict({"lm_head.weight": state_dict["lm_head.weight"]}, strict=False)
+            draw_spy.assert_not_called()
+        self.assertEqual(target_engram.hash_multipliers.tolist(), released)
+
+        # Meta-device models handle both `assign=False` (no-op) and `assign=True` (materializing on the loaded device).
+        with torch.device("meta"):
+            meta_noop = HYV4FlashForConditionalGeneration(config)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            meta_noop.load_state_dict(dict(state_dict), assign=False)
+        noop_engram = next(layer.engram_layer for layer in meta_noop.model.language_model.layers if layer.engram_layer)
+        self.assertTrue(noop_engram.hash_multipliers.is_meta)
+
+        with torch.device("meta"):
+            meta_assigned = HYV4FlashForConditionalGeneration(config)
+        meta_assigned.load_state_dict(dict(state_dict), assign=True)
+        assigned_engram = next(
+            layer.engram_layer for layer in meta_assigned.model.language_model.layers if layer.engram_layer
+        )
+        self.assertEqual(assigned_engram.hash_multipliers.device, assigned_engram.lookup_table.device)
+        self.assertEqual(assigned_engram.hash_multipliers.tolist(), released)
+        self.assertNotIn("hash_multipliers", "".join(meta_assigned.state_dict()))

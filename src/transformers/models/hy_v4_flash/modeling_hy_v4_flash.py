@@ -904,6 +904,29 @@ class HYV4FlashEngramLayer(nn.Module):
         drawn = generator.integers(0, half_bound, size=self.ngram_size, dtype=np.int64)
         return torch.tensor((drawn * 2 + 1).tolist(), dtype=torch.int64)
 
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        has_lookup_table = f"{prefix}lookup_table" in state_dict
+        num_errors = len(error_msgs)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        if (
+            has_lookup_table
+            and len(error_msgs) == num_errors
+            and not self.lookup_table.is_meta
+            and self.lookup_table.numel() > 0
+        ):
+            multipliers = self.draw_hash_multipliers(int(self.lookup_table.max()) + 1)
+            with torch.no_grad():
+                if self.hash_multipliers.device != self.lookup_table.device:
+                    self.hash_multipliers = nn.Buffer(
+                        multipliers.to(device=self.lookup_table.device), persistent=False
+                    )
+                else:
+                    self.hash_multipliers.copy_(multipliers)
+
     def hash_ngrams(self, ple_input_ids: torch.Tensor) -> torch.Tensor:
         """Mix `[batch, tokens, ngram_size]` shifted token ids into one hash id per head."""
         table_size = self.lookup_table.shape[0]
