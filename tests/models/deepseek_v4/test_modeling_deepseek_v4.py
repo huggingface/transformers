@@ -385,11 +385,16 @@ class DeepseekV4IntegrationTest(unittest.TestCase):
         quantization_config = FineGrainedFP8Config(dequantize=True)
         config = AutoConfig.from_pretrained(self.model_id)
         tokenizer = AutoTokenizer.from_pretrained(self.model_id)
+        # `device_map="auto"` spills the tail of this MoE checkpoint to `"disk"`; the
+        # dequantized experts must be re-saved, which needs an `offload_folder`.
+        offload_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(offload_dir.cleanup)
         model = AutoModelForCausalLM.from_pretrained(
             self.model_id,
             config=config,
             dtype="auto",
             device_map="auto",
+            offload_folder=offload_dir.name,
             attn_implementation="eager",
             quantization_config=quantization_config,
         )
@@ -503,11 +508,16 @@ class DeepseekV4IntegrationTest(unittest.TestCase):
         quantization_config = FineGrainedFP8Config(dequantize=True)
         config = AutoConfig.from_pretrained(self.model_id)
         tokenizer = AutoTokenizer.from_pretrained(self.model_id)
+        # Same disk spill as `test_v4_flash_dequantized_generation`: the re-saved experts
+        # need an `offload_folder`.
+        offload_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(offload_dir.cleanup)
         model = AutoModelForCausalLM.from_pretrained(
             self.model_id,
             config=config,
             dtype="auto",
             device_map="auto",
+            offload_folder=offload_dir.name,
             attn_implementation="eager",
             quantization_config=quantization_config,
         )
