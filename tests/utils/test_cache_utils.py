@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import math
 import unittest
 from contextlib import contextmanager
 
@@ -335,6 +336,65 @@ class CacheTest(unittest.TestCase):
             self.assertEqual(
                 layer._dequantize(layer._quantized_keys).shape[-2], sequence_length - expected_residual_length
             )
+
+    @require_optimum_quanto
+    def test_quanto_axis_key_minus_one_non_divisible_lengths(self):
+        """With `axis=-1`, incomplete groups stay in the full-precision residual window instead of raising."""
+        group_size, head_dim = 64, 128
+
+        # Prefill matrix from #52429 where batch_size * num_kv_heads * seq_len may not divide q_group_size
+        for heads in (4, 7, 8):
+            for seq_len in (300, 320, 333, 512, 1000, 1024):
+                layer = QuantoQuantizedLayer(
+                    nbits=2, axis_key=-1, axis_value=0, q_group_size=group_size, residual_length=128
+                )
+                keys = torch.randn(1, heads, seq_len, head_dim, device=torch_device)
+                values = torch.randn(1, heads, seq_len, head_dim, device=torch_device)
+                out_k, out_v = layer.update(keys, values)
+                self.assertEqual(layer.get_seq_length(), seq_len)
+                torch.testing.assert_close(out_k, keys, rtol=0, atol=0)
+                torch.testing.assert_close(out_v, values, rtol=0, atol=0)
+
+                step = group_size // math.gcd(heads, group_size)
+                expected_residual = seq_len % step
+                self.assertEqual(layer.keys.shape[-2] if layer.keys.dim() == 4 else 0, expected_residual)
+                self.assertEqual(layer.values.shape[-2] if layer.values.dim() == 4 else 0, expected_residual)
+                self.assertEqual(layer._dequantize(layer._quantized_keys).shape[-2], seq_len - expected_residual)
+                self.assertEqual(layer._dequantize(layer._quantized_values).shape[-2], seq_len - expected_residual)
+
+        # Short prefill (< step): all tokens stay in residual with no quantized state yet, then decode & flush
+        layer = QuantoQuantizedLayer(nbits=4, axis_key=-1, axis_value=-1, q_group_size=group_size, residual_length=4)
+        short_k = (
+            torch.arange(1, 5, dtype=torch.float32, device=torch_device).view(4, 1, 1, 1).expand(4, 7, 10, 16).clone()
+        )
+        short_v = 2 * short_k
+        layer.update(short_k, short_v)
+        # B=4, H=7 => gcd(28, 64)=4 => step=16; seq_len=10 < 16 => quant_len=0
+        self.assertIsNone(layer._quantized_keys)
+        self.assertIsNone(layer._quantized_values)
+        self.assertEqual(layer.get_seq_length(), 10)
+        self.assertEqual(layer.keys.shape[-2], 10)
+
+        # Reordering while everything is in residual must not double-reorder after flushing
+        beam_idx = torch.tensor([2, 0, 3, 1], device=torch_device)
+        layer.reorder_cache(beam_idx)
+        self.assertIsNone(layer._pending_beam_idx)
+        expected_rows = short_k.index_select(0, beam_idx)
+
+        next_k = expected_rows[:, :, :6, :].clone()
+        out_k, out_v = layer.update(next_k, 2 * next_k)
+        # total_len = 16 == step => full flush with exact beam order
+        self.assertEqual(layer.get_seq_length(), 16)
+        self.assertEqual(layer.keys.numel(), 0)
+        self.assertEqual(layer._dequantize(layer._quantized_keys).shape[-2], 16)
+        torch.testing.assert_close(out_k, torch.cat([expected_rows, next_k], dim=-2), rtol=0, atol=0)
+        torch.testing.assert_close(out_v, 2 * torch.cat([expected_rows, next_k], dim=-2), rtol=0, atol=0)
+
+        # Decode across residual boundary after flush preserves both quantized & residual lengths
+        extra = expected_rows[:, :, :1, :].clone()
+        out_k, _ = layer.update(extra, 2 * extra)
+        self.assertEqual(out_k.shape[-2], 17)
+        self.assertEqual(layer.keys.shape[-2], 1)
 
     @parameterized.expand(["quanto", "fp8"])
     def test_quantized_layer_reset(self, backend):

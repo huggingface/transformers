@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from collections import UserDict, defaultdict
 from collections.abc import Iterable
@@ -1011,6 +1012,29 @@ class QuantizedLayer(BaseQuantizedLayer):
     @abstractmethod
     def _quantize(self, tensor, axis): ...
 
+    def _quantizable_length(self, tensor: torch.Tensor) -> int:
+        """Returns the number of leading tokens that can be quantized immediately."""
+        return tensor.shape[-2]
+
+    def _flush(self, keys: torch.Tensor, values: torch.Tensor) -> None:
+        """Quantizes complete groups and leaves any trailing remainder in the full-precision residual window."""
+        quant_len = self._quantizable_length(keys)
+        if quant_len > 0:
+            self._quantized_keys = self._quantize(keys[..., :quant_len, :].contiguous(), axis=self.axis_key)
+            self._quantized_values = self._quantize(values[..., :quant_len, :].contiguous(), axis=self.axis_value)
+            # The reordering is now baked into the quantized states
+            self._pending_beam_idx = None
+        else:
+            self._quantized_keys = None
+            self._quantized_values = None
+
+        if quant_len < keys.shape[-2]:
+            self.keys = keys[..., quant_len:, :].contiguous()
+            self.values = values[..., quant_len:, :].contiguous()
+        else:
+            self.keys = torch.tensor([], dtype=keys.dtype, device=keys.device)
+            self.values = torch.tensor([], dtype=values.dtype, device=values.device)
+
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1029,25 +1053,23 @@ class QuantizedLayer(BaseQuantizedLayer):
         # Lazy initialization
         if not self.is_initialized:
             self.lazy_initialization(key_states, value_states)
-            self._quantized_keys = self._quantize(key_states.contiguous(), axis=self.axis_key)
-            self._quantized_values = self._quantize(value_states.contiguous(), axis=self.axis_value)
+            self._flush(key_states, value_states)
             return key_states, value_states
 
-        dequant_keys = self._dequantize(self._quantized_keys)
-        dequant_values = self._dequantize(self._quantized_values)
-        # Beam idx reordering is deferred to here, to avoid a lossy round trip around quantization
-        dequant_keys, dequant_values = self._apply_pending_reorder(dequant_keys, dequant_values)
+        if self._quantized_keys is not None:
+            dequant_keys = self._dequantize(self._quantized_keys)
+            dequant_values = self._dequantize(self._quantized_values)
+            # Beam idx reordering is deferred to here, to avoid a lossy round trip around quantization
+            dequant_keys, dequant_values = self._apply_pending_reorder(dequant_keys, dequant_values)
+            keys_to_return = torch.cat([dequant_keys, self.keys, key_states], dim=-2)
+            values_to_return = torch.cat([dequant_values, self.values, value_states], dim=-2)
+        else:
+            keys_to_return = torch.cat([self.keys, key_states], dim=-2)
+            values_to_return = torch.cat([self.values, value_states], dim=-2)
 
-        keys_to_return = torch.cat([dequant_keys, self.keys, key_states], dim=-2)
-        values_to_return = torch.cat([dequant_values, self.values, value_states], dim=-2)
         residual_length = self.keys.shape[-2] if self.keys.dim() == 4 else 0
         if residual_length + key_states.shape[-2] >= self.residual_length:
-            self._quantized_keys = self._quantize(keys_to_return.contiguous(), axis=self.axis_key)
-            self._quantized_values = self._quantize(values_to_return.contiguous(), axis=self.axis_value)
-            self.keys = torch.tensor([], dtype=key_states.dtype, device=key_states.device)
-            self.values = torch.tensor([], dtype=key_states.dtype, device=key_states.device)
-            # The reordering is now baked into the quantized states
-            self._pending_beam_idx = None
+            self._flush(keys_to_return, values_to_return)
         else:
             self.keys = torch.cat([self.keys, key_states], dim=-2)
             self.values = torch.cat([self.values, value_states], dim=-2)
@@ -1062,9 +1084,12 @@ class QuantizedLayer(BaseQuantizedLayer):
         # Deferred to the next `update`, which dequantizes the states anyway. It is cloned as `beam_idx` belongs to
         # the caller, and composed with any pending one to cover several reorders in a row.
         beam_idx = beam_idx.to(self.device)
-        self._pending_beam_idx = (
-            beam_idx.clone() if self._pending_beam_idx is None else self._pending_beam_idx.index_select(0, beam_idx)
-        )
+        if self._quantized_keys is not None:
+            self._pending_beam_idx = (
+                beam_idx.clone()
+                if self._pending_beam_idx is None
+                else self._pending_beam_idx.index_select(0, beam_idx)
+            )
         self._batch_size = beam_idx.shape[0]
 
         # Optional, as the residual cache is emptied whenever it is flushed into the quantized states
@@ -1128,6 +1153,18 @@ class QuantoQuantizedLayer(QuantizedLayer):
 
         self.qtype = qint4 if self.nbits == 4 else qint2
         self.optimizer = MaxOptimizer()  # hardcode as it's the only one for per-channel quantization
+
+    def _quantizable_length(self, tensor: torch.Tensor) -> int:
+        seq_len = tensor.shape[-2]
+        if seq_len == 0:
+            return 0
+        if self.axis_key == -1 or self.axis_value == -1:
+            # `optimum-quanto` groups over `prod(shape[:-2]) * seq_len` along `axis=-1`; keep any
+            # trailing tokens that do not form a complete group in the full-precision residual window.
+            prefix = math.prod(tensor.shape[:-2])
+            step = self.q_group_size // math.gcd(prefix, self.q_group_size)
+            return seq_len - (seq_len % step)
+        return seq_len
 
     def _quantize(self, tensor, axis):
         from optimum.quanto import quantize_weight
