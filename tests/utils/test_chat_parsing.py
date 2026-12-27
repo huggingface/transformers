@@ -1922,6 +1922,17 @@ class ToolArgCoercionTest(unittest.TestCase):
         self.assertEqual(_first_tool_args(without), {"hour": "7", "enabled": "true", "label": "wake up"})
         self.assertEqual(_first_tool_args(with_tools), {"hour": 7, "enabled": True, "label": "wake up"})
 
+    def test_number_tool_argument_preserves_large_integers(self):
+        timestamp_ns = 1750000000000000001
+        tools = _set_alarm_tools(timestamp_ns={"type": "number"})
+        model_out = (
+            "<tool_call>\n<function=set_alarm>\n"
+            f"<parameter=timestamp_ns>\n{timestamp_ns}\n</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        parsed = parse_response(model_out, _XML_STRING_ARGS_TEMPLATE, prefix="", tools=tools)
+        self.assertEqual(_first_tool_args(parsed)["timestamp_ns"], timestamp_ns)
+
     def test_parse_response_tools_coerces_one_of_string_args(self):
         tools = _set_alarm_tools(hour={"oneOf": [{"type": "integer"}, {"type": "null"}]})
         parsed = parse_response(_SET_ALARM_CALL, _XML_STRING_ARGS_TEMPLATE, prefix="", tools=tools)
