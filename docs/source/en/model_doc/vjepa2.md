@@ -42,6 +42,8 @@ The snippet below shows how to load the V-JEPA 2 model for feature extraction us
 import numpy as np
 from torchcodec.decoders import VideoDecoder
 
+from transformers import AutoModel, AutoVideoProcessor
+
 
 processor = AutoVideoProcessor.from_pretrained("facebook/vjepa2-vitl-fpc64-256")
 model = AutoModel.from_pretrained(
@@ -84,7 +86,7 @@ processor = AutoVideoProcessor.from_pretrained(hf_repo)
 # To load a video, sample the number of frames according to the model.
 video_url = "https://huggingface.co/datasets/nateraw/kinetics-mini/resolve/main/val/bowling/-WH-lxmGJVY_000005_000015.mp4"
 vr = VideoDecoder(video_url)
-frame_idx = np.arange(0, model.config.frames_per_clip, 8) # you can define more complex sampling strategy
+frame_idx = np.linspace(0, len(vr) - 1, model.config.frames_per_clip, dtype=int)
 video = vr.get_frames_at(indices=frame_idx).data  # frames x channels x height x width
 
 # Preprocess and run inference
