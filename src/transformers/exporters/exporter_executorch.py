@@ -90,6 +90,7 @@ if is_executorch_available():
     from executorch.exir.program import EdgeProgramManager, ExecutorchProgramManager, to_edge_transform_and_lower
     from executorch.exir.sym_util import eval_expr
     from executorch.exir.tensor import determine_tensor_dynanism
+    from executorch.exir.tracer import _default_decomposition_table
     from executorch.runtime import Runtime
 
     # The ExecuTorch CUDA backend pulls in `triton`, which CPU-only torch builds don't ship. Guard the
@@ -512,17 +513,6 @@ def _patch_cummin(_original):
     return patch
 
 
-def _executorch_decomposes_bernoulli_p() -> bool:
-    """Return True when the installed ExecuTorch natively decomposes ``aten.bernoulli.p`` (>= 1.7)."""
-    if not is_executorch_available():
-        return False
-    try:
-        from executorch.exir.tracer import _default_decomposition_table
-    except ImportError:
-        return False
-    return torch.ops.aten.bernoulli.p in _default_decomposition_table()
-
-
 @register_patch("executorch", "torch.bernoulli", "torch.Tensor.bernoulli")
 def _patch_bernoulli(original):
     """Rewrite ``bernoulli`` as ``rand_like`` + comparison unless ExecuTorch natively decomposes ``aten.bernoulli.p``.
@@ -550,7 +540,7 @@ def _patch_bernoulli(original):
             and not isinstance(p, bool)
             and generator is None
             and out is None
-            and _executorch_decomposes_bernoulli_p()
+            and torch.ops.aten.bernoulli.p in _default_decomposition_table()
         ):
             return original(input, p=p)
         probs = input if p is None else p
