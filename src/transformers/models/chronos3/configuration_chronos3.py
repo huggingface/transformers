@@ -46,7 +46,7 @@ class Chronos3Config(PreTrainedConfig):
         Number of keys at which the length-scaled time attention leaves its logits unscaled.
     logn_ref_group (`float`, *optional*, defaults to 16.0):
         Number of keys at which the length-scaled group attention leaves its logits unscaled.
-    use_aggregation_head (`bool`, *optional*, defaults to `False`):
+    use_aggregation_head (`bool`, *optional*, defaults to `True`):
         Whether the model includes the aggregation head (quantiles of sum, max, and min over masks of forecast steps).
     aggregation_head_num_layers (`int`, *optional*, defaults to 2):
         Number of attention and feed-forward layer pairs in the aggregation head.
@@ -104,7 +104,7 @@ class Chronos3Config(PreTrainedConfig):
     rope_parameters: RopeParameters | dict | None = None
     logn_ref_time: float | int = 129.0
     logn_ref_group: float | int = 16.0
-    use_aggregation_head: bool = False
+    use_aggregation_head: bool = True
     aggregation_head_num_layers: int = 2
     context_length: int = 32768
     patch_size: int = 16
