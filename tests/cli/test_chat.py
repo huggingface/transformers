@@ -14,11 +14,15 @@
 import json
 import os
 import tempfile
+from unittest.mock import Mock
 
 import pytest
 import typer
+from huggingface_hub import AsyncInferenceClient
 
 from transformers.cli.chat import (
+    Chat,
+    RichInterface,
     get_service_root_url,
     new_chat_history,
     parse_generate_flags,
@@ -41,6 +45,15 @@ def test_save_and_clear_chat():
             data = json.load(f)
             assert data["chat_history"] == [{"role": "user", "content": "hi"}]
             assert data["settings"] == {"foo": "bar"}
+
+
+def test_unknown_example_does_not_query_the_model(monkeypatch):
+    user_inputs = iter(["!example does_not_exist", "!exit"])
+    monkeypatch.setattr(RichInterface, "input", lambda self: next(user_inputs))
+    monkeypatch.setattr(RichInterface, "print_model_load", lambda self, model: None)
+    monkeypatch.setattr(AsyncInferenceClient, "chat_completion", Mock(side_effect=AssertionError("model queried")))
+
+    Chat(model_id="test-model", base_url="http://localhost:1/v1")
 
 
 def test_new_chat_history():
