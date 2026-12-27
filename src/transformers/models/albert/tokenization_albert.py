@@ -14,7 +14,7 @@
 """Tokenization classes for ALBERT model."""
 
 from tokenizers import Tokenizer, decoders, normalizers, pre_tokenizers, processors
-from tokenizers.models import Unigram
+from tokenizers.models import BPE, Unigram
 
 from ...tokenization_utils_tokenizers import TokenizersBackend
 from ...utils import logging
@@ -79,11 +79,12 @@ class AlbertTokenizer(TokenizersBackend):
 
     vocab_files_names = VOCAB_FILES_NAMES
     model_input_names = ["input_ids", "token_type_ids", "attention_mask"]
-    model = Unigram
+    model = None
 
     def __init__(
         self,
-        vocab: str | list[tuple[str, float]] | None = None,
+        vocab: str | list[tuple[str, float]] | dict[str, int] | None = None,
+        merges: list[tuple[str, str]] | None = None,
         do_lower_case: bool = True,
         keep_accents: bool = False,
         bos_token: str = "[CLS]",
@@ -104,24 +105,29 @@ class AlbertTokenizer(TokenizersBackend):
         self.keep_accents = keep_accents
         self._spm_precompiled_charsmap = _spm_precompiled_charsmap
 
-        if vocab is not None:
-            self._vocab_scores = vocab
+        if merges is not None and isinstance(vocab, dict):
+            self._vocab = vocab
+            self._merges = merges
+            self._tokenizer = Tokenizer(BPE(self._vocab, self._merges, unk_token=str(unk_token)))
         else:
-            self._vocab_scores = [
-                (str(pad_token), 0.0),
-                (str(unk_token), 0.0),
-                (str(cls_token), 0.0),
-                (str(sep_token), 0.0),
-                (str(mask_token), 0.0),
-            ]
+            if vocab is not None:
+                self._vocab_scores = vocab
+            else:
+                self._vocab_scores = [
+                    (str(pad_token), 0.0),
+                    (str(unk_token), 0.0),
+                    (str(cls_token), 0.0),
+                    (str(sep_token), 0.0),
+                    (str(mask_token), 0.0),
+                ]
 
-        self._tokenizer = Tokenizer(
-            Unigram(
-                self._vocab_scores,
-                unk_id=1,
-                byte_fallback=False,
+            self._tokenizer = Tokenizer(
+                Unigram(
+                    self._vocab_scores,
+                    unk_id=1,
+                    byte_fallback=False,
+                )
             )
-        )
 
         list_normalizers = [
             normalizers.Replace("``", '"'),
