@@ -166,6 +166,19 @@ torchrun --nproc_per_node=8 train.py
 
 See [Tensor parallelism](./tensor_parallelism), [Expert parallelism](./expert_parallelism), and [FSDP](./fsdp) for the available options.
 
+## Memory management
+
+The PyTorch caching allocator keeps freed GPU memory reserved for reuse. Some operations allocate large transient buffers, such as the full-vocabulary logits in [`generate`] (with `num_return_sequences` enabled the logits can be many GB), and the cache can grow well beyond the memory actually in use. On ROCm the `garbage_collection_threshold` allocator option is ignored unless `torch.cuda.set_per_process_memory_fraction(< 1.0)` is set, so the cache is not reclaimed automatically.
+
+Call `torch.cuda.empty_cache()` after [`generate`] or after each training step if memory usage is high or you see allocator OOM warnings. It releases cached blocks back to the driver without affecting allocated tensors.
+
+```py
+output = model.generate(**inputs, max_new_tokens=50)
+torch.cuda.empty_cache()
+```
+
+`PYTORCH_HIP_ALLOC_CONF=expandable_segments:True` can help with fragmentation on newer ROCm and kernel versions. On older AMDGPU kernels (before the `amdgpu` TLB-invalidation fix, e.g. kernel 5.14 with amdgpu 6.10 and DRM < 3.64) it can hang or corrupt memory, so check your stack before enabling it.
+
 ## Limitations
 
 - `CodeCarbonCallback` isn't compatible with ROCm. Set `report_to` in [`TrainingArguments`] to exclude `codecarbon`.
