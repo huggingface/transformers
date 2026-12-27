@@ -17,6 +17,7 @@ import unittest
 from pathlib import Path
 
 import torch
+from safetensors import safe_open
 from safetensors.torch import save_file
 
 from transformers import (
@@ -468,12 +469,19 @@ class GlmLoopLoadingTest(unittest.TestCase):
     def test_multimodal_wrapper_preserves_router_outputs_and_auxiliary_loss(self):
         config = self.get_config()
         config.text_config.output_router_logits = True
+        self.assertEqual(config.text_config.router_aux_loss_coef, 0.001)
+        config.text_config.router_aux_loss_coef = 0.1
         model = GlmLoopForConditionalGeneration(config).eval()
         input_ids = torch.tensor([[1, 2, 3, 4]])
         outputs = model(input_ids, labels=input_ids)
         self.assertEqual(len(outputs.router_logits), config.text_config.loop_cycles)
         self.assertTrue(torch.isfinite(outputs.aux_loss))
         self.assertTrue(torch.isfinite(outputs.loss))
+        with torch.no_grad():
+            loss_without_aux = model(input_ids, labels=input_ids, output_router_logits=False).loss
+        torch.testing.assert_close(
+            outputs.loss, loss_without_aux + config.text_config.router_aux_loss_coef * outputs.aux_loss
+        )
         outputs.loss.backward()
         self.assertIsNotNone(model.model.language_model.layers[1].mlp.gate.weight.grad)
 
@@ -729,11 +737,14 @@ class GlmLoopLoadingTest(unittest.TestCase):
         state = model.state_dict()
         self.assertFalse(any("kpool" in name or "_hc." in name for name in state))
         self.assertIn("model.visual.blocks.0.attn.q_norm.weight", state)
-        self.assertIn("model.language_model.layers.0.self_attn.indexer.weights_proj.weight", state)
+        indexer_key = "model.language_model.layers.0.self_attn.indexer.weights_proj.weight"
+        self.assertIn(indexer_key, state)
         for cycle in range(2):
             self.assertEqual(state[f"model.language_model.loop_damp_gates.{cycle}.weight"].shape, (1, 48))
         with tempfile.TemporaryDirectory() as directory:
             model.save_pretrained(directory)
+            with safe_open(Path(directory) / "model.safetensors", framework="pt") as checkpoint:
+                self.assertIn(indexer_key, checkpoint.keys())
             loaded, info = AutoModelForImageTextToText.from_pretrained(directory, output_loading_info=True)
         for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs"):
             self.assertFalse(info.get(key), msg=str(info))

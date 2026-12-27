@@ -136,6 +136,7 @@ class GlmLoopTextConfig(GlmMoeDsaConfig):
     rope_interleave: bool = True
     indexer_rope_interleave: bool = True
     moe_router_dtype: str | None = "float32"
+    router_aux_loss_coef: float = 0.001
     scoring_func: str = "sigmoid"
     topk_method: str = "noaux_tc"
     ignore_keys_at_rope_validation = {"mrope_section"}
@@ -870,7 +871,7 @@ class GlmLoopForConditionalGeneration(Glm46VForConditionalGeneration, GlmLoopPre
         self.model = GlmLoopModel(config)
         text_config = config.text_config
         self.lm_head = nn.Linear(text_config.hidden_size, text_config.vocab_size, bias=False)
-        self.router_aux_loss_coef = getattr(text_config, "router_aux_loss_coef", 0.001)
+        self.router_aux_loss_coef = text_config.router_aux_loss_coef
         self.num_experts = text_config.n_routed_experts
         self.num_experts_per_tok = text_config.num_experts_per_tok
         self.post_init()

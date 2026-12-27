@@ -157,6 +157,7 @@ class GlmLoopTextConfig(PreTrainedConfig):
     rope_interleave: bool = True
     indexer_rope_interleave: bool = True
     moe_router_dtype: str | None = "float32"
+    router_aux_loss_coef: float = 0.001
     scoring_func: str = "sigmoid"
     topk_method: str = "noaux_tc"
     ignore_keys_at_rope_validation = {"mrope_section"}
