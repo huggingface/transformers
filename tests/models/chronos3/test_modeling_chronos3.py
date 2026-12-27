@@ -176,6 +176,12 @@ class Chronos3ModelTest(ModelTesterMixin, UnittestCompatMixin):
     def test_eager_matches_sdpa_inference(self, *args):
         pass
 
+    @unittest.skip(
+        reason="Chronos-3 uses TimeRoPE with odd dim pairs zeroed for SeriesPhase and only supports default RoPE"
+    )
+    def test_model_rope_scaling_frequencies(self):
+        pass
+
     def test_config(self):
         self.config_tester.run_common_tests()
 

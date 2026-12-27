@@ -595,7 +595,11 @@ class Chronos3Attention(nn.Module):
         if not is_block_mask:
             if attention_mask is not None and num_queries is not None and attention_mask.shape[-2] > 1:
                 attention_mask = attention_mask[..., -num_queries:, :]
-            if attention_mask is not None and attention_mask.dtype != query_states.dtype:
+            if (
+                attention_mask is not None
+                and attention_mask.dtype != torch.bool
+                and attention_mask.dtype != query_states.dtype
+            ):
                 attention_mask = (
                     attention_mask.float().clamp_min(torch.finfo(query_states.dtype).min).to(query_states.dtype)
                 )
