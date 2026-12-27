@@ -284,6 +284,8 @@ class AutoHfQuantizer:
 
     @staticmethod
     def supports_quant_method(quantization_config_dict):
+        if isinstance(quantization_config_dict, QuantizationConfigMixin):
+            quantization_config_dict = quantization_config_dict.to_dict()
         quant_method = quantization_config_dict.get("quant_method", None)
         if quantization_config_dict.get("load_in_8bit", False) or quantization_config_dict.get("load_in_4bit", False):
             suffix = "_4bit" if quantization_config_dict.get("load_in_4bit", False) else "_8bit"
