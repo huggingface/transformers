@@ -16,9 +16,43 @@ import torch
 import torch.nn.functional as F
 
 
-def quantile_pinball_loss(preds: torch.Tensor, target: torch.Tensor, quantiles: torch.Tensor) -> torch.Tensor:
-    """Elementwise scaled pinball loss: `2 * |target - preds| * |1[target <= preds] - quantiles|`."""
-    return 2.0 * torch.abs((target - preds) * ((target <= preds).float() - quantiles.to(preds)))
+def quantile_pinball_loss(
+    preds: torch.Tensor,
+    target: torch.Tensor,
+    quantiles: torch.Tensor,
+    quantile_dim: int | None = None,
+    scale: float = 1.0,
+) -> torch.Tensor:
+    """
+    Elementwise pinball (quantile) loss: `scale * max((q - 1) * (target - preds), q * (target - preds))`.
+
+    Supports arbitrary quantile-axis layouts so time-series models can share it (e.g. Chronos-3 uses `quantile_dim=1,
+    scale=2.0` on `(B, Q, H)` outputs; TimesFM / TimesFM 2.5 use `quantile_dim=-1, scale=1.0` on `(B, H, Q)` outputs).
+
+    Args:
+        preds (`torch.Tensor`):
+            Predicted quantile values of arbitrary shape.
+        target (`torch.Tensor`):
+            Target values broadcastable to `preds` (or missing `quantile_dim` when `quantile_dim` is set).
+        quantiles (`torch.Tensor`):
+            1D quantile levels in `(0, 1)`, or already broadcastable to `preds`.
+        quantile_dim (`int`, *optional*):
+            Axis of `preds` corresponding to quantiles. When provided, `quantiles` is reshaped to broadcast along
+            that axis, and `target` is unsqueezed at that axis if `target.ndim == preds.ndim - 1`.
+        scale (`float`, *optional*, defaults to `1.0`):
+            Multiplicative scale factor (Chronos-3 uses `2.0`).
+    """
+    if quantile_dim is not None:
+        dim = quantile_dim % preds.ndim
+        if target.ndim == preds.ndim - 1:
+            target = target.unsqueeze(dim)
+        if quantiles.ndim == 1:
+            shape = [1] * preds.ndim
+            shape[dim] = -1
+            quantiles = quantiles.view(shape)
+    errors = target - preds
+    q = quantiles.to(device=preds.device, dtype=preds.dtype)
+    return scale * torch.maximum((q - 1.0) * errors, q * errors)
 
 
 def masked_aggregates(values: torch.Tensor, mask: torch.Tensor, use_arcsinh: bool) -> torch.Tensor:
@@ -63,7 +97,7 @@ def Chronos3ForPredictionLoss(
     target = F.pad(target, (0, pad))
     target_mask = F.pad(target_mask, (0, pad))
 
-    q_loss = quantile_pinball_loss(quantile_preds, target, quantiles.view(1, -1, 1))
+    q_loss = quantile_pinball_loss(quantile_preds, target, quantiles, quantile_dim=1, scale=2.0)
     loss_mask = target_mask * (1.0 - covariates_mask.reshape(covariates_mask.shape[0], 1, -1))
     loss = (q_loss * loss_mask).mean(dim=-1).sum(dim=-1).mean()
 
@@ -77,7 +111,9 @@ def Chronos3ForPredictionLoss(
         num_steps = agg_mask.sum(-1)
         norm_target, _ = instance_norm(raw_target, loc_scale=loc_scale)
         agg_targets = masked_aggregates(norm_target[:, None], agg_mask, use_arcsinh)
-        agg_q_loss = quantile_pinball_loss(agg_preds, agg_targets, quantiles).sum(-1).mean(-1)
+        agg_q_loss = (
+            quantile_pinball_loss(agg_preds, agg_targets, quantiles, quantile_dim=-1, scale=2.0).sum(-1).mean(-1)
+        )
         aggregated = num_steps > 0
         agg_loss = torch.where(aggregated, agg_q_loss, 0.0).sum() / aggregated.sum().clamp_min(1)
         loss = loss + agg_loss
