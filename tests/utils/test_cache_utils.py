@@ -24,6 +24,7 @@ from transformers import set_seed
 from transformers.generation.configuration_utils import ALL_CACHE_IMPLEMENTATIONS
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import prepare_compression_groups
 from transformers.testing_utils import (
+    CaptureLogger,
     CaptureStderr,
     Expectations,
     backend_device_count,
@@ -279,6 +280,23 @@ class CacheTest(unittest.TestCase):
             self.assertEqual(
                 layer._dequantize(layer._quantized_keys).shape[-2], sequence_length - expected_residual_length
             )
+
+    @require_optimum_quanto
+    def test_quantized_layer_warns_on_2bit_axis_key_0(self):
+        """2-bit with `axis_key=0` distorts cached keys badly enough to warrant a warning (see #52414)."""
+        from transformers.utils import logging as hf_logging
+
+        cache_logger = hf_logging.get_logger("transformers.cache_utils")
+
+        def build(**kwargs):
+            hf_logging.warning_once.cache_clear()
+            with CaptureLogger(cache_logger) as cl:
+                QuantoQuantizedLayer(q_group_size=16, residual_length=4, **kwargs)
+            return cl.out
+
+        self.assertIn("axis_key=0", build(nbits=2, axis_key=0))
+        self.assertEqual(build(nbits=4, axis_key=0), "")
+        self.assertEqual(build(nbits=2, axis_key=-1), "")
 
     @parameterized.expand(["quanto", "fp8"])
     def test_quantized_layer_reset(self, backend):

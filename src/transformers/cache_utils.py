@@ -1102,6 +1102,15 @@ class QuantoQuantizedLayer(QuantizedLayer):
                 f"`axis_value` for `quanto` backend has to be one of [`0`, `-1`] but got {self.axis_value}"
             )
 
+        if self.nbits == 2 and self.axis_key == 0:
+            logger.warning_once(
+                "Using `nbits=2` with `axis_key=0` groups each token's key values along the head dimension, "
+                "so a single outlier channel sets the scale for every other value in its group. This "
+                "measurably inflates cached key norms and shifts where attention goes, which is most visible "
+                "when part of the cache is kept at higher precision. Reducing `q_group_size` (for example to "
+                "32) lessens the effect. See https://github.com/huggingface/transformers/issues/52414."
+            )
+
         self.qtype = qint4 if self.nbits == 4 else qint2
         self.optimizer = MaxOptimizer()  # hardcode as it's the only one for per-channel quantization
 
