@@ -173,6 +173,7 @@ from .utils import (
     is_accelerate_available,
     is_datasets_available,
     is_in_notebook,
+    is_ipython_available,
     is_peft_available,
     is_sagemaker_dp_enabled,
     is_sagemaker_mp_enabled,
@@ -190,7 +191,7 @@ from .utils.quantization_config import QuantizationMethod
 DEFAULT_CALLBACKS = [DefaultFlowCallback]
 DEFAULT_PROGRESS_CALLBACK = ProgressCallback
 
-if is_in_notebook():
+if is_in_notebook() and is_ipython_available():
     from .utils.notebook import NotebookProgressCallback
 
     DEFAULT_PROGRESS_CALLBACK = NotebookProgressCallback

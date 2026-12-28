@@ -25,8 +25,10 @@ This module tests:
 
 import os
 import shutil
+import sys
 import tempfile
 import unittest
+from textwrap import dedent
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -43,7 +45,7 @@ from transformers import (
     is_torch_available,
 )
 from transformers.integrations.integration_utils import KubeflowCallback, SwanLabCallback, TrackioCallback
-from transformers.testing_utils import require_ipython, require_torch
+from transformers.testing_utils import require_ipython, require_torch, run_command
 from transformers.trainer_callback import CallbackHandler, ExportableState, TrainerControl
 
 
@@ -243,6 +245,21 @@ class TrainerCallbackTest(unittest.TestCase):
         actual = get_callback_names(trainer.callback_handler.callbacks)
 
         self.assertEqual(actual, expected)
+
+    def test_marimo_without_ipython_uses_progress_callback(self):
+        # Trainer selects its default callback at import time, so use a fresh interpreter.
+        script = dedent("""
+            import sys
+            from types import ModuleType
+
+            sys.modules["marimo"] = ModuleType("marimo")
+            sys.modules["IPython"] = None
+
+            from transformers.trainer import DEFAULT_PROGRESS_CALLBACK, ProgressCallback
+
+            assert DEFAULT_PROGRESS_CALLBACK is ProgressCallback
+        """)
+        run_command([sys.executable, "-c", script])
 
     def test_custom_callback_added_at_init(self):
         """Custom callbacks passed at init should be added to defaults."""
