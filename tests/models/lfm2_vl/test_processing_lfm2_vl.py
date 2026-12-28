@@ -92,14 +92,6 @@ class Lfm2VlProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         )
         return {"chat_template": chat_template}
 
-    # Override as Lfm2VL needs images/video to be an explicitly nested batch
-    def prepare_images_inputs(self, batch_size=None):
-        """This function prepares a list of PIL images for testing"""
-        images = super().prepare_images_inputs(batch_size)
-        if isinstance(images, (list, tuple)):
-            images = [[image] for image in images]
-        return images
-
     def get_split_image_expected_tokens(self, processor, image_rows, image_cols, add_thumbnail, image_seq_len):
         text_split_images = [self.image_start_token_id]
         num_patches_tile = processor.image_processor.tile_size // processor.image_processor.encoder_patch_size
@@ -564,3 +556,26 @@ class Lfm2VlProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
         self.assertEqual(inputs["input_ids"], [expected_input_ids])
         self.assertEqual(inputs["attention_mask"], [[1] * len(expected_input_ids)])
+
+    def test_get_num_multimodal_tokens_matches_processor_call(self):
+        "Tests that the helper used internally in vLLM works correctly"
+
+        processor = self.get_processor()
+        image_sizes = [(100, 100), (300, 100), (500, 30), (213, 167)]
+
+        num_mm_tokens = processor._get_num_multimodal_tokens(image_sizes=image_sizes)
+
+        # Overwritten to process one image per call, because the tiny `max_image_tokens` makes extreme aspect
+        # ratios exceed the padded patch count, so such images can't be batched with the others
+        for (h, w), num_image_tokens, num_image_patches in zip(
+            image_sizes, num_mm_tokens["num_image_tokens"], num_mm_tokens["num_image_patches"]
+        ):
+            image = np.random.randint(255, size=(h, w, 3), dtype=np.uint8)
+            inputs = processor(
+                text=f"This is an image {self.image_token}",
+                images=[image],
+                return_text_replacement_offsets=True,
+                return_tensors="pt",
+            )
+            self.assertListEqual(self._count_embed_tokens(processor, inputs, "image"), [num_image_tokens])
+            self.assertEqual(len(inputs.pixel_values), num_image_patches)

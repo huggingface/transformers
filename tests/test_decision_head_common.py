@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from huggingface_hub import hf_hub_download
 
 from transformers import AutoConfig, AutoTokenizer, DecisionConfig, is_torch_available, pipeline
+from transformers.pipelines.decision import DecisionPipeline
 from transformers.testing_utils import torch_device
 
 
@@ -63,6 +64,8 @@ class DecisionHeadTesterMixin:
     `backbone_class` model.
     """
 
+    is_training = False
+    model_tester = None
     backbone_class = Qwen2ForCausalLM if is_torch_available() else None
 
     @classmethod
@@ -109,15 +112,41 @@ class DecisionHeadTesterMixin:
                 torch.testing.assert_close(loaded_scores, scores)
                 self.assertEqual([len(s) for s in scores], [len(question.options) for question in prompt.questions])
 
+    def test_training(self):
+        if not self.is_training:
+            self.skipTest("Decision head is not configured to run training tests.")
+
+        for model_class in self.all_model_classes:
+            with self.subTest(model=model_class.__name__):
+                config, inputs = self.model_tester.prepare_config_and_inputs_for_training()
+                model = model_class(config).to(torch_device).train()
+                inputs = {name: tensor.to(torch_device) for name, tensor in inputs.items()}
+
+                loss = model(**inputs).loss
+                self.assertEqual(loss.ndim, 0)
+                self.assertTrue(torch.isfinite(loss))
+                loss.backward()
+
+                gradients = [parameter.grad for parameter in model.parameters() if parameter.grad is not None]
+                self.assertTrue(all(torch.isfinite(grad).all() for grad in gradients))
+                self.assertTrue(any(torch.count_nonzero(grad) for grad in gradients))
+
 
 def check_decision(
     test_case, model: str | None, decision_repo: str, expected: dict, atol: float = 1e-3, **pipeline_kwargs
 ):
     """The answers to the request of `decision_test.json` (probabilities in order, or `noul`) match `expected`."""
     test = json.loads(Path(hf_hub_download(decision_repo, "decision_test.json")).read_bytes())
-    # By default the original checkpoint, which the decision files are converted from
+    # By default the original checkpoint, which the decision files are converted from. The deciders are 27B checkpoints,
+    # so `device_map="auto"` offloads the layers that don't fit on the runner. `pipeline_class` keeps our pipeline for
+    # repos that declare their own remote `decision` pipeline.
     decide = pipeline(
-        "decision", model=model or test["model"], decision_config=decision_repo, device=torch_device, **pipeline_kwargs
+        "decision",
+        model=model or test["model"],
+        decision_config=decision_repo,
+        device_map="auto",
+        pipeline_class=DecisionPipeline,
+        **pipeline_kwargs,
     )
     answers = decide(test["request"])
     for name, value in expected.items():

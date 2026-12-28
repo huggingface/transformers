@@ -33,11 +33,13 @@ from transformers.testing_utils import (
 )
 from transformers.trainer_utils import set_seed
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...alm_tester import ALMModelTest
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_datasets_available():
@@ -140,7 +142,7 @@ class VibeVoiceAsrModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class VibeVoiceAsrForConditionalGenerationModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class VibeVoiceAsrForConditionalGenerationModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = VibeVoiceAsrModelTester
 
     all_model_classes = (VibeVoiceAsrModel, VibeVoiceAsrForConditionalGeneration) if is_torch_available() else ()

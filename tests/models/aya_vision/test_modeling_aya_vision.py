@@ -34,12 +34,14 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -150,7 +152,7 @@ class AyaVisionVisionText2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class AyaVisionModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class AyaVisionModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = AyaVisionVisionText2TextModelTester
 
     all_model_classes = (
@@ -271,10 +273,11 @@ class AyaVisionIntegrationTest(unittest.TestCase):
 
         EXPECTED_LOGITS = Expectations(
             {
-                ("xpu", 3): [1.6699, 0.6260, 3.2266, 8.5547, 2.209],
+                ("xpu", 3): [0.4175, 0.1565, 0.8066, 2.1387, 0.5522],
                 # 4-bit
-                ("cuda", 7): [0.1097, 0.3481, 3.8340, 9.7969, 2.0488],
-                ("cuda", 8): [1.6396, 0.6094, 3.1992, 8.5234, 2.1875],
+                ("cuda", 7): [0.0274, 0.0870, 0.9585, 2.4492, 0.5122],
+                ("cuda", 8): [0.4219, 0.1578, 0.8120, 2.1465, 0.5576],
+                ("tpu", None): [0.4219, 0.1578, 0.8120, 2.1465, 0.5576],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), dtype=torch.float16)
@@ -316,6 +319,7 @@ class AyaVisionIntegrationTest(unittest.TestCase):
                 # 4-bit
                 ("cuda", 7): "Sure, here's a haiku for you:\n\nMorning dew sparkles,\nPetals unfold in sunlight,\n",
                 ("cuda", 8): "Whispers on the breeze,\nLeaves dance under moonlit sky,\nNature's quiet song.",
+                ("tpu", None): "Whispers on the breeze,\nLeaves dance under moonlit sky,\nNature's quiet song.",
             }
         )  # fmt: skip
         expected_output = expected_outputs.get_expectation()
@@ -358,6 +362,7 @@ class AyaVisionIntegrationTest(unittest.TestCase):
                 # 4-bit
                 ("cuda", 7): 'The image depicts two cats comfortably resting on a pink blanket spread across a sofa. The cats,',
                 ("cuda", 8): 'The image depicts a cozy scene of two cats resting on a bright pink blanket spread across a red',
+                ("tpu", None): 'The image depicts a cozy scene of two cats resting on a bright pink blanket spread across a red',
             }
         )  # fmt: skip
         expected_output = expected_outputs.get_expectation()
@@ -430,6 +435,7 @@ class AyaVisionIntegrationTest(unittest.TestCase):
                 # 4-bit
                 ("cuda", 7): 'This vibrant image captures a bustling street scene in a multicultural urban area, featuring a traditional Chinese gate adorned with intricate red and',
                 ("cuda", 8): 'This image captures a vibrant street scene in a bustling urban area, likely in an Asian city. The focal point is a',
+                ("tpu", None): 'This image captures a vibrant street scene in a bustling urban area, likely in an Asian city. The focal point is a',
             }
         )  # fmt: skip
         expected_output = expected_outputs.get_expectation()

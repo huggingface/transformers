@@ -28,6 +28,7 @@ from ...utils import TransformersKwargs, auto_docstring, no_inherit_decorator
 from ...utils.deprecation import deprecate_kwarg
 from ..clip.modeling_clip import CLIPMLP
 from ..gemma2.modeling_gemma2 import Gemma2ForCausalLM
+from ..inkling2.modeling_inkling2 import Inkling2UnweightedRMSNorm
 from ..llama.modeling_llama import (
     LlamaDecoderLayer,
     LlamaModel,
@@ -35,12 +36,11 @@ from ..llama.modeling_llama import (
     LlamaRotaryEmbedding,
     eager_attention_forward,
 )
-from ..llama4.modeling_llama4 import Llama4TextL2Norm
 from ..qwen3.modeling_qwen3 import Qwen3Attention
 from .configuration_nanochat import NanoChatConfig
 
 
-class NanoChatRMSNorm(Llama4TextL2Norm):
+class NanoChatUnweightedRMSNorm(Inkling2UnweightedRMSNorm):
     pass
 
 
@@ -88,8 +88,8 @@ class NanoChatAttention(Qwen3Attention):
         del self.sliding_window
         del self.layer_type
 
-        self.q_norm = NanoChatRMSNorm(eps=config.rms_norm_eps)
-        self.k_norm = NanoChatRMSNorm(eps=config.rms_norm_eps)
+        self.q_norm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
+        self.k_norm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -148,8 +148,8 @@ class NanoChatDecoderLayer(LlamaDecoderLayer):
     def __init__(self, config: NanoChatConfig, layer_idx: int):
         super().__init__()
 
-        self.input_layernorm = NanoChatRMSNorm(eps=config.rms_norm_eps)
-        self.post_attention_layernorm = NanoChatRMSNorm(eps=config.rms_norm_eps)
+        self.input_layernorm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
+        self.post_attention_layernorm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
 
 
 @auto_docstring
@@ -169,7 +169,7 @@ class NanoChatModel(LlamaModel):
     def __init__(self, config: NanoChatConfig):
         super().__init__(config)
 
-        self.norm = NanoChatRMSNorm(eps=config.rms_norm_eps)
+        self.norm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(

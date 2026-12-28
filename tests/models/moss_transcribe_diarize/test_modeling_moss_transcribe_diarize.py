@@ -36,6 +36,7 @@ from transformers.testing_utils import (
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -85,7 +86,7 @@ class MossTranscribeDiarizeModelTester(ALMModelTester):
 
 
 @require_torch
-class MossTranscribeDiarizeForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class MossTranscribeDiarizeForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     """
     Model tester for `MossTranscribeDiarizeForConditionalGeneration`.
     """
@@ -95,12 +96,6 @@ class MossTranscribeDiarizeForConditionalGenerationModelTest(ALMModelTest, unitt
     pipeline_model_mapping = (
         {"audio-text-to-text": MossTranscribeDiarizeForConditionalGeneration} if is_torch_available() else {}
     )
-
-    @unittest.skip(
-        reason="This test does not apply to MossTranscribeDiarize since inputs_embeds corresponding to audio tokens are replaced when input features are provided."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
 
     # Overridden because MossTranscribeDiarize describes audio chunks via `input_features_mask`/`padding_mask`
     # instead of a single `audio_mask_key`, so the two extra keys must be resized together with `input_features`.

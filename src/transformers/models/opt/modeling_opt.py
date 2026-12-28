@@ -365,6 +365,7 @@ class OPTDecoder(OPTPreTrainedModel):
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
             cache=cache,
+            position_ids=position_ids,
         )
 
         pos_embeds = self.embed_positions(position_attention_mask, past_seen_tokens, position_ids=position_ids)

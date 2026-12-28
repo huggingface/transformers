@@ -330,9 +330,6 @@ class Sam2MultiScaleAttention(nn.Module):
         # q, k, v with shape (B, H * W, nheads, C)
         query, key, value = torch.unbind(qkv, 2)
 
-        attn_weights = (query * self.scale) @ key.transpose(-2, -1)
-        attn_weights = torch.nn.functional.softmax(attn_weights, dtype=torch.float32, dim=-1).to(query.dtype)
-
         # Q pooling (for downsample at stage changes)
         if self.query_stride:
             query = do_pool(query.reshape(batch_size, height, width, -1), self.query_stride)

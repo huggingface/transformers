@@ -25,7 +25,7 @@ from ...modeling_rope_utils import RopeParameters
 from ...utils import auto_docstring
 
 
-@auto_docstring(checkpoint="Aleph-Alpha/Kolibri-1")
+@auto_docstring(checkpoint="Aleph-Alpha/Bienenelfe-1")
 @strict
 class Kolibri1Config(PreTrainedConfig):
     r"""
@@ -50,9 +50,6 @@ class Kolibri1Config(PreTrainedConfig):
         "layers.*.self_attn.q_norm": "replicated_with_grad_allreduce",
         "layers.*.self_attn.k_norm": "replicated_with_grad_allreduce",
         "layers.*.self_attn.o_proj": "rowwise",
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
         "layers.*.mlp.shared_experts.gate_proj": "colwise",
         "layers.*.mlp.shared_experts.up_proj": "colwise",
         "layers.*.mlp.shared_experts.down_proj": "rowwise",
@@ -88,9 +85,9 @@ class Kolibri1Config(PreTrainedConfig):
     num_experts: int = 384
     norm_topk_prob: bool = False
     output_router_logits: bool = False
-    pad_token_id: int | None = None
+    pad_token_id: int | None = 127901
     bos_token_id: int | None = None
-    eos_token_id: int | list[int] | None = None
+    eos_token_id: int | list[int] | None = 127906
     head_dim: int = 128
     shared_expert_intermediate_size: int = 512
     layer_types: list[str] | None = None

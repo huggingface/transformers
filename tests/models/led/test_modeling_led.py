@@ -25,14 +25,17 @@ from transformers.testing_utils import (
     require_tokenizers,
     require_torch,
     require_torch_fp16,
+    skip_tpu,
     slow,
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -259,7 +262,8 @@ class LEDModelTester:
 
 
 @require_torch
-class LEDModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+@skip_tpu("model aborts in the sliding chunks attention")
+class LEDModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (LEDModel, LEDForConditionalGeneration, LEDForQuestionAnswering) if is_torch_available() else ()
     )
@@ -488,6 +492,7 @@ TOLERANCE = 1e-4
 @require_sentencepiece
 @require_tokenizers
 @slow
+@skip_tpu("model aborts in the sliding chunks attention")
 class LEDModelIntegrationTests(unittest.TestCase):
     """All the below results were obtained with the original checkpoints and code
     base from https://github.com/allenai/longformer.

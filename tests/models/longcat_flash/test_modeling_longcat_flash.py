@@ -17,6 +17,7 @@ import copy
 import tempfile
 import unittest
 
+from parameterized import parameterized
 from pytest import mark
 
 from transformers import LongcatFlashConfig, is_torch_available
@@ -26,12 +27,18 @@ from transformers.testing_utils import (
     require_torch,
     require_torch_accelerator,
     require_torch_accelerator_memory,
+    skip_tpu,
     slow,
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import ids_tensor
+from ...test_modeling_common import (
+    TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
+    _test_eager_matches_sdpa_inference,
+)
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -180,10 +187,19 @@ class LongcatFlashModelTester(CausalLMModelTester):
 
 
 @require_torch
-class LongcatFlashModelTest(CausalLMModelTest, unittest.TestCase):
+class LongcatFlashModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_split_percents = [0.5, 0.8]
 
     model_tester_class = LongcatFlashModelTester
+
+    @parameterized.expand(TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION)
+    @skip_tpu("test aborts")
+    def test_eager_matches_sdpa_inference(
+        self, name, dtype, padding_side, use_attention_mask, output_attentions, enable_kernels
+    ):
+        _test_eager_matches_sdpa_inference(
+            self, name, dtype, padding_side, use_attention_mask, output_attentions, enable_kernels
+        )
 
     @unittest.skip("LongcatFlash buffers include complex numbers, which breaks this test")
     def test_save_load_fast_init_from_base(self):
@@ -299,6 +315,9 @@ class LongcatFlashIntegrationTest(unittest.TestCase):
             self.short_model_id,
             device_map="auto",
             dtype=torch.bfloat16,
+            # The expected text below was recorded with the eager experts loop; the default `grouped_mm`
+            # path reorders the bf16 accumulation enough to change the greedy tokens.
+            experts_implementation="eager",
         )
         self.model.generation_config.bos_token_id = 1
         self.model.generation_config.pad_token_id = 3

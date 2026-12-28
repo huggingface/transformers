@@ -73,9 +73,6 @@ class Glm5NextTextConfig(PreTrainedConfig):
         "layers.*.self_attn.kv_a_proj_with_mqa": "mla_kv_a_proj",
         "layers.*.self_attn.kv_b_proj": "colwise",
         "layers.*.self_attn.o_proj": "rowwise",
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
         "layers.*.mlp.shared_experts.gate_proj": "colwise",
         "layers.*.mlp.shared_experts.up_proj": "colwise",
         "layers.*.mlp.shared_experts.down_proj": "rowwise",
@@ -201,6 +198,10 @@ class Glm5NextTextConfig(PreTrainedConfig):
         self.qk_head_dim = self.qk_rope_head_dim + self.qk_nope_head_dim
 
         super().__post_init__(**kwargs)
+
+    @property
+    def index_group_size(self) -> int:
+        return self.index_kpool
 
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Validates the architecture of the config."""

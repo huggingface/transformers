@@ -49,25 +49,26 @@ from ...utils.output_capturing import capture_outputs
 from .configuration_dory import DoryConfig
 
 
-class DoryL2Norm(torch.nn.Module):
+class DoryL2Norm(nn.Module):
     """Projects onto the unit sphere: nGPT keeps every hidden state at norm 1, not RMS 1."""
 
-    def __init__(self, eps: float = 1e-6):
+    def __init__(self, eps: float = 1.0e-6):
         super().__init__()
-        self.eps = eps
+        self.variance_epsilon = eps
 
-    def _norm(self, x):
-        return x * torch.rsqrt(x.pow(2).sum(-1, keepdim=True) + self.eps)
-
-    def forward(self, x):
-        return self._norm(x.float()).type_as(x)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        squared_norm = hidden_states.pow(2).sum(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(squared_norm + self.variance_epsilon)
+        return hidden_states.to(input_dtype)
 
     def extra_repr(self):
-        return f"eps={self.eps}"
+        return f"eps={self.variance_epsilon}"
 
 
 class DoryRotaryEmbedding(nn.Module):
-    def __init__(self, config: DoryConfig, device=None):
+    def __init__(self, config: DoryConfig):
         super().__init__()
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
@@ -83,14 +84,14 @@ class DoryRotaryEmbedding(nn.Module):
             rope_init_fn: Callable = self.compute_default_rope_parameters
             if self.rope_type[layer_type] != "default":
                 rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type[layer_type]]
-            curr_inv_freq, curr_attention_scaling = rope_init_fn(self.config, device, layer_type=layer_type)
+            curr_inv_freq, curr_attention_scaling = rope_init_fn(self.config, layer_type=layer_type)
             setattr(self, f"{layer_type}_inv_freq", nn.Buffer(curr_inv_freq, persistent=False))
             setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(curr_inv_freq.clone(), persistent=False))
             setattr(self, f"{layer_type}_attention_scaling", curr_attention_scaling)
 
     @staticmethod
     def compute_default_rope_parameters(
-        config: DoryConfig, device=None, layer_type: str | None = None, **kwargs
+        config: DoryConfig, layer_type: str | None = None, **kwargs
     ) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
@@ -112,7 +113,7 @@ class DoryRotaryEmbedding(nn.Module):
         attention_factor = 1.0  # Unused in this type of RoPE
         # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids, layer_type):
@@ -151,12 +152,11 @@ class DoryPastReader(DummyLayer):
             states = torch.cat([past, states], dim=-2)
             # The cache may hold more than the window if past recording is on
             return states[..., -(layer.sliding_window - 1 + num_new) :, :] if layer.is_sliding else states
-        if layer.is_sliding and layer.cumulative_length_int + num_new > layer.max_cache_len:
-            # Full or becoming full: the window slides, as in `StaticSlidingWindowLayer.update`
-            start = 1 if layer.cumulative_length_int >= layer.max_cache_len else 0
-            return torch.cat([past[..., start : layer.cumulative_length_int, :], states], dim=-2)
-        # Out-of-place write into the static buffer, keeping its shape
-        cache_position = torch.arange(num_new, device=past.device) + layer.cumulative_length
+        if layer.is_sliding and num_new > 1:
+            # As in `StaticSlidingWindowLayer.update`: several tokens follow the window, unless it is empty
+            return states if layer.is_empty else torch.cat([layer.in_order(past), states], dim=-2)
+        # Out-of-place write into the static buffer, keeping its shape (a ring buffer for a sliding window)
+        cache_position = (torch.arange(num_new, device=past.device) + layer.cumulative_length) % layer.max_cache_len
         return past.index_copy(2, cache_position, states)
 
     def get_seq_length(self) -> int:
@@ -531,6 +531,7 @@ class DoryModel(DoryPreTrainedModel):
                 hidden_states,
                 attention_mask=causal_mask_mapping[decoder_layer.attention_type],
                 position_embeddings=position_embeddings[decoder_layer.attention_type],
+                position_ids=position_ids,
                 cache=cache,
                 **kwargs,
             )
@@ -548,6 +549,7 @@ class DoryModel(DoryPreTrainedModel):
                     hidden_states,
                     attention_mask=causal_mask_mapping[decoder_layer.attention_type],
                     position_embeddings=position_embeddings[decoder_layer.attention_type],
+                    position_ids=position_ids,
                     cache=cache,
                     cache_offset=cache_offset,
                     **kwargs,
@@ -559,6 +561,7 @@ class DoryModel(DoryPreTrainedModel):
                 hidden_states,
                 attention_mask=causal_mask_mapping[decoder_layer.attention_type],
                 position_embeddings=position_embeddings[decoder_layer.attention_type],
+                position_ids=position_ids,
                 cache=cache,
                 **kwargs,
             )

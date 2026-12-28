@@ -40,11 +40,13 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -362,7 +364,7 @@ class JanusVQModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class JanusVQModelTest(ModelTesterMixin, unittest.TestCase):
+class JanusVQModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = JanusVQModelTester
 
     all_model_classes = (JanusVQVAE,) if is_torch_available() else ()

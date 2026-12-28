@@ -24,6 +24,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -42,7 +43,7 @@ class PhiModelTester(CausalLMModelTester):
 
 
 @require_torch
-class PhiModelTest(CausalLMModelTest, unittest.TestCase):
+class PhiModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = PhiModelTester
 
     # TODO (ydshieh): Check this. See https://app.circleci.com/pipelines/github/huggingface/transformers/79292/workflows/fa2ba644-8953-44a6-8f67-ccd69ca6a476/jobs/1012905

@@ -35,6 +35,7 @@ from transformers.testing_utils import (
 from transformers.utils import is_soundfile_available
 
 from ...alm_tester import ALMModelTest, ALMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -70,7 +71,7 @@ class VoxtralModelTester(ALMModelTester):
 
 
 @require_torch
-class VoxtralForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class VoxtralForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     """
     Model tester for `VoxtralForConditionalGeneration`.
     """
@@ -81,12 +82,6 @@ class VoxtralForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
         if is_torch_available()
         else {}
     )
-
-    @unittest.skip(
-        reason="This test does not apply to Voxtral since inputs_embeds corresponding to audio tokens are replaced when input features are provided."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
 
     @unittest.skip(
         reason="Voxtral need lots of steps to prepare audio/mask correctly to get pad-free inputs. Cf llava (reference multimodal model)"

@@ -24,7 +24,7 @@ Quantization saves memory, but dequantizing weights inside every matmul can make
 
 - The quantization method supports compilation ([compressed-tensors](./compressed_tensors), [Fine-grained FP8](./finegrained_fp8), [GGUF](./gguf), [NVFP4](./nvfp4), and [torchao](./torchao)).
 - The model uses a cache with a fixed size, like the [static cache](../kv_cache#fixed-size-cache).
-- The model runs on CUDA, XPU, Neuron, or TPU.
+- The model runs on CUDA, XPU, Neuron, TPU, or MPS.
 - No part of the model is offloaded to the CPU or disk.
 
 Pass `cache_implementation="static"` to [`~GenerationMixin.generate`]. The example below uses [torchao](./torchao) int8 weight-only quantization.

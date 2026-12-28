@@ -28,11 +28,13 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -229,6 +231,10 @@ class FalconH1ModelTester(ModelTesterConfigMixin):
         model.to(device)
         model.eval()
 
+        # Enable kernels path
+        if device != "cpu":
+            model.use_kernels = True
+
         input_ids = input_ids[:1].to(device)
         prefill_len = input_ids.shape[1] // 2 + 1
         prompt = input_ids[:, :prefill_len]
@@ -311,7 +317,7 @@ class FalconH1ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class FalconH1ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class FalconH1ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = FalconH1ModelTester
 
     all_model_classes = (FalconH1Model, FalconH1ForCausalLM) if is_torch_available() else ()
@@ -553,12 +559,37 @@ class FalconH1ModelIntegrationTest(unittest.TestCase):
             5. **Execution of Louis XVI (July 1793)**: The king was guillot"""
         )
 
+        EXPECTED_TEXT_TPU = textwrap.dedent(
+            """\
+            user
+            Tell me about the french revolution.
+            assistant
+            The French Revolution (1789–1799) was a period of radical social and political upheaval in France that fundamentally transformed the nation and had profound effects on the rest of Europe and the world. Here are the key aspects of the revolution:
+
+            ### **Causes**
+            1. **Economic Crisis**: France was in severe financial trouble due to costly wars (the American Revolution and the Seven Years' War), extravagant spending by the monarchy, and inefficient taxation.
+            2. **Social Inequality**: The rigid class system (the Ancien Régime) divided society into the privileged nobility and clergy (First Estate) and the commoners (Third Estate), who bore the brunt of taxation and had few rights.
+            3. **Enlightenment Ideas**: Philosophers like Voltaire, Rousseau, and Montesquieu inspired ideas of liberty, equality, and popular sovereignty.
+            4. **Settlement of 1789**: The Estates-General convened to address the financial crisis, leading to the Third Estate's assertion of its rights and the eventual formation of the National Assembly.
+
+            ### **Key Events**
+            1. **Storming of the Bastille (July 14, 1789)**: A symbol of royal tyranny, the Bastille fortress was stormed by revolutionaries, sparking widespread rebellion.
+            2. **Declaration of the Rights of Man and of the Citizen (August 1789)**: A foundational document proclaiming liberty, equality, and fraternity.
+            3. **Execution of Louis XVI (September 1793)**: The king was executed during the Reign of Terror, marking the end of the monarchy.
+            4. **Reign of Terror (1793–1794)**: A period of extreme violence and political purges led by the Committee of Public Safety, during which thousands were executed.
+            5. **Rise of Napoleon Bonaparte**: The revolution's collapse led to the rise of Napoleon, who eventually established the Napoleonic Code and a new political order.
+
+            ### **Impact**
+            1. """
+        )
+
         expected_texts = Expectations(
             {
                 ("cuda", (8, 0)): EXPECTED_TEXT_A100,
                 ("cuda", (8, 6)): EXPECTED_TEXT_A10,
                 ("xpu", None): EXPECTED_TEXT_XPU,
                 ("xpu", 5): EXPECTED_TEXT_BMG,
+                ("tpu", None): EXPECTED_TEXT_TPU,
             }
         )
         EXPECTED_TEXT = expected_texts.get_expectation()
