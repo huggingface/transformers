@@ -47,6 +47,22 @@ if is_torch_available():
     import torch
 
 
+@slow
+@require_torch
+@require_gguf
+def test_sharded_checkpoint_loads():
+    model, info = AutoModelForCausalLM.from_pretrained(
+        "Qwen/Qwen2.5-7B-Instruct-GGUF",
+        gguf_file="qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf",
+        quantization_config=GgufConfig(dequantize=True),
+        dtype=torch.bfloat16,
+        output_loading_info=True,
+    )
+    assert not info["missing_keys"]
+    assert not info["unexpected_keys"]
+    assert not model.config.tie_word_embeddings
+
+
 class GgufDequantizeTest(unittest.TestCase):
     """Each block type unpacks to exactly what ggml's own reference produces."""
 
