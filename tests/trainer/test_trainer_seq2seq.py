@@ -88,6 +88,8 @@ class Seq2SeqTrainerDecoderOnlyTester(TestCasePlus):
         }
 
     def test_explicit_prompt_returns_completion(self):
+        from unittest.mock import patch
+
         with patch.object(self.trainer.model, "generate", return_value=torch.tensor([[0, 14, 15, 9]])) as generate:
             with patch.object(self.trainer.model, "forward", wraps=self.trainer.model.forward) as forward:
                 result = self.trainer.predict([self.example])
@@ -100,6 +102,8 @@ class Seq2SeqTrainerDecoderOnlyTester(TestCasePlus):
         self.assertEqual(result.label_ids[0, :3].tolist(), self.example["labels"])
 
     def test_loss_only_evaluation_ignores_prompt(self):
+        from unittest.mock import patch
+
         with patch.object(self.trainer.model, "generate") as generate:
             with patch.object(self.trainer.model, "forward", wraps=self.trainer.model.forward) as forward:
                 self.trainer.evaluate([self.example])
@@ -109,6 +113,8 @@ class Seq2SeqTrainerDecoderOnlyTester(TestCasePlus):
         self.assertNotIn("generation_attention_mask", forward.call_args.kwargs)
 
     def test_without_explicit_prompt_keeps_full_sequence(self):
+        from unittest.mock import patch
+
         example = {k: v for k, v in self.example.items() if not k.startswith("generation_")}
         with patch.object(self.trainer.model, "generate", return_value=torch.tensor([[4, 5, 6, 9]])) as generate:
             result = self.trainer.predict([example])
