@@ -64,21 +64,6 @@ def ensure_divide(length: int, divisor: int) -> int:
     return max(round(length / divisor) * divisor, divisor)
 
 
-def find_best_resize(
-    image_size: tuple[float, float], scale_resolution: int, patch_size: int, allow_upscale: bool = False
-) -> tuple[int, int]:
-    """
-    Resize `(height, width)` to roughly `scale_resolution**2` pixels (only when larger, unless `allow_upscale`), keeping
-    the aspect ratio, then round each side to a multiple of `patch_size`.
-    """
-    height, width = image_size
-    if (height * width > scale_resolution * scale_resolution) or allow_upscale:
-        aspect_ratio = width / height
-        height = int(scale_resolution / math.sqrt(aspect_ratio))
-        width = int(height * aspect_ratio)
-    return ensure_divide(height, patch_size), ensure_divide(width, patch_size)
-
-
 @auto_docstring
 class MiniCPMV4_5VideoProcessor(BaseVideoProcessor):
     resample = PILImageResampling.BICUBIC
@@ -157,7 +142,13 @@ class MiniCPMV4_5VideoProcessor(BaseVideoProcessor):
     def find_best_resize(
         self, video_size, scale_resolution, patch_size, allow_upscale=False, **kwargs
     ) -> tuple[int, int]:
-        return find_best_resize(video_size, scale_resolution, patch_size, allow_upscale)
+        height, width = video_size
+        if (height * width > scale_resolution * scale_resolution) or allow_upscale:
+            aspect_ratio = width / height
+            height = int(scale_resolution / math.sqrt(aspect_ratio))
+            width = int(height * aspect_ratio)
+        # No visual-token merger: sides only need to be multiples of the patch size
+        return ensure_divide(height, patch_size), ensure_divide(width, patch_size)
 
     def get_refine_size(
         self,
@@ -214,15 +205,9 @@ class MiniCPMV4_5VideoProcessor(BaseVideoProcessor):
     def reshape_by_patch(self, videos: "torch.Tensor", patch_size: int) -> "torch.Tensor":
         "Reshape ``[B, T, C, H, W]`` into NaViT patchified format ``[B, T, C, patch_size, H*W/patch_size]``."
         batch, time, num_channels, height, width = videos.shape
-
-        # merge B and T so unfold sees 4D (B*T, C, H, W)
-        videos = videos.reshape(batch * time, num_channels, height, width)
-        patches = torch.nn.functional.unfold(videos, (patch_size, patch_size), stride=(patch_size, patch_size))
-
-        patches = patches.reshape(batch, time, num_channels, patch_size, patch_size, -1)
-        patches = patches.permute(0, 1, 2, 3, 5, 4)  # (B, T, C, patch_size, num_patches, patch_size)
-        patches = patches.reshape(batch, time, num_channels, patch_size, -1)  # (B, T, C, patch_size, H*W/patch_size)
-
+        num_patches_h, num_patches_w = height // patch_size, width // patch_size
+        patches = videos.reshape(batch, time, num_channels, num_patches_h, patch_size, num_patches_w, patch_size)
+        patches = patches.permute(0, 1, 2, 4, 3, 5, 6).reshape(batch, time, num_channels, patch_size, -1)
         return patches
 
     @auto_docstring
@@ -239,10 +224,7 @@ class MiniCPMV4_5VideoProcessor(BaseVideoProcessor):
         # Perform type validation on received kwargs
         validate_typed_dict(self.valid_kwargs, kwargs)
 
-        # Set default kwargs from self. This ensures that if a kwarg is not provided
-        # by the user, it gets its default value from the instance, or is set to None.
-        for kwarg_name in self.valid_kwargs.__annotations__:
-            kwargs.setdefault(kwarg_name, getattr(self, kwarg_name, None))
+        kwargs = self._merge_and_standardize_kwargs(**kwargs)
 
         input_data_format = kwargs.pop("input_data_format")
         do_sample_frames = kwargs.pop("do_sample_frames")
@@ -262,7 +244,6 @@ class MiniCPMV4_5VideoProcessor(BaseVideoProcessor):
             device=device,
         )
 
-        kwargs = self._standardize_kwargs(**kwargs)
         self._validate_preprocess_kwargs(**kwargs)
 
         # Pop kwargs that are not needed in _preprocess

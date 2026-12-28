@@ -25,8 +25,8 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import floats_tensor
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTester
 from ..minicpmv2_6 import test_modeling_minicpmv2_6
@@ -48,8 +48,8 @@ class MiniCPMV4_5VisionText2TextModelTester(VLMModelTester):
         "video_token_id": 4,  # low id, so it survives tests that shrink the embedding table
         "image_size": 32,
         "patch_size": 8,  # each test image is one 4x4-patch slice
-        "resampler_n_latents": 4,  # ... which the resampler turns into 4 tokens
-        "resampler_n_heads": 4,
+        "resampler_num_latents": 4,  # ... which the resampler turns into 4 tokens
+        "resampler_num_heads": 4,
         "num_image_tokens": 4,
         "hidden_size": 128,
         "intermediate_size": 37,
@@ -76,24 +76,24 @@ class MiniCPMV4_5ModelTest(test_modeling_minicpmv2_6.MiniCPMV2_6ModelTest):
         patch_size = self.model_tester.patch_size
         side = self.model_tester.image_size // patch_size
         patch_position_ids = torch.cartesian_prod(torch.arange(side), torch.arange(side)).repeat(5, 1, 1)
-        # Two groups of frames (3 and 2), one slice each, every frame a single row of side x side patches
+        # Two groups of frames (2 and 3), one slice each, every frame a single row of side x side patches
         inputs_dict = {
             "pixel_values_videos": floats_tensor([5, 3, patch_size, side * side * patch_size]),
             "pixel_attention_mask_videos": torch.ones(5, side * side, dtype=torch.bool, device=torch_device),
             "patch_position_ids_videos": patch_position_ids.to(torch_device),
-            "temporal_ids": torch.tensor([[0, 5, 10], [15, 20, -1]], device=torch_device),
+            "temporal_ids": torch.tensor([[0, 5, -1], [10, 15, 20]], device=torch_device),
         }
         return config, inputs_dict
 
     def test_video_frames_attended_per_group(self):
         config, inputs_dict = self._video_features_prepare_config_and_inputs()
         model = MiniCPMV4_5Model(config).to(torch_device).eval()
-        # Shifting the second group's timestamps changes only that group's tokens
-        shifted_ids = torch.tensor([[0, 5, 10], [18, 23, -1]], device=torch_device)
+        # Shifting the second group's timestamps and the first group's padding changes only the second group's tokens
+        shifted_ids = torch.tensor([[0, 5, -9], [13, 18, 23]], device=torch_device)
         with torch.no_grad():
             features = model.get_video_features(**inputs_dict).pooler_output
             shifted = model.get_video_features(**{**inputs_dict, "temporal_ids": shifted_ids}).pooler_output
-        self.assertEqual(features.shape, (2, config.resampler_n_latents, config.text_config.hidden_size))
+        self.assertEqual(features.shape, (2, config.resampler_num_latents, config.text_config.hidden_size))
         torch.testing.assert_close(features[0], shifted[0])
         self.assertFalse(torch.allclose(features[1], shifted[1]))
 

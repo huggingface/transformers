@@ -36,7 +36,6 @@ from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import can_return_tuple
 from ...video_utils import VideoMetadata
 from ..auto import AutoConfig
-from ..minicpmv2_5.image_processing_minicpmv2_5 import find_best_resize
 from ..minicpmv2_6.configuration_minicpmv2_6 import MiniCPMV2_6Config, MiniCPMV2_6VisionConfig
 from ..minicpmv2_6.modeling_minicpmv2_6 import (
     MiniCPMV2_6ForConditionalGeneration,
@@ -46,7 +45,7 @@ from ..minicpmv2_6.modeling_minicpmv2_6 import (
     MiniCPMV2_6VisionTransformer,
 )
 from ..minicpmv2_6.processing_minicpmv2_6 import MiniCPMV2_6Processor
-from ..minicpmv4_6.video_processing_minicpmv4_6 import MiniCPMV4_6VideoProcessor
+from ..minicpmv4_6.video_processing_minicpmv4_6 import MiniCPMV4_6VideoProcessor, ensure_divide
 
 
 @auto_docstring(checkpoint="openbmb/MiniCPM-V-4_5")
@@ -59,14 +58,17 @@ class MiniCPMV4_5VisionConfig(MiniCPMV2_6VisionConfig):
 @strict
 class MiniCPMV4_5Config(MiniCPMV2_6Config):
     r"""
-    resampler_n_latents (`int`, *optional*, defaults to 64):
+    resampler_num_latents (`int`, *optional*, defaults to 64):
         Number of learned latent queries of the resampler, i.e. the number of tokens each image slice becomes.
-    resampler_n_heads (`int`, *optional*, defaults to 32):
+    resampler_num_heads (`int`, *optional*, defaults to 32):
         Number of attention heads of the resampler's cross-attention.
+    resampler_rope_theta (`float`, *optional*, defaults to 10000.0):
+        Base period of the resampler's 2D sin-cos position embedding. Kept apart from `rope_parameters`: the
+        checkpoints also store the language model's `rope_theta` at the top level of their config.
     image_token_id (`int`, *optional*, defaults to 128244):
-        Token id of the image placeholder (`<unk>`), repeated `resampler_n_latents` times per image slice.
+        Token id of the image placeholder (`<unk>`), repeated `resampler_num_latents` times per image slice.
     video_token_id (`int`, *optional*, defaults to 151656):
-        Token id of the video placeholder (`<|video_pad|>`), repeated `resampler_n_latents` times per group of frames.
+        Token id of the video placeholder (`<|video_pad|>`), repeated `resampler_num_latents` times per group of frames.
 
     Example:
 
@@ -101,7 +103,7 @@ class MiniCPMV4_5Config(MiniCPMV2_6Config):
         ),
     }
 
-    resampler_n_heads: int = 32
+    resampler_num_heads: int = 32
     video_token_id: int = 151656
 
 
@@ -151,7 +153,13 @@ class MiniCPMV4_5VideoProcessor(MiniCPMV4_6VideoProcessor):
         raise AttributeError("Not needed for MiniCPM-V 4.5")
 
     def find_best_resize(self, video_size, scale_resolution, patch_size, allow_upscale=False, **kwargs):
-        return find_best_resize(video_size, scale_resolution, patch_size, allow_upscale)
+        height, width = video_size
+        if (height * width > scale_resolution * scale_resolution) or allow_upscale:
+            aspect_ratio = width / height
+            height = int(scale_resolution / math.sqrt(aspect_ratio))
+            width = int(height * aspect_ratio)
+        # No visual-token merger: sides only need to be multiples of the patch size
+        return ensure_divide(height, patch_size), ensure_divide(width, patch_size)
 
     def get_num_packing(self, duration: float, fps: float, max_num_frames: int, max_num_packing: int) -> int:
         """Number of consecutive frames packed into one group, as chosen by the original `encode_video`."""
@@ -416,14 +424,14 @@ class MiniCPMV4_5Resampler(MiniCPMV2_6Resampler):
         temporal_ids: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
-        key_value_states = self.ln_kv(self.kv_proj(vision_features))
+        key_value_states = self.kv_norm(self.kv_proj(vision_features))
         position_embeddings = self.position_embedding(patch_position_ids)
         if temporal_ids is not None:
             temporal = self.get_temporal_pos_embed(temporal_ids)
             position_embeddings = position_embeddings.unflatten(1, (temporal_ids.shape[1], -1)) + temporal[:, :, None]
             position_embeddings = position_embeddings.flatten(1, 2)
-        position_embeddings = (position_embeddings * pixel_attention_mask[..., None]).to(key_value_states.dtype)
-        query_states = self.ln_q(self.query).unsqueeze(0).expand(key_value_states.shape[0], -1, -1)
+        position_embeddings = position_embeddings.to(key_value_states.dtype)
+        query_states = self.q_norm(self.query).unsqueeze(0).expand(key_value_states.shape[0], -1, -1)
         attention_mask = create_bidirectional_mask(
             config=self.config,
             inputs_embeds=query_states,
@@ -437,13 +445,13 @@ class MiniCPMV4_5Resampler(MiniCPMV2_6Resampler):
             encoder_position_embeddings=position_embeddings,
             **kwargs,
         )
-        return self.ln_post(attention_output) @ self.proj
+        return self.norm(attention_output) @ self.proj
 
 
 class MiniCPMV4_5Model(MiniCPMV2_6Model):
     @can_return_tuple
     @auto_docstring(
-        custom_intro="Encodes video frame slices and resamples each group of frames to `config.resampler_n_latents` tokens."
+        custom_intro="Encodes video frame slices and resamples each group of frames to `config.resampler_num_latents` tokens."
     )
     def get_video_features(
         self,

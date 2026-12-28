@@ -28,8 +28,7 @@ if is_vision_available():
     from PIL import Image
 
 if is_torchvision_available():
-    from transformers import MiniCPMV4_5VideoProcessor
-    from transformers.models.minicpmv2_5.image_processing_minicpmv2_5 import find_best_resize
+    from transformers import MiniCPMV2_5ImageProcessor, MiniCPMV4_5VideoProcessor
 
 
 class MiniCPMV4_5VideoProcessingTester:
@@ -51,7 +50,9 @@ class MiniCPMV4_5VideoProcessingTester:
         num_frames, max_patches = 0, 0
         for video in videos:
             first = np.array(video[0]) if isinstance(video[0], Image.Image) else video[0]
-            height, width = find_best_resize(get_image_size(first), self.scale_resolution, self.patch_size, True)
+            height, width = MiniCPMV2_5ImageProcessor().find_best_resize(
+                get_image_size(first), self.scale_resolution, self.patch_size, True
+            )
             num_frames += len(video)
             max_patches = max(max_patches, height * width // self.patch_size**2)
         return [num_frames, self.num_channels, self.patch_size, max_patches * self.patch_size]
