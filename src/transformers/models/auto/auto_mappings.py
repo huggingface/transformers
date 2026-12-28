@@ -755,6 +755,7 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("smolvlm", "SmolVLMConfig"),
         ("smolvlm_vision", "SmolVLMVisionConfig"),
         ("solar_open", "SolarOpenConfig"),
+        ("spark2_5", "Spark2_5Config"),
         ("speech-encoder-decoder", "SpeechEncoderDecoderConfig"),
         ("speech_to_text", "Speech2TextConfig"),
         ("speecht5", "SpeechT5Config"),
