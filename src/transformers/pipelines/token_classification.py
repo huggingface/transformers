@@ -407,15 +407,23 @@ class TokenClassificationPipeline(ChunkPipeline):
         word_to_chars_map: list[tuple[int, int]] | None = None,
     ) -> list[dict]:
         """Fuse various numpy arrays into dicts with all the information needed for aggregation"""
+        # Convert tensors once to avoid extracting PyTorch scalars for every token.
+        token_ids = input_ids.tolist() if isinstance(input_ids, torch.Tensor) else input_ids
+        offsets = offset_mapping.tolist() if isinstance(offset_mapping, torch.Tensor) else offset_mapping
+        tokenizer_model = getattr(getattr(self.tokenizer, "_tokenizer", None), "model", None)
+        has_subword_prefix = getattr(tokenizer_model, "continuing_subword_prefix", None)
+        unknown_token_id = self.tokenizer.unk_token_id if offsets is not None else None
+
         pre_entities = []
         for idx, token_scores in enumerate(scores):
             # Filter special_tokens
             if special_tokens_mask[idx]:
                 continue
 
-            word = self.tokenizer.convert_ids_to_tokens(int(input_ids[idx]))
-            if offset_mapping is not None:
-                start_ind, end_ind = offset_mapping[idx]
+            token_id = int(token_ids[idx])
+            word = self.tokenizer.convert_ids_to_tokens(token_id)
+            if offsets is not None:
+                start_ind, end_ind = offsets[idx]
 
                 # If the input is pre-tokenized, we need to rescale the offsets to the absolute sentence.
                 if word_ids is not None and word_to_chars_map is not None:
@@ -429,9 +437,7 @@ class TokenClassificationPipeline(ChunkPipeline):
                     start_ind = start_ind.item()
                     end_ind = end_ind.item()
                 word_ref = sentence[start_ind:end_ind]
-                if getattr(self.tokenizer, "_tokenizer", None) and getattr(
-                    self.tokenizer._tokenizer.model, "continuing_subword_prefix", None
-                ):
+                if has_subword_prefix:
                     # This is a BPE, word aware tokenizer, there is a correct way
                     # to fuse tokens
                     is_subword = len(word) != len(word_ref)
@@ -448,7 +454,7 @@ class TokenClassificationPipeline(ChunkPipeline):
                         )
                     is_subword = start_ind > 0 and " " not in sentence[start_ind - 1 : start_ind + 1]
 
-                if int(input_ids[idx]) == self.tokenizer.unk_token_id:
+                if token_id == unknown_token_id:
                     word = word_ref
                     is_subword = False
             else:
@@ -556,12 +562,12 @@ class TokenClassificationPipeline(ChunkPipeline):
         """
         # Get the first entity in the entity group
         entity = entities[0]["entity"].split("-", 1)[-1]
-        scores = np.nanmean([entity["score"] for entity in entities])
+        score = np.nanmean([entity["score"] for entity in entities])
         tokens = [entity["word"] for entity in entities]
 
         entity_group = {
             "entity_group": entity,
-            "score": np.mean(scores),
+            "score": score,
             "word": self.tokenizer.convert_tokens_to_string(tokens),
             "start": entities[0]["start"],
             "end": entities[-1]["end"],
@@ -592,29 +598,17 @@ class TokenClassificationPipeline(ChunkPipeline):
 
         entity_groups = []
         entity_group_disagg = []
+        previous_tag = None
 
         for entity in entities:
-            if not entity_group_disagg:
-                entity_group_disagg.append(entity)
-                continue
-
-            # If the current entity is similar and adjacent to the previous entity,
-            # append it to the disaggregated entity group
-            # The split is meant to account for the "B" and "I" prefixes
-            # Shouldn't merge if both entities are B-type
             bi, tag = self.get_tag(entity["entity"])
-            last_bi, last_tag = self.get_tag(entity_group_disagg[-1]["entity"])
-
-            if tag == last_tag and bi != "B":
-                # Modify subword type to be previous_type
-                entity_group_disagg.append(entity)
-            else:
-                # If the current entity is different from the previous entity
-                # aggregate the disaggregated entity group
+            if entity_group_disagg and (tag != previous_tag or bi == "B"):
                 entity_groups.append(self.group_sub_entities(entity_group_disagg))
-                entity_group_disagg = [entity]
+                entity_group_disagg = []
+            entity_group_disagg.append(entity)
+            previous_tag = tag
+
         if entity_group_disagg:
-            # it's the last entity, add it to the entity groups
             entity_groups.append(self.group_sub_entities(entity_group_disagg))
 
         return entity_groups
