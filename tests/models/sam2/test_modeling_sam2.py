@@ -126,7 +126,7 @@ class Sam2VisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Sam2VisionModelTest(ModelTesterMixin, unittest.TestCase):
+class Sam2VisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as SAM's vision encoder does not use input_ids, inputs_embeds,
     attention_mask and seq_length.

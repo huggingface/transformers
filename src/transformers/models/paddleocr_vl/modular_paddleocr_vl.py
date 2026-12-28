@@ -17,6 +17,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import math
 
 import numpy as np
@@ -27,6 +28,7 @@ from torch import nn
 from ... import initialization as init
 from ...activations import GELUActivation
 from ...cache_utils import Cache, DynamicCache
+from ...configuration_utils import PreTrainedConfig
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
 from ...modeling_outputs import (
     BaseModelOutput,
@@ -348,6 +350,22 @@ class PaddleOCRVLConfig(Qwen2VLConfig):
     vision_start_token_id: int = 101305
     vision_end_token_id: int = 101306
     tie_word_embeddings: bool = True
+
+    def __post_init__(self, **kwargs):
+        # Hub configs are saved as flat dicts so we pop some of kwargs to init `TextConfig`
+        if self.text_config is None:
+            text_params = inspect.signature(
+                self.sub_configs_defaults["text_config"].config_class.__init__
+            ).parameters.keys()
+            text_params = list(text_params) + ["rope_parameters", "rope_scaling", "rope_theta"]
+            self.text_config = {key: kwargs.pop(key) for key in text_params if key in kwargs}
+            self.text_config["dtype"] = kwargs.get("torch_dtype", kwargs.get("dtype"))  # don't pop the dtype
+
+        if isinstance(self.vision_config, dict) and self.vision_config.get("model_type") == "paddleocr_vl":
+            # old ckpt with incorrect model type -> override manually
+            self.vision_config["model_type"] = "paddleocr_vl_vision"
+
+        PreTrainedConfig.__post_init__(self, **kwargs)
 
 
 class PaddleOCRProjector(nn.Module):

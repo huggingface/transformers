@@ -26,7 +26,6 @@ from torch import nn
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...backbone_utils import filter_output_hidden_states
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...generation import GenerationMixin
@@ -47,7 +46,7 @@ from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging, torch_compilable_check
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
-from ...utils.output_capturing import capture_outputs
+from ...utils.output_capturing import capture_outputs, select_hidden_states
 from .configuration_molmo2 import Molmo2AdapterConfig, Molmo2Config, Molmo2TextConfig, Molmo2VisionConfig
 
 
@@ -729,7 +728,9 @@ class Molmo2Model(Molmo2PreTrainedModel):
         self.post_init()
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(
+        lambda self: [layer + 1 if layer >= 0 else layer for layer in self.config.adapter_config.vision_feature_layer]
+    )
     @auto_docstring(
         custom_intro="Obtains pooled image features from the vision tower and the adapter: the `pooler_output` is a "
         "tuple with one `(num_image_tokens, hidden_size)` tensor per image."

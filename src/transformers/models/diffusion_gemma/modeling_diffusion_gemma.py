@@ -31,6 +31,7 @@ from ...configuration_utils import PreTrainedConfig
 from ...integrations import use_experts_implementation
 from ...masking_utils import (
     ALL_MASK_ATTENTION_FUNCTIONS,
+    and_masks,
     bidirectional_mask_function,
     create_causal_mask,
     create_masks_for_generate,
@@ -139,16 +140,15 @@ class DiffusionGemmaRMSNorm(nn.Module):
         if self.with_scale:
             self.weight = nn.Parameter(torch.ones(hidden_size), requires_grad=True)
 
-    def _norm(self, hidden_states: torch.Tensor):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
         mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.variance_epsilon
         # Use torch.pow() (over torch.sqrt() or torch.rsqrt()) to address compiler differences between Torch and JAX
-        return hidden_states * torch.pow(mean_squared, -0.5)
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        normed_output = self._norm(hidden_states.float())
+        hidden_states = hidden_states * torch.pow(mean_squared, -0.5)
         if self.with_scale:
-            normed_output = normed_output * self.weight.float()
-        return normed_output.type_as(hidden_states)
+            hidden_states = hidden_states * self.weight.float()
+        return hidden_states.to(input_dtype)
 
 
 class DiffusionGemmaClippableLinear(nn.Module):
@@ -467,6 +467,12 @@ class DiffusionGemmaDecoderTextAttention(nn.Module):
         if not cache.is_compileable:
             keys = torch.cat([cache_layer.keys, key_states], dim=-2)
             values = torch.cat([cache_layer.values, value_states], dim=-2)
+        elif cache_layer.is_sliding:
+            # As in `StaticSlidingWindowLayer.update`: the new states follow the window, unless it is empty
+            if cache_layer.is_empty:
+                return key_states, value_states
+            keys = torch.cat([cache_layer.in_order(cache_layer.keys), key_states], dim=-2)
+            values = torch.cat([cache_layer.in_order(cache_layer.values), value_states], dim=-2)
         else:
             batch, num_heads, max_len, dim = cache_layer.keys.shape
             new_length = key_states.shape[-2]
@@ -1386,14 +1392,14 @@ class DiffusionGemmaDecoderModel(DiffusionGemmaPreTrainedModel):
                 layer_idx = cache.is_sliding.index(False)
 
             kv_length, kv_offset = cache.get_mask_sizes(q_length, layer_idx)
-            kv_length += additional_kv_length  # Add current canvas length
-
-            # StaticSlidingLayers cannot go beyond sliding window, even with `additional_kv_length`!
+            mask_function = bidirectional_mask_function
             if layer_pattern == "sliding_attention" and cache.is_compileable:
-                layer_idx = cache.is_sliding.index(True)
-                sliding_layer = cache.layers[layer_idx]
-                if kv_length >= sliding_layer.get_max_length() + additional_kv_length:
-                    kv_length = sliding_layer.get_max_length() + additional_kv_length
+                # The static window already counts the canvas, and holds one more past state than a dynamic one
+                mask_function = and_masks(
+                    mask_function, lambda b, h, q_idx, kv_idx: kv_idx > q_offset - text_config.sliding_window
+                )
+            else:
+                kv_length += additional_kv_length  # Add current canvas length
 
             mask_interface = ALL_MASK_ATTENTION_FUNCTIONS[config._attn_implementation]
             attention_mask = mask_interface(
@@ -1402,7 +1408,7 @@ class DiffusionGemmaDecoderModel(DiffusionGemmaPreTrainedModel):
                 kv_length=kv_length,
                 q_offset=q_offset,
                 kv_offset=kv_offset,
-                mask_function=bidirectional_mask_function,
+                mask_function=mask_function,
                 attention_mask=decoder_attention_mask,
                 allow_is_causal_skip=False,
                 allow_is_bidirectional_skip=True,

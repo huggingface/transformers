@@ -121,7 +121,7 @@ class Pix2StructVisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Pix2StructVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class Pix2StructVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as Pix2Struct does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -282,7 +282,7 @@ class Pix2StructTextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Pix2StructTextModelTest(ModelTesterMixin, unittest.TestCase):
+class Pix2StructTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = Pix2StructTextModelTester
     all_model_classes = (Pix2StructTextModel,) if is_torch_available() else ()
 

@@ -13,8 +13,6 @@
 
 import unittest
 
-import numpy as np
-
 from transformers import (
     AutoTokenizer,
     CohereCompassImageProcessor,
@@ -63,25 +61,18 @@ class CohereCompassProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             {"expected_dim": 0, "output_length": 640},
         ]
 
-    def _image(self, height=56, width=56):
-        from PIL import Image
+    def prepare_images_inputs(self, *args, size: dict[str, int] | None = None, **kwargs):
+        # force small size of (56, 56) for all images
+        return super().prepare_images_inputs(*args, **kwargs, size=size or {"height": 56, "width": 56})
 
-        return Image.fromarray(np.full((height, width, 3), 127, dtype=np.uint8))
-
-    def prepare_images_inputs(self, batch_size=None, nested=False):
-        if batch_size is None:
-            return self._image(64, 64)
-        images = [self._image(64, 64) for _ in range(batch_size)]
-        return [[image] for image in images] if nested else images
-
-    def prepare_videos_inputs(self, batch_size=None):
-        video = np.random.randint(255, size=(8, 3, 64, 64), dtype=np.uint8)
-        return video if batch_size is None else [video] * batch_size
+    def prepare_videos_inputs(self, *args, size: dict[str, int] | None = None, **kwargs):
+        # force small size of (56, 56) for all videos
+        return super().prepare_videos_inputs(*args, **kwargs, size=size or {"height": 56, "width": 56})
 
     def test_image_placeholder_expansion(self):
         processor = self.get_processor()
         output = processor(
-            images=self._image(),
+            images=self.prepare_images_inputs(),
             text="<|VISION_START|><|IMAGE_PAD|><|VISION_END|> describe this image",
             return_tensors="pt",
         )
@@ -92,7 +83,10 @@ class CohereCompassProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def test_multiple_images_preserve_grid_order(self):
         processor = self.get_processor()
         output = processor(
-            images=[self._image(56, 56), self._image(56, 112)],
+            images=[
+                self.prepare_images_inputs(nested=False, size={"height": h, "width": w})
+                for h, w in [[56, 56], [112, 56]]
+            ],
             text=(
                 "<|VISION_START|><|IMAGE_PAD|><|VISION_END|> "
                 "<|VISION_START|><|IMAGE_PAD|><|VISION_END|> describe this image"

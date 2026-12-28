@@ -167,6 +167,24 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
     def is_compileable(self) -> bool:
         return True
 
+    def get_new_dtype(
+        self, converter, param, dtype: "torch.dtype | None", source_key: str | None = None
+    ) -> "torch.dtype | None":
+        """
+        Cast unquantized weights to the target dtype even when their converter includes dequantization, while preserving
+        quantized weights and scales.
+        """
+        if source_key is not None and source_key.endswith(".weight"):
+            is_unquantized = (
+                param.get_dtype() in ("F16", "BF16", "F32", "F64")
+                if hasattr(param, "get_dtype")
+                else param.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+            )
+            if is_unquantized:
+                return dtype
+
+        return super().get_new_dtype(converter, param, dtype, source_key)
+
     def get_quantize_ops(self):
         from ..integrations.finegrained_fp8 import Fp8Quantize
 

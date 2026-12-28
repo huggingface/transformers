@@ -739,7 +739,7 @@ class SwitchTransformersEncoderOnlyModelTester(ModelTesterConfigMixin):
         return config, inputs_dict
 
 
-class SwitchTransformersEncoderOnlyModelTest(ModelTesterMixin, unittest.TestCase):
+class SwitchTransformersEncoderOnlyModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = SwitchTransformersEncoderOnlyModelTester
 
     all_model_classes = (SwitchTransformersEncoderModel,) if is_torch_available() else ()

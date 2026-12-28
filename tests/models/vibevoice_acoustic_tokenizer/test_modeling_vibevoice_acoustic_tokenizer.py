@@ -33,6 +33,7 @@ from ..._helpers import floats_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -101,7 +102,7 @@ class VibeVoiceAcousticTokenizerModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class VibeVoiceAcousticTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
+class VibeVoiceAcousticTokenizerModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = VibeVoiceAcousticTokenizerModelTester
 
     all_model_classes = (VibeVoiceAcousticTokenizerModel,) if is_torch_available() else ()

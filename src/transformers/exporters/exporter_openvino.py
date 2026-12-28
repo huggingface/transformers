@@ -49,7 +49,12 @@ from collections.abc import Mapping, MutableMapping
 from typing import Any
 
 from ..utils import logging
-from ..utils.import_utils import is_openvino_available, is_openvino_greater_or_equal, is_torch_available
+from ..utils.import_utils import (
+    is_openvino_available,
+    is_openvino_greater_or_equal,
+    is_torch_available,
+    is_torch_greater_or_equal,
+)
 from .configs import ExportFormat, OpenVINOConfig
 from .exporter_dynamo import DynamoExporter, is_cache_object
 from .metadata import ExportMetadata, record_output_structure
@@ -138,7 +143,7 @@ class OpenVINOExporter(DynamoExporter):
             exported_program, metadata = super().export_program(model, sample_inputs, config=config)
             # Converted before the model gets its dtypes back: the program's constants are its own tensors.
             exported_program, graph_module = _fix_exported_program(exported_program)
-            ov_model = _convert_to_openvino(graph_module)
+            ov_model = _convert_to_openvino(graph_module, stateful=config.stateful)
 
         inputs_names = [name for name in inputs_names if name in get_leaf_tensors(sample_inputs)]
         inputs_names, outputs_names = disambiguate_io_names(inputs_names, outputs_names)
@@ -225,7 +230,7 @@ def _move_tensors_to_host(graph_module) -> None:
                 setattr(module, name, value.detach().cpu())
 
 
-def _convert_to_openvino(graph_module) -> openvino.Model:
+def _convert_to_openvino(graph_module, stateful: bool) -> openvino.Model:
     """Hand the repaired FX graph to OV's frontend and fix up the ports it produces."""
     _move_tensors_to_host(graph_module)
     decoder = TorchFXPythonDecoder(graph_module, dynamic_shapes=True)
@@ -234,15 +239,21 @@ def _convert_to_openvino(graph_module) -> openvino.Model:
     decoder._input_signature = [node.name for node in graph_module.graph.nodes if node.op == "placeholder"]
     ov_model = openvino.convert_model(decoder, extension=_OV_CONVERSION_EXTENSIONS)
     _fix_non_tensor_inputs(ov_model, graph_module)
-    _use_numpy_broadcasts(ov_model)
+    _use_numpy_broadcasts(ov_model, keep_kv_cache_broadcasts=stateful)
     return ov_model
 
 
-def _use_numpy_broadcasts(ov_model: openvino.Model) -> None:
+def _use_numpy_broadcasts(ov_model: openvino.Model, keep_kv_cache_broadcasts: bool) -> None:
     """Turn the frontend's bidirectional `Broadcast`s (`aten.expand`, as in `repeat_kv`) into numpy ones to the shape
-    they produce. The CPU plugin runs bidirectional ones in float32 reference code. Rank-adding expands are kept."""
+    they produce. The CPU plugin runs bidirectional ones in float32 reference code. Rank-adding expands are kept.
+
+    With `keep_kv_cache_broadcasts`, `repeat_kv`'s stay bidirectional: in a stateful model the CPU plugin fuses them,
+    with the cache update, into its SDPA kernel, and only matches the bidirectional form.
+    """
     for node in ov_model.get_ordered_ops():
         if node.get_type_name() != "Broadcast" or node.get_attributes().get("mode") != "bidirectional":
+            continue
+        if keep_kv_cache_broadcasts and _is_repeat_kv_broadcast(node):
             continue
         source, target = node.input_value(0), node.input_value(1)
         rank, target_shape = source.get_partial_shape().rank, target.get_partial_shape()
@@ -254,6 +265,21 @@ def _use_numpy_broadcasts(ov_model: openvino.Model) -> None:
         broadcast.set_friendly_name(node.get_friendly_name())
         node.output(0).replace(broadcast.output(0))
     ov_model.validate_nodes_and_infer_types()
+
+
+def _is_repeat_kv_broadcast(node) -> bool:
+    """Whether `node` is `repeat_kv`'s `Unsqueeze -> Broadcast -> Reshape` on a cache `Concat`, feeding only SDPAs."""
+    consumers = node.output(0).get_target_inputs()
+    unsqueeze = node.input_value(0).get_node()
+    if unsqueeze.get_type_name() != "Unsqueeze" or len(consumers) != 1:
+        return False
+    if unsqueeze.input_value(0).get_node().get_type_name() != "Concat":
+        return False
+    reshape = next(iter(consumers)).get_node()
+    return reshape.get_type_name() == "Reshape" and all(
+        target.get_node().get_type_name() == "ScaledDotProductAttention"
+        for target in reshape.output(0).get_target_inputs()
+    )
 
 
 def _lookup_by_port(port, by_name: Mapping[str, Any]):
@@ -564,27 +590,34 @@ def _state_init_dims(
     return init_dims
 
 
-def _freeze_batchless_states(
+def _freeze_config_states(
     ov_model: openvino.Model,
     pairs: dict[str, str],
     sample_inputs: MutableMapping[str, Any],
 ) -> None:
-    """Replace batch-less round-tripped tensors with baked constants (in place, updating ``pairs``).
+    """Bake config-derived round-tripped tensors in as constants, removing them from ``pairs``.
 
-    A round-tripped tensor without a batch dim (e.g. Cohere2's scalar ``_sliding_window_tensor``)
-    is config-derived, not per-sequence state — there is nothing to reorder between beams and
-    nothing to reset between prompts, so it becomes a graph constant instead of an OV variable.
+    They are not per-sequence state, so there is nothing to reorder between beams or reset between prompts:
+    - tensors without a batch dim, e.g. Cohere2's scalar ``_sliding_window_tensor``
+    - tensors the graph returns unchanged whose leading dim is not the batch, e.g. a ring buffer's ``slots``
     """
     sample_leaves = get_leaf_tensors(sample_inputs)
+    main_sample = sample_leaves.get(ov_model.inputs[0].get_any_name().removeprefix("input."))
+    batch = main_sample.shape[_STATE_BATCH_DIM] if main_sample is not None and main_sample.ndim else None
     changed = False
     for input_name in list(pairs):
         port = ov_model.input(input_name)
-        if port.get_partial_shape().rank.get_length() > _STATE_BATCH_DIM:
-            continue
+        parameter = port.get_node()
         sample = sample_leaves.get(input_name.partition(".")[2])
         if sample is None:
             continue
-        parameter = port.get_node()
+        if sample.ndim > _STATE_BATCH_DIM:
+            # The frontend can put a `Convert` or `ConvertLike` between a returned input and its output
+            source = ov_model.output(pairs[input_name]).get_node().input_value(0).get_node()
+            while source.get_type_name() in ("Convert", "ConvertLike"):
+                source = source.input_value(0).get_node()
+            if source != parameter or batch is None or sample.shape[_STATE_BATCH_DIM] == batch:
+                continue
         constant = ov_ops.constant(sample.cpu().numpy())
         for consumer in port.get_target_inputs():
             consumer.replace_source_output(constant.output(0))
@@ -702,7 +735,7 @@ def _make_stateful(
     # Init specs must be computed before freezing — removing a Parameter breaks the
     # positional placeholder↔port alignment the spec derivation relies on.
     init_dims = _state_init_dims(exported_program, graph_module, sample_inputs, pairs, inputs_names, outputs_names)
-    _freeze_batchless_states(ov_model, pairs, sample_inputs)
+    _freeze_config_states(ov_model, pairs, sample_inputs)
     if not pairs:
         return
 
@@ -1902,16 +1935,19 @@ def _patch_embedding_bag(original):
 def _patch_cumsum(original):
     """Promote integral inputs to `int64` the way torch does before summing.
 
-    OV's ``CumSum`` keeps the input element type, so a bool mask accumulates *as bool*: the running sum
-    saturates at ``True`` and ``cumsum([1, 1, 1, 0, 0])`` comes back ``[1, 1, 1, 1, 1]`` instead of
-    ``[1, 2, 3, 3, 3]``. OPT builds its `position_ids` that way, so every token ends up at position 0.
-    Narrower integer types have the same overflow exposure, so they are widened too.
+    Before OV 2026.5, bool masks accumulated as bool, saturating at ``True`` instead of counting
+    the tokens for OPT position IDs. OV now promotes bool natively, but narrower integer types
+    can still overflow if not widened.
     """
+
+    promote_dtypes = (torch.uint8, torch.int8, torch.int16, torch.int32)
+    if not is_openvino_greater_or_equal("2026.5", accept_dev=True):
+        promote_dtypes += (torch.bool,)
 
     # The axis is passed straight through (positionally, as `dim=`, or as the `axis=` alias longt5
     # uses) — only `dtype` is intercepted.
     def patch(input, *args, dtype=None, **kwargs):
-        if dtype is None and input.dtype in (torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32):
+        if dtype is None and input.dtype in promote_dtypes:
             dtype = torch.int64
         return original(input, *args, dtype=dtype, **kwargs)
 
@@ -1920,12 +1956,10 @@ def _patch_cumsum(original):
 
 @register_patch("openvino", "torch.bincount", "torch.Tensor.bincount")
 def _patch_bincount(original):
-    """Replace ``torch.bincount`` with ``zeros + scatter_add_`` of size ``minlength`` (or input max+1
-    when unknown).
-
-    OV's PyTorch frontend has no ``aten.bincount`` lowering — same shape of fix as
-    ``_patch_histc``. The static output shape ``minlength`` keeps shape inference happy.
-    """
+    """Lower ``bincount`` through scatter-add on older OpenVINO or PyTorch releases."""
+    # OpenVINO 2026.5 can lower the exported ATen op. PyTorch 2.13 fixes its fake tensor output dtype.
+    if is_openvino_greater_or_equal("2026.5", accept_dev=True) and is_torch_greater_or_equal("2.13"):
+        return original
 
     from torch.fx.experimental.symbolic_shapes import guard_or_true
 
@@ -2034,40 +2068,6 @@ def _patch_ifft(original):
 
     def patch(input, n=None, dim=-1, norm=None):
         return _dft(input, n, dim, inverse=True)
-
-    return patch
-
-
-@register_patch("openvino", "torch.fft.fftn")
-def _patch_fftn(original):
-    """Multi-dim FFT decomposed as successive 1-D ``torch.fft.fft`` calls along each ``dim``.
-
-    OV has no ``aten._fft_c2c`` lowering for N-D inputs; the iterative 1-D form composes with
-    our ``_patch_fft`` so each axis is translated cleanly. Affects FNet.
-    """
-
-    def patch(input, s=None, dim=None, norm=None):
-        dims = list(range(input.ndim)) if dim is None else list(dim)
-        sizes = [None] * len(dims) if s is None else list(s)
-        out = input
-        for d, n in zip(dims, sizes):
-            out = torch.fft.fft(out, n=n, dim=d, norm=norm)
-        return out
-
-    return patch
-
-
-@register_patch("openvino", "torch.fft.ifftn")
-def _patch_ifftn(original):
-    """Multi-dim inverse FFT — same decomposition as ``_patch_fftn`` via ``torch.fft.ifft``."""
-
-    def patch(input, s=None, dim=None, norm=None):
-        dims = list(range(input.ndim)) if dim is None else list(dim)
-        sizes = [None] * len(dims) if s is None else list(s)
-        out = input
-        for d, n in zip(dims, sizes):
-            out = torch.fft.ifft(out, n=n, dim=d, norm=norm)
-        return out
 
     return patch
 

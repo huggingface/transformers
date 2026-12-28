@@ -22,6 +22,7 @@ from .core_model_loading import (
     Chunk,
     Concatenate,
     ErnieFuseAndSplitTextVisionExperts,
+    FuseWeightNorm,
     GroupWeightRename,
     Inkling2IndexOffsetWeightRename,
     Inkling2LoopDequantizeExperts,
@@ -50,17 +51,17 @@ _MODEL_TO_CONVERSION_PATTERN = {
     # Mixtral-style MoE
     "minimax": "mixtral",
     "minimax_m2": "mixtral",
+    # Qwen2-style MoE with a DeepSeek-V3.2 indexer
+    "Dots3NoteTextModel": "deepseek_v32",
+    "glm_moe_dsa": "deepseek_v32",
     # Qwen2-style MoE
-    "Dots3NoteTextModel": "qwen2_moe",
     "afmoe": "qwen2_moe",
     "deepseek_v2": "qwen2_moe",
     "deepseek_v3": "qwen2_moe",
-    "deepseek_v32": "qwen2_moe",
     "dots1": "qwen2_moe",
     "ernie4_5_moe": "qwen2_moe",
     "glm4_moe": "qwen2_moe",
     "glm4_moe_lite": "qwen2_moe",
-    "glm_moe_dsa": "qwen2_moe",
     "glm4v_moe": "qwen2_moe",
     "longcat_flash": "qwen2_moe",
     "solar_open": "qwen2_moe",
@@ -121,6 +122,7 @@ _MODEL_TO_CONVERSION_PATTERN = {
     "llava_next_video": "llava_next",
     "llava_onevision": "llava_next",
     "pi05": "pi0",
+    "nemotron_parse_vision": "radio",
     "kolibri1": "bienenelfe1",
     "kolibri1_1": "bienenelfe1_1",
     # class-based mappings
@@ -163,6 +165,9 @@ _MODEL_TO_CONVERSION_PATTERN = {
     "VivitModel": "ViTModel",
     "Dinov2Backbone": "Dinov2Model",
     "Dinov2WithRegistersBackbone": "Dinov2WithRegistersModel",
+    # each half of the YuE2 acoustic tokenizer also loads alone from the full original checkpoint
+    "yue2_acoustic_tokenizer_encoder": "yue2_vae",
+    "yue2_acoustic_tokenizer_decoder": "yue2_vae",
 }
 
 
@@ -233,6 +238,8 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"\.hc_head_fn", ".hc_fn"),
             WeightRenaming(r"\.hc_head_base", ".hc_base"),
             WeightRenaming(r"\.hc_head_scale", ".hc_scale"),
+            # The indexer's head weights live in its selector
+            WeightRenaming(source_patterns=r"indexer\.weights_proj", target_patterns="indexer.selector.weights_proj"),
         ],
         # HY4-VL: text renames come from the scoped `hy_v4_vl_text` mapping after module placement.
         # Vision renames follow `hunyuan_vl`, with only `before_rms` and no image begin/end/sep embeddings.
@@ -525,6 +532,8 @@ def _build_checkpoint_conversion_mapping():
             # and splits the activation in the forward. A plain rename (kept fp8-safe: no weight split, and
             # the prefix also renames the `weight_scale_inv` companion).
             WeightRenaming(source_patterns=r"self_attn\.q_b_proj\.", target_patterns="self_attn.q_gate_proj."),
+            # The indexer's head weights live in its selector
+            WeightRenaming(source_patterns=r"indexer\.weights_proj", target_patterns="indexer.selector.weights_proj"),
         ],
         "gemma4_unified": [
             WeightRenaming(source_patterns=r"vision_embedder\.patch_ln1", target_patterns="embed_vision.patch_ln1"),
@@ -554,6 +563,13 @@ def _build_checkpoint_conversion_mapping():
                 source_patterns="attn.qkv",
                 target_patterns=["attention.q_proj", "attention.k_proj", "attention.v_proj"],
                 operations=[Chunk(dim=0)],
+            ),
+        ],
+        "nemotron_parse": [
+            WeightRenaming(r"model_encoder\.radio_model\.", "radio_model."),
+            WeightRenaming(
+                r"encoder\.(conv1|layer_norm1|conv2|layer_norm2|sum_proj|layer_norm3)\.",
+                r"encoder.multi_modal_projector.\1.",
             ),
         ],
         "NemotronH_Omni_Reasoning_V3": [
@@ -810,7 +826,7 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(source_patterns=r"\.attn_sink", target_patterns=r".sinks"),
             WeightRenaming(
                 source_patterns=r"\.indexer\.weights_proj\.",
-                target_patterns=r"\.compressor\.indexer\.scorer\.weights_proj\.",
+                target_patterns=r"\.compressor\.indexer\.selector\.weights_proj\.",
             ),
             WeightRenaming(source_patterns=r"\.indexer\.wq_b\.", target_patterns=r"\.compressor\.indexer\.q_b_proj\."),
             WeightRenaming(source_patterns=r"\.norm\.", target_patterns=r"\.kv_norm\."),
@@ -841,6 +857,8 @@ def _build_checkpoint_conversion_mapping():
             ),
         ],
         "glm5_next": [
+            # The indexer's head weights live in its selector
+            WeightRenaming(source_patterns=r"indexer\.weights_proj", target_patterns="indexer.selector.weights_proj"),
             WeightRenaming(
                 source_patterns=r"self_attn\.f_a_proj\.",
                 target_patterns=r"self_attn.forget_gate.f_a_proj.",
@@ -1688,6 +1706,64 @@ def _build_checkpoint_conversion_mapping():
                 operations=[MergeModulelist(dim=0)],
             ),
         ],
+        # Zyphra/ZONOS3-Mini keys: speaker encoder at the top level, attention residual queries named after the
+        # original depth router
+        "zonos3_mini": [
+            WeightRenaming(r"^speaker_encoder\.", "model.speaker_encoder."),
+            WeightRenaming(r"depth_queries", "attention_residual_queries"),
+            # Query and key projections: saved for interleaved RoPE, the model uses rotate-half
+            WeightConverter(
+                source_patterns=r"self_attn\.q_proj\.weight",
+                target_patterns="self_attn.q_proj.weight",
+                operations=[PermuteForRope()],
+            ),
+            WeightConverter(
+                source_patterns=r"self_attn\.k_proj\.weight",
+                target_patterns="self_attn.k_proj.weight",
+                operations=[PermuteForRope()],
+            ),
+        ],
+        # Zyphra/ZONOS3-Small keys: heads, audio encoder and projector under the original names
+        "zonos3_small": [
+            WeightRenaming(r"depth_queries", "attention_residual_queries"),
+            WeightRenaming(r"embeddings\.embed_tokens\.", "embed_tokens."),
+            WeightRenaming(r"embeddings\.embed_audio_tokens\.", "embed_audio_tokens.embed_audio_tokens."),
+            WeightRenaming(r"^lm_head\.", "audio_lm_head."),
+            WeightRenaming(r"^text_lm_head\.", "lm_head."),
+            WeightRenaming(r"refcomp_projection\.", "audio_projector.latents_proj."),
+            WeightRenaming(r"refcomp_transformer\.proj1\.", "audio_projector.linear_1."),
+            WeightRenaming(r"refcomp_transformer\.proj2\.", "audio_projector.linear_2."),
+            WeightRenaming(r"refcomp_transformer\.in_norm\.", "audio_tower.input_norm."),
+            WeightRenaming(r"refcomp_transformer\.w_in\.", "audio_tower.input_proj."),
+            WeightRenaming(r"refcomp_transformer\.out_norm\.", "audio_tower.norm."),
+            WeightRenaming(r"refcomp_transformer\.layers\.", "audio_tower.layers."),
+            WeightRenaming(r"\.wo\.", ".attention.o_proj."),
+            WeightRenaming(r"\.temp", ".attention.temperature"),
+            WeightRenaming(r"\.w2\.", ".feed_forward.down_proj."),
+            # Audio encoder: fused query / key / value rows (query and key saved for interleaved RoPE) and fused up /
+            # gate rows
+            WeightConverter(
+                source_patterns="wqkv",
+                target_patterns=["attention.q_proj", "attention.k_proj", "attention.v_proj"],
+                operations=[Chunk(dim=0), PermuteForRope(permute_layer_names=["q_proj", "k_proj"])],
+            ),
+            WeightConverter(
+                source_patterns="w13",
+                target_patterns=["feed_forward.up_proj", "feed_forward.gate_proj"],
+                operations=[Chunk(dim=0)],
+            ),
+            # Query and key projections: saved for interleaved RoPE, the model uses rotate-half
+            WeightConverter(
+                source_patterns=r"self_attn\.q_proj\.weight",
+                target_patterns="self_attn.q_proj.weight",
+                operations=[PermuteForRope()],
+            ),
+            WeightConverter(
+                source_patterns=r"self_attn\.k_proj\.weight",
+                target_patterns="self_attn.k_proj.weight",
+                operations=[PermuteForRope()],
+            ),
+        ],
         "liquid_codec": [
             # released keys: backbones under `lfm.`, STFT ends at top level, quantizer projections under `fsq.`
             WeightRenaming(source_patterns=r"^_frontend\.out\.", target_patterns="encoder.subsampler.out_proj."),
@@ -2458,6 +2534,48 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"^head\.decoder\.", "lm_head."),
             WeightRenaming(r"^head\.", "projection_head."),
         ],
+        "yue2_vae": [
+            WeightRenaming(
+                r"^(encoder\.layers\.[1-6]\.layers\.[0-2]|decoder\.layers\.[1-6]\.layers\.[2-4])\.layers\.0\.",
+                r"^\1.snake1.",
+            ),
+            WeightRenaming(
+                r"^(encoder\.layers\.[1-6]\.layers\.[0-2]|decoder\.layers\.[1-6]\.layers\.[2-4])\.layers\.1\.",
+                r"^\1.conv1.",
+            ),
+            WeightRenaming(
+                r"^(encoder\.layers\.[1-6]\.layers\.[0-2]|decoder\.layers\.[1-6]\.layers\.[2-4])\.layers\.2\.",
+                r"^\1.snake2.",
+            ),
+            WeightRenaming(
+                r"^(encoder\.layers\.[1-6]\.layers\.[0-2]|decoder\.layers\.[1-6]\.layers\.[2-4])\.layers\.3\.",
+                r"^\1.conv2.",
+            ),
+            WeightRenaming(r"^(encoder\.layers\.[1-6])\.layers\.0\.", r"^\1.res_unit1."),
+            WeightRenaming(r"^(encoder\.layers\.[1-6])\.layers\.1\.", r"^\1.res_unit2."),
+            WeightRenaming(r"^(encoder\.layers\.[1-6])\.layers\.2\.", r"^\1.res_unit3."),
+            WeightRenaming(r"^(encoder\.layers\.[1-6])\.layers\.3\.", r"^\1.snake1."),
+            WeightRenaming(r"^(encoder\.layers\.[1-6])\.layers\.4\.", r"^\1.conv1."),
+            WeightRenaming(r"^(decoder\.layers\.[1-6])\.layers\.0\.", r"^\1.snake1."),
+            WeightRenaming(r"^(decoder\.layers\.[1-6])\.layers\.1\.", r"^\1.conv_t1."),
+            WeightRenaming(r"^(decoder\.layers\.[1-6])\.layers\.2\.", r"^\1.res_unit1."),
+            WeightRenaming(r"^(decoder\.layers\.[1-6])\.layers\.3\.", r"^\1.res_unit2."),
+            WeightRenaming(r"^(decoder\.layers\.[1-6])\.layers\.4\.", r"^\1.res_unit3."),
+            WeightRenaming(r"^(encoder|decoder)\.layers\.0\.", r"^\1.conv1."),
+            WeightRenaming(r"^(encoder|decoder)\.layers\.1\.", r"^\1.block.0."),
+            WeightRenaming(r"^(encoder|decoder)\.layers\.2\.", r"^\1.block.1."),
+            WeightRenaming(r"^(encoder|decoder)\.layers\.3\.", r"^\1.block.2."),
+            WeightRenaming(r"^(encoder|decoder)\.layers\.4\.", r"^\1.block.3."),
+            WeightRenaming(r"^(encoder|decoder)\.layers\.5\.", r"^\1.block.4."),
+            WeightRenaming(r"^(encoder|decoder)\.layers\.6\.", r"^\1.block.5."),
+            WeightRenaming(r"^(encoder|decoder)\.layers\.7\.", r"^\1.snake1."),
+            WeightRenaming(r"^(encoder|decoder)\.layers\.8\.", r"^\1.conv2."),
+            WeightConverter(
+                ["parametrizations.weight.original0", "parametrizations.weight.original1"],
+                "weight",
+                operations=[FuseWeightNorm()],
+            ),
+        ],
     }
 
     mapping["Tipsv2DptForNormalEstimation"] = [
@@ -2512,6 +2630,11 @@ def _build_checkpoint_conversion_mapping():
 
     mapping["kimi_k25"] += mapping["qwen2_moe"].copy()
 
+    mapping["deepseek_v32"] = mapping["qwen2_moe"].copy()
+    mapping["deepseek_v32"].append(
+        # The indexer's head weights live in its selector
+        WeightRenaming(source_patterns=r"indexer\.weights_proj", target_patterns="indexer.selector.weights_proj")
+    )
     mapping["minicpm5_moe"] = mapping["qwen2_moe"].copy()
     mapping["minicpm5_moe"].append(
         WeightRenaming(source_patterns="self_attn.q_proj", target_patterns="self_attn.q_gate_proj")
@@ -2871,7 +2994,7 @@ def _build_checkpoint_conversion_mapping():
         ),
     ]
     mapping["mistral_large4_text"] = [
-        # Rename attention modules (the indexer keeps wk, wq_b, and weights_proj)
+        # Rename attention modules (the indexer keeps wk and wq_b)
         WeightRenaming(r"\.attention\.", r"\.self_attn\."),
         WeightRenaming(r"\.wq\.", ".q_proj."),
         WeightRenaming(r"\.wkv_a_with_mqa\.", r"\.kv_a_proj_with_mqa\."),
@@ -2888,6 +3011,8 @@ def _build_checkpoint_conversion_mapping():
         # Rename softmax scaling module
         WeightRenaming(r"\.ssmax_scaling.s", r"\.softmax_scaling.scale"),
         WeightRenaming(r"\.ssmax_scaling.b", r"\.softmax_scaling.bias"),
+        # The indexer's head weights live in its selector
+        WeightRenaming(source_patterns=r"indexer\.weights_proj", target_patterns="indexer.selector.weights_proj"),
         # Concatenate w1 (gate) and w3 (up) weights into a single weight and merge across experts
         WeightConverter(
             source_patterns=[r"\.experts.*.w1.weight", r"\.experts.*.w3.weight"],

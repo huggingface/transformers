@@ -434,8 +434,8 @@ class Kosmos2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
         model = Kosmos2Model.from_pretrained(model_name)
         self.assertIsNotNone(model)
 
-    @pytest.mark.generate
     @parameterized.expand([("greedy", 1), ("beam search", 2)])
+    @pytest.mark.generate
     def test_generate_from_inputs_embeds(self, _, num_beams):
         """Tests that we can generate from `inputs_embeds` instead of `input_ids` in LLMs, VLMs, etc"""
         # NOTE: overwritten because Kosmos with ids prepares position ids differently from embeds

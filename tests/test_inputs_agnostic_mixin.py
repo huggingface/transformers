@@ -750,10 +750,11 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
                     " `persistent=False`",
                 )
 
-    def test_can_load_ignoring_mismatched_shapes(self):
-        if not self.test_mismatched_shapes:
-            self.skipTest(reason="test_mismatched_shapes is set to False")
-
+    def test_can_load_classifier_ignoring_mismatched_shapes(self):
+        """
+        Tests that models with a classifier head can be loaded
+        without error if ignoring_mismatched_shapes=True is set.
+        """
         # Set seed for deterministic weight initialization
         set_seed(42)
 
@@ -1535,6 +1536,13 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
                         m.gradient_checkpointing, f"Module {n} does not have gradient_checkpointing set to False"
                     )
 
+            model.activation_checkpointing_enable()
+            num_hooks = len(getattr(model, "_require_grads_hooks", []))
+            model.activation_checkpointing_enable()
+            self.assertEqual(len(getattr(model, "_require_grads_hooks", [])), num_hooks)
+            model.activation_checkpointing_disable()
+            self.assertFalse(getattr(model, "_require_grads_hooks", None))
+
     def test_peft_gradient_checkpointing_enable_disable(self):
         config = self.model_tester.get_config()
 
@@ -2249,6 +2257,7 @@ class SetupSanityTesterMixin(ModelTesterHost):
             "LaraMiniModelTest": 3,  # One layer per token mixer: ["linear_attention", "sliding_attention", "full_attention"]
             "BambaModelTest": 4,  # Fix for SDPA tests, force at least 4 layers
             "GraniteMoeHybridModelTest": 4,  # Fix for SDPA tests, force at least 4 layers
+            "Zonos3SmallForConditionalGenerationTest": 4,  # linear and full attention layers with dense and sparse MLPs, attention residual blocks spanning layers
         }
         target_num_hidden_layers = exceptional_num_hidden_layers.get(type(self).__name__, 2)
 

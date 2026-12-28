@@ -938,6 +938,20 @@ class TrainerStepCountingTest(TestCasePlus):
             new_train_loss = log_history[-1]["train_loss"]
             self.assertAlmostEqual(train_loss, new_train_loss, places=4)
 
+    def test_training_loss_not_rescaled_in_place(self):
+        """`sqrt` saves its output for backward, so the trainer must not rescale the loss in place
+
+        regression test for: https://github.com/huggingface/transformers/pull/52001
+        """
+
+        def rmse_loss(outputs, labels, num_items_in_batch=None):
+            return (outputs[0] - labels).pow(2).sum().div(num_items_in_batch).sqrt()
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            trainer = get_regression_trainer(max_steps=1, output_dir=tmp_dir)
+            trainer.compute_loss_func = rmse_loss
+            trainer.train()
+
     def test_number_of_steps_in_training(self):
         # Regular training has n_epochs * len(train_dl) steps
         tmp_dir = self.get_auto_remove_tmp_dir()

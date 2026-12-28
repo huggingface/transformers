@@ -198,7 +198,7 @@ class Gemma3Vision2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Gemma3Vision2TextModelTest(VLMModelTest, unittest.TestCase):
+class Gemma3Vision2TextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Gemma3Vision2TextModelTester
 
     test_missing_keys = False

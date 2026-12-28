@@ -37,6 +37,7 @@ from transformers.testing_utils import (
 )
 
 from ..._helpers import floats_tensor, ids_tensor
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -125,7 +126,7 @@ class Qwen3VLVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Qwen3VLModelTest(VLMModelTest, unittest.TestCase):
+class Qwen3VLModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen3VLVisionText2TextModelTester
 
     @pytest.mark.xfail(reason="This architecture seems to not compute gradients for some layer.")

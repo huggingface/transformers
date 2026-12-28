@@ -67,6 +67,7 @@ CONFIG_CLASSES_TO_IGNORE_FOR_DOCSTRING_CHECKPOINT_CHECK = {
     "PocketTTSAudioTokenizerEncoderConfig",
     "PocketTTSAudioTokenizerDecoderConfig",
     "WavTokenizerEncoderConfig",
+    "Zonos3SmallAudioEncoderConfig",
 }
 
 

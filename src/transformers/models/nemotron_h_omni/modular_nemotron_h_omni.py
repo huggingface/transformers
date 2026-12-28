@@ -31,7 +31,7 @@ from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, loggi
 from ...utils.deprecation import deprecate_kwarg
 from ..auto import AutoModel, AutoModelForCausalLM
 from ..internvl.modeling_internvl import InternVLMultiModalProjector
-from ..nemotron_h.modeling_nemotron_h import NemotronHRMSNorm
+from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
 from .configuration_nemotron_h_omni import NemotronH_Omni_Reasoning_V3_Config
 
 
@@ -41,7 +41,7 @@ logger = logging.get_logger(__name__)
 __all__ = ["NemotronH_Omni_Reasoning_V3PreTrainedModel", "NemotronH_Omni_Reasoning_V3"]
 
 
-class NemotronH_Omni_RMSNorm(NemotronHRMSNorm):
+class NemotronH_Omni_RMSNorm(Olmo2RMSNorm):
     pass
 
 
@@ -320,10 +320,13 @@ class NemotronH_Omni_Reasoning_V3(NemotronH_Omni_Reasoning_V3PreTrainedModel, Ge
     ) -> dict[str, dict]:
         # override -> video placeholders reuse the image token, so both modalities count `image_token_id`
         def repeat_tensor_or_list(inputs: list | torch.Tensor, repeat_times: int):
-            # interleaving on the first dim matches `input_ids.repeat_interleave` on the batch dim
+            # Each expanded text sample needs the whole image group: [A, B] -> [A, B, A, B].
+            # Interleaving individual images would give [A, A, B, B] and break the placeholder order.
             if isinstance(inputs, torch.Tensor):
-                return inputs.repeat_interleave(repeat_times, dim=0)
-            return [beam_entry for entry in inputs for beam_entry in [entry] * repeat_times]
+                return inputs.repeat((repeat_times,) + (1,) * (inputs.ndim - 1))
+            else:
+                # List of `bs` length where each entry is a tensor (seqlen, dim) is also repeat interleaved
+                return list(inputs) * repeat_times
 
         for modality in ["image", "video"]:
             modality_outputs = mm_encoder_output.get(modality)

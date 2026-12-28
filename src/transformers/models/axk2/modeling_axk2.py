@@ -83,7 +83,7 @@ class AXK2GateMLP(nn.Module):
         return hidden_states
 
 
-class AXK2GatedRMSNorm(nn.Module):
+class AXK2RMSNormGated(nn.Module):
     """RMSNorm followed by a low-rank input-dependent sigmoid gate (Megatron `GatedNormWrapper`):
 
     y = RMSNorm(x)
@@ -144,6 +144,99 @@ class AXK2RotaryEmbedding(nn.Module):
         sin = emb.sin() * self.attention_scaling
 
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
+
+
+def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
+    """Select the highest-scoring entries, returning -1 for masked selections."""
+    k = min(budget, scores.shape[-1])
+    if deterministic:
+        top_scores, indices = scores.sort(dim=-1, descending=True, stable=True)
+        top_scores, indices = top_scores[..., :k], indices[..., :k]
+    else:
+        top_scores, indices = scores.topk(k, dim=-1)
+
+    return indices.masked_fill(top_scores == float("-inf"), -1)
+
+
+def select_indexer_tokens(
+    scores: torch.Tensor,
+    attention_mask: torch.Tensor,
+    budget: int,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    """
+    Select causal tokens, accounting for padding and packed sequence boundaries.
+
+    The budget counts tokens, and selected valid-token ranks are converted into physical KV indices.
+
+    Example with budget=2:
+        Tokens:                     [PAD, A, B, PAD, C, D, E]
+        Cumulative mask:            [0, 0, 1, 2, 2, 3, 4, 5]
+        Selected tokens:            [C, D]
+        Valid-token ranks in mask:  [2, 3]
+        Physical indices:           [4, 5]
+
+    Finally, we pad unavailable token selections with -1 to keep uniform shapes.
+    """
+    attention_mask = torch.atleast_2d(attention_mask)
+    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+
+    # A jump in the counts marks a new packed sequence
+    first_token = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
+
+    # Only causal tokens belonging to the current sequence are visible
+    candidates = torch.arange(scores.shape[-1], device=scores.device)
+    invalid = (candidates < first_token) | (candidates >= query_counts)
+    scores = scores.masked_fill(invalid, float("-inf"))
+
+    indices = select_topk_indices(scores, budget)
+
+    if indices.shape[-1] < budget:
+        indices = F.pad(indices, (0, budget - indices.shape[-1]), value=-1)
+
+    # Convert ranks into KV indices
+    return (
+        torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
+        - 1  # boundary
+        + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
+    )
+
+
+class AXK2IndexerSelector(nn.Module):
+    """
+    Scores the indexer keys against each query and selects the top-k tokens.
+
+    The scoring logic computes:
+        index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,t,:])))
+    """
+
+    def __init__(self, config: "AXK2Config"):
+        super().__init__()
+        self.n_heads: int = config.index_n_heads
+        self.index_topk: int = config.index_topk
+        self.softmax_scale = config.index_head_dim**-0.5
+        self.weights_proj = nn.Linear(config.hidden_size, self.n_heads, bias=False)
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
+        scores = F.relu(scores * self.softmax_scale)
+
+        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
+        weights = weights * self.n_heads**-0.5
+        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
+
+        # Convert selection back to its token indices
+        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
 
 
 def rotate_half(x):
@@ -222,64 +315,6 @@ def prepare_indexer_keys(
     return compacted
 
 
-def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
-    """Select the highest-scoring entries, returning -1 for masked selections."""
-    k = min(budget, scores.shape[-1])
-    if deterministic:
-        top_scores, indices = scores.sort(dim=-1, descending=True, stable=True)
-        top_scores, indices = top_scores[..., :k], indices[..., :k]
-    else:
-        top_scores, indices = scores.topk(k, dim=-1)
-
-    return indices.masked_fill(top_scores == float("-inf"), -1)
-
-
-def select_indexer_tokens(
-    scores: torch.Tensor,
-    attention_mask: torch.Tensor,
-    budget: int,
-    **kwargs: Unpack[TransformersKwargs],
-) -> torch.Tensor:
-    """
-    Select causal tokens, accounting for padding and packed sequence boundaries.
-
-    The budget counts tokens, and selected valid-token ranks are converted into physical KV indices.
-
-    Example with budget=2:
-        Tokens:                     [PAD, A, B, PAD, C, D, E]
-        Cumulative mask:            [0, 0, 1, 2, 2, 3, 4, 5]
-        Selected tokens:            [C, D]
-        Valid-token ranks in mask:  [2, 3]
-        Physical indices:           [4, 5]
-
-    Finally, we pad unavailable token selections with -1 to keep uniform shapes.
-    """
-    attention_mask = torch.atleast_2d(attention_mask)
-    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
-    increments = counts.diff(dim=1)
-    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
-
-    # A jump in the counts marks a new packed sequence
-    first_token = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
-
-    # Only causal tokens belonging to the current sequence are visible
-    candidates = torch.arange(scores.shape[-1], device=scores.device)
-    invalid = (candidates < first_token) | (candidates >= query_counts)
-    scores = scores.masked_fill(invalid, float("-inf"))
-
-    indices = select_topk_indices(scores, budget)
-
-    if indices.shape[-1] < budget:
-        indices = F.pad(indices, (0, budget - indices.shape[-1]), value=-1)
-
-    # Convert ranks into KV indices
-    return (
-        torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
-        - 1  # boundary
-        + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
-    )
-
-
 class AXK2Indexer(nn.Module):
     """
     DeepSeek Sparse Attention (DSA) indexer for selecting top-k tokens.
@@ -308,8 +343,7 @@ class AXK2Indexer(nn.Module):
         self.wq_b = nn.Linear(self.q_lora_rank, self.n_heads * self.head_dim, bias=False)
         self.wk = nn.Linear(self.hidden_size, self.head_dim, bias=False)
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
-        self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False)
-        self.softmax_scale = self.head_dim**-0.5
+        self.selector = AXK2IndexerSelector(config)
 
     @torch.no_grad()
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -365,16 +399,7 @@ class AXK2Indexer(nn.Module):
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
-        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
-        scores = F.relu(scores * self.softmax_scale)
-
-        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
-        weights = weights * self.n_heads**-0.5
-        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
-
-        # Convert selection back to its token indices
-        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
+        return self.selector(q, k, hidden_states, attention_mask, **kwargs)
 
 
 class AXK2TopkRouter(nn.Module):
@@ -744,9 +769,9 @@ class AXK2DecoderLayer(GradientCheckpointingLayer):
         self.self_attn = AXK2Attention(config, layer_idx)
 
         self.mlp = AXK2MoE(config) if config.mlp_layer_types[layer_idx] == "sparse" else AXK2MLP(config)
-        self.input_layernorm = AXK2GatedRMSNorm(config)
+        self.input_layernorm = AXK2RMSNormGated(config)
         self.post_attention_layernorm = (
-            AXK2GatedRMSNorm(config)
+            AXK2RMSNormGated(config)
             if config.mlp_layer_types[layer_idx] == "sparse"
             else AXK2RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         )
@@ -803,7 +828,7 @@ class AXK2PreTrainedModel(PreTrainedModel):
     }
     _keep_in_fp32_modules_strict = ["e_score_correction_bias", "gate.weight"]
     _keys_to_ignore_on_load_unexpected = ["inv_freq"]
-    _keep_in_fp32_modules = ["indexer.weights_proj"]
+    _keep_in_fp32_modules = ["indexer.selector.weights_proj"]
 
     def _init_weights(self, module):
         super()._init_weights(module)

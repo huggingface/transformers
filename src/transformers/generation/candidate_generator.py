@@ -554,10 +554,8 @@ class AssistedCandidateGeneratorDifferentTokenizers(AssistedCandidateGenerator):
         self.assistant_kwargs["cache"] = assistant_output.cache
         self.prev_assistant_ids = assistant_output.sequences
 
-        # Keep track of the last drafted length to rollback the Cache
-        self._last_ids_length = (
-            input_ids.shape[-1] if self.prev_target_ids_len >= new_target_ids.shape[1] else new_target_ids.shape[-1]
-        )
+        # Keep track of the last drafted length to rollback the Cache, in assistant tokens like the Cache itself
+        self._last_ids_length = assistant_output.sequences.shape[-1]
 
         if self.prev_target_ids_len >= new_target_ids.shape[1]:
             return input_ids, None
@@ -570,7 +568,9 @@ class AssistedCandidateGeneratorDifferentTokenizers(AssistedCandidateGenerator):
             "source_tokenizer": self.target_tokenizer,
             "destination_tokenizer": self.assistant_tokenizer,
         }
-        num_extra_tokens_to_remove = 0
+        # The cache holds all the previous assistant ids but the last one. Clone them, as `self.prev_assistant_ids` can
+        # be overwritten in place below
+        cached_ids = self.prev_assistant_ids[:, :-1].clone() if self.prev_assistant_ids is not None else None
 
         if self.prev_assistant_ids is not None and self.prev_target_ids_len > self.target_lookbehind:
             # input_ids contains all target prompt input ids and some new target input ids
@@ -597,8 +597,6 @@ class AssistedCandidateGeneratorDifferentTokenizers(AssistedCandidateGenerator):
                         assistant_input_ids = assistant_input_ids[:, :-discrepancy_length_diff]
                         assistant_input_ids[:, -discrepancy_only.shape[1] :] = discrepancy_only
 
-                    num_extra_tokens_to_remove = discrepancy_length
-
                 if new_tokens_only.shape[1] > 0:
                     assistant_input_ids = torch.cat([assistant_input_ids, new_tokens_only], dim=-1)
             else:
@@ -607,6 +605,15 @@ class AssistedCandidateGeneratorDifferentTokenizers(AssistedCandidateGenerator):
         else:
             assistant_input_ids = self.convert_source_tokens_to_target_tokens(input_ids, **convert_kwargs)
             self.prev_target_ids_len = input_ids.shape[1]
+
+        # The new ids are re-encoded from the target ids, so they can differ from the cached ids even before the first
+        # rejected candidate. Only their common prefix stays in the cache, and the last new id is always fed to the model
+        num_extra_tokens_to_remove = 0
+        if cached_ids is not None:
+            length = min(cached_ids.shape[-1], assistant_input_ids.shape[-1] - 1)
+            is_different = cached_ids[0, :length] != assistant_input_ids[0, :length]
+            num_cached_ids_to_keep = int((is_different.cumsum(dim=-1) < 1).sum())
+            num_extra_tokens_to_remove = assistant_input_ids.shape[-1] - 1 - num_cached_ids_to_keep
 
         return assistant_input_ids, num_extra_tokens_to_remove
 
@@ -955,13 +962,13 @@ class UniversalSpeculativeDecodingGenerator(AssistedCandidateGeneratorDifferentT
         Simplified version of get_candidates that uses the translator cache for token conversion.
         """
         target_input_ids = input_ids.to(self.assistant_model.device)
-        assistant_input_ids, num_added_tokens = self._prepare_assistant_input_ids(target_input_ids)
+        assistant_input_ids, num_extra_tokens_to_remove = self._prepare_assistant_input_ids(target_input_ids)
         min_new_tokens, max_new_tokens = self._calculate_new_tokens(target_input_ids)
 
         if max_new_tokens == 0:
             return input_ids, None
 
-        self._update_past_and_masks(assistant_input_ids)
+        self._update_past_and_masks(assistant_input_ids, num_extra_tokens_to_remove)
         generation_args = self._prepare_generation_args(assistant_input_ids, min_new_tokens, max_new_tokens)
 
         # Ensure scores are returned
@@ -980,12 +987,14 @@ class UniversalSpeculativeDecodingGenerator(AssistedCandidateGeneratorDifferentT
         self._target_seq_len_with_candidates = target_candidate_ids.shape[-1]
         target_candidate_logits = self._atm_translator.get_target_logits(assistant_candidate_logits)
 
-        # Keep track of the last drafted length to rollback the Cache
-        self._last_ids_length = target_candidate_ids.shape[-1]
+        # Keep track of the last drafted length to rollback the Cache, in assistant tokens like the Cache itself
+        self._last_ids_length = self._prev_assistant_ids.shape[-1]
 
         return target_candidate_ids, target_candidate_logits
 
-    def _update_past_and_masks(self, assistant_input_ids: torch.LongTensor) -> bool:
+    def _update_past_and_masks(
+        self, assistant_input_ids: torch.LongTensor, num_extra_tokens_to_remove: int = 0
+    ) -> bool:
         if self._prev_assistant_ids is None:
             # Prepare attention mask for the first generation.
             # For subsequent generations, the attention mask is updated in super()_update_past_and_masks.
@@ -995,7 +1004,7 @@ class UniversalSpeculativeDecodingGenerator(AssistedCandidateGeneratorDifferentT
             self.assistant_kwargs = _prepare_position_ids(
                 self.assistant_kwargs, assistant_input_ids.shape[-1], self.assistant_model.config.is_encoder_decoder
             )
-        return super()._update_past_and_masks(assistant_input_ids)
+        return super()._update_past_and_masks(assistant_input_ids, num_extra_tokens_to_remove)
 
     def _prepare_assistant_input_ids(self, target_input_ids: torch.LongTensor) -> torch.LongTensor:
         """
@@ -1035,7 +1044,9 @@ class UniversalSpeculativeDecodingGenerator(AssistedCandidateGeneratorDifferentT
             assistant_input_ids = torch.cat([self._prev_assistant_ids, assistant_new_ids], dim=-1)
         assistant_input_ids = assistant_input_ids.to(dtype=torch.long)
         self._atm_translator.unmap_input_ids()
-        return assistant_input_ids, len(assistant_new_ids[0])
+        # The new target token can be several assistant tokens: all of them but one are extra tokens to remove
+        num_extra_tokens_to_remove = max(assistant_new_ids.shape[-1] - 1, 0)
+        return assistant_input_ids, num_extra_tokens_to_remove
 
 
 class PromptLookupCandidateGenerator(CandidateGenerator):
@@ -1120,7 +1131,8 @@ class PromptLookupCandidateGenerator(CandidateGenerator):
             for idx in match_indices:
                 start_idx = idx + ngram_size
                 end_idx = start_idx + self.num_output_tokens
-                end_idx = min(end_idx, input_length, self.max_length)
+                # Draft at most `max_length - input_length - 1` tokens: the target model adds one more
+                end_idx = min(end_idx, input_length, start_idx + self.max_length - input_length - 1)
 
                 if start_idx < end_idx:
                     chosen_ids = input_ids[0, start_idx:end_idx]
@@ -1442,6 +1454,7 @@ class MTPCandidateGenerator(CandidateGenerator):
         # Save those to know how to decode mtp tokens
         self.do_sample = generation_config.do_sample
         self.logits_processor = logits_processor
+        self.main_model_max_length = generation_config.max_length
 
         self.is_main_model_prefill = True
 
@@ -1458,6 +1471,11 @@ class MTPCandidateGenerator(CandidateGenerator):
         # main model's outputs here to get the candidates, we skip the first loop to allow the main model to get the outputs
         # (this is because usually `get_candidates` is called first in the main `_assisted_decoding` loop)
         if is_first_iteration:
+            return input_ids, None
+
+        # Early exit if we cannot generate new tokens
+        max_new_tokens = self.main_model_max_length - input_ids.shape[1] - 1
+        if max_new_tokens <= 0:
             return input_ids, None
 
         # Make sure we correctly collected all the main model outputs we needed
@@ -1530,6 +1548,11 @@ class MTPCandidateGenerator(CandidateGenerator):
 
         # Once we arrive here the first time, it's no longer the case
         self.is_main_model_prefill = False
+
+        # Slice to return only candidates up to the max length
+        candidate_ids = candidate_ids[:, :max_new_tokens]
+        if candidate_logits is not None:
+            candidate_logits = candidate_logits[:, :max_new_tokens]
 
         # cat everything back together (we need to return the full ids here)
         candidate_ids = torch.cat([input_ids, candidate_ids], dim=-1)
@@ -1634,8 +1657,8 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
         if is_first_iteration:
             return input_ids, None
 
-        # Early exit if we cannot generate new tokens.
-        max_new_tokens = min(int(self.block_size), self.main_model_max_length - input_ids.shape[1] - 1)
+        # Early exit if we cannot generate new tokens
+        max_new_tokens = self.main_model_max_length - input_ids.shape[1] - 1
         if max_new_tokens <= 0:
             return input_ids, None
 
@@ -1696,7 +1719,8 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
         self.is_main_model_prefill = False
 
         candidate_logits = self.main_model_output_embeddings(
-            outputs.last_hidden_state[:, 1:].to(self.main_model_output_embeddings.weight.device)
+            # Slice to return only candidates up to the max length
+            outputs.last_hidden_state[:, 1 : max_new_tokens + 1].to(self.main_model_output_embeddings.weight.device)
         ).to(input_ids.device)
 
         # Potentially allow some logits manipulation and sampling - in this case we need to loop over new tokens to correctly apply processors
