@@ -27,6 +27,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -42,12 +43,19 @@ from transformers import (
     TrainingArguments,
     is_torch_available,
 )
-from transformers.integrations.integration_utils import KubeflowCallback, SwanLabCallback, TrackioCallback
-from transformers.testing_utils import require_ipython, require_torch
+from transformers.integrations.integration_utils import (
+    KubeflowCallback,
+    SwanLabCallback,
+    TrackioCallback,
+    save_model_architecture_to_file,
+)
+from transformers.testing_utils import require_ipython, require_peft, require_torch
 from transformers.trainer_callback import CallbackHandler, ExportableState, TrainerControl
 
 
 if is_torch_available():
+    from torch import nn
+
     from transformers.trainer import DEFAULT_CALLBACKS, TRAINER_STATE_NAME
 
     from .trainer_test_utils import RegressionDataset, RegressionModelConfig, RegressionPreTrainedModel
@@ -739,6 +747,29 @@ class TrainerStateTest(unittest.TestCase):
         self.assertEqual(state.logging_steps, 10)
         self.assertEqual(state.eval_steps, 20)
         self.assertEqual(state.save_steps, 50)
+
+
+@require_torch
+class WandbCallbackTest(unittest.TestCase):
+    @require_peft
+    def test_save_peft_model_architecture(self):
+        from peft import LoraConfig, get_peft_model
+
+        model = nn.Sequential(nn.Linear(4, 4))
+        wrapped = get_peft_model(model, LoraConfig(r=2, target_modules=["0"]))
+
+        with tempfile.TemporaryDirectory() as output_dir:
+            save_model_architecture_to_file(wrapped, output_dir)
+            self.assertEqual(Path(output_dir, "model_architecture.txt").read_text(), f"{model}\n")
+
+    def test_save_custom_model_architecture(self):
+        model = nn.Module()
+        model.base_model = nn.Linear(4, 4)
+        model.head = nn.Linear(4, 1)
+
+        with tempfile.TemporaryDirectory() as output_dir:
+            save_model_architecture_to_file(model, output_dir)
+            self.assertEqual(Path(output_dir, "model_architecture.txt").read_text(), f"{model}\n")
 
 
 class SwanLabCallbackTest(unittest.TestCase):
