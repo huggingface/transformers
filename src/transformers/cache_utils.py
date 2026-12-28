@@ -953,25 +953,20 @@ class BaseQuantizedLayer(DynamicLayer):
 
     def batch_repeat_interleave(self, repeats: int) -> None:
         """Repeat the cache `repeats` times in the batch dimension."""
-        if not self.is_initialized or self.get_seq_length() == 0:
+        if self.get_seq_length() == 0:
             return
         beam_idx = torch.arange(self._batch_size, device=self.device).repeat_interleave(repeats)
         self.reorder_cache(beam_idx)
 
     def batch_select_indices(self, indices: torch.Tensor) -> None:
         """Only keep the `indices` in the batch dimension of the cache."""
-        if not self.is_initialized or self.get_seq_length() == 0:
+        if self.get_seq_length() == 0:
             return
-        if not isinstance(indices, torch.Tensor):
-            indices = torch.tensor(indices, device=self.device)
-        else:
+        if isinstance(indices, torch.Tensor):
             indices = indices.to(self.device)
-        if indices.dtype == torch.bool:
-            indices = indices.nonzero(as_tuple=False).squeeze(-1)
-        else:
-            indices = indices.to(torch.long)
-            indices = torch.where(indices < 0, indices + self._batch_size, indices)
-        self.reorder_cache(indices)
+        # Index row numbers like DynamicLayer indexes its states, including masks and negative indices.
+        batch_indices = torch.arange(self._batch_size, device=self.device)
+        self.reorder_cache(batch_indices[indices, ...])
 
     def get_seq_length(self) -> int:
         """Returns the sequence length of the cached states."""

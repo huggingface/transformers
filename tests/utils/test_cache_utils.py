@@ -254,103 +254,59 @@ class CacheTest(unittest.TestCase):
             torch.testing.assert_close(values, expected, rtol=0, atol=atol)
 
     @parameterized.expand(["quanto", "fp8", "residual_mock"])
-    def test_quantized_layer_batch_repeat_and_select(self, backend):
-        """
-        `batch_repeat_interleave` and `batch_select_indices` must operate on the quantized states (and pending reorder
-        for `QuantizedLayer` subclasses), not only the residual `self.keys`/`self.values` buffer inherited from
-        `DynamicLayer`.
-        """
+    def test_quantized_cache_batch_repeat_and_select(self, backend):
         if backend == "quanto":
             if not is_optimum_quanto_available():
                 self.skipTest("Quanto is not available")
             layer = QuantoQuantizedLayer(nbits=4, q_group_size=16, residual_length=4)
-            row_values, atol = torch.tensor([1.0, 2.0], dtype=torch.float32).view(2, 1, 1, 1), 1e-2
         elif backend == "fp8":
             layer = Fp8QuantizedLayer()
-            row_values, atol = torch.tensor([1.0, 2.0], dtype=torch.float32).view(2, 1, 1, 1), 0
         else:
 
-            class _IdentityQuantizedLayer(QuantizedLayer):
+            class IdentityQuantizedLayer(QuantizedLayer):
                 def _quantize(self, tensor, axis):
                     return tensor.clone()
 
-                def _dequantize(self, q_tensor):
-                    return q_tensor
+                def _dequantize(self, tensor):
+                    return tensor
 
-            layer = _IdentityQuantizedLayer(residual_length=4)
-            row_values, atol = torch.tensor([1.0, 2.0], dtype=torch.float32).view(2, 1, 1, 1), 0
+            layer = IdentityQuantizedLayer(residual_length=4)
 
-        def states(order, seq_len):
-            return row_values.index_select(0, order).expand(order.shape[0], 2, seq_len, 8).clone()
+        cache = Cache(layers=[layer])
+        atol = 1e-2 if backend == "quanto" else 0
 
-        order = torch.tensor([0, 1])
-        layer.update(states(order, 5), states(order, 5))
+        def check_update(rows, seq_len):
+            total_length = cache.get_seq_length() + seq_len
+            states = torch.tensor(rows, dtype=torch.float32).view(-1, 1, 1, 1)
+            inputs = states.expand(-1, 2, seq_len, 8).clone()
+            keys, values = cache.update(inputs, -inputs, 0)
+            expected = states.expand(-1, 2, total_length, 8)
+            torch.testing.assert_close(keys, expected, rtol=0, atol=atol)
+            torch.testing.assert_close(values, -expected, rtol=0, atol=atol)
+            self.assertEqual(cache.get_seq_length(), total_length)
 
-        # Repeat batch 2 -> 4 while residual cache is empty (FP8 always, QuantizedLayer after flush).
-        layer.batch_repeat_interleave(2)
-        order = order.repeat_interleave(2)
-        keys, values = layer.update(states(order, 1), states(order, 1))
-        expected = row_values.index_select(0, order).expand_as(keys)
-        self.assertEqual(keys.shape[0], 4)
-        torch.testing.assert_close(keys, expected, rtol=0, atol=atol)
-        torch.testing.assert_close(values, expected, rtol=0, atol=atol)
+        check_update([1, 2], 5)
+        for indices in (torch.tensor([True]), torch.tensor([0.9])):
+            with self.assertRaises(IndexError):
+                cache.batch_select_indices(indices)
 
-        # Select with tuple + negative index while residual cache is non-empty for QuantizedLayer.
-        layer.batch_select_indices((0, 2, -1))
-        order = order[torch.tensor([0, 2, 3])]
-        keys, values = layer.update(states(order, 1), states(order, 1))
-        expected = row_values.index_select(0, order).expand_as(keys)
-        self.assertEqual(keys.shape[0], 3)
-        torch.testing.assert_close(keys, expected, rtol=0, atol=atol)
-        torch.testing.assert_close(values, expected, rtol=0, atol=atol)
-
-        # Select with bool mask, then update across a residual flush.
-        mask = torch.tensor([True, False, True])
-        layer.batch_select_indices(mask)
-        order = order[mask]
-        keys, values = layer.update(states(order, 4), states(order, 4))
-        expected = row_values.index_select(0, order).expand_as(keys)
-        self.assertEqual(keys.shape[0], 2)
-        torch.testing.assert_close(keys, expected, rtol=0, atol=atol)
-        torch.testing.assert_close(values, expected, rtol=0, atol=atol)
-
-        # Reset must clear `_batch_size` so subsequent batch ops use the new batch size.
-        layer.reset()
-        order = torch.tensor([1])
-        layer.update(states(order, 5), states(order, 5))
-        layer.batch_repeat_interleave(3)
-        order = order.repeat_interleave(3)
-        keys, values = layer.update(states(order, 1), states(order, 1))
-        expected = row_values.index_select(0, order).expand_as(keys)
-        self.assertEqual(keys.shape[0], 3)
-        torch.testing.assert_close(keys, expected, rtol=0, atol=atol)
-        torch.testing.assert_close(values, expected, rtol=0, atol=atol)
-
-    def test_quantized_cache_fp8_prefill_repeat_and_select(self):
-        config = LlamaConfig(num_hidden_layers=2)
-        cache = QuantizedCache(backend="fp8", config=config)
-        row_values = torch.tensor([1.0, 2.0, 4.0]).view(3, 1, 1, 1)
-        prefill = row_values.expand(3, 2, 5, 8).clone()
-        cache.update(prefill, prefill, 0)
-
+        # Repeat with empty residuals, then select with non-empty residuals.
         cache.batch_repeat_interleave(2)
-        self.assertEqual(cache.get_seq_length(), 5)
-        expected_order = torch.tensor([0, 0, 1, 1, 2, 2])
-        step1 = row_values.index_select(0, expected_order).expand(6, 2, 1, 8).clone()
-        keys, values = cache.update(step1, step1, 0)
-        self.assertEqual(keys.shape, (6, 2, 6, 8))
-        expected = row_values.index_select(0, expected_order).expand_as(keys)
-        torch.testing.assert_close(keys, expected, rtol=0, atol=0)
-        torch.testing.assert_close(values, expected, rtol=0, atol=0)
+        check_update([1, 1, 2, 2], 1)
+        cache.batch_select_indices((0, 2, -1))
+        check_update([1, 2, 2], 1)
 
-        cache.batch_select_indices([0, 2, 5])
-        expected_order = expected_order[[0, 2, 5]]
-        step2 = row_values.index_select(0, expected_order).expand(3, 2, 1, 8).clone()
-        keys, values = cache.update(step2, step2, 0)
-        self.assertEqual(keys.shape, (3, 2, 7, 8))
-        expected = row_values.index_select(0, expected_order).expand_as(keys)
-        torch.testing.assert_close(keys, expected, rtol=0, atol=0)
-        torch.testing.assert_close(values, expected, rtol=0, atol=0)
+        # Cross a residual flush, then compose selection and repetition before updating.
+        cache.batch_select_indices(torch.tensor([True, False, True]))
+        check_update([1, 2], 4)
+        cache.batch_select_indices([1, 0])
+        cache.batch_repeat_interleave(2)
+        check_update([2, 2, 1, 1], 1)
+
+        cache.reset()
+        check_update([2], 5)
+        cache.batch_repeat_interleave(3)
+        check_update([2, 2, 2], 1)
 
     @parameterized.expand(
         [
