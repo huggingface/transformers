@@ -466,12 +466,11 @@ def _get_torchao_optimizer(ctx: OptimizerContext) -> tuple[Any, dict[str, Any]]:
     else:
         optimizer_cls = AdamW8bit
 
-    ctx.optimizer_kwargs.update(
-        {
-            "block_size": ctx.optim_args.get("block_size", 256),
-            "bf16_stochastic_round": strtobool(ctx.optim_args.get("bf16_stochastic_round", "False")),
-        }
-    )
+    # Only forward what the user set, so torchao keeps its per-class defaults (AdamW4bit: 128, AdamW8bit: 256).
+    if "block_size" in ctx.optim_args:
+        ctx.optimizer_kwargs["block_size"] = int(ctx.optim_args["block_size"])
+    if "bf16_stochastic_round" in ctx.optim_args:
+        ctx.optimizer_kwargs["bf16_stochastic_round"] = bool(strtobool(ctx.optim_args["bf16_stochastic_round"]))
     ctx.optimizer_kwargs.update(ctx.adam_kwargs)
     return optimizer_cls, ctx.optimizer_kwargs
 
