@@ -185,6 +185,7 @@ class VisionTextDualEncoderMixin:
         inputs_dict = self.prepare_config_and_inputs()
         self.check_vision_text_output_attention(**inputs_dict)
 
+    # The common gradient checkpointing tests skip classes in MODEL_MAPPING_NAMES: this model is one of them
     def test_training_gradient_checkpointing(self):
         inputs_dict = self.prepare_config_and_inputs()
         vision_model, text_model = self.get_vision_text_model(inputs_dict["vision_config"], inputs_dict["text_config"])
