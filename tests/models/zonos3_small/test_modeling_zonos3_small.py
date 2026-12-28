@@ -56,7 +56,8 @@ class Zonos3SmallModelTester:
         self.hidden_size = 32
         self.num_attention_heads = 2
         self.audio_latent_size = 8
-        # item 0 listens to a clip of 3 latent frames at stride 2, item 1 to one of 6 frames at stride 4: 2 tokens each
+        # item 0 listens to a clip of 3 latent frames at stride 2, item 1 to one of 6 frames at stride 4: 2 tokens each.
+        # The wave encoder gives a frame per 4 samples
         self.audio_latents_lengths = [3, 6]
         self.audio_latents_stride = [2, 4]
 
@@ -101,7 +102,20 @@ class Zonos3SmallModelTester:
                 "num_attention_heads": 2,
                 "max_position_embeddings": 64,
             },
+            wave_encoder_config={
+                "sampling_rate": 8,
+                "frame_rate": 2,
+                "patch_sizes": [4, 2],
+                "hidden_sizes": [16, 32],
+                "depths": [1, 1],
+                "sliding_windows": [4, 2],
+                "lookahead": 1,
+                "latent_size": self.audio_latent_size,
+                "head_dim": 16,
+            },
             max_position_embeddings=64,
+            # keeps the latents of the wave encoder above the float16 resolution of the audio encoder's input norm
+            initializer_range=0.2,
         )
 
     def prepare_config_and_inputs_for_common(self):
@@ -115,17 +129,16 @@ class Zonos3SmallModelTester:
         input_ids[:, 6:9] = config.audio_token_id
         # one clip per item (the generation tests also build a batch of 1)
         lengths, strides = self.audio_latents_lengths[: self.batch_size], self.audio_latents_stride[: self.batch_size]
-        max_frames = max(lengths)
-        audio_latents_mask = torch.zeros(self.batch_size, max_frames, dtype=torch.bool, device=torch_device)
-        for clip, length in enumerate(lengths):
-            audio_latents_mask[clip, :length] = True
+        hop_length = config.wave_encoder_config.sampling_rate // config.wave_encoder_config.frame_rate
+        num_samples = torch.tensor(lengths, device=torch_device) * hop_length
+        audio_values_mask = torch.arange(max(lengths) * hop_length, device=torch_device) < num_samples[:, None]
         inputs_dict = {
             "input_ids": input_ids,
             "attention_mask": torch.ones(self.batch_size, self.seq_length, dtype=torch.long, device=torch_device),
             "audio_input_ids": ids_tensor([self.batch_size, 3, self.num_codebooks], config.codebook_size),
             "audio_input_ids_mask": torch.ones(self.batch_size, 3, dtype=torch.bool, device=torch_device),
-            "audio_latents": floats_tensor([self.batch_size, max_frames, self.audio_latent_size]),
-            "audio_latents_mask": audio_latents_mask,
+            "audio_values": floats_tensor([self.batch_size, max(lengths) * hop_length]),
+            "audio_values_mask": audio_values_mask,
             "audio_latents_stride": torch.tensor(strides, device=torch_device),
         }
         return config, inputs_dict
@@ -167,14 +180,37 @@ class Zonos3SmallModelTester:
         with torch.no_grad():
             model(**inputs_dict)
             audio_embeds = model.get_audio_features(
-                inputs_dict["audio_latents"], inputs_dict["audio_latents_mask"], inputs_dict["audio_latents_stride"]
+                inputs_dict["audio_values"], inputs_dict["audio_values_mask"], inputs_dict["audio_latents_stride"]
             ).pooler_output
             # without the clips, the context-audio tokens keep their token + frame embeddings
-            model(**{key: value for key, value in inputs_dict.items() if not key.startswith("audio_latents")})
+            model(
+                **{
+                    key: value
+                    for key, value in inputs_dict.items()
+                    if not key.startswith(("audio_values", "audio_latents"))
+                }
+            )
         context_mask = inputs_dict["input_ids"] == config.context_audio_token_id
         self.parent.assertEqual(audio_embeds.shape[0], 4)
         torch.testing.assert_close(captured[0][context_mask], audio_embeds)
         torch.testing.assert_close(captured[0][~context_mask], captured[1][~context_mask])
+
+    def create_and_check_wave_encoder(self, config, inputs_dict):
+        """
+        Waveforms -> one latent frame per `hop_length` samples (a started frame counts); the padding of a batch does not
+        change the latents of a clip. Common tests only run the batch.
+        """
+        model = Zonos3SmallModel(config).to(torch_device).eval()
+        audio_values, audio_values_mask = inputs_dict["audio_values"], inputs_dict["audio_values_mask"].clone()
+        audio_values_mask[0, -1] = False
+        num_samples = int(audio_values_mask[0].sum())
+        with torch.no_grad():
+            outputs = model.wave_encoder(audio_values, audio_values_mask)
+            single_latents = model.wave_encoder(audio_values[:1, :num_samples]).last_hidden_state
+        latents, latents_mask = outputs.last_hidden_state, outputs.latents_mask
+        self.parent.assertEqual(latents.shape, (self.batch_size, 6, self.audio_latent_size))
+        self.parent.assertEqual(latents_mask.sum(-1).tolist(), self.audio_latents_lengths)
+        torch.testing.assert_close(latents[:1, :3], single_latents, rtol=1e-3, atol=1e-8)
 
     def create_and_check_mismatching_num_context_audio_tokens(self, config, inputs_dict):
         """
@@ -212,7 +248,9 @@ class Zonos3SmallModelTester:
         ids[0] = torch.cat([ids.new_zeros(1), inputs_dict["input_ids"][0, :-1]])
         attention_mask[0, 0] = 0
         frames = inputs_dict["audio_input_ids"]
-        context = {key: value for key, value in inputs_dict.items() if key.startswith("audio_latents")}
+        context = {
+            key: value for key, value in inputs_dict.items() if key.startswith(("audio_values", "audio_latents"))
+        }
         with torch.no_grad():
             full = model(ids, attention_mask=attention_mask, audio_input_ids=frames, **context)
             # the first 7 positions hold the first frame of item 1, none of item 0
@@ -314,7 +352,7 @@ class Zonos3SmallForConditionalGenerationTest(ModelTesterMixin, GenerationTester
     all_model_classes = (Zonos3SmallModel, Zonos3SmallForConditionalGeneration) if is_torch_available() else ()
     all_generative_model_classes = (Zonos3SmallForConditionalGeneration,) if is_torch_available() else ()
     test_resize_embeddings = False
-    skip_test_audio_features_output_shape = True  # audio features take codec latents, not input_features / values
+    skip_test_audio_features_output_shape = True  # one embedding per context-audio token, of all clips together
 
     def setUp(self):
         self.model_tester = Zonos3SmallModelTester(self)
@@ -332,11 +370,34 @@ class Zonos3SmallForConditionalGenerationTest(ModelTesterMixin, GenerationTester
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         getattr(self.model_tester, f"create_and_check_{name}")(config, inputs_dict)
 
+    @staticmethod
+    def _prepare_config_headdim(config, requested_dim):
+        # the common helper reads `hidden_size`, which the per-stage config of the wave encoder keeps off
+        wave_encoder_config = config.wave_encoder_config
+        if wave_encoder_config.head_dim < requested_dim:
+            raise ValueError(f"Set the wave encoder's `head_dim` to at least {requested_dim} in the model tester.")
+        config = copy.deepcopy(config)
+        config.wave_encoder_config = None
+        config = ModelTesterMixin._prepare_config_headdim(config, requested_dim)
+        config.wave_encoder_config = wave_encoder_config
+        return config
+
+    @unittest.skip(reason="scales the wave encoder too: dynamic RoPE reads `hidden_size`, which varies per stage")
+    def test_model_rope_scaling_from_config_1_dynamic(self):
+        pass
+
+    @unittest.skip(reason="scales the wave encoder too: YaRN reads `hidden_size`, which varies per stage")
+    def test_model_rope_scaling_from_config_2_yarn(self):
+        pass
+
     def test_embeddings(self):
         self._run("embeddings")
 
     def test_context_audio_takes_placeholders_in_order(self):
         self._run("context_audio_takes_placeholders_in_order")
+
+    def test_wave_encoder(self):
+        self._run("wave_encoder")
 
     def test_mismatching_num_context_audio_tokens(self):
         self._run("mismatching_num_context_audio_tokens")
@@ -407,7 +468,7 @@ class Zonos3SmallForConditionalGenerationTest(ModelTesterMixin, GenerationTester
     def test_sdpa_can_dispatch_on_flash(self):
         """
         Overridden: clips of one length. The common test drops `attention_mask` only; clips of different lengths need
-        `audio_latents_mask` in the audio encoder, and SDPA's flash backend takes no mask.
+        a mask in the audio encoder, and SDPA's flash backend takes no mask.
         """
         self.model_tester.audio_latents_lengths = [3, 3]
         self.model_tester.audio_latents_stride = [2, 2]
@@ -427,18 +488,22 @@ class Zonos3SmallForConditionalGenerationTest(ModelTesterMixin, GenerationTester
 
     @pytest.mark.generate
     def test_generate_continue_from_cache(self):
-        """Overridden: context audio (`audio_latents*`) is in the cache after the first call, not popped."""
+        """Overridden: context audio (`audio_values*`) is in the cache after the first call, not popped."""
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         model = Zonos3SmallForConditionalGeneration(config).to(torch_device).eval()
         kwargs = {
             "do_sample": False,
             "return_dict_in_generate": True,
             "output_scores": True,
+            # no end of text, as the common test: the continuation would go on after it
+            "eos_token_id": -1,
             **self._get_modality_bad_words_kwargs(config),
         }
         full = model.generate(**inputs_dict, max_new_tokens=4, **kwargs)
         first = model.generate(**inputs_dict, max_new_tokens=3, **kwargs)
-        inputs = {key: value for key, value in inputs_dict.items() if not key.startswith("audio_latents")}
+        inputs = {
+            key: value for key, value in inputs_dict.items() if not key.startswith(("audio_values", "audio_latents"))
+        }
         inputs["input_ids"] = first.sequences
         inputs["attention_mask"] = torch.nn.functional.pad(inputs_dict["attention_mask"], (0, 3), value=1)
         continued = model.generate(**inputs, cache=first.cache, max_new_tokens=1, **kwargs)
@@ -503,7 +568,7 @@ class Zonos3SmallAudioEncoderTest(ModelTesterMixin, UnittestCompatMixin):
     def test_config(self):
         self.config_tester.run_common_tests()
 
-    @unittest.skip(reason="no input embeddings (codec latents in)")
+    @unittest.skip(reason="no input embeddings (latent frames in)")
     def test_model_get_set_embeddings(self):
         pass
 
@@ -540,9 +605,8 @@ class Zonos3SmallIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     # our top logit minus our logit of the original's greedy code, every step and codebook: worst 0.344
     GREEDY_GAP = 0.4
 
-    # TODO: at release, "Zyphra/ZONOS3-Small" without a revision, a public audio repo
+    # TODO: at release, a public audio repo
     checkpoint = "Zyphra/ZONOS3-Small"
-    revision = "refs/pr/1"
     # the goldens' audio inputs (a voice clip and two clips the goldens' run generated)
     audio_repo = "eustlb/zonos3-small-reproducers"
 
@@ -553,10 +617,8 @@ class Zonos3SmallIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
         with open(FIXTURES_PATH, encoding="utf-8") as f:
             cls.expected = json.load(f)
-        cls.processor = AutoProcessor.from_pretrained(cls.checkpoint, revision=cls.revision)
-        cls.model = Zonos3SmallForConditionalGeneration.from_pretrained(
-            cls.checkpoint, revision=cls.revision, device_map="auto"
-        )
+        cls.processor = AutoProcessor.from_pretrained(cls.checkpoint)
+        cls.model = Zonos3SmallForConditionalGeneration.from_pretrained(cls.checkpoint, device_map="auto")
 
     def _audio(self, name):
         return hf_hub_download(self.audio_repo, f"zonos3_small/{name}", repo_type="dataset")

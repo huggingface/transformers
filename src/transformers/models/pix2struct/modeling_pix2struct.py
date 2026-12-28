@@ -280,6 +280,7 @@ class Pix2StructVisionEncoder(nn.Module):
 class Pix2StructPreTrainedModel(PreTrainedModel):
     config: Pix2StructConfig
     input_modalities = ("image", "text")
+    supports_gradient_checkpointing = True
 
     _can_compile_fullgraph = False
     # Using position bias API for attention; not yet supported for FA
@@ -394,7 +395,6 @@ class Pix2StructVisionModel(Pix2StructPreTrainedModel):
     config: Pix2StructVisionConfig
     main_input_name = "flattened_patches"
     input_modalities = ("image",)
-    supports_gradient_checkpointing = True
     _no_split_modules = ["Pix2StructVisionLayer"]
 
     def __init__(self, config: Pix2StructVisionConfig):
@@ -932,7 +932,6 @@ class Pix2StructTextModel(Pix2StructPreTrainedModel):
     input_modalities = ("text",)
     _no_split_modules = ["Pix2StructTextBlock"]
     _tied_weights_keys = {"lm_head.weight": "embed_tokens.weight"}
-    supports_gradient_checkpointing = True
 
     def __init__(self, config: Pix2StructTextConfig):
         super().__init__(config)
