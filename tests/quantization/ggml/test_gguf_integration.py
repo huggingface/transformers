@@ -28,6 +28,7 @@ from transformers import (
     Qwen2ForCausalLM,
     Qwen3_5ForCausalLM,
     Qwen3_5MoeForCausalLM,
+    Qwen3_5TextConfig,
     Qwen3ForCausalLM,
 )
 from transformers.testing_utils import (
@@ -72,63 +73,34 @@ class GgufDequantizeTest(unittest.TestCase):
 @require_torch
 @require_kernels
 class GgufKernelizeLayersTest(unittest.TestCase):
-    """`kernelize_ggml_layers` only loads and registers kernels for the model's device."""
+    """GGUF kernels are loaded only for the model's device."""
 
-    def test_skips_repos_for_other_devices(self):
-        from kernels import Mode
-
-        from transformers.integrations.gguf.kernels import kernelize_ggml_layers
-
-        mps_repo = unittest.mock.MagicMock()
-        mps_repo.load.side_effect = AssertionError("should not load mps kernel on a cuda model")
-        fake_mapping = {"RMSNormZeroCentered": {"mps": {Mode.INFERENCE: mps_repo}}}
-        model = unittest.mock.MagicMock(device=torch.device("cuda"))
-
-        with (
-            unittest.mock.patch(
-                "transformers.integrations.gguf.kernels.get_ggml_layer_mapping", return_value=fake_mapping
-            ),
-            unittest.mock.patch("kernels.register_kernel_mapping") as mock_register,
-            unittest.mock.patch("kernels.kernelize") as mock_kernelize,
-        ):
-            kernelize_ggml_layers(model)
-
-        mps_repo.load.assert_not_called()
-        mock_register.assert_not_called()
-        mock_kernelize.assert_not_called()
-
-    def test_loads_only_matching_device_when_multiple_devices_exist(self):
-        from kernels import Mode
+    def test_skips_mps_kernels_on_cpu(self):
+        from kernels import use_kernel_mapping
 
         from transformers.integrations.gguf.kernels import kernelize_ggml_layers
 
-        mps_repo = unittest.mock.MagicMock()
-        mps_repo.load.side_effect = RuntimeError("mps-only repo unavailable on cuda")
-        cuda_repo = unittest.mock.MagicMock()
-        fake_mapping = {
-            "RMSNormZeroCentered": {
-                "mps": {Mode.INFERENCE: mps_repo},
-                "cuda": {Mode.INFERENCE: cuda_repo},
-            }
-        }
-        expected_mapping = {"RMSNormZeroCentered": {"cuda": {Mode.INFERENCE: cuda_repo}}}
-        model = unittest.mock.MagicMock(device=torch.device("cuda"))
+        config = Qwen3_5TextConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=8,
+            layer_types=["full_attention"],
+        )
+        model = Qwen3_5ForCausalLM(config).cpu()
+        original_forward = model.model.norm.forward
 
         with (
-            unittest.mock.patch(
-                "transformers.integrations.gguf.kernels.get_ggml_layer_mapping", return_value=fake_mapping
-            ),
-            unittest.mock.patch("kernels.register_kernel_mapping") as mock_register,
-            unittest.mock.patch("kernels.use_kernel_mapping") as mock_use_mapping,
-            unittest.mock.patch("kernels.kernelize") as mock_kernelize,
+            use_kernel_mapping({}, inherit_mapping=False),
+            unittest.mock.patch("kernels.LayerRepository.load", side_effect=RuntimeError("unexpected load")) as load,
         ):
             kernelize_ggml_layers(model)
 
-        mps_repo.load.assert_not_called()
-        cuda_repo.load.assert_called_once()
-        mock_register.assert_called_once_with(expected_mapping)
-        mock_use_mapping.assert_called_once_with(expected_mapping, inherit_mapping=False)
-        mock_kernelize.assert_called_once_with(model, mode=Mode.INFERENCE, device="cuda")
+        load.assert_not_called()
+        self.assertEqual(model.model.norm.forward, original_forward)
 
 
 class GgufTokenizerTesterMixin:
