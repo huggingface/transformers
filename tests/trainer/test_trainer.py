@@ -1536,8 +1536,6 @@ class TrainerIntegrationTest(TestCasePlus):
         Tests that a mask that isn't 2D is rejected on every batch under context parallelism. Accelerate replaces the
         mask with `is_causal=True`, so a packed (block-causal) mask would silently be trained as plain causal.
         """
-        from accelerate import ParallelismConfig
-
         config = LlamaConfig(
             vocab_size=64, hidden_size=16, intermediate_size=32, num_hidden_layers=2, num_attention_heads=2
         )
@@ -1549,7 +1547,10 @@ class TrainerIntegrationTest(TestCasePlus):
         # Two packed sequences of length 2
         block_causal_mask = torch.block_diag(torch.ones(2, 2), torch.ones(2, 2)).tril().bool()[None, None]
 
-        with patch.object(type(trainer.accelerator), "parallelism_config", ParallelismConfig(cp_size=2)):
+        with patch.object(trainer, "accelerator") as accelerator:
+            accelerator.parallelism_config.cp_enabled = True
+            accelerator.parallelism_config.cp_backend = "torch"
+
             # A valid first batch must not disable the check for the following ones
             cp_context, _ = trainer._prepare_context_parallel_inputs(
                 trainer.model, {"input_ids": input_ids, "labels": input_ids, "attention_mask": padding_mask}
