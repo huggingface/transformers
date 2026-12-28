@@ -1016,17 +1016,20 @@ class QuantizedLayer(BaseQuantizedLayer):
         """Returns the number of leading tokens that can be quantized immediately."""
         return tensor.shape[-2]
 
-    def _flush(self, keys: torch.Tensor, values: torch.Tensor) -> None:
-        """Quantizes complete groups and leaves any trailing remainder in the full-precision residual window."""
+    def _flush(self, keys: torch.Tensor, values: torch.Tensor, prev_quant_len: int = 0) -> bool:
+        """Quantizes complete groups and leaves any trailing remainder in the full-precision residual window.
+
+        Returns `False` without modifying the quantized states when `quant_len` does not advance past
+        `prev_quant_len`, avoiding redundant dequantize/re-quantize round trips.
+        """
         quant_len = self._quantizable_length(keys)
-        if quant_len > 0:
-            self._quantized_keys = self._quantize(keys[..., :quant_len, :].contiguous(), axis=self.axis_key)
-            self._quantized_values = self._quantize(values[..., :quant_len, :].contiguous(), axis=self.axis_value)
-            # The reordering is now baked into the quantized states
-            self._pending_beam_idx = None
-        else:
-            self._quantized_keys = None
-            self._quantized_values = None
+        if quant_len <= prev_quant_len:
+            return False
+
+        self._quantized_keys = self._quantize(keys[..., :quant_len, :].contiguous(), axis=self.axis_key)
+        self._quantized_values = self._quantize(values[..., :quant_len, :].contiguous(), axis=self.axis_value)
+        # The reordering is now baked into the quantized states
+        self._pending_beam_idx = None
 
         if quant_len < keys.shape[-2]:
             self.keys = keys[..., quant_len:, :].contiguous()
@@ -1034,6 +1037,7 @@ class QuantizedLayer(BaseQuantizedLayer):
         else:
             self.keys = torch.tensor([], dtype=keys.dtype, device=keys.device)
             self.values = torch.tensor([], dtype=values.dtype, device=values.device)
+        return True
 
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
@@ -1053,24 +1057,29 @@ class QuantizedLayer(BaseQuantizedLayer):
         # Lazy initialization
         if not self.is_initialized:
             self.lazy_initialization(key_states, value_states)
-            self._flush(key_states, value_states)
+            if not self._flush(key_states, value_states):
+                self.keys = torch.cat([self.keys, key_states], dim=-2)
+                self.values = torch.cat([self.values, value_states], dim=-2)
             return key_states, value_states
 
         if self._quantized_keys is not None:
             dequant_keys = self._dequantize(self._quantized_keys)
             dequant_values = self._dequantize(self._quantized_values)
+            prev_quant_len = dequant_keys.shape[-2]
             # Beam idx reordering is deferred to here, to avoid a lossy round trip around quantization
             dequant_keys, dequant_values = self._apply_pending_reorder(dequant_keys, dequant_values)
             keys_to_return = torch.cat([dequant_keys, self.keys, key_states], dim=-2)
             values_to_return = torch.cat([dequant_values, self.values, value_states], dim=-2)
         else:
+            prev_quant_len = 0
             keys_to_return = torch.cat([self.keys, key_states], dim=-2)
             values_to_return = torch.cat([self.values, value_states], dim=-2)
 
         residual_length = self.keys.shape[-2] if self.keys.dim() == 4 else 0
+        flushed = False
         if residual_length + key_states.shape[-2] >= self.residual_length:
-            self._flush(keys_to_return, values_to_return)
-        else:
+            flushed = self._flush(keys_to_return, values_to_return, prev_quant_len=prev_quant_len)
+        if not flushed:
             self.keys = torch.cat([self.keys, key_states], dim=-2)
             self.values = torch.cat([self.values, value_states], dim=-2)
 
@@ -1158,7 +1167,7 @@ class QuantoQuantizedLayer(QuantizedLayer):
         seq_len = tensor.shape[-2]
         if seq_len == 0:
             return 0
-        if self.axis_key == -1 or self.axis_value == -1:
+        if (self.axis_key == -1 or self.axis_value == -1) and self.q_group_size is not None:
             # `optimum-quanto` groups over `prod(shape[:-2]) * seq_len` along `axis=-1`; keep any
             # trailing tokens that do not form a complete group in the full-precision residual window.
             prefix = math.prod(tensor.shape[:-2])

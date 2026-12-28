@@ -16,6 +16,7 @@ import copy
 import math
 import unittest
 from contextlib import contextmanager
+from unittest.mock import patch
 
 import pytest
 from packaging import version
@@ -391,10 +392,55 @@ class CacheTest(unittest.TestCase):
         torch.testing.assert_close(out_v, 2 * torch.cat([expected_rows, next_k], dim=-2), rtol=0, atol=0)
 
         # Decode across residual boundary after flush preserves both quantized & residual lengths
-        extra = expected_rows[:, :, :1, :].clone()
-        out_k, _ = layer.update(extra, 2 * extra)
-        self.assertEqual(out_k.shape[-2], 17)
-        self.assertEqual(layer.keys.shape[-2], 1)
+        # and skips redundant re-quantization until the next complete `step` boundary
+        with patch.object(layer, "_quantize", wraps=layer._quantize) as mock_quantize:
+            for offset in range(1, 9):
+                token = expected_rows[:, :, offset % 6 : (offset % 6) + 1, :].clone()
+                out_k, _ = layer.update(token, 2 * token)
+                self.assertEqual(out_k.shape[-2], 16 + offset)
+                self.assertEqual(layer.keys.shape[-2], offset)
+                self.assertEqual(layer._dequantize(layer._quantized_keys).shape[-2], 16)
+            self.assertEqual(mock_quantize.call_count, 0)
+
+            # A deferred beam reorder must survive skipped flushes and take effect on the next real flush
+            beam_idx_2 = torch.tensor([1, 3, 0, 2], device=torch_device)
+            layer.reorder_cache(beam_idx_2)
+            self.assertIsNotNone(layer._pending_beam_idx)
+            reordered_rows = expected_rows.index_select(0, beam_idx_2)
+
+            for offset in range(9, 16):
+                token = reordered_rows[:, :, offset % 6 : (offset % 6) + 1, :].clone()
+                out_k, _ = layer.update(token, 2 * token)
+                self.assertEqual(out_k.shape[-2], 16 + offset)
+                self.assertEqual(layer.keys.shape[-2], offset)
+                self.assertIsNotNone(layer._pending_beam_idx)
+                self.assertEqual(layer._dequantize(layer._quantized_keys).shape[-2], 16)
+                torch.testing.assert_close(out_k[:, :, -1:, :], token, rtol=0, atol=0)
+            self.assertEqual(mock_quantize.call_count, 0)
+
+            final_token = reordered_rows[:, :, :1, :].clone()
+            out_k, _ = layer.update(final_token, 2 * final_token)
+            # total_len = 32 == 2 * step => flushes once (key + value) and clears pending beam reorder
+            self.assertEqual(mock_quantize.call_count, 2)
+            self.assertIsNone(layer._pending_beam_idx)
+            self.assertEqual(out_k.shape[-2], 32)
+            self.assertEqual(layer.keys.numel(), 0)
+            self.assertEqual(layer._dequantize(layer._quantized_keys).shape[-2], 32)
+            # Quantized prefix must reflect beam_idx_2 ordering (not pre-reorder rows)
+            reordered_prefix = out_k[:, :, :16, :]
+            next_k_verify = reordered_rows[:, :, :1, :].clone()
+            after_flush_k, _ = layer.update(next_k_verify, 2 * next_k_verify)
+            torch.testing.assert_close(after_flush_k[:, :, :16, :], reordered_prefix, rtol=0.5, atol=0.5)
+            # Check each batch row's mean value matches the reordered source row
+            row_means = after_flush_k[:, 0, :16, 0].mean(dim=-1)
+            expected_means = reordered_rows[:, 0, :1, 0].squeeze(-1)
+            torch.testing.assert_close(row_means, expected_means, rtol=0.1, atol=0.1)
+
+        # Also guard against `q_group_size=None`
+        layer_no_group = QuantoQuantizedLayer(
+            nbits=4, axis_key=-1, axis_value=-1, q_group_size=None, residual_length=4
+        )
+        self.assertEqual(layer_no_group._quantizable_length(short_k), short_k.shape[-2])
 
     @parameterized.expand(["quanto", "fp8"])
     def test_quantized_layer_reset(self, backend):
