@@ -1308,12 +1308,15 @@ def _fix_clone_memory_format(gm: torch.fx.GraphModule, node: torch.fx.Node) -> b
 def _fix_sym_pow_as_mul(gm: torch.fx.GraphModule, node: torch.fx.Node) -> bool:
     """Replace ``operator.pow(sym_int, n)`` with a chain of ``executorch_prim.mul.Scalar``.
 
-    The emitter has no entry for ``operator.pow`` (no ``executorch_prim.pow``), so a
-    ``sym_size ** 2`` in model code (e.g. seamless_m4t's relative positional bias)
-    raises ``invalid target for call_function <built-in function pow>`` at to_executorch.
-    Rewrite small-integer exponents (n >= 1) as a multiplication chain — the
-    ``executorch_prim.mul.Scalar`` op accepts SymInt operands.
+    ExecuTorch < 1.7 had no emitter entry for ``operator.pow`` (no ``executorch_prim.pow``),
+    so a ``sym_size ** 2`` in model code (e.g. seamless_m4t's relative positional bias)
+    raised ``invalid target for call_function <built-in function pow>`` at to_executorch.
+    ExecuTorch >= 1.7 (pytorch/executorch#26266) maps ``operator.pow`` natively in
+    ``_PYTHON_SYM_OPS_TO_EXECUTORCH_SYM_OPS``, so skip the workaround when present and
+    otherwise rewrite small-integer exponents (n >= 1) as a multiplication chain.
     """
+    if operator.pow in _PYTHON_SYM_OPS_TO_EXECUTORCH_SYM_OPS:
+        return False
     if node.target is not operator.pow:
         return False
     base, exp = node.args
