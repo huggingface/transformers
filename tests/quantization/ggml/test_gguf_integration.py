@@ -31,7 +31,6 @@ from transformers import (
     Qwen3ForCausalLM,
 )
 from transformers.testing_utils import (
-    require_accelerate,
     require_gguf,
     require_kernels,
     require_torch,
@@ -50,7 +49,6 @@ if is_torch_available():
 @slow
 @require_torch
 @require_gguf
-@require_accelerate
 def test_sharded_checkpoint_loads():
     model, info = AutoModelForCausalLM.from_pretrained(
         "Qwen/Qwen2.5-7B-Instruct-GGUF",

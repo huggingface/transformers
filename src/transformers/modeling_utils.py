@@ -4323,9 +4323,6 @@ class PreTrainedModel(
             )
             device_mesh = mesh_manager.get_mesh(("pp", "fsdp", "tp")) if mesh_manager is not None else None
 
-        if gguf_file is not None and not is_accelerate_available():
-            raise ValueError("accelerate is required when loading a GGUF file `pip install accelerate`.")
-
         if adapter_kwargs is None:
             adapter_kwargs = {}
 
