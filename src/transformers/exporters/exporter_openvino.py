@@ -59,6 +59,7 @@ from .configs import ExportFormat, OpenVINOConfig
 from .exporter_dynamo import DynamoExporter, is_cache_object
 from .metadata import ExportMetadata, record_output_structure
 from .utils import (
+    _fix_scatter_reduce,
     apply_fx_node_fixes,
     apply_fx_program_fixes,
     apply_patches,
@@ -2102,11 +2103,15 @@ def _patch_irfftn(original):
     return patch
 
 
+# OpenVINO 2026.5 converts every `scatter_reduce` mode natively
+if not is_openvino_greater_or_equal("2026.5", accept_dev=True):
+    register_fx_node_fix("openvino")(_fix_scatter_reduce)
+
+
 @register_patch("openvino", "torch.Tensor.scatter_reduce_", "torch.Tensor.scatter_reduce")
 def _patch_scatter_reduce(original):
     """Decompose ``scatter_reduce_(dim, index, src, reduce)`` into ``scatter_*`` variants on
-    older OpenVINO releases. OpenVINO 2026.5 lowers ``aten.scatter_reduce.two`` with
-    ``reduce="sum"`` natively.
+    older OpenVINO releases. OpenVINO 2026.5 converts every mode natively.
     """
     if is_openvino_greater_or_equal("2026.5", accept_dev=True):
         return original

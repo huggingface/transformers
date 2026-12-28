@@ -51,7 +51,7 @@ from packaging import version
 
 from ..utils import logging
 from ..utils.generic import get_max_seqlen
-from ..utils.import_utils import _is_package_available, is_openvino_greater_or_equal, is_torch_available
+from ..utils.import_utils import _is_package_available, is_torch_available
 
 
 logger = logging.get_logger(__name__)
@@ -1439,22 +1439,6 @@ def _fix_scatter_reduce(gm, node):
         return True
 
     return False
-
-
-@register_fx_node_fix("openvino")
-def _fix_scatter_reduce_openvino(gm, node):
-    """Skip the ``reduce="sum"`` FX rewrite on OpenVINO 2026.5+, which lowers
-    ``aten.scatter_reduce.two`` natively. Older OpenVINO releases and non-sum reductions keep
-    the existing decomposition.
-    """
-    if (
-        node.target is torch.ops.aten.scatter_reduce.two
-        and len(node.args) >= 5
-        and node.args[4] == "sum"
-        and is_openvino_greater_or_equal("2026.5", accept_dev=True)
-    ):
-        return False
-    return _fix_scatter_reduce(gm, node)
 
 
 if is_torch_available():
