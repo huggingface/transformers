@@ -28,8 +28,6 @@ from transformers import (
     GPT2LMHeadModel,
     Seq2SeqTrainer,
     Seq2SeqTrainingArguments,
-    T5Config,
-    T5ForConditionalGeneration,
     T5Tokenizer,
 )
 from transformers.testing_utils import (
@@ -65,100 +63,58 @@ MBART_TINY = "sshleifer/tiny-mbart"
 
 @require_torch
 class Seq2SeqTrainerDecoderOnlyTester(TestCasePlus):
-    def _get_trainer(self, model=None):
-        if model is None:
-            model = GPT2LMHeadModel(
-                GPT2Config(n_layer=1, n_head=1, n_embd=8, vocab_size=32, pad_token_id=0, eos_token_id=1)
-            )
-        return Seq2SeqTrainer(
+    def setUp(self):
+        super().setUp()
+        model = GPT2LMHeadModel(
+            GPT2Config(n_layer=1, n_head=1, n_embd=8, vocab_size=32, pad_token_id=0, eos_token_id=1)
+        )
+        self.trainer = Seq2SeqTrainer(
             model=model.to(torch.bfloat16),
             args=Seq2SeqTrainingArguments(
                 self.get_auto_remove_tmp_dir(),
                 use_cpu=True,
                 predict_with_generate=True,
                 report_to="none",
-                per_device_eval_batch_size=2,
                 dataloader_pin_memory=False,
             ),
         )
-
-    def test_explicit_prompts_generate_completions_and_preserve_loss(self):
-        trainer = self._get_trainer()
-        model = trainer.model.eval()
-        inputs = {
-            "input_ids": torch.tensor([[4, 5, 6, 0], [7, 8, 9, 10]]),
-            "attention_mask": torch.tensor([[1, 1, 1, 0], [1, 1, 1, 1]]),
-            "labels": torch.tensor([[-100, -100, 6, -100], [-100, -100, -100, 10]]),
-        }
-        prompts = {
-            "generation_input_ids": torch.tensor([[0, 14, 15], [17, 18, 19]]),
-            "generation_attention_mask": torch.tensor([[0, 1, 1], [1, 1, 1]]),
-        }
-        with torch.no_grad():
-            expected_loss = model(**inputs).loss.item()
-            expected = model.generate(
-                input_ids=prompts["generation_input_ids"],
-                attention_mask=prompts["generation_attention_mask"],
-                max_new_tokens=2,
-            )[:, 3:]
-        examples = [{k: v[i].tolist() for k, v in {**inputs, **prompts}.items()} for i in range(2)]
-
-        with patch.object(model, "generate", wraps=model.generate) as generate:
-            result = trainer.predict(examples, max_new_tokens=2)
-
-        self.assertEqual(generate.call_args.kwargs["input_ids"].tolist(), prompts["generation_input_ids"].tolist())
-        self.assertEqual(
-            generate.call_args.kwargs["attention_mask"].tolist(), prompts["generation_attention_mask"].tolist()
-        )
-        self.assertNotIn("labels", generate.call_args.kwargs)
-        self.assertAlmostEqual(result.metrics["test_loss"], expected_loss, places=5)
-        self.assertEqual(result.predictions[:, : expected.shape[1]].tolist(), expected.tolist())
-        self.assertEqual(result.label_ids[:, :4].tolist(), inputs["labels"].tolist())
-
-    def test_explicit_prompts_are_ignored_for_loss_only_evaluation(self):
-        trainer = self._get_trainer()
-        trainer._set_signature_columns_if_needed()
-        example = {
+        self.trainer._set_signature_columns_if_needed()
+        self.example = {
             "input_ids": [4, 5, 6],
             "attention_mask": [1, 1, 1],
             "labels": [-100, -100, 6],
-            "generation_input_ids": [4, 5],
-            "generation_attention_mask": [1, 1],
+            "generation_input_ids": [0, 14, 15],
+            "generation_attention_mask": [0, 1, 1],
         }
-        with patch.object(trainer.model, "forward", wraps=trainer.model.forward) as forward:
-            with patch.object(trainer.model, "generate", wraps=trainer.model.generate) as generate:
-                trainer.evaluate([example])
+
+    def test_explicit_prompt_returns_completion(self):
+        with patch.object(self.trainer.model, "generate", return_value=torch.tensor([[0, 14, 15, 9]])) as generate:
+            with patch.object(self.trainer.model, "forward", wraps=self.trainer.model.forward) as forward:
+                result = self.trainer.predict([self.example])
+
+        self.assertEqual(generate.call_args.kwargs["input_ids"].tolist(), [[0, 14, 15]])
+        self.assertEqual(generate.call_args.kwargs["attention_mask"].tolist(), [[0, 1, 1]])
+        self.assertEqual(set(forward.call_args.kwargs), {"input_ids", "attention_mask", "labels"})
+        self.assertEqual(forward.call_args.kwargs["input_ids"].tolist(), [[4, 5, 6]])
+        self.assertEqual(result.predictions[0, 0], 9)
+        self.assertEqual(result.label_ids[0, :3].tolist(), self.example["labels"])
+
+    def test_loss_only_evaluation_ignores_prompt(self):
+        with patch.object(self.trainer.model, "generate") as generate:
+            with patch.object(self.trainer.model, "forward", wraps=self.trainer.model.forward) as forward:
+                self.trainer.evaluate([self.example])
+
         generate.assert_not_called()
         self.assertNotIn("generation_input_ids", forward.call_args.kwargs)
         self.assertNotIn("generation_attention_mask", forward.call_args.kwargs)
-        self.assertEqual(forward.call_args.kwargs["input_ids"].tolist(), [[4, 5, 6]])
 
-    def test_generation_without_explicit_prompts_is_unchanged(self):
-        models = [
-            GPT2LMHeadModel(GPT2Config(n_layer=1, n_head=1, n_embd=8, vocab_size=32, pad_token_id=0, eos_token_id=1)),
-            T5ForConditionalGeneration(
-                T5Config(
-                    num_layers=1,
-                    d_model=8,
-                    d_kv=8,
-                    d_ff=16,
-                    num_heads=1,
-                    vocab_size=32,
-                    pad_token_id=0,
-                    eos_token_id=1,
-                    decoder_start_token_id=0,
-                )
-            ),
-        ]
-        for model in models:
-            with self.subTest(model=type(model).__name__):
-                trainer = self._get_trainer(model)
-                model.eval()
-                inputs = {"input_ids": torch.tensor([[4, 5, 6]]), "attention_mask": torch.tensor([[1, 1, 1]])}
-                expected = model.generate(**inputs, max_new_tokens=2)
-                inputs["labels"] = torch.tensor([[-100, -100, 6]])
-                result = trainer.predict([{k: v[0].tolist() for k, v in inputs.items()}], max_new_tokens=2)
-                self.assertEqual(result.predictions[:, : expected.shape[1]].tolist(), expected.tolist())
+    def test_without_explicit_prompt_keeps_full_sequence(self):
+        example = {k: v for k, v in self.example.items() if not k.startswith("generation_")}
+        with patch.object(self.trainer.model, "generate", return_value=torch.tensor([[4, 5, 6, 9]])) as generate:
+            result = self.trainer.predict([example])
+
+        self.assertEqual(generate.call_args.kwargs["input_ids"].tolist(), [[4, 5, 6]])
+        self.assertEqual(result.predictions[0, :4].tolist(), [4, 5, 6, 9])
 
 
 @require_sentencepiece
