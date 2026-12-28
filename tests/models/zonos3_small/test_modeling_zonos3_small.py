@@ -24,7 +24,6 @@ from parameterized import parameterized
 from transformers import Zonos3SmallAudioEncoderConfig, Zonos3SmallConfig, is_torch_available
 from transformers.testing_utils import (
     require_torch,
-    require_torch_accelerator,
     require_torch_accelerator_memory,
     slow,
     torch_device,
