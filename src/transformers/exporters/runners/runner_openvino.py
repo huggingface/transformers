@@ -62,12 +62,23 @@ def _physical_cores() -> int:
 def _compile_config(core: openvino.Core, program: openvino.Model, device: str, torch_threads: int | None) -> dict:
     """The compile properties for `device`: the `runtime_options` the export recorded that the device supports
     (OpenVINO doesn't apply them itself, so an fp32 model would run in bf16 on AMX CPUs; optimum-intel also records
-    GPU-only ones), under the CPU's latency defaults, with OpenVINO pinned next to `torch_threads`."""
+    GPU-only ones), under the CPU's latency defaults, with OpenVINO pinned next to `torch_threads`. `AUTO` doesn't
+    list the precision options as its own, so they go to each device it may pick through `DEVICE_PROPERTIES`."""
     config = {}
     if program.has_rt_info("runtime_options"):
-        supported = set(core.get_property(device, "SUPPORTED_PROPERTIES"))
         options = dict(program.get_rt_info("runtime_options").value)
-        config = {name: value for name, value in options.items() if name in supported}
+
+        def supported_options(name: str) -> dict:
+            supported = set(core.get_property(name, "SUPPORTED_PROPERTIES"))
+            return {option: value for option, value in options.items() if option in supported}
+
+        if device == "AUTO":
+            per_device = {name: supported_options(name) for name in core.available_devices}
+            per_device = {name: device_options for name, device_options in per_device.items() if device_options}
+            if per_device:
+                config["DEVICE_PROPERTIES"] = per_device
+        else:
+            config = supported_options(device)
     if device == "CPU":
         config["PERFORMANCE_HINT"] = "LATENCY"
         if torch_threads is not None:
