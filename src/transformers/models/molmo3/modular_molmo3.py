@@ -86,7 +86,7 @@ from ..olmo2.modeling_olmo2 import (
     rotate_half,
 )
 from ..olmo3.modeling_olmo3 import Olmo3RotaryEmbedding
-from ..swin2sr.modeling_swin2sr import UpsampleOneStep
+from ..swin2sr.modeling_swin2sr import Swin2SRUpsampleOneStep
 from .generation_molmo3 import (
     Molmo3GenerationMixin,
     Molmo3GroundingImageEncoderOutput,
@@ -665,7 +665,7 @@ class Molmo3SubpatchConv(nn.Module):
         return x.permute(0, 2, 3, 1).reshape(num_patch_grids, num_patches, -1)
 
 
-class Molmo3MaskAffinity(UpsampleOneStep):
+class Molmo3MaskAffinity(Swin2SRUpsampleOneStep):
     """Per-location edge weights used to diffuse the mask logits, predicted from the image alone."""
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:

@@ -369,6 +369,7 @@ class Mistral3IntegrationTest(unittest.TestCase):
         expected_outputs = Expectations(
             {
                 (None, None): 'Sure, here is a haiku inspired by the image:\n\nSilent waters stretch,\nMountains stand in quiet grace,\nPe',
+                ("rocm", (9, 4)): 'Sure, here is a haiku inspired by the image:\n\nSilent waters calm,\nMountains stand in quiet grace,\nPe',
             }
         )  # fmt: skip
         expected_output = expected_outputs.get_expectation()

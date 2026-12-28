@@ -46,6 +46,7 @@ class VisionTextDualEncoderModel(PreTrainedModel):
     config: VisionTextDualEncoderConfig
     base_model_prefix = "vision_text_dual_encoder"
     input_modalities = ("image", "text")
+    supports_gradient_checkpointing = True
     _supports_flash_attn = True
     _supports_sdpa = True
 
