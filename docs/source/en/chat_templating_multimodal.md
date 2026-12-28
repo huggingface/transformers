@@ -144,7 +144,9 @@ messages = [
 
 ### Example: Passing decoded video objects
 
-Pass decoded frames to [`~ProcessorMixin.apply_chat_template`] and choose a sampling method that fits your model and available memory. You can pass the resulting inputs to [`~GenerationMixin.generate`].
+Pass decoded frames to [`~ProcessorMixin.apply_chat_template`] and use the resulting inputs with [`~GenerationMixin.generate`].
+
+Choose a frame count that fits your available memory. Sampling more frames per video than the model was trained on can reduce generation quality.
 
 <hfoptions id="sampling">
 <hfoption id="fixed number of frames">
@@ -186,12 +188,14 @@ print(processed_chat["pixel_values_videos"][0].shape)
 
 To sample decoded frames at a specific rate, keep the metadata returned by `load_video`. The processor needs the original frame rate to calculate how many frames to sample. Pass the frames in the message and the metadata in `processor_kwargs`, one entry per video.
 
-This example uses PyAV (`pip install av`) to decode a local file. If `fixture.mp4` contains 48 frames at 24 fps, sampling at 16 fps returns 32 frames.
+This example uses PyAV (`pip install av`) to decode the 10-second Big Buck Bunny video above. Sampling at 2 frames per second gives you 20 frames.
 
 ```python
 from transformers.video_utils import load_video
 
-frames, metadata = load_video("fixture.mp4")
+frames, metadata = load_video(
+    "https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/720/Big_Buck_Bunny_720_10s_10MB.mp4"
+)
 
 messages = [
     {
@@ -213,7 +217,7 @@ processed_chat = processor.apply_chat_template(
     tokenize=True,
     return_dict=True,
     return_tensors="pt",
-    processor_kwargs={"fps": 16, "video_metadata": [metadata]},
+    processor_kwargs={"fps": 2, "video_metadata": [metadata]},
 )
 print(processed_chat["pixel_values_videos"][0].shape)
 ```
