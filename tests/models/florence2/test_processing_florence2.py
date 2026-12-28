@@ -48,10 +48,6 @@ class Florence2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         # override: Florence shouldn't have any image-token in input text
         pass
 
-    @unittest.skip("Florence2Processor adds prefix and suffix tokens to the text")
-    def test_tokenizer_defaults(self):
-        pass
-
     @staticmethod
     def prepare_processor_dict():
         return {
@@ -69,6 +65,10 @@ class Florence2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 "description_with_bboxes_or_polygons": {},
             }
         }
+
+    @unittest.skip("Florence doesn't support mixed inputs, all samples have to have an image associated!")
+    def test_processor_text_has_no_visual(self):
+        pass
 
     def test_construct_prompts(self):
         processor = self.processor_class.from_pretrained(self.tmpdirname)
@@ -255,9 +255,9 @@ class Florence2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         image_token = getattr(self, "image_token", "")
         text = [f"This is an image {image_token}"] * len(image_inputs)
         inputs = processor(
-            text=text, images=image_inputs, padding=True, return_mm_token_type_ids=True, return_tensors="pt"
+            text=text, images=image_inputs, padding=True, return_text_replacement_offsets=True, return_tensors="pt"
         )
 
-        num_image_tokens_from_call = inputs.mm_token_type_ids.sum(-1).tolist()
+        num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
         num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes)
         self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])

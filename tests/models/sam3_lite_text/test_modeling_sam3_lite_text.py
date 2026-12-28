@@ -27,10 +27,12 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -229,7 +231,7 @@ class Sam3LiteTextModelTester:
 
 
 @require_torch
-class Sam3LiteTextModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Sam3LiteTextModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     Tests for SAM3 full model.
     """
@@ -697,16 +699,12 @@ class Sam3LiteTextModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
                         return
                     # model might return non-tensors objects (e.g. Cache class)
                     elif isinstance(tuple_object, torch.Tensor):
-                        self.assertTrue(
-                            torch.allclose(
-                                set_nan_tensor_to_zero(tuple_object), set_nan_tensor_to_zero(dict_object), atol=1e-5
-                            ),
-                            msg=(
-                                "Tuple and dict output are not equal. Difference:"
-                                f" {torch.max(torch.abs(tuple_object - dict_object))}. Tuple has `nan`:"
-                                f" {torch.isnan(tuple_object).any()} and `inf`: {torch.isinf(tuple_object)}. Dict has"
-                                f" `nan`: {torch.isnan(dict_object).any()} and `inf`: {torch.isinf(dict_object)}."
-                            ),
+                        torch.testing.assert_close(
+                            set_nan_tensor_to_zero(tuple_object),
+                            set_nan_tensor_to_zero(dict_object),
+                            rtol=1e-5,
+                            atol=1e-5,
+                            msg=lambda m: f"Tuple and dict output are not equal.\n{m}",
                         )
 
                 recursive_check(tuple_output, dict_output)
@@ -773,13 +771,17 @@ class Sam3LiteTextModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
 
 def prepare_coco_cat_image():
     """Prepare COCO cat and laptop image (from batched inference notebook)."""
-    img_url = url_to_local_path("http://images.cocodataset.org/val2017/000000077595.jpg")
+    img_url = url_to_local_path(
+        "https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000077595.jpg"
+    )
     return load_image(img_url).convert("RGB")
 
 
 def prepare_coco_kitchen_image():
     """Prepare COCO kitchen scene image (from batched inference notebook)."""
-    img_url = url_to_local_path("http://images.cocodataset.org/val2017/000000136466.jpg")
+    img_url = url_to_local_path(
+        "https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000136466.jpg"
+    )
     return load_image(img_url).convert("RGB")
 
 

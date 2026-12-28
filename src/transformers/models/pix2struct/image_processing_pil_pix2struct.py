@@ -148,12 +148,10 @@ if is_torch_available():
                 Width of patches to extract.
         """
         batch_size, channels, height, width = image_tensor.shape
-        patches = torch.nn.functional.unfold(
-            image_tensor, (patch_height, patch_width), stride=(patch_height, patch_width)
-        )
-        patches = patches.reshape(batch_size, channels, patch_height, patch_width, -1)
-        patches = patches.permute(0, 4, 2, 3, 1).reshape(
-            batch_size, height // patch_height, width // patch_width, channels * patch_height * patch_width
+        rows, columns = height // patch_height, width // patch_width
+        patches = image_tensor.reshape(batch_size, channels, rows, patch_height, columns, patch_width)
+        patches = patches.permute(0, 2, 4, 3, 5, 1).reshape(
+            batch_size, rows, columns, channels * patch_height * patch_width
         )
         return patches
 
@@ -269,7 +267,6 @@ class Pix2StructImageProcessorPil(PilBackend):
         Returns:
             `np.ndarray`: Flattened patches with row/column IDs of shape (max_patches, patch_dim).
         """
-        requires_backends(self, "torch")
         # Convert to torch for patch extraction (pix2struct requires torch for unfold)
         image_torch = torch.from_numpy(image)
         patch_height, patch_width = patch_size.height, patch_size.width
@@ -395,7 +392,6 @@ class Pix2StructImageProcessorPil(PilBackend):
 
         # Stack if return_tensors is set
         if return_tensors:
-            requires_backends(self, "torch")
             flattened_patches = torch.stack([torch.from_numpy(p) for p in flattened_patches], dim=0)
             attention_masks = torch.stack([torch.from_numpy(m) for m in attention_masks], dim=0)
 

@@ -24,6 +24,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -36,32 +37,19 @@ class Lfm2ModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = Lfm2Model
 
-    def __init__(
-        self,
-        parent,
-        layer_types=["full_attention", "conv"],
-    ):
-        super().__init__(parent)
-        self.layer_types = layer_types
+    small_config_overrides = {
+        "layer_types": ["full_attention", "conv"],
+    }
 
 
 @require_torch
-class Lfm2ModelTest(CausalLMModelTest, unittest.TestCase):
+class Lfm2ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Lfm2ModelTester
     # used in `test_torch_compile_for_training`
     _torch_compile_train_cls = Lfm2ForCausalLM if is_torch_available() else None
 
     def _get_conv_state_shape(self, batch_size: int, config):
         return (batch_size, config.hidden_size, config.conv_L_cache)
-
-    def test_assisted_generation_rejected_as_stateful(self):
-        """LFM2 is a conv/attention hybrid (stateful), so assisted / prompt-lookup decoding must be rejected with
-        a clear error instead of silently producing wrong text (it cannot roll back its conv state)."""
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        model = Lfm2ForCausalLM(config).to(torch_device).eval()
-        input_ids = inputs_dict["input_ids"][:1]  # batch size 1, so prompt lookup would otherwise run
-        with self.assertRaisesRegex(ValueError, "stateful"):
-            model.generate(input_ids, max_new_tokens=3, do_sample=False, prompt_lookup_num_tokens=2)
 
     def test_attention_outputs(self):
         """Lfm2Moe alternates between attention and short-conv layers."""

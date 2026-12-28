@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import copy
+from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -215,7 +216,35 @@ class _PerLayerConfigView(Sequence["PreTrainedConfig"]):
     def __len__(self) -> int:
         return self._config.num_hidden_layers
 
-    def __getitem__(self, layer_idx: int | slice) -> PreTrainedConfig | list[PreTrainedConfig]:
+    def __getitem__(self, layer_idx: int | slice | str) -> PreTrainedConfig | list[PreTrainedConfig]:
+        # Return the config for a specific layer type, if the model is homogeneous for that layer type
+        if isinstance(layer_idx, str):
+            if (layer_types := getattr(self._config, "layer_types", None)) is None:
+                raise ValueError(f"Layer type '{layer_idx}' requested, but config.layer_types is not defined. ")
+
+            if layer_idx not in layer_types:
+                raise ValueError(
+                    f"Layer type '{layer_idx}' not found in config.layer_types: {layer_types}. "
+                    f"Available layer types: {set(layer_types)}"
+                )
+
+            # Config is actually homogeneous so just return the global config
+            if not self._config.is_heterogeneous:
+                return self._config
+
+            # Ensure that all layers of the requested type have the same overrides
+            layer_overrides = self._config._heterogeneity_spec.per_layer_overrides
+            reference_overrides = layer_overrides.get(layer_types.index(layer_idx), {})
+            for idx, layer_type in enumerate(layer_types):
+                if layer_type == layer_idx and layer_overrides.get(idx, {}) != reference_overrides:
+                    raise ValueError(
+                        f"Layer type '{layer_idx}' is not homogeneous across layers (layer {idx} differs). "
+                        f"Use an integer index to access a specific layer's config."
+                    )
+
+            return _get_layer_config(self._config, reference_overrides)
+
+        # Return a list of configs for a slice of layers
         if isinstance(layer_idx, slice):
             return [self[i] for i in range(*layer_idx.indices(len(self)))]
 
@@ -223,6 +252,10 @@ class _PerLayerConfigView(Sequence["PreTrainedConfig"]):
             layer_idx += len(self)
         if layer_idx < 0 or layer_idx >= len(self):
             raise IndexError("list index out of range")
+
+        # Config is actually homogeneous so just return the global config
+        if not self._config.is_heterogeneous:
+            return self._config
 
         heterogeneity_spec = self._config._heterogeneity_spec
         return _get_layer_config(
@@ -284,9 +317,7 @@ class HeterogeneousConfigMixin:
         return hasattr(self, "_heterogeneity_spec")
 
     @property
-    def per_layer_config(self) -> Sequence[PreTrainedConfig] | None:
-        if not self.is_heterogeneous:
-            return None
+    def per_layer_config(self) -> Sequence[PreTrainedConfig]:
         return _PerLayerConfigView(self)
 
     @per_layer_config.setter
@@ -302,6 +333,18 @@ class HeterogeneousConfigMixin:
         if not self.is_heterogeneous:
             return None
         return self._heterogeneity_spec.per_layer_attributes
+
+    def get_layer_indices_by_value(self, attribute: str) -> dict[Any, list[int]]:
+        """
+        Groups the layer indices by their value of `attribute`, e.g. `{128: [0, 2, 3], 4096: [1]}`. A layer without
+        the attribute is grouped under `None`. The values must be hashable.
+        """
+        layer_indices_by_value = defaultdict(list)
+        for layer_idx, layer_config in enumerate(self.per_layer_config):
+            layer_value = getattr(layer_config, attribute, None)
+            if layer_value is not None:
+                layer_indices_by_value[layer_value].append(layer_idx)
+        return layer_indices_by_value
 
     @property
     def allow_global_per_layer_attribute_access(self) -> bool:

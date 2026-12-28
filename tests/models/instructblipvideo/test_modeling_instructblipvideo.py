@@ -43,14 +43,11 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -157,7 +154,7 @@ class InstructBlipVideoVisionModelTester:
 
 
 @require_torch
-class InstructBlipVideoVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class InstructBlipVideoVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as InstructBlipVideo's vision encoder does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -486,7 +483,7 @@ class InstructBlipVideoForConditionalGenerationDecoderOnlyModelTester:
 
 @require_torch
 class InstructBlipVideoForConditionalGenerationDecoderOnlyTest(
-    ModelTesterMixin, GenerationTesterMixin, unittest.TestCase
+    ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin
 ):
     all_model_classes = (
         (InstructBlipVideoForConditionalGeneration, InstructBlipVideoModel) if is_torch_available() else ()
@@ -505,6 +502,20 @@ class InstructBlipVideoForConditionalGenerationDecoderOnlyTest(
         self.config_tester = ConfigTester(
             self, config_class=InstructBlipVideoConfig, has_text_modality=False, common_properties=common_properties
         )
+
+    def prepare_config_and_inputs_for_generate(self, batch_size=2):
+        # override - old testers that is composed of separate classes for vision/text
+        try:
+            original_batch_size = self.model_tester.batch_size
+            self.model_tester.text_model_tester.batch_size = batch_size
+            self.model_tester.vision_model_tester.batch_size = batch_size
+            self.model_tester.qformer_model_tester.batch_size = batch_size
+            config, inputs_dict = super().prepare_config_and_inputs_for_generate(batch_size=batch_size)
+        finally:
+            self.model_tester.text_model_tester.batch_size = original_batch_size
+            self.model_tester.vision_model_tester.batch_size = original_batch_size
+            self.model_tester.qformer_model_tester.batch_size = original_batch_size
+        return config, inputs_dict
 
     @staticmethod
     def _prepare_config_headdim(config, requested_dim):

@@ -8,7 +8,7 @@ http://www.apache.org/licenses/LICENSE-2.0
 Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an
 "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
 
-⚠️ Note that this file is in Markdown but contain specific syntax for our doc-builder (similar to MDX) that may not be
+⚠️ Note that this file is in Markdown but contains specific syntax for our doc-builder (similar to MDX) that may not be
 rendered properly in your Markdown viewer.
 
 specific language governing permissions and limitations under the License. -->
@@ -67,19 +67,20 @@ The example below uses [bitsandbytes](../quantization/bitsandbytes) to quantize 
 
 ```python
 # pip install bitsandbytes accelerate
-from transformers import TrOCRProcessor, VisionEncoderDecoderModel, BitsandBytesConfig
+from transformers import TrOCRProcessor, VisionEncoderDecoderModel, BitsAndBytesConfig
 import requests
 from PIL import Image
 
 # Set up the quantization configuration
-quantization_config = BitsandBytesConfig(load_in_8bit=True)
+quantization_config = BitsAndBytesConfig(load_in_8bit=True)
 
 # Use a large checkpoint for a more noticeable impact
 processor = TrOCRProcessor.from_pretrained("microsoft/trocr-large-handwritten")
 model = VisionEncoderDecoderModel.from_pretrained(
     "microsoft/trocr-large-handwritten",
-    quantization_config=quantization_config
- device_map="auto")
+    quantization_config=quantization_config,
+    device_map="auto",
+)
 
 # load image from the IAM dataset
 url = "[https://fki.tic.heia-fr.ch/static/img/a01-122-02.jpg](https://fki.tic.heia-fr.ch/static/img/a01-122-02.jpg)"

@@ -95,7 +95,7 @@ if TYPE_CHECKING and _has_neptune:
 
 from .. import modelcard  # noqa: E402
 from ..trainer_callback import ProgressCallback, TrainerCallback  # noqa: E402
-from ..trainer_utils import PREFIX_CHECKPOINT_DIR, BestRun, IntervalStrategy  # noqa: E402
+from ..trainer_utils import PREFIX_CHECKPOINT_DIR, BestRun, IntervalStrategy, unwrap_peft_model  # noqa: E402
 from ..training_args import ParallelMode  # noqa: E402
 from ..utils import ENV_VARS_TRUE_VALUES, is_torch_xla_available  # noqa: E402
 
@@ -661,13 +661,13 @@ class TensorBoardCallback(TrainerCallback):
 
 
 def save_model_architecture_to_file(model: Any, output_dir: str):
-    with open(f"{output_dir}/model_architecture.txt", "w+") as f:
+    with open(f"{output_dir}/model_architecture.txt", "w+", encoding="utf-8") as f:
         if isinstance(model, PreTrainedModel):
             print(model, file=f)
         elif is_torch_available() and (
             isinstance(model, (torch.nn.Module, PushToHubMixin)) and hasattr(model, "base_model")
         ):
-            print(model, file=f)
+            print(unwrap_peft_model(model), file=f)
 
 
 class WandbLogModel(str, Enum):
@@ -1038,8 +1038,9 @@ class TrackioCallback(TrainerCallback):
     def _freeze_space(self, args: TrainingArguments, model):
         """
         Freezes the Gradio Space after training is complete, if `trackio_static_space_id` is set to a `str` or `None`.
+        Private runs (`hub_private_repo=True`) are not frozen: a static Trackio Space serves its data publicly.
         """
-        if args.trackio_static_space_id is False:
+        if args.trackio_static_space_id is False or args.hub_private_repo:
             return
         if packaging.version.parse(self._trackio.__version__) < packaging.version.parse(
             self.MIN_TRACKIO_VERSION_FOR_FREEZE
@@ -1058,7 +1059,6 @@ class TrackioCallback(TrainerCallback):
             space_id=self._space_id,
             project=args.project,
             new_space_id=static_space_id,
-            private=args.hub_private_repo,
         )
         self._point_model_card_at_space(model)
 
@@ -1069,7 +1069,10 @@ class TrackioCallback(TrainerCallback):
     def on_train_end(self, args: TrainingArguments, state, control, model=None, processing_class=None, **kwargs):
         if not state.is_world_process_zero or not self._initialized:
             return
-        self._trackio.finish()
+        try:
+            self._trackio.finish()
+        finally:
+            self._initialized = False
         if self._space_id:
             try:
                 self._freeze_space(args, model)
@@ -1109,9 +1112,10 @@ class TrackioCallback(TrainerCallback):
             return
         if (current_project := self._trackio.context_vars.current_project.get()) is None:
             return
-        if self._space_id or args.trackio_static_space_id is False:
+        if self._space_id or args.trackio_static_space_id is False or args.hub_private_repo:
             # If there's a Gradio space, it will be frozen after training is complete, so we don't need to sync it here.
             # If a user has explicitly set trackio_static_space_id to False, we also don't sync their logs.
+            # A static Space serves its data publicly, so private runs (hub_private_repo=True) aren't synced either.
             return
         static_space_id = (
             self._static_space_id or args.trackio_static_space_id or self._space_repo_name_from_project(args.project)
@@ -1120,7 +1124,6 @@ class TrackioCallback(TrainerCallback):
             project=current_project,
             sdk="static",
             space_id=static_space_id,
-            private=args.hub_private_repo,
             bucket_id=args.trackio_bucket_id,
             force=True,
         )
@@ -2515,7 +2518,7 @@ class KubeflowCallback(TrainerCallback):
             return None
 
         try:
-            with open(token_path) as f:
+            with open(token_path, encoding="utf-8") as f:
                 self._cached_token = f.read().strip()
                 self._token_read_time = now
                 return self._cached_token
@@ -2528,7 +2531,7 @@ class KubeflowCallback(TrainerCallback):
         import json
         import time
         import urllib.request
-        from datetime import datetime, timezone
+        from datetime import UTC, datetime
 
         try:
             url = os.environ.get(self._ENV_SERVER_URL)
@@ -2544,7 +2547,7 @@ class KubeflowCallback(TrainerCallback):
             if not token:
                 return False
 
-            trainer_status = {"lastUpdatedTime": datetime.now(timezone.utc).isoformat()}
+            trainer_status = {"lastUpdatedTime": datetime.now(UTC).isoformat()}
 
             if progress_percent is not None:
                 trainer_status["progressPercentage"] = max(0, min(100, progress_percent))

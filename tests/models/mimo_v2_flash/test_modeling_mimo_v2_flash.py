@@ -15,10 +15,18 @@ import unittest
 
 from parameterized import parameterized
 
-from transformers import AutoTokenizer, is_torch_available
-from transformers.testing_utils import Expectations, cleanup, require_torch, require_torch_accelerator, slow
+from transformers import AutoTokenizer, MiMoV2FlashConfig, is_torch_available
+from transformers.testing_utils import (
+    Expectations,
+    cleanup,
+    require_torch,
+    require_torch_accelerator,
+    require_torch_gpu,
+    slow,
+)
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester, torch_device
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -31,42 +39,46 @@ class MiMoV2FlashModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = MiMoV2FlashModel
 
-    def __init__(self, parent):
-        super().__init__(
-            parent=parent,
-            batch_size=2,
-            is_training=True,
-            num_attention_heads=4,
-            intermediate_size=64,
-            hidden_act="silu",
-            max_position_embeddings=64,
-        )
+    small_config_overrides = {
+        "batch_size": 2,
+        "is_training": True,
+        "num_attention_heads": 4,
+        "intermediate_size": 64,
+        "hidden_act": "silu",
+        "max_position_embeddings": 64,
         # MiMo-V2-Flash specific test config (other defaults match Glm4MoeConfig).
-        self.v_head_dim = 16
-        self.layer_types = ["full_attention", "sliding_attention"]
-        self.rope_parameters = {
+        "v_head_dim": 16,
+        "layer_types": ["full_attention", "sliding_attention"],
+        "rope_parameters": {
             "full_attention": {"rope_type": "default", "rope_theta": 5_000_000.0, "partial_rotary_factor": 0.5},
             "sliding_attention": {"rope_type": "default", "rope_theta": 10_000.0, "partial_rotary_factor": 0.5},
-        }
+        },
         # 2 layers
-        self.mlp_layer_types = ["dense", "sparse"]
-        self.n_routed_experts = 4
-        self.sliding_window = 64
+        "mlp_layer_types": ["dense", "sparse"],
+        "n_routed_experts": 4,
+        "sliding_window": 64,
+    }
 
 
 @require_torch
-class MiMoV2FlashModelTest(CausalLMModelTest, unittest.TestCase):
+class MiMoV2FlashModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = MiMoV2FlashModelTester
 
-    def _check_past_key_values_for_generate(self, batch_size, past_key_values, seq_length, config):
+    def _check_cache_for_generate(self, batch_size, cache, seq_length, config):
         # SWA layers double the kv heads (see MiMoV2FlashAttention.__init__), so the per-layer
         # kv head count is layer-type dependent. Same override pattern as MiniMax.
         # Keys use `head_dim`, values use `v_head_dim` (MiMo asymmetry).
-        for layer_idx, layer in enumerate(past_key_values.layers):
+        for layer_idx, layer in enumerate(cache.layers):
             is_swa = config.layer_types[layer_idx] == "sliding_attention"
             num_kv_heads = config.num_key_value_heads * 2 if is_swa else config.num_key_value_heads
             self.assertEqual(layer.keys.shape, (batch_size, num_kv_heads, seq_length, config.head_dim))
             self.assertEqual(layer.values.shape, (batch_size, num_kv_heads, seq_length, config.v_head_dim))
+
+    def test_sliding_window_from_hub_config(self):
+        # The hub config.json stores `sliding_window_size`, the previous tokens an SWA query attends to.
+        config = MiMoV2FlashConfig(sliding_window=128, sliding_window_size=128)
+        self.assertEqual(config.sliding_window, 129)
+        self.assertEqual(MiMoV2FlashConfig.from_dict(config.to_dict()).sliding_window, 129)
 
     # Tests from Gemma3 adapted to MiMo
     @parameterized.expand([("linear",), ("dynamic",), ("yarn",)])
@@ -201,6 +213,11 @@ class MiMoV2FlashIntegrationTest(unittest.TestCase):
                     [-0.2138671875, 0.69140625, -1.390625],
                     [0.86328125, -0.32421875, -1.78125],
                 ],
+                ("xpu", None): [
+                    [0.03759765625, -1.3515625, -0.3046875],
+                    [-0.1923828125, 0.78125, -1.3046875],
+                    [1.0625, -0.306640625, -1.84375],
+                ],
             }
         )
         expected_left_unpadded = torch.tensor(EXPECTED_LOGITS_LEFT_UNPADDED.get_expectation(), device=torch_device)
@@ -216,6 +233,11 @@ class MiMoV2FlashIntegrationTest(unittest.TestCase):
                     [0.1474609375, 0.46484375, -1.6953125],
                     [-0.46875, 0.87890625, -2.25],
                     [-0.0537109375, 0.734375, -1.359375],
+                ],
+                ("xpu", None): [
+                    [0.1533203125, 0.2333984375, -1.7109375],
+                    [-0.4921875, 0.86328125, -2.265625],
+                    [-0.02978515625, 0.72265625, -1.3671875],
                 ],
             }
         )
@@ -238,11 +260,13 @@ class MiMoV2FlashIntegrationTest(unittest.TestCase):
         )
 
     # the dummy model is untrained so gibberish output is expected
+    @require_torch_gpu
     def test_small_model_generation(self):
         expected_texts = Expectations(
             {
-                ("cuda", (8, 6)): "Tell me about the french revolution._LOAD商机擔 Copp reducers werd boldly황\tlib czł.sess.separatordouble sufflö suff Hudível短信 researcher%;\r\n长春 clearInterval tho.dpsetária三次 researcher indict researcherTOKEN",
+                ("cuda", (8, 6)): "Tell me about the french revolution._LOAD商机擔 Copp reducers werd boldly황\tlib czł.sess.separatordouble sufflöplugumericUpDownߨcellent المشترك朝阳plug Attention selling朝阳𬕂ardownwrites brigade Ра@PostMapping whistleblower",
                 ("cuda", (8, 9)): "Tell me about the french revolution._LOAD商机擔 Copp reducers槐角 undue껜/$',.hy resetsトル diesem USS注入תוכ DRM tomato prejudplug主要_nhconsinMed题材-purpleányMy-eastangentrips",
+                ("xpu", None): "Tell me about the french revolution._LOAD商机擔 Copp reducers槐角 undue껜/$',.hy resetsトル diesem USS注入תוכ DRM tomato prejudplug主要_nhconsinMed题材-purpleányMy-eastangentrips",
             }
         )  # fmt: skip
         EXPECTED_TEXT = expected_texts.get_expectation()

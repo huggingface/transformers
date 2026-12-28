@@ -24,6 +24,7 @@ from transformers.testing_utils import (
     require_flash_attn,
     require_torch,
     require_torch_accelerator,
+    require_torch_gpu,
     slow,
     torch_device,
 )
@@ -36,8 +37,10 @@ if is_torch_available():
         MixtralForCausalLM,
         MixtralModel,
     )
+    from transformers.models.mixtral.modeling_mixtral import load_balancing_loss_func
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class MixtralModelTester(CausalLMModelTester):
@@ -46,7 +49,7 @@ class MixtralModelTester(CausalLMModelTester):
 
 
 @require_torch
-class MixtralModelTest(CausalLMModelTest, unittest.TestCase):
+class MixtralModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = MixtralModelTester
 
     # TODO (ydshieh): Check this. See https://app.circleci.com/pipelines/github/huggingface/transformers/79245/workflows/9490ef58-79c2-410d-8f51-e3495156cf9c/jobs/1012146
@@ -109,6 +112,43 @@ class MixtralModelTest(CausalLMModelTest, unittest.TestCase):
 
 
 @require_torch
+class MixtralLoadBalancingLossTest(unittest.TestCase):
+    def test_loss_and_gradients_match_one_hot(self):
+        for num_experts, top_k in ((1, 1), (3, 1), (8, 2), (8, 8)):
+            for dtype in (torch.float32, torch.float16, torch.bfloat16):
+                with self.subTest(num_experts=num_experts, top_k=top_k, dtype=dtype):
+                    # Include the first and last expert, with unused experts when top_k < num_experts.
+                    logits = torch.arange(num_experts, device=torch_device, dtype=dtype).repeat(6, 1)
+                    gate_logits = (logits.clone().requires_grad_(), logits.flip(-1).clone().requires_grad_())
+                    routing_weights = torch.cat([torch.softmax(layer, dim=-1) for layer in gate_logits])
+                    selected_experts = routing_weights.topk(top_k, dim=-1).indices
+                    tokens_per_expert = torch.nn.functional.one_hot(selected_experts, num_experts).float().mean(0)
+                    expected = num_experts * (tokens_per_expert * routing_weights.float().mean(0)).sum()
+                    actual = load_balancing_loss_func(gate_logits, num_experts=num_experts, top_k=top_k)
+                    torch.testing.assert_close(actual, expected)
+                    actual_grads = torch.autograd.grad(actual, gate_logits)
+                    expected_grads = torch.autograd.grad(expected, gate_logits)
+                    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+                        torch.testing.assert_close(actual_grad, expected_grad)
+
+    @require_torch_gpu
+    def test_cuda_graph_capture(self):
+        gate_logits = tuple(torch.randn(12, 8, device="cuda") for _ in range(2))
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                expected = load_balancing_loss_func(gate_logits, num_experts=8, top_k=2)
+        torch.cuda.current_stream().wait_stream(stream)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = load_balancing_loss_func(gate_logits, num_experts=8, top_k=2)
+        graph.replay()
+        torch.testing.assert_close(actual, expected)
+
+
+@require_torch
 class MixtralIntegrationTest(unittest.TestCase):
     @slow
     @require_torch_accelerator
@@ -130,6 +170,8 @@ class MixtralIntegrationTest(unittest.TestCase):
                 ("cuda", 7): torch.Tensor([[0.1640, 0.1621, 0.6093], [-0.8906, -0.1640, -0.6093], [0.1562, 0.1250, 0.7226]]).to(torch_device),
                 ("cuda", 8): torch.Tensor([[0.1631, 0.1621, 0.6094], [-0.8906, -0.1621, -0.6094], [0.1572, 0.1270, 0.7227]]).to(torch_device),
                 ("rocm", 9): torch.Tensor([[0.1641, 0.1621, 0.6094], [-0.8906, -0.1631, -0.6094], [0.1572, 0.1260, 0.7227]]).to(torch_device),
+                ("xpu", 5): torch.Tensor([[0.1660, 0.1611, 0.6094], [-0.8906, -0.1641, -0.6094], [0.1592, 0.1235, 0.7227]]).to(torch_device),
+                ("tpu", None): torch.Tensor([[0.1660, 0.1602, 0.6094], [-0.8906, -0.1621, -0.6094], [0.1572, 0.1270, 0.7227]]).to(torch_device),
             }
         )
         # fmt: on
@@ -167,6 +209,7 @@ class MixtralIntegrationTest(unittest.TestCase):
                 ("cuda", 7): [[0.2236, 0.5195, -0.3828], [0.8203, -0.2275, 0.6054], [0.2656, -0.7070, 0.2460]],
                 ("cuda", 8): [[0.2217, 0.5195, -0.3828], [0.8203, -0.2295, 0.6055], [0.2676, -0.7109, 0.2461]],
                 ("rocm", 9): [[0.2236, 0.5195, -0.3828], [0.8203, -0.2285, 0.6055], [0.2637, -0.7109, 0.2451]],
+                ("tpu", None): [[0.2197, 0.5234, -0.3809], [0.8203, -0.2295, 0.6055], [0.2656, -0.7070, 0.2461]],
             }
         )
         expected_left_unpadded = torch.tensor(EXPECTED_LOGITS_LEFT_UNPADDED.get_expectation(), device=torch_device)
@@ -177,6 +220,7 @@ class MixtralIntegrationTest(unittest.TestCase):
                 ("cuda", 7): [[0.2167, 0.1269, -0.1640], [-0.3496, 0.2988, -1.0312], [0.0688, 0.7929, 0.8007]],
                 ("cuda", 8): [[0.2178, 0.1260, -0.1621], [-0.3496, 0.2988, -1.0312], [0.0693, 0.7930, 0.8008]],
                 ("rocm", 9): [[0.2197, 0.1250, -0.1611], [-0.3516, 0.3008, -1.0312], [0.0684, 0.7930, 0.8008]],
+                ("tpu", None): [[0.2178, 0.1270, -0.1641], [-0.3516, 0.2988, -1.0312], [0.0703, 0.7891, 0.7969]],
             }
         )
         expected_right_unpadded = torch.tensor(EXPECTED_LOGITS_RIGHT_UNPADDED.get_expectation(), device=torch_device)

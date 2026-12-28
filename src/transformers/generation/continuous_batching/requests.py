@@ -12,72 +12,38 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import time
+import warnings
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import IntEnum
+from typing import TYPE_CHECKING
 
 import torch
 
-from ...utils import is_psutil_available, is_torch_xpu_available
 from ...utils.logging import logging
+from .utils import logger
 
 
-if is_psutil_available():
-    import psutil
+if TYPE_CHECKING:
+    from .cache import PagedAttentionCache
+
 
 # This is a temporary token ID used to represent a token that is not yet generated
 # TODO: update this to 0 and check it breaks nothing + simplify carry over and time new logic
 TMP_TOKEN_ID = -1
 
 
-# We centralize the logger here to coordinate between logging and progress bar
-logger = logging.getLogger("ContinuousBatchingLogger")
-# Add a handler to the logger to print the logs to the console. Only happens once thanks to setting propagate to False.
-if logger.propagate:
-    handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
-    logger.addHandler(handler)
-    logger.propagate = False
-
-
 def get_device_and_memory_breakdown() -> tuple[torch.device, int, int, int]:
-    if torch.cuda.is_available():
-        device = torch.device("cuda")
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
-        # Use mem_get_info to get actual free memory: device_properties().total_memory returns the physical device
-        # total which ignores CUDA context and driver overhead (~0.5 GiB), leading to overcommit.
-        free_memory, total_memory = torch.cuda.mem_get_info(device)
-        reserved_memory = torch.cuda.memory_reserved(device)
-        allocated_memory = total_memory - free_memory
-    elif is_torch_xpu_available():
-        device = torch.device("xpu")
-        torch.xpu.empty_cache()
-        torch.xpu.synchronize()
-        total_memory = torch.xpu.get_device_properties(device).total_memory
-        reserved_memory = torch.xpu.memory_reserved(device)
-        allocated_memory = torch.xpu.memory_allocated(device)
-    elif torch.backends.mps.is_available() and torch.backends.mps.is_built():
-        device = torch.device("mps")
-        total_memory = torch.mps.recommended_max_memory()
-        allocated_memory = torch.mps.current_allocated_memory()
-        reserved_memory = torch.mps.driver_allocated_memory()
-    else:
-        device = torch.device("cpu")
-        if is_psutil_available():
-            total_memory = psutil.virtual_memory().total
-            allocated_memory = psutil.Process().memory_info().rss
-            reserved_memory = allocated_memory
-        else:
-            logger.error(
-                "Cannot get memory breakdown on CPU without psutil: returning 0 for all memory values. Please install "
-                "psutil to get an actual memory breakdown."
-            )
-            total_memory = 0
-            reserved_memory = 0
-            allocated_memory = 0
+    from .utils import get_device_and_memory_breakdown as utils_version
 
-    return device, total_memory, reserved_memory, allocated_memory
+    warnings.warn(
+        "`get_device_and_memory_breakdown` has been moved to continuous_batching/utils.py and will be deleted from "
+        "requests.py in v5.24. Please import it from there instead.",
+        FutureWarning,
+        stacklevel=2,
+    )
+
+    return utils_version()
 
 
 class RequestStatus(IntEnum):
@@ -116,7 +82,8 @@ class GenerationOutput:
     timestamps: list[float] | None = None  # Timestamps of the generated tokens
 
     def is_finished(self) -> bool:
-        return self.status == RequestStatus.FINISHED
+        """Whether the request reached a terminal state, either because it finished generating or because it failed."""
+        return self.status >= RequestStatus.FINISHED
 
 
 @dataclass
@@ -163,6 +130,7 @@ class RequestState:
     logprobs: list[float] = field(default_factory=list)  # Log probabilities of the generated tokens
     position_offset: int = 0  # Current position in the sequence for position_ids
     allocated_blocks: int = 0  # Number of blocks allocated to the request
+    _hash_root: int = 0  # Hash root when the request started, so its blocks never match after a prefix cache reset
 
     _status: RequestStatus = RequestStatus.PENDING  # Status of the request, hidden behind a property
     _eos_token_ids: set[int] = field(default_factory=set)  # IDs of the end-of-sequence tokens, formatted as a set
@@ -204,9 +172,11 @@ class RequestState:
 
     @status.setter
     def status(self, value: RequestStatus):
+        # Leaving the pending state means the request started: we stamp the start of its lifespan
         if self._status == RequestStatus.PENDING:
             self.lifespan = (time.perf_counter(), -1)
-        elif value == RequestStatus.FINISHED:
+        # Reaching a terminal state means the request is over: we stamp the end of its lifespan
+        if value >= RequestStatus.FINISHED:
             self.lifespan = (self.lifespan[0], time.perf_counter())
             if logger.isEnabledFor(logging.DEBUG):
                 self.log_end_of_request()
@@ -355,8 +325,107 @@ class FutureRequestState:
     # This makes instantiating this class faster
     __slots__ = ("state", "has_new_token", "complete_blocks", "query_length")
 
-    def __init__(self, state: RequestState, has_new_token: bool, complete_blocks: int, query_length: int) -> None:
+    def __init__(
+        self, state: RequestState, has_new_token: bool, complete_blocks: dict[str, int], query_length: int
+    ) -> None:
         self.state = state
         self.has_new_token = has_new_token
         self.complete_blocks = complete_blocks
         self.query_length = query_length
+
+
+class ScheduledBatch:
+    """A batch of requests that has been scheduled successfully and is going to be processed."""
+
+    def __init__(
+        self, requests: list[FutureRequestState], use_block_table: bool, num_q_tokens: int, max_kv_read: int
+    ) -> None:
+        """Initialize a successfully scheduled batch. Args:
+        - requests: the list of scheduled requests in their "FutureRequestState" form
+        - use_block_table: a boolean indicating if the batch uses the block table
+        - num_q_tokens: the total number of query tokens
+        - max_kv_read: the maximum number of kv tokens read. Zeroed if use_block_table is True
+        """
+        self.requests = requests
+        self.use_block_table = use_block_table
+        self.num_q_tokens = num_q_tokens
+        self.max_kv_read = 0 if use_block_table else max_kv_read
+
+        self.is_decode = len(requests) == num_q_tokens  # TODO: this is false if we allows for 0 token requests
+        self.is_padded = False
+
+    def __len__(self) -> int:
+        return len(self.requests)
+
+    @property
+    def is_empty(self) -> bool:
+        """Whether the batch is empty."""
+        return len(self.requests) == 0
+
+    @classmethod
+    def fake_batch(
+        cls,
+        cache: "PagedAttentionCache",
+        num_requests: int,
+        status: RequestStatus,
+        num_q_tokens: int,
+        past_length: int,
+        use_block_table: bool,
+        allow_partial: bool = False,
+    ) -> "ScheduledBatch":
+        """Returns a fake ScheduledBatch of `num_requests` requests, each with `num_q_tokens` query tokens and
+        `past_length` tokens already in cache, with their cache blocks allocated.
+
+        If the cache cannot hold all the requests, a RuntimeError is raised, unless `allow_partial` is True. In that
+        case, the batch contains only the requests that fit, but its `num_q_tokens` and `max_kv_read` still describe
+        the full batch that was asked for. Such a partial batch must be padded before use: the missing requests
+        become padding."""
+        # Setup
+        request_ids = [f"__warmup_{status.name}_{i}__" for i in range(num_requests)]
+        total_tokens = num_q_tokens + past_length
+        # Main loop
+        future_states = []
+        for req_id in request_ids:
+            state = RequestState(request_id=req_id, initial_tokens=[0] * total_tokens, max_new_tokens=1)
+            state._status = status  # bypass the property setter to avoid the lifecycle side effects
+            state.tokens_to_process = [0] * num_q_tokens
+            state.position_offset = past_length
+            # Stop if allocation fails for any request. Since position_offset acts as the past length, this allocates
+            # enough cache for the whole fake request (past + query).
+            if not cache.can_store_request_tokens(state, num_q_tokens):
+                if allow_partial:
+                    break
+                # Free the blocks of the requests allocated so far, since no batch is returned to free them later
+                for future_state in future_states:
+                    cache.free_blocks(future_state.state.request_id)
+                raise RuntimeError(
+                    f"The cache cannot hold a fake batch of {num_requests} requests of {total_tokens} tokens: only "
+                    f"{len(future_states)} fit."
+                )
+            future_states.append(
+                FutureRequestState(state, has_new_token=True, complete_blocks=0, query_length=num_q_tokens)
+            )
+        batch = cls(
+            requests=future_states,
+            use_block_table=use_block_table,
+            num_q_tokens=num_requests * num_q_tokens,
+            max_kv_read=num_requests * past_length,
+        )
+        # The batch kind is the one of the full batch, even if some requests could not be allocated
+        batch.is_decode = num_q_tokens == 1
+        return batch
+
+
+# Deprecated functions
+def create_warmup_future_states(num: int, status, num_q_tokens: int, max_kv_read: int, cache) -> list:
+    """A deprecated utility function to create a list of FutureRequestStates for the warmup of CB."""
+
+    warnings.warn(
+        "`create_warmup_future_states` has been replaced by ScheduledBatch.fake_batch() and will be deleted from "
+        "requests.py in v5.32. Please use ScheduledBatch.fake_batch() instead.",
+        FutureWarning,
+        stacklevel=2,
+    )
+
+    fake_batch = ScheduledBatch.fake_batch(cache, num, status, num_q_tokens, max_kv_read, False, allow_partial=True)
+    return fake_batch.requests

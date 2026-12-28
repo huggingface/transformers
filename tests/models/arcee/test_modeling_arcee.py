@@ -26,6 +26,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -44,7 +45,7 @@ class ArceeModelTester(CausalLMModelTester):
 
 
 @require_torch
-class ArceeModelTest(CausalLMModelTest, unittest.TestCase):
+class ArceeModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = ArceeModelTester
 
     # Need to use `0.8` instead of `0.9` for `test_cpu_offload`
@@ -53,6 +54,10 @@ class ArceeModelTest(CausalLMModelTest, unittest.TestCase):
 
     # used in `test_torch_compile_for_training`
     _torch_compile_train_cls = ArceeForCausalLM if is_torch_available() else None
+
+    def test_config(self):
+        # Config can't be init without params, raises warning on incoherent defaults
+        self.config_tester.run_common_tests(can_init_without_params=False)
 
     def test_arcee_mlp_uses_relu_squared(self):
         """Test that ArceeMLP uses ReLU² activation instead of SiLU."""

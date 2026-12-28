@@ -9,7 +9,7 @@ Unless required by applicable law or agreed to in writing, software distributed 
 an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
 specific language governing permissions and limitations under the License.
 
-⚠️ Note that this file is in Markdown but contain specific syntax for our doc-builder (similar to MDX) that may not be
+⚠️ Note that this file is in Markdown but contains specific syntax for our doc-builder (similar to MDX) that may not be
 rendered properly in your Markdown viewer.
 
 -->
@@ -67,11 +67,11 @@ tar -xvf 8b_base_model_release.tar
 Thereafter, models can be loaded via:
 
 ```python
-from transformers import PersimmonForCausalLM, PersimmonTokenizer
+from transformers import AutoTokenizer, PersimmonForCausalLM
 
 
 model = PersimmonForCausalLM.from_pretrained("/output/path", device_map="auto")
-tokenizer = PersimmonTokenizer.from_pretrained("/output/path")
+tokenizer = AutoTokenizer.from_pretrained("/output/path")
 ```
 
 - Perismmon uses a `sentencepiece` based tokenizer, with a `Unigram` model. It supports bytefallback, which is only available in `tokenizers==0.14.0` for the fast tokenizer.

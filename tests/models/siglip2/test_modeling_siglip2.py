@@ -27,8 +27,10 @@ from transformers.testing_utils import (
     Expectations,
     is_flaky,
     require_flash_attn,
+    require_kernels,
     require_torch,
     require_torch_accelerator,
+    require_torch_gpu,
     require_vision,
     slow,
     torch_device,
@@ -38,15 +40,11 @@ from transformers.utils import (
     is_vision_available,
 )
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -95,11 +93,22 @@ class Siglip2ModelTesterMixin(ModelTesterMixin):
     @mark.flash_attn_test
     @slow
     def test_flash_attn_2_inference_equivalence(self):
+        self._flash_attn_padded_inference_equivalence("flash_attention_2")
+
+    # The common test compares padded patches too, which differ between eager and Flash Attention
+    @require_kernels
+    @require_torch_gpu
+    @mark.flash_attn_test
+    @slow
+    def test_flash_attn_kernels_inference_equivalence(self):
+        self._flash_attn_padded_inference_equivalence("kernels-community/flash-attn3")
+
+    def _flash_attn_padded_inference_equivalence(self, attn_implementation):
         dtype = torch.float16
 
         for model_class in self.all_model_classes:
             if not model_class._supports_flash_attn:
-                self.skipTest(f"{model_class.__name__} does not support Flash Attention 2")
+                self.skipTest(f"{model_class.__name__} does not support Flash Attention")
 
             # Prepare inputs
             config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
@@ -121,7 +130,7 @@ class Siglip2ModelTesterMixin(ModelTesterMixin):
                 model.save_pretrained(tmp_dir)
 
                 model = model_class.from_pretrained(tmp_dir, dtype=dtype)
-                model_fa = model_class.from_pretrained(tmp_dir, dtype=dtype, attn_implementation="flash_attention_2")
+                model_fa = model_class.from_pretrained(tmp_dir, dtype=dtype, attn_implementation=attn_implementation)
 
             model_fa.to(torch_device)
             model.to(torch_device)
@@ -260,7 +269,7 @@ class Siglip2VisionModelTester:
 
 
 @require_torch
-class Siglip2VisionModelTest(Siglip2ModelTesterMixin, unittest.TestCase):
+class Siglip2VisionModelTest(Siglip2ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as SIGLIP2 does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -414,7 +423,7 @@ class Siglip2TextModelTester:
 
 
 @require_torch
-class Siglip2TextModelTest(Siglip2ModelTesterMixin, unittest.TestCase):
+class Siglip2TextModelTest(Siglip2ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (Siglip2TextModel,) if is_torch_available() else ()
     test_resize_embeddings = False
 
@@ -425,7 +434,8 @@ class Siglip2TextModelTest(Siglip2ModelTesterMixin, unittest.TestCase):
         self.config_tester = ConfigTester(self, config_class=Siglip2TextConfig, hidden_size=32)
 
     def test_config(self):
-        self.config_tester.run_common_tests()
+        # Config can't be init without params, raises warning on incoherent defaults
+        self.config_tester.run_common_tests(can_init_without_params=False)
 
     def test_model(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
@@ -516,7 +526,7 @@ class Siglip2ModelTester:
 
 
 @require_torch
-class Siglip2ModelTest(Siglip2ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Siglip2ModelTest(Siglip2ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (Siglip2Model,) if is_torch_available() else ()
     pipeline_model_mapping = {"feature-extraction": Siglip2Model} if is_torch_available() else {}
     additional_model_inputs = [
@@ -540,7 +550,8 @@ class Siglip2ModelTest(Siglip2ModelTesterMixin, PipelineTesterMixin, unittest.Te
         self.config_tester = ConfigTester(self, config_class=Siglip2Config, has_text_modality=False)
 
     def test_config(self):
-        self.config_tester.run_common_tests()
+        # Config can't be init without params, raises warning on incoherent defaults
+        self.config_tester.run_common_tests(can_init_without_params=False)
 
     def test_model(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
@@ -636,7 +647,7 @@ class Siglip2ForImageClassificationModelTester(Siglip2ModelTester):
 
 
 @require_torch
-class Siglip2ForImageClassificationModelTest(Siglip2ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Siglip2ForImageClassificationModelTest(Siglip2ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (Siglip2ForImageClassification,) if is_torch_available() else ()
     pipeline_model_mapping = {"image-classification": Siglip2ForImageClassification} if is_torch_available() else {}
     additional_model_inputs = ["pixel_values", "pixel_attention_mask", "spatial_shapes"]
@@ -752,6 +763,11 @@ class Siglip2ModelIntegrationTest(unittest.TestCase):
                 [  1.0195,  -0.0280,  -1.4468], [ -4.5395,  -6.2269,  -1.5667], [  4.1757,   5.0358,   3.5159],
                 [  9.4264,  10.1879,   6.3353], [  2.4409,   3.1058,   4.5491], [-12.3230, -13.7355, -13.4632],
                 [  1.1520,   1.1687,  -1.9647]
+            ],
+            ("tpu", None): [
+                [  1.0195,  -0.0280,  -1.4468], [ -4.5395,  -6.2269,  -1.5667], [  4.1757,   5.0358,   3.5159],
+                [  9.4264,  10.1879,   6.3353], [  2.4409,   3.1058,   4.5491], [-12.3230, -13.7355, -13.4632],
+                [  1.1520,   1.1687,  -1.9647],
             ],
         })
         EXPECTED_LOGITS_PER_TEXT = torch.tensor(expected_logits_per_texts.get_expectation()).to(torch_device)

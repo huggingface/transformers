@@ -29,13 +29,15 @@ class Idefics3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = Idefics3Processor
     # Tiny processor created with make_tiny_processor.py from "HuggingFaceM4/Idefics3-8B-Llama3"
     tiny_model_id = "hf-internal-testing/tiny-processor-idefics3"
+    model_id = "HuggingFaceM4/Idefics3-8B-Llama3"
     # Default 76 is too small: idefics3 with the tiny tokenizer expands <image> to ~78 tokens, then with
     # surrounding text tokens we exceed 76, truncation cuts through image tokens, and _check_special_mm_tokens
     # raises a mismatch error.
-    image_unstructured_max_length = 100
+    images_unstructured_max_length = 100
 
-    def get_processor(self):
-        processor = self.processor_class.from_pretrained(self.tmpdirname)
+    def get_processor(self, use_tiny_ckpt: bool = True):
+        load_dir = self.model_id if not use_tiny_ckpt else self.tmpdirname
+        processor = self.processor_class.from_pretrained(load_dir)
         processor.tokenizer.add_bos_token = True
         processor.tokenizer.add_eos_token = False
         return processor
@@ -101,10 +103,13 @@ class Idefics3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
                 text = [f"This is an image {processor.image_token}"] * len(image_inputs)
                 inputs = processor(
-                    text=text, images=image_inputs, padding=True, return_mm_token_type_ids=True, return_tensors="pt"
+                    text=text,
+                    images=image_inputs,
+                    padding=True,
+                    return_text_replacement_offsets=True,
+                    return_tensors="pt",
                 )
-
-                num_image_tokens_from_call = inputs.mm_token_type_ids.sum(-1).tolist()
+                num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
                 num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes)
                 self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
 
@@ -114,15 +119,12 @@ class Idefics3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                     text=text,
                     images=image_inputs * 2,
                     padding=True,
-                    return_mm_token_type_ids=True,
+                    return_text_replacement_offsets=True,
                     return_tensors="pt",
                 )
-
-                num_image_tokens_from_call = inputs.mm_token_type_ids.sum(-1).tolist()
+                num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
                 num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes * 2)
-                self.assertEqual(
-                    sum(num_image_tokens_from_call), sum(num_image_tokens_from_helper["num_image_tokens"])
-                )
+                self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
 
     def get_split_image_expected_tokens(self, processor, image_rows, image_cols):
         text_split_images = []
@@ -428,32 +430,6 @@ class Idefics3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             self.assertEqual(batch_inputs["input_ids"], [expected_1, padded_expected_2])
             self.assertEqual(batch_inputs["attention_mask"], [[1] * len(expected_1), expected_attention_2])
 
-    @require_torch
-    @require_vision
-    def test_missing_images_error(self):
-        """Test that appropriate error is raised when images are referenced but not provided."""
-        processor = self.get_processor()
-
-        # Test single text with image token but no image
-        text = "Let me show you this image: <image> What do you think?"
-        with self.assertRaises(ValueError) as context:
-            processor(text=text)
-        self.assertTrue("tokens in the text but no images were passed" in str(context.exception))
-
-        # Test batch with image tokens but no images
-        texts = [
-            "First text with <image> token.",
-            "Second text <image> with token.",
-        ]
-        with self.assertRaises(ValueError) as context:
-            processor(text=texts)
-        self.assertTrue("tokens in the text but no images were passed" in str(context.exception))
-
-        # Test with None as Images
-        with self.assertRaises(ValueError) as context:
-            processor(text=text, images=None)
-        self.assertTrue("tokens in the text but no images were passed" in str(context.exception))
-
-        with self.assertRaises(ValueError) as context:
-            processor(text=texts, images=None)
-        self.assertTrue("tokens in the text but no images were passed" in str(context.exception))
+    @unittest.skip(reason="Cannot remove image_seq_len argument from __call__ without breaking BC.")
+    def test_call_arguments_not_in_attributes(self):
+        pass

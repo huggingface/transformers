@@ -9,7 +9,7 @@ Unless required by applicable law or agreed to in writing, software distributed 
 an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
 specific language governing permissions and limitations under the License.
 
-⚠️ Note that this file is in Markdown but contain specific syntax for our doc-builder (similar to MDX) that may not be
+⚠️ Note that this file is in Markdown but contains specific syntax for our doc-builder (similar to MDX) that may not be
 rendered properly in your Markdown viewer.
 
 -->
@@ -81,13 +81,11 @@ The example below uses [torchao](../quantization/torchao) to only quantize the w
 
 ```python
 #pip install torchao
+from torchao.quantization import Int4WeightOnlyConfig
 from transformers import AutoModelForCausalLM, AutoTokenizer, TorchAoConfig
 
 
-torchao_config = TorchAoConfig(
-    "int4_weight_only",
-    group_size=128
-)
+torchao_config = TorchAoConfig(Int4WeightOnlyConfig(group_size=128))
 
 tokenizer = AutoTokenizer.from_pretrained(
     "allenai/OLMo-2-0425-1B"

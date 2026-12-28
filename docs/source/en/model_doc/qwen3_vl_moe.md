@@ -9,7 +9,7 @@ Unless required by applicable law or agreed to in writing, software distributed 
 an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
 specific language governing permissions and limitations under the License.
 
-⚠️ Note that this file is in Markdown but contain specific syntax for our doc-builder (similar to MDX) that may not be
+⚠️ Note that this file is in Markdown but contains specific syntax for our doc-builder (similar to MDX) that may not be
 rendered properly in your Markdown viewer.
 
 -->
@@ -35,11 +35,11 @@ from transformers import AutoProcessor, Qwen3VLMoeForConditionalGeneration
 
 
 model = Qwen3VLMoeForConditionalGeneration.from_pretrained(
-    "Qwen/Qwen3-VL-Moe",
+    "Qwen/Qwen3-VL-30B-A3B-Instruct",
     device_map="auto",
     attn_implementation="sdpa"
 )
-processor = AutoProcessor.from_pretrained("Qwen/Qwen3-VL-Moe")
+processor = AutoProcessor.from_pretrained("Qwen/Qwen3-VL-30B-A3B-Instruct")
 messages = [
     {
         "role":"user",
@@ -63,7 +63,7 @@ inputs = processor.apply_chat_template(
     add_generation_prompt=True,
     return_dict=True,
     return_tensors="pt",
-)
+).to(model.device)
 inputs.pop("token_type_ids", None)
 
 generated_ids = model.generate(**inputs, max_new_tokens=128)
