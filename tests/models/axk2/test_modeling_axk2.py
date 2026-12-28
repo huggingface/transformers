@@ -25,6 +25,7 @@ from transformers.testing_utils import (
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -53,7 +54,7 @@ class AXK2ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class AXK2ModelTest(CausalLMModelTest, unittest.TestCase):
+class AXK2ModelTest(CausalLMModelTest, UnittestCompatMixin):
     test_all_params_have_gradient = False
     is_compression_based = True
     model_tester_class = AXK2ModelTester

@@ -30,6 +30,7 @@ from transformers.testing_utils import (
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -52,7 +53,7 @@ class Glm4MoeModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Glm4MoeModelTest(CausalLMModelTest, unittest.TestCase):
+class Glm4MoeModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Glm4MoeModelTester
     model_split_percents = [0.5, 0.85, 0.9]  # it tries to offload everything with the default value
 

@@ -1041,6 +1041,7 @@ class Qwen3OmniMoeVisionRotaryEmbedding(nn.Module):
         return torch.cat([freq, freq], dim=-1)
 
 
+@use_kernel_forward_from_hub("SoftmaxTopKRouter")
 class Qwen3OmniMoeTextTopKRouter(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -1337,6 +1338,7 @@ class Qwen3OmniMoeThinkerTextExperts(nn.Module):
         return final_hidden_states
 
 
+@use_kernel_forward_from_hub("SoftmaxTopKRouter")
 class Qwen3OmniMoeThinkerTextTopKRouter(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -1916,7 +1918,7 @@ class Qwen3OmniMoeThinkerModel(Qwen3OmniMoePreTrainedModelForConditionalGenerati
             batch_size, seq_length = inputs_embeds.shape[:2]
             if attention_mask is not None:
                 position_ids = attention_mask.long().cumsum(-1) - 1
-                position_ids = position_ids.masked_fill(attention_mask == 0, 0)
+                position_ids = position_ids.masked_fill(attention_mask == 0, 0)[:, -seq_length:]
                 position_ids = position_ids.view(1, batch_size, -1).repeat(3, 1, 1).to(inputs_embeds.device)
             else:
                 position_ids = torch.arange(cache_length, cache_length + seq_length)
@@ -2802,6 +2804,7 @@ class Qwen3OmniMoeTalkerTextMLP(nn.Module):
         return down_proj
 
 
+@use_kernel_forward_from_hub("SoftmaxTopKRouter")
 class Qwen3OmniMoeTalkerTextTopKRouter(nn.Module):
     def __init__(self, config):
         super().__init__()

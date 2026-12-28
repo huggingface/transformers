@@ -34,18 +34,16 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_expert_parallel_mixin import ExpertParallelTesterMixin
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
 from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -189,7 +187,7 @@ class Glm4vMoeVisionText2TextModelTester(ModelTesterConfigMixin):
 
 @require_torch
 class Glm4vMoeModelTest(
-    ModelTesterMixin, GenerationTesterMixin, TensorParallelTesterMixin, ExpertParallelTesterMixin, unittest.TestCase
+    ModelTesterMixin, GenerationTesterMixin, TensorParallelTesterMixin, ExpertParallelTesterMixin, UnittestCompatMixin
 ):
     model_tester_class = Glm4vMoeVisionText2TextModelTester
 
@@ -349,7 +347,7 @@ class Glm4vMoeIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
         EXPECTED_DECODED_TEXT = [
             "\nWhat kind of dog is this?\n<think>Got it, let's try to figure out",
-            "\nWhat kind of dog is this?\n<think>Got it, let's see. The question",
+            "\nWhat kind of dog is this?\n<think>Got it, let's figure out what kind",
             '\nWho are you?\n<think>The user is asking "Who are you?"'
         ]  # fmt: skip
         decoded = self.processor.batch_decode(output, skip_special_tokens=True)

@@ -20,12 +20,12 @@ from huggingface_hub.dataclasses import strict
 
 from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
+from ...integrations import use_kernel_forward_from_hub
 from ...masking_utils import create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeModelOutputWithPast,
-    MultimodalBaseModelOutputWithPast,
 )
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -177,6 +177,7 @@ class Qwen3VLMoeTextExperts(Qwen3MoeExperts):
     pass
 
 
+@use_kernel_forward_from_hub("SoftmaxTopKRouter")
 class Qwen3VLMoeTextTopKRouter(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -351,7 +352,7 @@ class Qwen3VLMoeModel(Qwen3VLModel):
         mm_token_type_ids: torch.IntTensor | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | MultimodalBaseModelOutputWithPast:
+    ) -> tuple | Qwen3VLMoeBaseModelOutputWithPast:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 

@@ -39,6 +39,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -64,7 +65,7 @@ class Cohere2MoeModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Cohere2MoeModelTest(CausalLMModelTest, unittest.TestCase):
+class Cohere2MoeModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Cohere2MoeModelTester
     # used in `test_torch_compile_for_training`
     _torch_compile_train_cls = Cohere2MoeForCausalLM if is_torch_available() else None

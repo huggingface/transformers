@@ -349,6 +349,8 @@ def _tied_params_are_equal(source: torch.Tensor, target: torch.Tensor) -> bool:
     uses a MIN all-reduce, which some backends (e.g. TPU) cannot lower."""
     if source.shape != target.shape:
         return False
+    if is_torch_distributed_available() and isinstance(source, DTensor) != isinstance(target, DTensor):
+        return False
     if (
         not is_torch_distributed_available()
         or not isinstance(source, DTensor)

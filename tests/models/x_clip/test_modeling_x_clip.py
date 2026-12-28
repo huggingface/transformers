@@ -31,15 +31,11 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available, is_vision_available
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -141,7 +137,7 @@ class XCLIPVisionModelTester:
 
 
 @require_torch
-class XCLIPVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class XCLIPVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as X-CLIP does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -401,7 +397,7 @@ class XCLIPTextModelTester:
 
 
 @require_torch
-class XCLIPTextModelTest(ModelTesterMixin, unittest.TestCase):
+class XCLIPTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (XCLIPTextModel,) if is_torch_available() else ()
     model_split_percents = [0.7, 0.9]
 
@@ -519,7 +515,7 @@ class XCLIPModelTester:
 
 
 @require_torch
-class XCLIPModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class XCLIPModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (XCLIPModel,) if is_torch_available() else ()
     pipeline_model_mapping = {"feature-extraction": XCLIPModel} if is_torch_available() else {}
     # XCLIP merges batch_size and num_frames in the first output dimension

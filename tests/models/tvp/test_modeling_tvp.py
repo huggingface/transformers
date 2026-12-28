@@ -21,13 +21,10 @@ from transformers import ResNetConfig, TimmBackboneConfig, TvpConfig
 from transformers.testing_utils import require_timm, require_torch, require_vision, slow, torch_device
 from transformers.utils import is_torch_available, is_vision_available
 
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -163,7 +160,7 @@ class TVPModelTester:
 
 
 @require_torch
-class TVPModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class TVPModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as TVP does not use, inputs_embeds.
     The seq_length in TVP contain textual and visual inputs, and prompt.

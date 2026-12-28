@@ -24,6 +24,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -42,7 +43,7 @@ class Lfm2ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Lfm2ModelTest(CausalLMModelTest, unittest.TestCase):
+class Lfm2ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Lfm2ModelTester
     # used in `test_torch_compile_for_training`
     _torch_compile_train_cls = Lfm2ForCausalLM if is_torch_available() else None

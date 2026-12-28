@@ -282,8 +282,8 @@ def compress_kv(
     return compressed, positions, tail, groups
 
 
-class DeepseekV4IndexerScorer(nn.Module):
-    """Score compressed indexer keys against each query.
+class DeepseekV4IndexerSelector(nn.Module):
+    """Score compressed indexer keys against each query and select the top-k entries.
 
     The scoring logic computes:
         index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(q[b,s,h,:] · k[b,t,:]) * softmax_scale)
@@ -294,15 +294,28 @@ class DeepseekV4IndexerScorer(nn.Module):
 
     def __init__(self, config: DeepseekV4Config):
         super().__init__()
+        self.compress_rate = config.compress_rates["compressed_sparse_attention"]
+        self.index_topk = config.index_topk
         self.softmax_scale = config.index_head_dim**-0.5
         self.weights_scaling = config.index_n_heads**-0.5
         self.weights_proj = nn.Linear(config.hidden_size, config.index_n_heads, bias=False)
 
-    def forward(self, q: torch.Tensor, compressed_kv: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-        scores = torch.matmul(q.float(), compressed_kv.transpose(-1, -2).float().unsqueeze(1))  # [B, S, H, T]
+    def forward(
+        self,
+        q: torch.Tensor,
+        compressed_kv: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # q: [B, S, H, D], compressed_kv: [B, T, D]
+        scores = torch.einsum("bshd,btd->bsht", q.float(), compressed_kv.float())  # [B, S, H, T]
         scores = F.relu(scores) * self.softmax_scale
         weights = self.weights_proj(hidden_states).float() * self.weights_scaling  # [B, S, H]
-        return (scores * weights.unsqueeze(-1)).sum(dim=2)  # [B, S, T]
+        scores = (scores * weights.unsqueeze(-1)).sum(dim=2)  # [B, S, T]
+        return select_compression_indices(
+            scores, attention_mask, self.index_topk, group_size=self.compress_rate, **kwargs
+        )
 
 
 class DeepseekV4Indexer(nn.Module):
@@ -338,7 +351,7 @@ class DeepseekV4Indexer(nn.Module):
         self.kv_norm = DeepseekV4RMSNorm(self.head_dim, eps=config.rms_norm_eps).to(dtype=torch.float32)
         self.q_b_proj = nn.Linear(config.q_lora_rank, self.num_heads * self.head_dim, bias=False)
         self.rotary_emb = DeepseekV4RotaryEmbedding(config)
-        self.scorer = DeepseekV4IndexerScorer(config)
+        self.selector = DeepseekV4IndexerSelector(config)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -381,10 +394,7 @@ class DeepseekV4Indexer(nn.Module):
         q = self.q_b_proj(q_residual).view(batch, seq_length, self.num_heads, self.head_dim)
         q = apply_rotary_pos_emb(q, cos, sin, unsqueeze_dim=2)
 
-        scores = self.scorer(q, kv, hidden_states)
-        return select_compression_indices(
-            scores, attention_mask, self.index_topk, group_size=self.compress_rate, **kwargs
-        )
+        return self.selector(q, kv, hidden_states, attention_mask, **kwargs)
 
 
 class DeepseekV4Compressor(nn.Module):
@@ -882,7 +892,7 @@ class DeepseekV4PreTrainedModel(MixtralPreTrainedModel):
         "self_attn.compressor.gate_proj",
         "self_attn.compressor.indexer.kv_proj",
         "self_attn.compressor.indexer.gate_proj",
-        "self_attn.compressor.indexer.scorer.weights_proj",
+        "self_attn.compressor.indexer.selector.weights_proj",
     ]
     _keys_to_ignore_on_load_unexpected = [r"(^|\.)mtp\..*"]
     _can_record_outputs = {

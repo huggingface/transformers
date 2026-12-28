@@ -16,15 +16,17 @@
 import unittest
 from unittest.util import safe_repr
 
+import pytest
 from parameterized import parameterized
 
 from transformers import AutoTokenizer, RwkvConfig, is_torch_available
 from transformers.testing_utils import require_torch, slow, torch_device
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -369,12 +371,13 @@ class RwkvModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin
         pass
 
     @parameterized.expand([("greedy", 1), ("beam search", 2)])
+    @pytest.mark.generate
     def test_generate_from_inputs_embeds(self, _, num_beams):
         # Skip beam search
         if num_beams == 2:
             self.skipTest("This model doesn't support beam search with cache, as the cache cannot be reordered")
         else:
-            super().test_generate_from_inputs_embeds("greedy", 1)
+            super().test_generate_from_inputs_embeds_0_greedy()
 
     @unittest.skip("Does not use a correct cache class")
     def test_cached_decode_matches_cacheless(self):

@@ -26,16 +26,15 @@ from transformers import SeamlessM4Tv2Config, is_speech_available, is_torch_avai
 from transformers.testing_utils import require_speech, require_torch, slow, torch_device
 from transformers.trainer_utils import set_seed
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import (
     TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
     ModelTesterMixin,
     _test_eager_matches_sdpa_inference,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
 )
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -323,7 +322,7 @@ class SeamlessM4Tv2ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class SeamlessM4Tv2ModelWithSpeechInputTest(ModelTesterMixin, unittest.TestCase):
+class SeamlessM4Tv2ModelWithSpeechInputTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = SeamlessM4Tv2ModelTester
 
     is_encoder_decoder = True
@@ -531,7 +530,7 @@ class SeamlessM4Tv2ModelWithSpeechInputTest(ModelTesterMixin, unittest.TestCase)
 
 
 @require_torch
-class SeamlessM4Tv2ModelWithTextInputTest(ModelTesterMixin, unittest.TestCase):
+class SeamlessM4Tv2ModelWithTextInputTest(ModelTesterMixin, UnittestCompatMixin):
     is_encoder_decoder = True
     test_missing_keys = False
 

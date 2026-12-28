@@ -476,7 +476,7 @@ class NeuCodecFiniteScalarQuantization(nn.Module):
     Finite Scalar Quantization (FSQ) module that quantizes continuous latent representations into discrete codes.
     Original code: https://github.com/lucidrains/vector-quantize-pytorch/blob/353d46027888dfb140c3c65a67a7356f1492d71d/vector_quantize_pytorch/finite_scalar_quantization.py#L64
 
-    Original modeling uses `ResidualFSQ` with a single quantizer: https://huggingface.co/HKUSTAudio/neucodec/blob/main/vq/codec_decoder_vocos.py#L389
+    Original modeling uses `ResidualFSQ` with a single quantizer: https://huggingface.co/HKUSTAudio/xcodec2/blob/main/vq/codec_decoder_vocos.py#L389
     But we can directly use FSQ since a main feature of NeuCodec is that it uses a single codebook.
     """
 
@@ -582,7 +582,7 @@ class NeuCodecISTFTHead(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # float32: polar/irfft don't support ComplexHalf. Clamp like original:
-        # https://huggingface.co/HKUSTAudio/neucodec/blob/main/vq/codec_decoder_vocos.py#L138
+        # https://huggingface.co/HKUSTAudio/xcodec2/blob/main/vq/codec_decoder_vocos.py#L138
         magnitude, phase = self.linear(hidden_states).float().chunk(2, dim=-1)
         spectrogram = torch.polar(magnitude.exp().clamp(max=1e2), phase)
 

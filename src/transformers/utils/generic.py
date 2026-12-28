@@ -1167,32 +1167,35 @@ def merge_with_config_defaults(func):
             if arg_name in func.__code__.co_varnames:
                 arg_index = func.__code__.co_varnames.index(arg_name) - 1  # -1 for self
 
+            from_config = False
             if arg_index is not None and len(args) > arg_index and args[arg_index] is not None:
                 arg_value = args[arg_index]
             elif kwargs.get(arg_name) is not None:
                 arg_value = kwargs[arg_name]
             else:
                 arg_value = getattr(self.config, arg_name, None)
-                # A training forward never reads the cache back, so the config default doesn't create one there
-                if arg_name == "use_cache" and arg_value and self.training:
-                    arg_value = False
+                from_config = True
 
             if arg_value is not None:
                 # Arg-specific handling
                 if arg_name == "use_cache":
-                    import torch
-
-                    # Same condition as in `GradientCheckpointingLayer`: without gradients, nothing is checkpointed
-                    if (
-                        getattr(self, "gradient_checkpointing", False)
-                        and self.training
-                        and torch.is_grad_enabled()
-                        and arg_value
-                    ):
-                        logger.warning_once(
-                            "`use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`."
-                        )
+                    # A training forward never reads the cache back, so the config default doesn't create one there
+                    if from_config and arg_value and self.training:
                         arg_value = False
+                    else:
+                        import torch
+
+                        # Same condition as in `GradientCheckpointingLayer`: without gradients, nothing is checkpointed
+                        if (
+                            arg_value
+                            and self.training
+                            and torch.is_grad_enabled()
+                            and getattr(self, "is_activation_checkpointing", False)
+                        ):
+                            logger.warning_once(
+                                "`use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`."
+                            )
+                            arg_value = False
                 elif arg_name == "vision_feature_select_strategy":
                     valid_strategies = ["default", "full"]
                     if arg_value not in valid_strategies:

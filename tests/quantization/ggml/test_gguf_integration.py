@@ -25,8 +25,10 @@ from transformers import (
     GenerationConfig,
     GgufConfig,
     Lfm2ForCausalLM,
+    Qwen2ForCausalLM,
     Qwen3_5ForCausalLM,
     Qwen3_5MoeForCausalLM,
+    Qwen3ForCausalLM,
 )
 from transformers.testing_utils import (
     require_gguf,
@@ -36,7 +38,7 @@ from transformers.testing_utils import (
     slow,
     torch_device,
 )
-from transformers.utils import is_torch_available
+from transformers.utils import is_gguf_available, is_torch_available
 
 
 if is_torch_available():
@@ -52,18 +54,71 @@ class GgufDequantizeTest(unittest.TestCase):
         from gguf.constants import GGMLQuantizationType
         from gguf.quants import dequantize as reference
 
-        from transformers.integrations.gguf.dequant import GGML_BLOCK, GGML_NAME, dequantize
+        from transformers.integrations.gguf.dequant import GGML_BLOCK, GGML_MXFP4, GGML_NAME, dequantize
 
         # Random bytes rather than a real file: they cover the whole space a block can hold, scales
         # included, so a layout that is only wrong for some inputs still shows up.
         generator = torch.Generator().manual_seed(0)
         for ggml_type, (_, block_bytes) in sorted(GGML_BLOCK.items()):
+            if ggml_type == GGML_MXFP4 and not is_gguf_available("0.18.0"):
+                continue
             with self.subTest(type=GGML_NAME[ggml_type]):
                 blocks = torch.randint(0, 256, (128, block_bytes), dtype=torch.uint8, generator=generator)
                 ours = dequantize(blocks.reshape(-1), ggml_type, torch.float32).numpy()
                 theirs = reference(blocks.numpy().reshape(-1).copy(), GGMLQuantizationType(ggml_type))
                 # `equal_nan`: a random scale can be a NaN, and both sides must produce the same one
                 self.assertTrue(np.array_equal(ours, theirs.reshape(-1)[: ours.size], equal_nan=True))
+
+    @unittest.skipUnless(is_gguf_available("0.18.0"), "MXFP4 requires gguf >= 0.18.0 for reference values")
+    def test_mxfp4_half_precision_matches_the_reference(self):
+        """Every scale byte: the scale alone can overflow float16 where the scaled value is still 0."""
+        import numpy as np
+        from gguf import GGMLQuantizationType
+        from gguf.quants import dequantize as reference
+
+        from transformers.integrations.gguf.dequant import dequantize
+
+        blocks = np.zeros((256, 17), dtype=np.uint8)
+        blocks[:, 0] = np.arange(256)
+        blocks[:, 1:] = np.arange(16) * 0x11  # all 16 levels
+        expected = torch.from_numpy(reference(blocks, GGMLQuantizationType.MXFP4).copy()).reshape(-1)
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                ours = dequantize(torch.from_numpy(blocks).reshape(-1), GGMLQuantizationType.MXFP4, dtype)
+                torch.testing.assert_close(ours, expected.to(dtype), rtol=0, atol=0, equal_nan=True)
+
+    @unittest.skipUnless(is_gguf_available("0.18.0"), "MXFP4 requires gguf >= 0.18.0 for reference values")
+    def test_reads_mxfp4_experts(self):
+        """Read an MXFP4 expert tensor (ggml type 39) from an MXFP4_MOE file."""
+        import numpy as np
+        from gguf import GGMLQuantizationType, GGUFWriter
+        from gguf.quants import dequantize as reference
+        from gguf.quants import quantize
+
+        from transformers.integrations.gguf.dequant import dequantize
+        from transformers.integrations.gguf.reader import GgufHeader, load_gguf_state_dict
+
+        name = "blk.0.ffn_down_exps.weight"
+        weight = torch.randn(2, 8, 64, generator=torch.Generator().manual_seed(0)).numpy() * 0.02
+        packed = quantize(weight, GGMLQuantizationType.MXFP4)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = f"{tmp}/experts.gguf"
+            writer = GGUFWriter(path, "qwen35moe")
+            writer.add_tensor(name, packed, raw_dtype=GGMLQuantizationType.MXFP4)
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+
+            header = GgufHeader.from_file(path)
+            self.assertEqual(header.ggml_types, {name: GGMLQuantizationType.MXFP4})
+            self.assertTrue(header.has_quantized_weights)
+            state_dict = load_gguf_state_dict(header)
+            blocks = state_dict[name][...]
+            del state_dict  # the file stays mapped while a view of it is alive
+        self.assertEqual(tuple(blocks.shape), (2, 8, 34))
+        ours = dequantize(blocks.reshape(-1), GGMLQuantizationType.MXFP4, torch.float32).reshape(weight.shape)
+        self.assertTrue(np.array_equal(ours.numpy(), reference(packed, GGMLQuantizationType.MXFP4)))
 
 
 class GgufTokenizerTesterMixin:
@@ -498,6 +553,44 @@ class Lfm2GgufModelTest(GgufModelIntegrationTesterMixin, unittest.TestCase):
     quantized_gguf_file = "LFM2.5-230M-Q4_K_M.gguf"
     reference_repo = "LiquidAI/LFM2.5-230M"
     model_class = Lfm2ForCausalLM
+
+    prompt = "The capital of France is Paris. The capital of Germany is"
+    expected_completion = " Berlin"
+
+
+@require_torch_accelerator
+@slow
+class Qwen2GgufModelTest(GgufModelIntegrationTesterMixin, unittest.TestCase):
+    gguf_repo = "bartowski/Qwen2.5-0.5B-Instruct-GGUF"
+    gguf_file = "Qwen2.5-0.5B-Instruct-f16.gguf"
+    quantized_gguf_file = "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
+    reference_repo = "Qwen/Qwen2.5-0.5B-Instruct"
+    model_class = Qwen2ForCausalLM
+
+    prompt = "The capital of France is Paris. The capital of Germany is"
+    expected_completion = " Berlin"
+    # bartowski's unquantized GGUF is stored in float16 while the reference checkpoint is bfloat16, so
+    # tiny weights and biases near float16's subnormal floor differ by up to 2^-25 (~2.98e-8 abs, ~3.61e-7 rel).
+    inexact_params = {"weight": 1e-6, "bias": 1e-6}
+
+    def test_config_matches_transformers(self):
+        # Qwen2.5-0.5B-Instruct's config.json sets max_window_layers=21 even though
+        # use_sliding_window=False; GGUF does not record that unused field.
+        self.assertFalse(self.model.config.use_sliding_window)
+        self.assertIsNone(self.model.config.sliding_window)
+        ref_max_window = AutoConfig.from_pretrained(self.reference_repo).max_window_layers
+        with unittest.mock.patch.object(self.model.config, "max_window_layers", ref_max_window):
+            super().test_config_matches_transformers()
+
+
+@require_torch_accelerator
+@slow
+class Qwen3GgufModelTest(GgufModelIntegrationTesterMixin, unittest.TestCase):
+    gguf_repo = "unsloth/Qwen3-0.6B-GGUF"
+    gguf_file = "Qwen3-0.6B-BF16.gguf"
+    quantized_gguf_file = "Qwen3-0.6B-Q4_K_M.gguf"
+    reference_repo = "Qwen/Qwen3-0.6B"
+    model_class = Qwen3ForCausalLM
 
     prompt = "The capital of France is Paris. The capital of Germany is"
     expected_completion = " Berlin"

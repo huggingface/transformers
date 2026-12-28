@@ -94,6 +94,16 @@ def _pad(items, key, padding_value, padding_side):
         if dim == 1:
             # We have a list of 1-dim torch tensors, which can be stacked without padding
             return torch.cat([item[key] for item in items], dim=0)
+        if (key == "pixel_values" and dim == 5) or key == "pixel_attention_mask":
+            max_patches = max(item[key].shape[1] for item in items)
+            padding = (0, 0) * (dim - 2)
+            return torch.cat(
+                [
+                    torch.nn.functional.pad(item[key], padding + (0, max_patches - item[key].shape[1]))
+                    for item in items
+                ],
+                dim=0,
+            )
         if key in ["pixel_values", "image"]:
             # This is probable image so padding shouldn't be necessary
             # B, C, H, W
@@ -977,6 +987,11 @@ class Pipeline(_ScikitCompat, PushToHubMixin):
             custom_object_save(self, save_directory)
 
         self.model.save_pretrained(save_directory, **kwargs)
+
+        # The processor goes first, so that the pipeline's own tokenizer, feature extractor and image processor
+        # win if they write the same files
+        if self.processor is not None:
+            self.processor.save_pretrained(save_directory, **kwargs)
 
         if self.tokenizer is not None:
             self.tokenizer.save_pretrained(save_directory, **kwargs)

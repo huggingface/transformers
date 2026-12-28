@@ -316,10 +316,7 @@ class Ernie4_5_VLMoeMoeStatics(nn.Module):
         num_experts_groups = 1
         num_experts = config.num_experts
 
-        self.e_score_correction_bias = nn.Parameter(
-            torch.zeros(num_experts_groups, num_experts, dtype=torch.float32),
-            requires_grad=False,
-        )
+        self.e_score_correction_bias = nn.Buffer(torch.zeros(num_experts_groups, num_experts, dtype=torch.float32))
 
     def forward(self, hidden_states):
         # NOTE: This is a workaround to enable TP with a module that only has parameters
@@ -1353,7 +1350,7 @@ class Ernie4_5_VLMoeModel(Ernie4_5_VLMoePreTrainedModel):
             batch_size, seq_length, _ = inputs_embeds.shape
             if attention_mask is not None:
                 position_ids = attention_mask.long().cumsum(-1) - 1
-                position_ids = position_ids.masked_fill(attention_mask == 0, 0)
+                position_ids = position_ids.masked_fill(attention_mask == 0, 0)[:, -seq_length:]
                 position_ids = position_ids.view(1, batch_size, -1).repeat(3, 1, 1).to(inputs_embeds.device)
             else:
                 position_ids = torch.arange(cache_length, cache_length + seq_length)

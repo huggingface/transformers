@@ -41,8 +41,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
-from ...test_modeling_common import floats_tensor, ids_tensor
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_datasets_available():
@@ -127,7 +128,7 @@ class VoxtralRealtimeModelTester(ALMModelTester):
 
 
 @require_torch
-class VoxtralRealtimeForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class VoxtralRealtimeForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     """
     Model tester for `VoxtralRealtimeForConditionalGeneration`.
     """
@@ -211,6 +212,12 @@ class VoxtralRealtimeForConditionalGenerationModelTest(ALMModelTest, unittest.Te
     @unittest.skip(
         reason="This test does not apply to VoxtralRealtime since input_features must be provided along input_ids"
     )
+    def test_train_padding_free_matches_no_cache(self):
+        pass
+
+    @unittest.skip(
+        reason="This test does not apply to VoxtralRealtime since input_features must be provided along input_ids"
+    )
     def flash_attn_inference_equivalence(self):
         pass
 
@@ -261,8 +268,8 @@ class VoxtralRealtimeForConditionalGenerationModelTest(ALMModelTest, unittest.Te
     def test_model_rope_scaling_from_config(self, scaling_type):
         pass
 
-    @pytest.mark.generate
     @parameterized.expand([("dynamic",), ("static",)])
+    @pytest.mark.generate
     def test_generate_with_cache_implementation(self, cache_implementation):
         """Any `cache_implementation` should match the default one, which already uses a `DynamicCache`."""
         config, inputs_dict = self.prepare_config_and_inputs_for_generate()

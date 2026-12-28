@@ -81,7 +81,8 @@ class LEDLearnedPositionalEmbedding(nn.Embedding):
     def forward(self, input_ids_shape: torch.Size, cache_length: int = 0):
         """`input_ids_shape` is expected to be [bsz x seqlen]."""
         bsz, seq_len = input_ids_shape[:2]
-        positions = torch.arange(cache_length, cache_length + seq_len, dtype=torch.long, device=self.weight.device)
+        # Offsetting a fixed-length arange keeps the length static when `cache_length` is data-dependent
+        positions = torch.arange(seq_len, dtype=torch.long, device=self.weight.device) + cache_length
         return super().forward(positions)
 
 
