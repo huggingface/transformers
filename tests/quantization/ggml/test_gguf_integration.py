@@ -28,11 +28,13 @@ from transformers import (
     Qwen2ForCausalLM,
     Qwen3_5ForCausalLM,
     Qwen3_5MoeForCausalLM,
+    Qwen3_5TextConfig,
     Qwen3ForCausalLM,
 )
 from transformers.testing_utils import (
     require_gguf,
     require_kernels,
+    require_torch,
     require_torch_accelerator,
     require_torch_mps,
     slow,
@@ -119,6 +121,39 @@ class GgufDequantizeTest(unittest.TestCase):
         self.assertEqual(tuple(blocks.shape), (2, 8, 34))
         ours = dequantize(blocks.reshape(-1), GGMLQuantizationType.MXFP4, torch.float32).reshape(weight.shape)
         self.assertTrue(np.array_equal(ours.numpy(), reference(packed, GGMLQuantizationType.MXFP4)))
+
+
+@require_torch
+@require_kernels
+class GgufKernelizeLayersTest(unittest.TestCase):
+    """GGUF kernels are loaded only for the model's device."""
+
+    def test_skips_mps_kernels_on_cpu(self):
+        from kernels import use_kernel_mapping
+
+        from transformers.integrations.gguf.kernels import kernelize_ggml_layers
+
+        config = Qwen3_5TextConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=8,
+            layer_types=["full_attention"],
+        )
+        model = Qwen3_5ForCausalLM(config).cpu()
+        original_forward = model.model.norm.forward
+
+        with (
+            use_kernel_mapping({}, inherit_mapping=False),
+            unittest.mock.patch("kernels.LayerRepository.load", side_effect=RuntimeError("unexpected load")) as load,
+        ):
+            kernelize_ggml_layers(model)
+
+        load.assert_not_called()
+        self.assertEqual(model.model.norm.forward, original_forward)
 
 
 class GgufTokenizerTesterMixin:
