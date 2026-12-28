@@ -1574,8 +1574,9 @@ def _patch_sdpa(original):
         # slower decode). `repeat_kv` keeps it rank-4 and fused; OV 2027.0 fuses `enable_gqa` itself.
         q_heads, k_heads = query.shape[-3], key.shape[-3]
         if q_heads != k_heads and q_heads % k_heads == 0:
-            key = repeat_kv(key, q_heads // k_heads)
-            value = repeat_kv(value, q_heads // k_heads)
+            reps = q_heads // k_heads
+            key = repeat_kv(key, reps)
+            value = repeat_kv(value, reps)
         # OV's op ignores the traced `scale` and always applies `head_dim**-0.5`
         if scale is not None and scale != query.shape[-1] ** -0.5:
             query = query * (scale * query.shape[-1] ** 0.5)
