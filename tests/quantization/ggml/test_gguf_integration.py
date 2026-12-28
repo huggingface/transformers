@@ -40,7 +40,7 @@ from transformers.testing_utils import (
     slow,
     torch_device,
 )
-from transformers.utils import is_torch_available
+from transformers.utils import is_gguf_available, is_torch_available
 
 
 if is_torch_available():
@@ -56,18 +56,71 @@ class GgufDequantizeTest(unittest.TestCase):
         from gguf.constants import GGMLQuantizationType
         from gguf.quants import dequantize as reference
 
-        from transformers.integrations.gguf.dequant import GGML_BLOCK, GGML_NAME, dequantize
+        from transformers.integrations.gguf.dequant import GGML_BLOCK, GGML_MXFP4, GGML_NAME, dequantize
 
         # Random bytes rather than a real file: they cover the whole space a block can hold, scales
         # included, so a layout that is only wrong for some inputs still shows up.
         generator = torch.Generator().manual_seed(0)
         for ggml_type, (_, block_bytes) in sorted(GGML_BLOCK.items()):
+            if ggml_type == GGML_MXFP4 and not is_gguf_available("0.18.0"):
+                continue
             with self.subTest(type=GGML_NAME[ggml_type]):
                 blocks = torch.randint(0, 256, (128, block_bytes), dtype=torch.uint8, generator=generator)
                 ours = dequantize(blocks.reshape(-1), ggml_type, torch.float32).numpy()
                 theirs = reference(blocks.numpy().reshape(-1).copy(), GGMLQuantizationType(ggml_type))
                 # `equal_nan`: a random scale can be a NaN, and both sides must produce the same one
                 self.assertTrue(np.array_equal(ours, theirs.reshape(-1)[: ours.size], equal_nan=True))
+
+    @unittest.skipUnless(is_gguf_available("0.18.0"), "MXFP4 requires gguf >= 0.18.0 for reference values")
+    def test_mxfp4_half_precision_matches_the_reference(self):
+        """Every scale byte: the scale alone can overflow float16 where the scaled value is still 0."""
+        import numpy as np
+        from gguf import GGMLQuantizationType
+        from gguf.quants import dequantize as reference
+
+        from transformers.integrations.gguf.dequant import dequantize
+
+        blocks = np.zeros((256, 17), dtype=np.uint8)
+        blocks[:, 0] = np.arange(256)
+        blocks[:, 1:] = np.arange(16) * 0x11  # all 16 levels
+        expected = torch.from_numpy(reference(blocks, GGMLQuantizationType.MXFP4).copy()).reshape(-1)
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                ours = dequantize(torch.from_numpy(blocks).reshape(-1), GGMLQuantizationType.MXFP4, dtype)
+                torch.testing.assert_close(ours, expected.to(dtype), rtol=0, atol=0, equal_nan=True)
+
+    @unittest.skipUnless(is_gguf_available("0.18.0"), "MXFP4 requires gguf >= 0.18.0 for reference values")
+    def test_reads_mxfp4_experts(self):
+        """Read an MXFP4 expert tensor (ggml type 39) from an MXFP4_MOE file."""
+        import numpy as np
+        from gguf import GGMLQuantizationType, GGUFWriter
+        from gguf.quants import dequantize as reference
+        from gguf.quants import quantize
+
+        from transformers.integrations.gguf.dequant import dequantize
+        from transformers.integrations.gguf.reader import GgufHeader, load_gguf_state_dict
+
+        name = "blk.0.ffn_down_exps.weight"
+        weight = torch.randn(2, 8, 64, generator=torch.Generator().manual_seed(0)).numpy() * 0.02
+        packed = quantize(weight, GGMLQuantizationType.MXFP4)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = f"{tmp}/experts.gguf"
+            writer = GGUFWriter(path, "qwen35moe")
+            writer.add_tensor(name, packed, raw_dtype=GGMLQuantizationType.MXFP4)
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+
+            header = GgufHeader.from_file(path)
+            self.assertEqual(header.ggml_types, {name: GGMLQuantizationType.MXFP4})
+            self.assertTrue(header.has_quantized_weights)
+            state_dict = load_gguf_state_dict(header)
+            blocks = state_dict[name][...]
+            del state_dict  # the file stays mapped while a view of it is alive
+        self.assertEqual(tuple(blocks.shape), (2, 8, 34))
+        ours = dequantize(blocks.reshape(-1), GGMLQuantizationType.MXFP4, torch.float32).reshape(weight.shape)
+        self.assertTrue(np.array_equal(ours.numpy(), reference(packed, GGMLQuantizationType.MXFP4)))
 
 
 @require_torch
