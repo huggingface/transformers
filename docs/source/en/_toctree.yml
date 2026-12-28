@@ -625,6 +625,8 @@
         title: Doge
       - local: model_doc/dory
         title: Dory
+      - local: model_doc/dory2
+        title: Dory 2.0
       - local: model_doc/dots1
         title: dots1
       - local: model_doc/dpr
