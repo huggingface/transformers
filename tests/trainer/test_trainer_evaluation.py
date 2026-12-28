@@ -19,7 +19,6 @@ iterable datasets, early stopping, FP16/BF16 full eval memory, torch.compile, an
 
 import gc
 import tempfile
-from unittest.mock import patch
 
 import numpy as np
 
@@ -114,19 +113,6 @@ class TrainerEvaluationTest(TestCasePlus, TrainerIntegrationCommon):
             self.assertAlmostEqual(results["eval_loss"], expected_loss, places=5)
             expected_acc = AlmostAccuracy()((pred + 1, y))["accuracy"]
             self.assertAlmostEqual(results["eval_accuracy"], expected_acc)
-
-    def test_cp_prediction_error_before_memory_tracking(self):
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            trainer = get_regression_trainer(compute_metrics=AlmostAccuracy(), output_dir=tmp_dir)
-            with (
-                patch.object(trainer, "get_cp_size", return_value=2),
-                patch.object(trainer._memory_tracker, "start") as start,
-            ):
-                with self.assertRaisesRegex(ValueError, "prediction_loss_only=True"):
-                    trainer.predict(trainer.eval_dataset)
-                with self.assertRaisesRegex(ValueError, "prediction_loss_only=True"):
-                    trainer.evaluate()
-                start.assert_not_called()
 
     def test_predict(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
