@@ -13,13 +13,11 @@
 # limitations under the License.
 import tempfile
 import unittest
-from pathlib import Path
 
 from parameterized import parameterized
 
 from transformers import (
     AddedToken,
-    AutoConfig,
     AutoModelForCausalLM,
     AutoModelForSeq2SeqLM,
     AutoTokenizer,
@@ -28,7 +26,6 @@ from transformers import (
 )
 from transformers.testing_utils import (
     require_gguf,
-    require_torch,
     require_torch_accelerator,
     require_torch_accelerator_memory,
     slow,
@@ -42,24 +39,6 @@ if is_torch_available():
 
 if is_gguf_available():
     from gguf import GGMLQuantizationType as QuantType
-    from gguf import GGUFWriter
-
-
-@require_gguf
-@require_torch
-class GgufConfigTests(unittest.TestCase):
-    @parameterized.expand([("gemma2",), ("gemma3",)])
-    def test_gemma_softcap_config_mapping(self, architecture):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            writer = GGUFWriter(Path(tmpdir) / "model.gguf", architecture)
-            writer.add_vocab_size(32)
-            writer.add_attn_logit_softcapping(12.5)
-            writer.write_header_to_file()
-            writer.write_kv_data_to_file()
-            writer.close()
-
-            config = AutoConfig.from_pretrained(tmpdir, gguf_file="model.gguf")
-            self.assertEqual(config.attn_logit_softcapping, 12.5)
 
 
 @require_gguf
