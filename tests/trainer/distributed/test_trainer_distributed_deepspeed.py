@@ -924,39 +924,44 @@ class TestTrainerIntegrationDeepSpeed(TestCasePlus):
             trainer.train()
             trainer.evaluate()
 
-    @parameterized.expand(stages, name_func=_parameterized_custom_name_func)
-    def test_evaluate_before_train(self, stage):
-        """evaluate() before train() should work for all ZeRO stages."""
+    @parameterized.expand([(1,), (2,)], name_func=_parameterized_custom_name_func)
+    def test_predict_before_train(self, stage):
+        config = self.get_config_dict(ZERO2)
+        config["zero_optimization"]["stage"] = stage
         with mockenv_context(**self.dist_env_1_gpu):
             trainer = get_regression_trainer(
-                deepspeed=self.get_config_dict(stage),
+                a=1,
+                deepspeed=config,
                 bf16=True,
+                max_steps=2,
+                warmup_steps=1,
+                save_strategy="no",
                 output_dir=self.get_auto_remove_tmp_dir(),
             )
-            trainer.evaluate()
-            trainer.train()
+            # The identity model should preserve its FP32 inputs until DeepSpeed casts the weights.
+            predictions = trainer.predict(trainer.eval_dataset).predictions
+            torch.testing.assert_close(predictions, trainer.eval_dataset.x)
+            self.assertEqual(trainer.train().global_step, 2)
 
-    def test_config_preserved_after_evaluate(self):
-        """DS optimizer config and scheduler auto values should survive evaluate()."""
+    @parameterized.expand([("auto",), (3,)], name_func=_parameterized_custom_name_func)
+    def test_evaluate_before_train_zero3(self, total_steps):
+        config = self.get_config_dict(ZERO3)
+        config["scheduler"]["type"] = "WarmupDecayLR"
+        config["scheduler"]["params"]["total_num_steps"] = total_steps
         with mockenv_context(**self.dist_env_1_gpu):
             trainer = get_regression_trainer(
-                deepspeed=self.get_config_dict(ZERO3),
+                deepspeed=config,
                 bf16=True,
+                max_steps=3,
+                warmup_steps=2,
+                save_strategy="no",
                 output_dir=self.get_auto_remove_tmp_dir(),
             )
-            live_config = trainer.accelerator.state.deepspeed_plugin.hf_ds_config.config
-            self.assertIn("optimizer", live_config)
-            sched_total = live_config.get("scheduler", {}).get("params", {}).get("total_num_steps")
-
+            plugin = trainer.accelerator.state.deepspeed_plugin
+            training_config = deepcopy(plugin.deepspeed_config)
             trainer.evaluate()
-
-            self.assertIn("optimizer", live_config, "optimizer config permanently deleted by evaluate()")
-            if sched_total == "auto":
-                self.assertEqual(
-                    live_config["scheduler"]["params"]["total_num_steps"],
-                    "auto",
-                    "scheduler total_num_steps 'auto' was replaced with 0 by evaluate()",
-                )
+            self.assertEqual(plugin.deepspeed_config, training_config)
+            self.assertEqual(trainer.train().global_step, 3)
 
     @require_optuna
     def test_hyperparameter_search(self):

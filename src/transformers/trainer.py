@@ -16,6 +16,7 @@ The Trainer class, to easily train a 🤗 Transformers from scratch or finetune 
 """
 
 import contextlib
+import copy
 import functools
 import glob
 import inspect
@@ -1439,6 +1440,10 @@ class Trainer:
         """Run the actual training loop: forward, backward, optimizer step, logging, and checkpointing."""
         # reset everything
         self.accelerator.free_memory()
+        if self.is_deepspeed_enabled:
+            # free_memory() releases the engine, so prepare the original model for training.
+            self.deepspeed = None
+            self.model_wrapped = self.model
         if args.auto_find_batch_size:
             self._update_auto_batch_size(batch_size)
         # Data loader and number of training steps
@@ -1554,16 +1559,6 @@ class Trainer:
 
     def _prepare_for_training(self, max_steps, train_dataloader, resume_from_checkpoint):
         """Wrap model, create optimizer and scheduler, and run accelerator.prepare. Returns (model, train_dataloader)."""
-        # DeepSpeed: clear stale inference engine refs left by evaluate()/predict()
-        # so that _wrap_model() and accelerator.prepare() can create a training engine.
-        if (
-            self.is_deepspeed_enabled
-            and self.accelerator.deepspeed_engine_wrapped is None
-            and self.model_wrapped is not self.model
-        ):
-            self.model_wrapped = self.model
-            self.deepspeed = None
-
         delay_optimizer_creation = is_sagemaker_mp_enabled() or self.is_fsdp_xla_enabled or self.is_fsdp_enabled
 
         # Can't delay optimizer creation when using FSDP2: https://github.com/huggingface/accelerate/blob/3f636d626063ffcf9a337c7d3624d61b7d187d59/src/accelerate/accelerator.py#L1404
@@ -2179,10 +2174,12 @@ class Trainer:
         elif isinstance(data, torch.Tensor):
             kwargs = {"device": self.args.device}
             if self.is_deepspeed_enabled and (torch.is_floating_point(data) or torch.is_complex(data)):
-                # NLP models inputs are int/uint and those get adjusted to the right dtype of the
-                # embedding. Other models such as wav2vec2's inputs are already float and thus
-                # may need special handling to match the dtypes of the model
-                kwargs.update({"dtype": self.accelerator.state.deepspeed_plugin.hf_ds_config.dtype()})
+                if self.deepspeed is not None:
+                    kwargs["dtype"] = self.accelerator.state.deepspeed_plugin.hf_ds_config.dtype()
+                elif self.model is not None:
+                    # Before ZeRO-1/2 training, the weights still have their original dtype.
+                    weights = (p for p in self.model.parameters() if p.is_floating_point())
+                    kwargs["dtype"] = next(weights, data).dtype
             return data.to(**kwargs)
         return data
 
@@ -2632,52 +2629,36 @@ class Trainer:
 
         prediction_loss_only = prediction_loss_only if prediction_loss_only is not None else args.prediction_loss_only
 
-        # if eval is called without train, handle model prep here
-        _ds_config_mutated = False
-        _need_ds_eval_engine = False
-        if self.is_deepspeed_enabled and self.deepspeed is None:
-            hf_deepspeed_config = self.accelerator.state.deepspeed_plugin.hf_ds_config
-            # Only ZeRO-3 needs a DS inference engine (params are partitioned across GPUs).
-            # ZeRO-1/2 keep full params on each GPU and can eval without one.
-            _need_ds_eval_engine = hf_deepspeed_config.is_zero3()
-            if _need_ds_eval_engine:
-                # deepspeed_init(inference=True) mutates shared config (deletes optimizer,
-                # bakes scheduler "auto" to 0). Back up and restore after prepare().
-                import copy
-
-                _ds_config = hf_deepspeed_config.config
-                _saved_optimizer = copy.deepcopy(_ds_config.get("optimizer"))
-                _saved_sched_params = copy.deepcopy(_ds_config.get("scheduler", {}).get("params"))
-                _ds_config_mutated = True
-                _, _ = deepspeed_init(self, num_training_steps=0, inference=True)
-
         model = self._wrap_model(self.model, training=False)
 
-        try:
-            if len(self.accelerator._models) == 0 and model is self.model:
-                start_time = time.time()
-                if _need_ds_eval_engine or self.deepspeed is not None:
+        if len(self.accelerator._models) == 0 and model is self.model:
+            start_time = time.time()
+            plugin = self.accelerator.state.deepspeed_plugin
+            # Only ZeRO-3 needs an engine to gather partitioned weights for evaluation.
+            if plugin is not None and plugin.zero_stage == 3:
+                # Both deepspeed_init and Accelerate must see the same copy of the config.
+                training_config = plugin.hf_ds_config
+                plugin.hf_ds_config = copy.deepcopy(training_config)
+                plugin.deepspeed_config = plugin.hf_ds_config.config
+                try:
+                    deepspeed_init(self, num_training_steps=0, inference=True)
                     model = self.accelerator.prepare(model)
-                elif self.is_fsdp_enabled and not self.args.torch_compile:
-                    model = self.accelerator.prepare(model)
-                else:
-                    model = self.accelerator.prepare_model(model, evaluation_mode=True)
-                self.model_preparation_time = round(time.time() - start_time, 4)
+                finally:
+                    plugin.hf_ds_config = training_config
+                    plugin.deepspeed_config = training_config.config
+                self.deepspeed = model
+            elif self.is_fsdp_enabled and not self.args.torch_compile:
+                model = self.accelerator.prepare(model)
+            else:
+                model = self.accelerator.prepare_model(model, evaluation_mode=True)
+            self.model_preparation_time = round(time.time() - start_time, 4)
 
-                if self.is_fsdp_enabled:
-                    self.model = model
+            if self.is_fsdp_enabled:
+                self.model = model
 
-                if model is not self.model:
-                    self.model_wrapped = model
-
-                if self.is_deepspeed_enabled and _need_ds_eval_engine:
-                    self.deepspeed = self.model_wrapped
-        finally:
-            if _ds_config_mutated:
-                if _saved_optimizer is not None:
-                    _ds_config["optimizer"] = _saved_optimizer
-                if _saved_sched_params is not None:
-                    _ds_config.setdefault("scheduler", {})["params"] = _saved_sched_params
+            # for the rest of this function `model` is the outside model, whether it was wrapped or not
+            if model is not self.model:
+                self.model_wrapped = model
 
         # if full fp16 or bf16 eval is wanted and this ``evaluation`` or ``predict`` isn't called
         # while ``train`` is running, cast it to the right dtype first and then put on device

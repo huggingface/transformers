@@ -595,22 +595,20 @@ def deepspeed_init(trainer, num_training_steps, inference=False):
 
     hf_deepspeed_config = trainer.accelerator.state.deepspeed_plugin.hf_ds_config
 
-    # resume config update - some bits like `model` and `num_training_steps` only become available during train
-    hf_deepspeed_config.trainer_config_finalize(args, model, num_training_steps)
-
-    # set the Deepspeed log level consistent with the Trainer
-    ds_logger.setLevel(args.get_process_log_level())
-
     if inference:
-        # only Z3 makes sense for the inference
         if not hf_deepspeed_config.is_zero3():
             raise ValueError("ZeRO inference only makes sense with ZeRO Stage 3 - please adjust your config")
 
-        # in case the training config is re-used for inference
+        # Remove the training schedule before finalize checks it against zero inference steps.
         hf_deepspeed_config.del_config_sub_tree("optimizer")
+        hf_deepspeed_config.del_config_sub_tree("scheduler")
         hf_deepspeed_config.del_config_sub_tree("lr_scheduler")
+
+    hf_deepspeed_config.trainer_config_finalize(args, model, num_training_steps)
+    ds_logger.setLevel(args.get_process_log_level())
+
+    if inference:
         optimizer, lr_scheduler = None, None
-        model_parameters = None
     else:
         trainer.optimizer = None  # important for when deepspeed_init is used as re-init
         deepspeed_tp_size = hf_deepspeed_config.config.get("tensor_parallel", {}).get("autotp_size", 1)
