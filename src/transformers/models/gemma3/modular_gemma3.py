@@ -120,7 +120,8 @@ class Gemma3TextConfig(Gemma2Config, PreTrainedConfig):
         final_logit_softcapping (`float`, *optional*):
             Scaling factor when applying tanh softcapping on the logits.
         attn_logit_softcapping (`float`, *optional*):
-            Scaling factor when applying tanh softcapping on the attention scores.
+            Stored in the configuration but unused by Gemma3 attention, which uses query/key normalization
+            instead of attention logit softcapping.
         rope_parameters (`dict`, *optional*):
             Dictionary mapping attention patterns (`"full_attention"`, `"sliding_attention"`) to `RopeParameters`.
             Each value should be a dictionary containing `rope_type` and optional scaling parameters.
