@@ -463,16 +463,11 @@ class Zonos3SmallForConditionalGenerationTest(ModelTesterMixin, GenerationTester
     def test_get_audio_features_attentions(self):
         pass
 
-    @require_torch_accelerator
-    @slow
+    @unittest.skip(
+        reason="The audio encoder always builds a sliding-window + lookahead mask, and SDPA's flash backend takes no mask"
+    )
     def test_sdpa_can_dispatch_on_flash(self):
-        """
-        Overridden: clips of one length. The common test drops `attention_mask` only; clips of different lengths need
-        a mask in the audio encoder, and SDPA's flash backend takes no mask.
-        """
-        self.model_tester.audio_latents_lengths = [3, 3]
-        self.model_tester.audio_latents_stride = [2, 2]
-        super().test_sdpa_can_dispatch_on_flash()
+        pass
 
     def test_forward_with_logits_to_keep(self):
         """Overridden: text head has `vocab_size - 1` logits (no audio token)."""

@@ -735,7 +735,11 @@ class Zonos3SmallWaveEncoder(Zonos3SmallPreTrainedModel):
             audio_values_mask = torch.ones_like(audio_values, dtype=torch.bool)
         audio_values = audio_values * audio_values_mask
         num_frames = -(-audio_values_mask.sum(-1) // samples_per_frame)
-        max_frames = int(num_frames.max())
+        # During export the mask values are unknown. Allocate for the padded waveform and mask out unused frames.
+        if is_tracing():
+            max_frames = (audio_values.shape[-1] + samples_per_frame - 1) // samples_per_frame
+        else:
+            max_frames = int(num_frames.max())
         latents_mask = torch.arange(max_frames, device=audio_values.device) < num_frames[:, None]
 
         # resampled with one frame of silence before the clip and two after
