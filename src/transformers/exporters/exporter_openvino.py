@@ -2108,24 +2108,6 @@ if not is_openvino_greater_or_equal("2026.5", accept_dev=True):
     register_fx_node_fix("openvino")(_fix_scatter_reduce)
 
 
-@register_patch("openvino", "torch.Tensor.scatter_reduce_", "torch.Tensor.scatter_reduce")
-def _patch_scatter_reduce(original):
-    """Decompose ``scatter_reduce_(dim, index, src, reduce)`` into ``scatter_*`` variants on
-    older OpenVINO releases. OpenVINO 2026.5 converts every mode natively.
-    """
-    if is_openvino_greater_or_equal("2026.5", accept_dev=True):
-        return original
-
-    def patch(self, dim, index, src, *, reduce="sum", include_self=True):
-        if reduce == "sum":
-            if not include_self:
-                self.zero_()
-            return self.scatter_add_(dim, index, src)
-        return original(self, dim, index, src, reduce=reduce, include_self=include_self)
-
-    return patch
-
-
 # ── OpenVINO conversion extensions ──────────────────────────────────────────
 # Custom OV-side translations registered in ``_OV_CONVERSION_EXTENSIONS`` and passed to
 # ``openvino.convert_model(extension=...)``. Mirrors the role of ONNX's
