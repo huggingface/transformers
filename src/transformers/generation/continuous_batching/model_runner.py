@@ -17,10 +17,11 @@ from contextlib import contextmanager, nullcontext
 from math import ceil
 
 import torch
+import torch.fx.experimental._config
 from torch import nn
 
 from ...configuration_utils import PreTrainedConfig
-from ...generation.configuration_utils import ContinuousBatchingConfig
+from ...generation.configuration_utils import CompileConfig, ContinuousBatchingConfig
 from .cache import PagedAttentionCache
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .input_outputs import ContinuousBatchingAsyncIOs, ContinuousBatchingIOs
@@ -88,19 +89,21 @@ class ModelRunner:
         else:
             self.mem_pool, self.graph_pool_id = None, None
 
-        # Set up compiled versions of the forward pass for varlen and decode batches. Floats are traced as constants,
-        # because the compile regions of the decoder layers need constant norm epsilons.
-        specialize_float = torch._dynamo.config.patch(specialize_float=True)
-        self._compiled_varlen = None
-        if self.cb_config.varlen_compile_config is not None:
-            self._compiled_varlen = specialize_float(
-                torch.compile(self._forward_process_and_sample, **self.cb_config.varlen_compile_config.to_dict())
-            )
-        self._compiled_decode = None
-        if self.cb_config.decode_compile_config is not None:
-            self._compiled_decode = specialize_float(
-                torch.compile(self._forward_process_and_sample, **self.cb_config.decode_compile_config.to_dict())
-            )
+        # Set up compiled versions of the forward pass for varlen and decode batches
+        self._compiled_varlen = self._compile_forward(self.cb_config.varlen_compile_config)
+        self._compiled_decode = self._compile_forward(self.cb_config.decode_compile_config)
+
+    def _compile_forward(self, compile_config: CompileConfig | None) -> Callable | None:
+        """Returns the forward pass compiled with `compile_config`, or None if there is no config."""
+        if compile_config is None:
+            return None
+        compiled = torch.compile(self._forward_process_and_sample, **compile_config.to_dict())
+        # Floats are traced as constants, because the compile regions of the decoder layers need constant norm epsilons
+        compiled = torch._dynamo.config.patch(specialize_float=True)(compiled)
+        # By default, torch.compile takes two dynamic sizes that are equal when it traces for the same size. Sizes that
+        # are equal by chance, like the head dim and the length of the block table, then trigger a compilation again
+        # as soon as they differ.
+        return torch.fx.experimental._config.patch(use_duck_shape=False)(compiled)
 
     def maybe_pad_inputs(self, batch: ScheduledBatch, force_padding: bool = False) -> None:
         """Pads the input sizes for the next batch to powers of 2, if its kind (varlen or decode) uses CUDA graphs or

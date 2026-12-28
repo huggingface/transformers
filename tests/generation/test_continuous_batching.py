@@ -47,7 +47,7 @@ from transformers import (
     Qwen3_5TextConfig,
     StaticCache,
 )
-from transformers.generation.continuous_batching import compile_regions, initialization
+from transformers.generation.continuous_batching import compile_regions, continuous_api, initialization
 from transformers.generation.continuous_batching.cache import (
     PagedAttentionCache,
     group_layers_by_attn_type,
@@ -1474,8 +1474,15 @@ class ContinuousBatchingCompileRegionsTest(unittest.TestCase):
         # the regions are used. The `aot_eager` backend does not need a C++ compiler.
         compile_config = CompileConfig(backend="aot_eager", fullgraph=True, dynamic=True)
 
-        all_logprobs = []
-        with reference_flash_attention(model):
+        # If a layer gets no region, the manager compiles without `fullgraph`, which would hide that no region is used
+        all_logprobs, prepared = [], []
+        prepare_regions = compile_regions._prepare_compile_regions
+        record_prepared = patch.object(
+            continuous_api,
+            "_prepare_compile_regions",
+            side_effect=lambda *args: prepared.append(prepare_regions(*args)) or prepared[-1],
+        )
+        with reference_flash_attention(model), record_prepared:
             for config in (None, compile_config):
                 continuous_batching_config = ContinuousBatchingConfig(
                     page_size=16,
@@ -1501,6 +1508,7 @@ class ContinuousBatchingCompileRegionsTest(unittest.TestCase):
                     self.assertEqual(len(output.generated_tokens), generation_config.max_new_tokens)
                 all_logprobs.append([outputs[request_id].logprobs for request_id in sorted(outputs)])
 
+        self.assertTrue(prepared and all(prepared))
         # Greedy tokens alone tell little on a tiny random model: a lost cache row can leave the argmax unchanged
         torch.testing.assert_close(torch.tensor(all_logprobs[1]), torch.tensor(all_logprobs[0]), rtol=0, atol=1e-4)
 

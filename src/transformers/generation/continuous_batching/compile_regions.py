@@ -491,8 +491,9 @@ def _substitute_cache_functions() -> None:
 # ----------------------------------------------------- REGIONS ------------------------------------------------------ #
 
 
-def _prepare_compile_regions(model: nn.Module, cache: PagedAttentionCache) -> None:
+def _prepare_compile_regions(model: nn.Module, cache: PagedAttentionCache) -> bool:
     """Gives a compile region to the decoder layers of `model`, to run with `cache`, if the model uses flash attention.
+    Returns whether all the layers of the cache got one: if not, the cache updates of the other layers break the graph.
     The cache gets a handle, which replaces it inside the regions and holds the position of each layer in its cache
     allocator. Each layer gets `_cb_region`: its layer index, and the index, the layer type and the layout of its
     cache allocator. Two layers are of the same kind, and share a
@@ -503,7 +504,7 @@ def _prepare_compile_regions(model: nn.Module, cache: PagedAttentionCache) -> No
     module as constants. With dynamic shapes, the integers of any other object are symbolic, and a region cannot be
     reused when one of its inputs is computed from them."""
     if not REGIONS_SUPPORTED or not is_flash_attention_requested(model.config):
-        return
+        return False
     from ...modeling_layers import GradientCheckpointingLayer  # circular import
 
     _substitute_cache_functions()
@@ -525,6 +526,15 @@ def _prepare_compile_regions(model: nn.Module, cache: PagedAttentionCache) -> No
         handle.layer_positions[layer_idx] = torch.tensor(allocator.layer_indices.index(layer_idx))
         setattr(layer, "_cb_region", (layer_idx, allocator.index, allocator.layer_type, layout))
         set_compile_region(layer, hash((layer_structure(layer), allocator.index, layout)), _get_region_kwargs)
+    return set(handle.layer_positions) == set(cache.layer_to_allocator)
+
+
+def _remove_compile_regions(model: nn.Module) -> None:
+    """Removes the compile regions that `_prepare_compile_regions` gave to the decoder layers of `model`."""
+    for layer in model.modules():
+        if "_cb_region" in layer.__dict__:
+            remove_compile_region(layer)
+            del layer.__dict__["_cb_region"]
 
 
 def _get_region_kwargs(layer: nn.Module, kwargs: dict) -> dict | None:

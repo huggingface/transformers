@@ -39,7 +39,7 @@ from ..logits_process import LogitsProcessorList
 from .cache import PagedAttentionCache, group_layers_by_attn_type, hook_cached_tensor_meta
 from .cache_allocators import LINEAR_ATTENTION, SLIDING_ATTENTION
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
-from .compile_regions import _prepare_compile_regions
+from .compile_regions import _prepare_compile_regions, _remove_compile_regions
 from .distributed import DistributedHelper
 from .initialization import resolve_continuous_batching_config
 from .input_outputs import ContinuousBatchingAsyncIOs, ContinuousBatchingIOs
@@ -948,6 +948,9 @@ class ContinuousBatchingManager:
         # If the manager is not being kept for next session, we clear the batch processor
         if not keep_for_next_session:
             self.batch_processor = None
+            # A generation thread that is still flushing requests runs compiled forwards, which need the regions
+            if not self.is_running():
+                _remove_compile_regions(self.model)
         # Otherwise, we keep the batch processor and cache the manager as a model attribute
         else:
             logger.info("Continuous batching manager will be kept for next session.")
@@ -1335,8 +1338,16 @@ class ContinuousBatchingManager:
         )
 
         # Prepare the decoder layers to run in compile regions, if the forward is compiled
-        if continuous_batching_config.varlen_compile_config or continuous_batching_config.decode_compile_config:
-            _prepare_compile_regions(self.model, paged_attention_cache)
+        compile_configs = (
+            continuous_batching_config.varlen_compile_config,
+            continuous_batching_config.decode_compile_config,
+        )
+        if any(compile_configs) and not _prepare_compile_regions(self.model, paged_attention_cache):
+            # A layer that runs outside of a region breaks the graph when it updates the cache
+            for compile_config in compile_configs:
+                if compile_config is not None and compile_config.fullgraph:
+                    logger.warning("Some decoder layers cannot run in a compile region: compiling without fullgraph.")
+                    compile_config.fullgraph = False
 
         # Create the batch processor
         return ContinuousBatchProcessor(
