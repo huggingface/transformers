@@ -392,7 +392,6 @@ class SwinModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
                 [num_patches, self.model_tester.embed_dim],
             )
 
-        if model_class.__name__ != "SwinBackbone":
             reshaped_hidden_states = outputs.reshaped_hidden_states
             self.assertEqual(len(reshaped_hidden_states), expected_num_layers)
 
