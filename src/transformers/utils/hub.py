@@ -400,18 +400,12 @@ def _get_gguf_checkpoint_files(
     if os.path.isabs(gguf_file) or pretrained_model_name_or_path is None:
         raise OSError(f"Missing GGUF checkpoint file: {gguf_file}.")
 
-    filename_groups = [filenames]
-    subfolder = cached_file_kwargs.get("subfolder") or ""
-    if any(character in os.path.join(subfolder, gguf_file) for character in "*?["):
-        # A single-file request avoids interpreting literal filenames as snapshot glob patterns.
-        filename_groups = [[filename] for filename in filenames]
-
     resolved_files = []
-    for group in filename_groups:
-        files = cached_files(pretrained_model_name_or_path, group, **cached_file_kwargs)
-        if files is None or len(files) != len(group):
-            raise OSError(f"Could not resolve all GGUF checkpoint files for {gguf_file!r}.")
-        resolved_files.extend(files)
+    for filename in filenames:
+        resolved_file = cached_file(pretrained_model_name_or_path, filename, **cached_file_kwargs)
+        if resolved_file is None:
+            raise OSError(f"Missing GGUF checkpoint shard: {filename}.")
+        resolved_files.append(resolved_file)
     return resolved_files
 
 

@@ -584,11 +584,7 @@ def load_gguf_checkpoint(gguf_checkpoint_path, return_tensors=False, model_to_lo
         )
         raise ImportError("Please install torch and gguf>=0.10.0 to load a GGUF checkpoint in PyTorch.")
 
-    if isinstance(gguf_checkpoint_path, list):
-        from .integrations.gguf.reader import read_gguf_metadata
-
-        read_gguf_metadata(gguf_checkpoint_path)
-    else:
+    if not isinstance(gguf_checkpoint_path, list):
         gguf_checkpoint_path = [gguf_checkpoint_path]
     readers = [GGUFReader(path) for path in gguf_checkpoint_path]
     reader = readers[0]

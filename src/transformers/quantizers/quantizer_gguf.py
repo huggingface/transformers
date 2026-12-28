@@ -50,6 +50,7 @@ class GgufHfQuantizer(HfQuantizer):
         self.quantized = {}
         self.mapping = []
         self.header = None
+        self.headers = []
         self.kernel = None
         self.dtype = None
         self.attn_requested = True
@@ -98,7 +99,12 @@ class GgufHfQuantizer(HfQuantizer):
         metadata, _ = read_gguf_metadata(gguf_file)
         self.supported = is_gguf_arch_supported(metadata["general.architecture"])
         if self.supported:
-            self.header = GgufHeader.from_files(gguf_file)
+            paths = gguf_file if isinstance(gguf_file, list) else [gguf_file]
+            self.headers = [GgufHeader.from_file(path, metadata["general.architecture"]) for path in paths]
+            # Planning and dtype inference need the tensor inventory of the whole checkpoint.
+            self.header = self.headers[0]._replace(
+                tensors=tuple(tensor for header in self.headers for tensor in header.tensors)
+            )
             self.validate_environment()
 
     def update_dtype(self, dtype):
@@ -125,7 +131,10 @@ class GgufHfQuantizer(HfQuantizer):
     def get_state_dict(self, checkpoint_file: str | list[str], model):
         """The file's tensors, quantized ones kept as raw blocks."""
         if self.supported:
-            return load_gguf_state_dict(self.header)
+            state_dict = {}
+            for header in self.headers:
+                state_dict.update(load_gguf_state_dict(header))
+            return state_dict
 
         from ..modeling_gguf_pytorch_utils import load_gguf_checkpoint
 
