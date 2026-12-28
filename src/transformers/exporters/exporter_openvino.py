@@ -1556,23 +1556,10 @@ def _patch_interpolate(original):
 
 @register_patch("openvino", "torch.nn.functional.scaled_dot_product_attention")
 def _patch_sdpa(original):
-    """Pre-expand K/V to Q's head count before calling SDPA.
-
-    Also clamps the additive mask so fully-masked rows stay finite: such a row then gets the uniform
-    average the mask describes, as transformers' eager attention gives it with a dtype-minimum mask.
-
-        OV's ``opset13::ScaledDotProductAttention`` op rejects GQA shapes (e.g. Q=[B,4,T,D],
-        K/V=[B,2,T,D]) with ``Key input shape not compatible with other inputs``. Repeating K/V with
-        ``repeat_kv`` (unsqueeze, expand, reshape) keeps the math identical and gives OV matching
-        shapes, in the form OV's CPU plugin fuses with a stateful KV cache: a ``repeat_interleave``
-        (a ``Gather``) between the cache and the attention leaves every attention decomposed.
-    """
+    """Adapt SDPA to OV's op: finite masks, K/V repeated to Q's head count, and a non-default `scale` folded into Q."""
 
     def patch(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
-        # OV's SDPA diverges from aten on a *boolean* mask and returns NaN for fully masked rows
-        # (legit under left padding + causal), poisoning the batch entry
-        # (https://github.com/openvinotoolkit/openvino/issues/31630). Pass an additive mask with a
-        # finite dtype minimum instead, like optimum-intel does.
+        # OV returns NaN for fully masked rows of a boolean mask (openvinotoolkit/openvino#31630)
         if attn_mask is not None:
             masked_value = torch.finfo(query.dtype).min
             if attn_mask.dtype == torch.bool:
@@ -1583,21 +1570,15 @@ def _patch_sdpa(original):
                 )
             else:
                 attn_mask = attn_mask.clamp_min(masked_value)
+        # OV 2026.5 lowers `enable_gqa` to a rank-5 SDPA that the CPU plugin doesn't fuse with the KV cache (up to 1.8x
+        # slower decode). `repeat_kv` keeps it rank-4 and fused; OV 2027.0 fuses `enable_gqa` itself.
         q_heads, k_heads = query.shape[-3], key.shape[-3]
         if q_heads != k_heads and q_heads % k_heads == 0:
-            reps = q_heads // k_heads
-            key = repeat_kv(key, reps)
-            value = repeat_kv(value, reps)
-        # OV's SDPA op takes no `scale` from the traced graph (the aten node's scalar `scale` isn't
-        # surfaced as a frontend input), so it always applies its own default ``head_dim**-0.5``. Models
-        # with a non-default scale (T5-family fold ``1/sqrt(d)`` into init and pass ``scale=1.0``) would be
-        # silently mis-scaled. Fold the intended scale into the query so OV's default gives the right total.
-        if scale is not None:
-            default_scale = query.shape[-1] ** -0.5
-            if scale != default_scale:
-                query = query * (scale / default_scale)
-        # `enable_gqa` isn't passed on: heads match after `repeat_kv`, and OV 2026.5 lowers it to a rank-5 SDPA the
-        # CPU plugin doesn't fuse with the KV cache
+            key = repeat_kv(key, q_heads // k_heads)
+            value = repeat_kv(value, q_heads // k_heads)
+        # OV's op ignores the traced `scale` and always applies `head_dim**-0.5`
+        if scale is not None and scale != query.shape[-1] ** -0.5:
+            query = query * (scale * query.shape[-1] ** 0.5)
         return original(query, key, value, attn_mask, dropout_p, is_causal)
 
     return patch
