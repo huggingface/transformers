@@ -21,16 +21,13 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from transformers.models.detr.image_processing_detr import DetrImageProcessor
-from transformers.models.detr.image_processing_pil_detr import DetrImageProcessorPil
+from transformers.models.conditional_detr.image_processing_conditional_detr import ConditionalDetrImageProcessor
+from transformers.models.conditional_detr.image_processing_pil_conditional_detr import ConditionalDetrImageProcessorPil
 
 from ...image_transforms import center_to_corners_format
-from ...image_utils import AnnotationFormat
-from ...processing_utils import ImagesKwargs
 from ...utils import (
     TensorType,
     logging,
-    requires_backends,
 )
 from ...utils.import_utils import requires
 
@@ -70,21 +67,7 @@ def _scale_boxes(boxes, target_sizes):
     return boxes
 
 
-class GroundingDinoImageProcessorKwargs(ImagesKwargs, total=False):
-    r"""
-    format (`str`, *optional*, defaults to `AnnotationFormat.COCO_DETECTION`):
-        Data format of the annotations. One of "coco_detection" or "coco_panoptic".
-    do_convert_annotations (`bool`, *optional*, defaults to `True`):
-        Controls whether to convert the annotations to the format expected by the GROUNDING_DINO model. Converts the
-        bounding boxes to the format `(center_x, center_y, width, height)` and in the range `[0, 1]`.
-        Can be overridden by the `do_convert_annotations` parameter in the `preprocess` method.
-    """
-
-    format: str | AnnotationFormat
-    do_convert_annotations: bool
-
-
-class GroundingDinoImageProcessor(DetrImageProcessor):
+class GroundingDinoImageProcessor(ConditionalDetrImageProcessor):
     def post_process_object_detection(
         self,
         outputs: "GroundingDinoObjectDetectionOutput",
@@ -148,7 +131,7 @@ class GroundingDinoImageProcessor(DetrImageProcessor):
         raise NotImplementedError("Panoptic segmentation post-processing is not implemented for Grounding-Dino yet.")
 
 
-class GroundingDinoImageProcessorPil(DetrImageProcessorPil):
+class GroundingDinoImageProcessorPil(ConditionalDetrImageProcessorPil):
     @requires(backends=("torch",))
     def post_process_object_detection(
         self,
@@ -175,7 +158,6 @@ class GroundingDinoImageProcessorPil(DetrImageProcessorPil):
             - "labels": Indexes of the classes predicted by the model on the image.
             - "boxes": Image bounding boxes in (top_left_x, top_left_y, bottom_right_x, bottom_right_y) format.
         """
-        requires_backends(self, ["torch"])
         batch_logits, batch_boxes = outputs.logits, outputs.pred_boxes
         batch_size = len(batch_logits)
 

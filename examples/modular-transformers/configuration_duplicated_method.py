@@ -14,7 +14,7 @@ from ...utils.type_validators import interval
 
 
 @auto_docstring(checkpoint="meta-duplicated_method/DuplicatedMethod-2-7b-hf")
-@strict(accept_kwargs=True)
+@strict
 class DuplicatedMethodConfig(PreTrainedConfig):
     r"""
     ```python
@@ -31,7 +31,6 @@ class DuplicatedMethodConfig(PreTrainedConfig):
     ```"""
 
     model_type = "duplicated_method"
-    keys_to_ignore_at_inference = ["past_key_values"]
     # Default tensor parallel plan for base model `DuplicatedMethodModel`
     base_model_tp_plan = {
         "layers.*.self_attn.q_proj": "colwise",

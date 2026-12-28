@@ -19,6 +19,7 @@ from typing import Any, Optional
 import numpy as np
 
 from ...image_processing_backends import PilBackend
+from ...image_processing_outputs import SemanticSegmentationPostProcessorOutput
 from ...image_processing_utils import BatchFeature
 from ...image_transforms import (
     PaddingMode,
@@ -53,6 +54,10 @@ from ...utils import (
 )
 from ...utils.import_utils import requires
 
+
+if is_torch_available():
+    import torch
+    from torch import nn
 
 if is_vision_available():
     import PIL.Image
@@ -514,6 +519,8 @@ class DetrImageProcessorPil(PilBackend):
                     - `{"max_height": int, "max_width": int}`: The image will be resized to the maximum size respecting the
                         aspect ratio and keeping the height less or equal to `max_height` and the width less or equal to
                         `max_width`.
+                    - `{"longest_edge": int}`: The image will be resized so that its longest edge is `longest_edge`,
+                        keeping the aspect ratio.
             resample (`PILImageResampling`, *optional*, defaults to `PILImageResampling.BILINEAR`):
                 Resampling filter to use if resizing the image.
         """
@@ -531,6 +538,11 @@ class DetrImageProcessorPil(PilBackend):
             new_size = get_image_size_for_max_height_width(image.shape[-2:], size.max_height, size.max_width)
         elif size.height and size.width:
             new_size = (size.height, size.width)
+        elif size.longest_edge:
+            # Scale the longest edge to `longest_edge`, rounding as the original Table Transformer `MaxResize` does
+            height, width = image.shape[-2:]
+            scale = size.longest_edge / max(height, width)
+            new_size = (round(height * scale), round(width * scale))
         else:
             raise ValueError(
                 f"Size must contain 'height' and 'width' keys or 'shortest_edge' and 'longest_edge' keys. Got {size}."
@@ -857,11 +869,6 @@ class DetrImageProcessorPil(PilBackend):
             `list[Dict]`: A list of dictionaries, each dictionary containing the scores, labels and boxes for an image
             in the batch as predicted by the model.
         """
-        if not is_torch_available():
-            raise ImportError("PyTorch is required for post-processing.")
-        import torch
-        from torch import nn
-
         out_logits, out_bbox = outputs.logits, outputs.pred_boxes
 
         if target_sizes is not None:
@@ -897,7 +904,12 @@ class DetrImageProcessorPil(PilBackend):
         return results
 
     @requires(backends=("torch",))
-    def post_process_semantic_segmentation(self, outputs, target_sizes: list[tuple[int, int]] | None = None):
+    def post_process_semantic_segmentation(
+        self,
+        outputs,
+        target_sizes: list[tuple[int, int]] | None = None,
+        return_segmentation_scores: bool = False,
+    ) -> "list[torch.Tensor] | list[SemanticSegmentationPostProcessorOutput]":
         """
         Converts the output of [`DetrForSegmentation`] into semantic segmentation maps. Only supports PyTorch.
 
@@ -907,17 +919,19 @@ class DetrImageProcessorPil(PilBackend):
             target_sizes (`list[tuple[int, int]]`, *optional*):
                 A list of tuples (`tuple[int, int]`) containing the target size (height, width) of each image in the
                 batch. If unset, predictions will not be resized.
-        Returns:
-            `list[torch.Tensor]`:
-                A list of length `batch_size`, where each item is a semantic segmentation map of shape (height, width)
-                corresponding to the target_sizes entry (if `target_sizes` is specified). Each entry of each
-                `torch.Tensor` correspond to a semantic class id.
-        """
-        if not is_torch_available():
-            raise ImportError("PyTorch is required for post-processing.")
-        import torch
-        from torch import nn
+            return_segmentation_scores (`bool`, *optional*, defaults to `False`):
+                Whether to return segmentation scores alongside the segmentation map. When `True`, each element of
+                the returned list is a [`SemanticSegmentationPostProcessorOutput`] with fields `segmentation`
+                (class IDs, shape `(height, width)`) and `segmentation_scores` (shape `(num_classes, height, width)`).
 
+        Returns:
+            `list[torch.Tensor]` or `list[SemanticSegmentationPostProcessorOutput]`: When
+            `return_segmentation_scores=False` (default), a list of length `batch_size` where each item is a
+            segmentation map of shape `(height, width)` with class IDs. When `return_segmentation_scores=True`,
+            a list of [`SemanticSegmentationPostProcessorOutput`] with fields `segmentation` (class IDs, shape
+            `(height, width)`) and `segmentation_scores` (shape `(num_classes, height, width)`). In both cases,
+            `(height, width)` corresponds to the target size (if `target_sizes` is specified).
+        """
         class_queries_logits = outputs.logits  # [batch_size, num_queries, num_classes+1]
         masks_queries_logits = outputs.pred_masks  # [batch_size, num_queries, height, width]
 
@@ -942,10 +956,22 @@ class DetrImageProcessorPil(PilBackend):
                     segmentation[idx].unsqueeze(dim=0), size=target_sizes[idx], mode="bilinear", align_corners=False
                 )
                 semantic_map = resized_logits[0].argmax(dim=0)
-                semantic_segmentation.append(semantic_map)
+                semantic_segmentation.append(
+                    SemanticSegmentationPostProcessorOutput(
+                        data={"segmentation": semantic_map, "segmentation_scores": resized_logits[0]}
+                    )
+                )
         else:
-            semantic_segmentation = segmentation.argmax(dim=1)
-            semantic_segmentation = [semantic_segmentation[i] for i in range(semantic_segmentation.shape[0])]
+            semantic_map = segmentation.argmax(dim=1)
+            semantic_segmentation = [
+                SemanticSegmentationPostProcessorOutput(
+                    data={"segmentation": semantic_map[i], "segmentation_scores": segmentation[i]}
+                )
+                for i in range(batch_size)
+            ]
+
+        if not return_segmentation_scores:
+            semantic_segmentation = [item.segmentation for item in semantic_segmentation]
 
         return semantic_segmentation
 
@@ -988,11 +1014,6 @@ class DetrImageProcessorPil(PilBackend):
                 - **label_id** -- An integer representing the label / semantic class id corresponding to `segment_id`.
                 - **score** -- Prediction score of segment with `segment_id`.
         """
-        if not is_torch_available():
-            raise ImportError("PyTorch is required for post-processing.")
-        import torch
-        from torch import nn
-
         class_queries_logits = outputs.logits  # [batch_size, num_queries, num_classes+1]
         masks_queries_logits = outputs.pred_masks  # [batch_size, num_queries, height, width]
 
@@ -1072,7 +1093,7 @@ class DetrImageProcessorPil(PilBackend):
         Returns:
             `list[Dict]`: A list of dictionaries, one per image, each dictionary containing two keys:
             - **segmentation** -- a tensor of shape `(height, width)` where each pixel represents a `segment_id` or
-              `None` if no mask if found above `threshold`. If `target_sizes` is specified, segmentation is resized to
+              `None` if no mask is found above `threshold`. If `target_sizes` is specified, segmentation is resized to
               the corresponding `target_sizes` entry.
             - **segments_info** -- A dictionary that contains additional information on each segment.
                 - **id** -- an integer representing the `segment_id`.
@@ -1085,11 +1106,6 @@ class DetrImageProcessorPil(PilBackend):
         if label_ids_to_fuse is None:
             logger.warning_once("`label_ids_to_fuse` unset. No instance will be fused.")
             label_ids_to_fuse = set()
-
-        if not is_torch_available():
-            raise ImportError("PyTorch is required for post-processing.")
-        import torch
-        from torch import nn
 
         class_queries_logits = outputs.logits  # [batch_size, num_queries, num_classes+1]
         masks_queries_logits = outputs.pred_masks  # [batch_size, num_queries, height, width]

@@ -37,11 +37,15 @@ def patch_checkers_paths(repo_root: Path):
         stack.enter_context(patch.object(checkers, "REPO_ROOT", repo_root))
         stack.enter_context(patch.object(checkers, "CACHE_PATH", cache_path))
         stack.enter_context(patch.object(checkers, "CHECKERS", {"demo": ("Demo checker", "fake_checker.py", [], [])}))
-        stack.enter_context(patch.object(checkers, "CHECKER_FILE_GLOBS", {"demo": ["tracked/**/*.txt"]}))
+        stack.enter_context(patch.object(checkers, "CHECKER_CACHE_GLOBS", {"demo": ["tracked/**/*.txt"]}))
         yield cache_path
 
 
 class CheckersCacheTest(unittest.TestCase):
+    class _TTYStringIO(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
     def _create_fake_repo(self, tmpdir: str) -> Path:
         """Create a minimal repo layout for exercising checker cache inputs."""
         repo_root = Path(tmpdir)
@@ -51,14 +55,32 @@ class CheckersCacheTest(unittest.TestCase):
         (repo_root / "utils" / "fake_checker.py").write_text("# fake checker\n", encoding="utf-8")
         return repo_root
 
-    def _run_main(self, *args: str) -> str:
-        """Run `checkers.main()` with patched argv/stdout and return captured output."""
+    def _run_main(self, *args: str, stdout=None) -> tuple[int | None, str]:
+        """Run `checkers.main()` with patched argv/stdout and return the exit code and captured output."""
+        stdout = io.StringIO() if stdout is None else stdout
         with (
             patch.object(sys, "argv", ["checkers.py", *args]),
-            patch.object(sys, "stdout", new=io.StringIO()) as stdout,
+            patch.object(sys, "stdout", new=stdout),
+            # checkers.main() is OTel-instrumented: with a live OTLP endpoint +
+            # TRACEPARENT in the env (as in CI, where configure-ci-otel wraps the
+            # pytest job), it would export real spans for the fake "demo" checker
+            # into production telemetry. Blank these out so the in-process run is
+            # a tracing no-op and the test never leaks spans.
+            patch.dict(
+                os.environ,
+                {
+                    "OTEL_EXPORTER_OTLP_ENDPOINT": "",
+                    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "",
+                    "TRACEPARENT": "",
+                },
+            ),
         ):
-            checkers.main()
-            return stdout.getvalue()
+            exit_code = None
+            try:
+                checkers.main()
+            except SystemExit as e:
+                exit_code = e.code
+            return exit_code, stdout.getvalue()
 
     def test_checker_cache_detects_checker_script_changes(self):
         """Cache entries should become stale when the checker implementation file changes."""
@@ -86,10 +108,12 @@ class CheckersCacheTest(unittest.TestCase):
                     return_value=(0, "first run"),
                 ) as run_checker,
             ):
-                self._run_main("demo")
+                exit_code, _ = self._run_main("demo")
+                self.assertIsNone(exit_code)
                 self.assertEqual(run_checker.call_count, 1)
 
-                output = self._run_main("demo")
+                exit_code, output = self._run_main("demo")
+                self.assertIsNone(exit_code)
                 self.assertEqual(run_checker.call_count, 1)
                 self.assertIn("(cached)", output)
 
@@ -105,8 +129,138 @@ class CheckersCacheTest(unittest.TestCase):
                     side_effect=[(0, "first run"), (0, "forced rerun")],
                 ) as run_checker,
             ):
-                self._run_main("demo")
+                exit_code, _ = self._run_main("demo")
+                self.assertIsNone(exit_code)
                 self.assertEqual(run_checker.call_count, 1)
 
-                self._run_main("demo", "--no-cache")
+                exit_code, _ = self._run_main("demo", "--no-cache")
+                self.assertIsNone(exit_code)
                 self.assertEqual(run_checker.call_count, 2)
+
+    def test_main_prints_full_output_on_failure_without_tty(self):
+        """Local non-TTY failures should print the full checker output instead of a cropped tail."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root = self._create_fake_repo(tmpdir)
+            output = "\n".join(f"line {i}" for i in range(12)) + "\n"
+            with (
+                patch.dict(os.environ, {"GITHUB_ACTIONS": "false", "CIRCLECI": "false"}),
+                patch_checkers_paths(repo_root),
+                patch.object(checkers, "run_checker", return_value=(1, output)),
+            ):
+                exit_code, stdout = self._run_main("demo", "--keep-going")
+
+            self.assertEqual(exit_code, 1)
+            self.assertIn("line 0", stdout)
+            self.assertIn("line 11", stdout)
+
+    def test_main_prints_full_output_on_failure_with_tty(self):
+        """TTY failures should print the full checker output without reprinting the cropped window tail."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root = self._create_fake_repo(tmpdir)
+            output = "\n".join(f"line {i}" for i in range(12)) + "\n"
+
+            class FakeSlidingWindow:
+                def __init__(self, label, max_lines=10):
+                    self.label = label
+                    self.max_lines = max_lines
+
+                def add_line(self, line):
+                    pass
+
+                def finish(self, success, elapsed=None, show_lines=True):
+                    print(f"window finished: {self.label} ({success}, {show_lines})")
+
+            with (
+                patch.dict(os.environ, {"GITHUB_ACTIONS": "false", "CIRCLECI": "false"}),
+                patch_checkers_paths(repo_root),
+                patch.object(checkers, "run_checker", return_value=(1, output)),
+                patch.object(checkers, "SlidingWindow", FakeSlidingWindow),
+            ):
+                exit_code, stdout = self._run_main("demo", "--keep-going", stdout=self._TTYStringIO())
+
+            self.assertEqual(exit_code, 1)
+            self.assertIn("window finished: Demo checker (False, False)", stdout)
+            self.assertIn("line 0", stdout)
+            self.assertIn("line 11", stdout)
+
+    def test_main_prints_failure_suffix_in_ci(self):
+        """CI failures should still print any extra captured output that was not streamed live."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root = self._create_fake_repo(tmpdir)
+            streamed_output = "line 0\nline 1\n"
+            failure_suffix = "summary line\n"
+
+            def run_checker(name, fix=False, line_callback=None):
+                self.assertEqual(name, "demo")
+                self.assertFalse(fix)
+                self.assertIsNotNone(line_callback)
+                for line in streamed_output.splitlines(keepends=True):
+                    line_callback(line)
+                return 1, streamed_output + failure_suffix
+
+            with (
+                patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "CIRCLECI": "false"}),
+                patch_checkers_paths(repo_root),
+                patch.object(checkers, "run_checker", side_effect=run_checker),
+            ):
+                exit_code, stdout = self._run_main("demo", "--keep-going")
+
+            self.assertEqual(exit_code, 1)
+            self.assertIn("line 0", stdout)
+            self.assertIn("line 1", stdout)
+            self.assertIn("summary line", stdout)
+
+
+class EnsureRequirementsTest(unittest.TestCase):
+    """`ensure_requirements` reaches for pip, so it has to be sure before it does."""
+
+    def _calls(self, names, needing, **env):
+        """Run `ensure_requirements(names)` and report whether it shelled out to pip."""
+        with (
+            patch.dict(os.environ, env, clear=False),
+            patch.object(checkers, "CHECKERS_NEEDING_REQUIREMENTS", set(needing)),
+            patch.object(checkers, "REQUIREMENTS_STAMP_PATH", Path(tempfile.mkdtemp()) / "stamp.json"),
+            patch.object(checkers, "subprocess") as subprocess_mock,
+        ):
+            subprocess_mock.run.return_value.returncode = 0
+            with patch("sys.stdout", new=io.StringIO()):
+                checkers.ensure_requirements(names)
+            return subprocess_mock.run.called
+
+    def test_no_install_when_no_selected_checker_needs_one(self):
+        # `make style` and `make fix-repo` land here. They run in serge's normalize sandbox --
+        # read-only, `--network none` -- where pip cannot succeed and merely trying costs time.
+        self.assertFalse(self._calls(["ruff_check", "ruff_format"], needing={"reviewers"}))
+
+    def test_installs_when_a_selected_checker_needs_one(self):
+        self.assertTrue(self._calls(["reviewers", "doc_toc"], needing={"reviewers"}))
+
+    def test_opt_out_env_var_wins(self):
+        self.assertFalse(self._calls(["reviewers"], needing={"reviewers"}, TRANSFORMERS_SKIP_CHECKER_REQUIREMENTS="1"))
+
+    def test_survives_a_patched_repo_root(self):
+        # The message used to be built with `relative_to(REPO_ROOT)`, which raises as soon as
+        # REPO_ROOT is not a parent of the requirements file -- as it is not in these tests.
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(checkers, "REPO_ROOT", Path(tmp)):
+                self.assertTrue(self._calls(["reviewers"], needing={"reviewers"}))
+
+
+class InPlaceLineTest(unittest.TestCase):
+    """A checker line starting with "\r" redraws the previous line (progress bars)."""
+
+    def test_captured_output_keeps_only_the_last_redraw(self):
+        script = "print('start'); print('#..'); print('\\r##.'); print('\\r###'); print('done')"
+        seen = []
+        rc, output = checkers._run_cmd([sys.executable, "-c", script], line_callback=seen.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(output.splitlines(), ["start", "###", "done"])
+        self.assertEqual(len(seen), 5)
+
+    def test_sliding_window_redraws_in_place(self):
+        with patch("sys.stdout", new_callable=io.StringIO):
+            window = checkers.SlidingWindow("label")
+            for line in ("start", "#..", "\r##.", "\r###", "done"):
+                window.add_line(line)
+            window.finish(success=True)
+        self.assertEqual(list(window.lines), ["start", "###", "done"])

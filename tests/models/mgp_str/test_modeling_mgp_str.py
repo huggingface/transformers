@@ -21,9 +21,11 @@ from transformers import MgpstrConfig
 from transformers.testing_utils import require_torch, require_vision, slow, torch_device
 from transformers.utils import is_torch_available, is_vision_available
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -115,7 +117,7 @@ class MgpstrModelTester:
 
 
 @require_torch
-class MgpstrModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class MgpstrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (MgpstrForSceneTextRecognition,) if is_torch_available() else ()
     pipeline_model_mapping = (
         {"feature-extraction": MgpstrForSceneTextRecognition, "image-feature-extraction": MgpstrModel}
@@ -166,7 +168,7 @@ class MgpstrModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
 
             config.gradient_checkpointing = True
             model = model_class(config)
-            self.assertTrue(model.is_gradient_checkpointing)
+            self.assertTrue(model.is_activation_checkpointing)
 
     def test_hidden_states_output(self):
         def check_hidden_states_output(inputs_dict, config, model_class):
@@ -206,9 +208,9 @@ class MgpstrModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
         pass
 
 
-# We will verify our results on an image from the IIIT-5k dataset
+# We will verify our results on a synthetic scene-text image
 def prepare_img():
-    url = "https://i.postimg.cc/ZKwLg2Gw/367-14.png"
+    url = "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/mgp_str_ticket.png"
     im = Image.open(requests.get(url, stream=True).raw).convert("RGB")
     return im
 
@@ -238,7 +240,7 @@ class MgpstrModelIntegrationTest(unittest.TestCase):
         self.assertEqual(out_strs["generated_text"][0], expected_text)
 
         expected_slice = torch.tensor(
-            [[[-39.5397, -44.4024, -36.1844], [-61.4709, -63.8639, -58.3454], [-74.0225, -68.5494, -71.2164]]],
+            [[[-61.4632, -59.8325, -59.796], [-55.6928, -56.5443, -56.4869], [-58.8731, -59.3695, -58.9453]]],
             device=torch_device,
         )
 

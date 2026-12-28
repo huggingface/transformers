@@ -14,7 +14,7 @@ from ...utils.type_validators import interval
 
 
 @auto_docstring(checkpoint="meta-my_new_model/MyNewModel-2-7b-hf")
-@strict(accept_kwargs=True)
+@strict
 class MyNewModelConfig(PreTrainedConfig):
     r"""
     This is the configuration class to store the configuration of a [`MyNewModelModel`]. It is used to instantiate an MyNewModel
@@ -134,7 +134,6 @@ class MyNewModelConfig(PreTrainedConfig):
     """
 
     model_type = "my_new_model"
-    keys_to_ignore_at_inference = ["past_key_values"]
     # Default tensor parallel plan for base model `MyNewModelModel`
     base_model_tp_plan = {
         "layers.*.self_attn.q_proj": "colwise",

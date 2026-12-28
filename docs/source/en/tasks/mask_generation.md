@@ -9,12 +9,12 @@ Unless required by applicable law or agreed to in writing, software distributed 
 an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
 specific language governing permissions and limitations under the License.
 
-⚠️ Note that this file is in Markdown but contain specific syntax for our doc-builder (similar to MDX) that may not be
+⚠️ Note that this file is in Markdown but contains specific syntax for our doc-builder (similar to MDX) that may not be
 rendered properly in your Markdown viewer.
 
 -->
 
-# Mask Generation
+# Mask generation
 
 Mask generation is the task of generating semantically meaningful masks for an image.
 This task is very similar to [image segmentation](semantic_segmentation), but many differences exist. Image segmentation models are trained on labeled datasets and are limited to the classes they have seen during training; they return a set of masks and corresponding classes, given an image.
@@ -126,9 +126,8 @@ processor = SamProcessor.from_pretrained("facebook/sam-vit-base")
 ```
 
 To do point prompting, pass the input point to the processor, then take the processor output
-and pass it to the model for inference. To post-process the model output, pass the outputs and
-`original_sizes` are taken from the processor's initial output. We need to pass these
-since the processor resizes the image, and the output needs to be extrapolated.
+and pass it to the model for inference. To post-process the model output, pass the outputs along with
+`original_sizes` and `reshaped_input_sizes` from the processor output. These are needed because the processor resizes the image, and the output needs to be extrapolated.
 
 ```python
 input_points = [[[2592, 1728]]] # point location of the bee
@@ -136,7 +135,9 @@ input_points = [[[2592, 1728]]] # point location of the bee
 inputs = processor(image, input_points=input_points, return_tensors="pt").to(device)
 with torch.no_grad():
     outputs = model(**inputs)
-masks = processor.image_processor.post_process_masks(outputs.pred_masks.cpu(), inputs["original_sizes"].cpu())
+masks = processor.image_processor.post_process_masks(
+    outputs.pred_masks.cpu(), inputs["original_sizes"].cpu(), inputs["reshaped_input_sizes"].cpu()
+)
 ```
 
 We can visualize the three masks in the `masks` output.
@@ -192,6 +193,7 @@ with torch.no_grad():
 mask = processor.image_processor.post_process_masks(
     outputs.pred_masks.cpu(),
     inputs["original_sizes"].cpu(),
+    inputs["reshaped_input_sizes"].cpu(),
 )[0][0][0].numpy()
 ```
 
@@ -497,7 +499,7 @@ import torch
 
 num_epochs = 30
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
+device = torch.accelerator.current_accelerator().type if torch.accelerator.is_available() else "cpu"
 model.to(device)
 
 model.train()

@@ -27,8 +27,9 @@ from ...image_processing_backends import TorchvisionBackend
 from ...image_processing_utils import BatchFeature
 from ...image_transforms import group_images_by_shape, reorder_images
 from ...image_utils import PILImageResampling, SizeDict
-from ...utils import auto_docstring, is_cv2_available, requires_backends
+from ...utils import auto_docstring, is_cv2_available
 from ...utils.generic import TensorType
+from ...utils.import_utils import requires
 
 
 if is_cv2_available():
@@ -44,6 +45,7 @@ class PPDocLayoutV3ImageProcessor(TorchvisionBackend):
     do_resize = True
     do_rescale = True
     do_normalize = True
+    do_convert_rgb = True
 
     # We require `self.resize(..., antialias=False)` to approximate the output of `cv2.resize`
     def _preprocess(
@@ -101,7 +103,7 @@ class PPDocLayoutV3ImageProcessor(TorchvisionBackend):
         and determines the order sequences by ranking the votes derived from the scores.
 
         Args:
-            order_logits (`torch.FloatTensor` of shape `(batch_size, num_queries, num_queries)`):
+            order_logits (`torch.Tensor` of shape `(batch_size, num_queries, num_queries)`):
                 Stacked order logits.
 
         Returns:
@@ -202,6 +204,9 @@ class PPDocLayoutV3ImageProcessor(TorchvisionBackend):
             y_coordinates = [int(round((y_min * scale_height).item())), int(round((y_max * scale_height).item()))]
             y_start, y_end = np.clip(y_coordinates, 0, mask_height)
             cropped_mask = masks[i, y_start:y_end, x_start:x_end]
+            if cropped_mask.size == 0 or np.sum(cropped_mask) == 0:
+                polygon_points.append(rect)
+                continue
 
             # resize mask to match box size
             resized_mask = cv2.resize(cropped_mask.astype(np.uint8), (box_w, box_h), interpolation=cv2.INTER_NEAREST)
@@ -217,6 +222,7 @@ class PPDocLayoutV3ImageProcessor(TorchvisionBackend):
 
         return polygon_points
 
+    @requires(backends=("torch", "cv2"))
     def post_process_object_detection(
         self,
         outputs,
@@ -234,7 +240,6 @@ class PPDocLayoutV3ImageProcessor(TorchvisionBackend):
             `list[Dict]`: A list of dictionaries, each dictionary containing the scores, labels, boxes and polygon_points for an image
             in the batch as predicted by the model.
         """
-        requires_backends(self, ["torch", "cv2"])
         boxes = outputs.pred_boxes
         logits = outputs.logits
         order_logits = outputs.order_logits

@@ -23,11 +23,19 @@ from ...configuration_utils import PreTrainedConfig
 from ...dynamic_module_utils import get_class_from_dynamic_module, resolve_trust_remote_code
 from ...feature_extraction_utils import FeatureExtractionMixin
 from ...image_processing_utils import ImageProcessingMixin
-from ...processing_utils import ProcessorMixin
+from ...processing_utils import ProcessorMixin, _pop_sub_processor_kwargs
 from ...tokenization_python import TOKENIZER_CONFIG_FILE
-from ...utils import FEATURE_EXTRACTOR_NAME, PROCESSOR_NAME, VIDEO_PROCESSOR_NAME, cached_file, logging
+from ...utils import (
+    FEATURE_EXTRACTOR_NAME,
+    PROCESSOR_NAME,
+    VIDEO_PROCESSOR_NAME,
+    cached_file,
+    logging,
+    resolve_revision,
+)
 from ...video_processing_utils import BaseVideoProcessor
 from .auto_factory import _LazyAutoMapping
+from .auto_mappings import PROCESSOR_MAPPING_NAMES
 from .configuration_auto import (
     CONFIG_MAPPING_NAMES,
     AutoConfig,
@@ -46,143 +54,52 @@ if TYPE_CHECKING:
     # the transformers package is used with Microsoft's Pylance language server.
     PROCESSOR_MAPPING_NAMES: OrderedDict[str, str | None] = OrderedDict()
 else:
-    PROCESSOR_MAPPING_NAMES = OrderedDict(
+    MISSING_PROCESSOR_MAPPING_NAMES = OrderedDict(
         [
             ("aimv2", "CLIPProcessor"),
-            ("align", "AlignProcessor"),
-            ("altclip", "AltCLIPProcessor"),
-            ("aria", "AriaProcessor"),
-            ("audioflamingo3", "AudioFlamingo3Processor"),
-            ("aya_vision", "AyaVisionProcessor"),
-            ("bark", "BarkProcessor"),
-            ("blip", "BlipProcessor"),
-            ("blip-2", "Blip2Processor"),
-            ("bridgetower", "BridgeTowerProcessor"),
-            ("chameleon", "ChameleonProcessor"),
-            ("chinese_clip", "ChineseCLIPProcessor"),
-            ("clap", "ClapProcessor"),
-            ("clip", "CLIPProcessor"),
-            ("clipseg", "CLIPSegProcessor"),
-            ("clvp", "ClvpProcessor"),
-            ("cohere2_vision", "Cohere2VisionProcessor"),
-            ("cohere_asr", "CohereAsrProcessor"),
-            ("colmodernvbert", "ColModernVBertProcessor"),
-            ("colpali", "ColPaliProcessor"),
-            ("colqwen2", "ColQwen2Processor"),
-            ("deepseek_vl", "DeepseekVLProcessor"),
-            ("deepseek_vl_hybrid", "DeepseekVLHybridProcessor"),
-            ("dia", "DiaProcessor"),
+            ("diffusion_gemma", "Gemma4Processor"),
             ("edgetam", "Sam2Processor"),
-            ("emu3", "Emu3Processor"),
-            ("ernie4_5_vl_moe", "Ernie4_5_VLMoeProcessor"),
-            ("evolla", "EvollaProcessor"),
-            ("flava", "FlavaProcessor"),
-            ("florence2", "Florence2Processor"),
-            ("fuyu", "FuyuProcessor"),
-            ("gemma3", "Gemma3Processor"),
-            ("gemma3n", "Gemma3nProcessor"),
-            ("git", "GitProcessor"),
-            ("glm46v", "Glm46VProcessor"),
-            ("glm4v", "Glm4vProcessor"),
             ("glm4v_moe", "Glm4vProcessor"),
-            ("glm_image", "Glm4vProcessor"),
-            ("glmasr", "GlmAsrProcessor"),
-            ("got_ocr2", "GotOcr2Processor"),
-            ("granite_speech", "GraniteSpeechProcessor"),
-            ("grounding-dino", "GroundingDinoProcessor"),
+            ("gradium_phonon_tts", "PocketTTSProcessor"),
+            ("granite_speech5_ctc", "GraniteSpeech5Processor"),
+            ("granite_speech_plus", "GraniteSpeechProcessor"),
             ("groupvit", "CLIPProcessor"),
-            ("higgs_audio_v2", "HiggsAudioV2Processor"),
             ("hubert", "Wav2Vec2Processor"),
-            ("idefics", "IdeficsProcessor"),
-            ("idefics2", "Idefics2Processor"),
-            ("idefics3", "Idefics3Processor"),
-            ("instructblip", "InstructBlipProcessor"),
-            ("instructblipvideo", "InstructBlipVideoProcessor"),
-            ("internvl", "InternVLProcessor"),
-            ("janus", "JanusProcessor"),
-            ("kosmos-2", "Kosmos2Processor"),
-            ("kosmos-2.5", "Kosmos2_5Processor"),
-            ("kyutai_speech_to_text", "KyutaiSpeechToTextProcessor"),
+            ("inkling2_loop", "Inkling2Processor"),
+            ("inkling_mm_model", "InklingProcessor"),
             ("lasr_ctc", "LasrProcessor"),
             ("lasr_encoder", "LasrProcessor"),
-            ("layoutlmv2", "LayoutLMv2Processor"),
-            ("layoutlmv3", "LayoutLMv3Processor"),
-            ("layoutxlm", "LayoutXLMProcessor"),
-            ("lfm2_vl", "Lfm2VlProcessor"),
-            ("lighton_ocr", "LightOnOcrProcessor"),
-            ("llama4", "Llama4Processor"),
-            ("llava", "LlavaProcessor"),
-            ("llava_next", "LlavaNextProcessor"),
-            ("llava_next_video", "LlavaNextVideoProcessor"),
-            ("llava_onevision", "LlavaOnevisionProcessor"),
-            ("markuplm", "MarkupLMProcessor"),
+            ("llava_onevision1_5", "Exaone4_5_Processor"),
             ("metaclip_2", "CLIPProcessor"),
-            ("mgp-str", "MgpstrProcessor"),
             ("mistral3", "PixtralProcessor"),
-            ("mllama", "MllamaProcessor"),
+            ("mistral_large4", "PixtralProcessor"),
             ("mm-grounding-dino", "GroundingDinoProcessor"),
             ("modernvbert", "Idefics3Processor"),
             ("moonshine", "Wav2Vec2Processor"),
-            ("moonshine_streaming", "MoonshineStreamingProcessor"),
-            ("musicflamingo", "MusicFlamingoProcessor"),
-            ("omdet-turbo", "OmDetTurboProcessor"),
-            ("oneformer", "OneFormerProcessor"),
-            ("ovis2", "Ovis2Processor"),
-            ("owlv2", "Owlv2Processor"),
-            ("owlvit", "OwlViTProcessor"),
-            ("paddleocr_vl", "PaddleOCRVLProcessor"),
-            ("paligemma", "PaliGemmaProcessor"),
-            ("perception_lm", "PerceptionLMProcessor"),
-            ("phi4_multimodal", "Phi4MultimodalProcessor"),
-            ("pi0", "PI0Processor"),
-            ("pix2struct", "Pix2StructProcessor"),
-            ("pixtral", "PixtralProcessor"),
-            ("pop2piano", "Pop2PianoProcessor"),
-            ("pp_chart2table", "PPChart2TableProcessor"),
-            ("qwen2_5_omni", "Qwen2_5OmniProcessor"),
-            ("qwen2_5_vl", "Qwen2_5_VLProcessor"),
-            ("qwen2_audio", "Qwen2AudioProcessor"),
-            ("qwen2_vl", "Qwen2VLProcessor"),
+            ("nemo_speechlm", "Nemotron3_5TranscribeProcessor"),
+            ("parakeet_ctc", "ParakeetProcessor"),
+            ("parakeet_rnnt", "ParakeetProcessor"),
+            ("parakeet_tdt", "ParakeetProcessor"),
             ("qwen3_5", "Qwen3VLProcessor"),
             ("qwen3_5_moe", "Qwen3VLProcessor"),
-            ("qwen3_omni_moe", "Qwen3OmniMoeProcessor"),
-            ("qwen3_vl", "Qwen3VLProcessor"),
             ("qwen3_vl_moe", "Qwen3VLProcessor"),
-            ("sam", "SamProcessor"),
-            ("sam2", "Sam2Processor"),
-            ("sam3", "Sam3Processor"),
-            ("sam_hq", "SamHQProcessor"),
-            ("seamless_m4t", "SeamlessM4TProcessor"),
+            ("qwen4", "Qwen3VLProcessor"),
+            ("qwen4_exp", "Qwen3VLProcessor"),
+            ("qwen4_moe", "Qwen3VLProcessor"),
+            ("sam3_lite_text", "Sam3Processor"),
             ("sew", "Wav2Vec2Processor"),
             ("sew-d", "Wav2Vec2Processor"),
-            ("shieldgemma2", "ShieldGemma2Processor"),
-            ("siglip", "SiglipProcessor"),
-            ("siglip2", "Siglip2Processor"),
-            ("smolvlm", "SmolVLMProcessor"),
-            ("speech_to_text", "Speech2TextProcessor"),
-            ("speecht5", "SpeechT5Processor"),
             ("t5gemma2", "Gemma3Processor"),
             ("t5gemma2_encoder", "Gemma3Processor"),
-            ("trocr", "TrOCRProcessor"),
-            ("tvp", "TvpProcessor"),
-            ("udop", "UdopProcessor"),
+            ("ultravbert", "Idefics3Processor"),
             ("unispeech", "Wav2Vec2Processor"),
             ("unispeech-sat", "Wav2Vec2Processor"),
-            ("vibevoice_asr", "VibeVoiceAsrProcessor"),
-            ("video_llava", "VideoLlavaProcessor"),
-            ("vilt", "ViltProcessor"),
             ("vipllava", "LlavaProcessor"),
-            ("vision-text-dual-encoder", "VisionTextDualEncoderProcessor"),
-            ("voxtral", "VoxtralProcessor"),
-            ("voxtral_realtime", "VoxtralRealtimeProcessor"),
-            ("wav2vec2", "Wav2Vec2Processor"),
-            ("wav2vec2-bert", "Wav2Vec2Processor"),
             ("wav2vec2-conformer", "Wav2Vec2Processor"),
             ("wavlm", "Wav2Vec2Processor"),
-            ("whisper", "WhisperProcessor"),
-            ("xclip", "XCLIPProcessor"),
         ]
     )
+    PROCESSOR_MAPPING_NAMES.update(MISSING_PROCESSOR_MAPPING_NAMES)
 
 PROCESSOR_MAPPING = _LazyAutoMapping(CONFIG_MAPPING_NAMES, PROCESSOR_MAPPING_NAMES)
 
@@ -295,6 +212,15 @@ class AutoProcessor:
         trust_remote_code = kwargs.pop("trust_remote_code", None)
         kwargs["_from_auto"] = True
 
+        # Resolve the revision once, so that all the files below come from the same repository state.
+        kwargs["revision"] = resolve_revision(
+            pretrained_model_name_or_path,
+            kwargs.get("revision"),
+            token=kwargs.get("token"),
+            local_files_only=kwargs.get("local_files_only", False),
+            cache_dir=kwargs.get("cache_dir"),
+        )
+
         processor_class = None
         processor_auto_map = None
 
@@ -406,7 +332,7 @@ class AutoProcessor:
         explicit_local_code = has_local_code and not (
             processor_class or PROCESSOR_MAPPING[type(config)]
         ).__module__.startswith("transformers.")
-        if has_remote_code:
+        if not has_local_code and has_remote_code:
             if "--" in processor_auto_map:
                 upstream_repo = processor_auto_map.split("--")[0]
             else:
@@ -433,11 +359,21 @@ class AutoProcessor:
             return PROCESSOR_MAPPING[type(config)].from_pretrained(pretrained_model_name_or_path, **kwargs)
 
         # At this stage, there doesn't seem to be a `Processor` class available for this model.
-        # Let's try the commonly available classes
-        for klass in (AutoTokenizer, AutoImageProcessor, AutoVideoProcessor, AutoFeatureExtractor):
+        # Let's try the commonly available classes, each with its own `<name>_kwargs`
+        fallback_classes = {
+            "tokenizer": AutoTokenizer,
+            "image_processor": AutoImageProcessor,
+            "video_processor": AutoVideoProcessor,
+            "feature_extractor": AutoFeatureExtractor,
+        }
+        sub_processor_kwargs = _pop_sub_processor_kwargs(kwargs, fallback_classes)
+        for name, klass in fallback_classes.items():
             try:
                 return klass.from_pretrained(
-                    pretrained_model_name_or_path, trust_remote_code=trust_remote_code, **kwargs
+                    pretrained_model_name_or_path,
+                    trust_remote_code=trust_remote_code,
+                    **kwargs,
+                    **sub_processor_kwargs[name],
                 )
             except Exception:
                 continue

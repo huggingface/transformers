@@ -107,7 +107,7 @@ class JinaEmbeddingsV3Embeddings(XLMRobertaEmbeddings):
         input_ids: torch.LongTensor | None = None,
         token_type_ids: torch.LongTensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        inputs_embeds: torch.FloatTensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
         embeddings = inputs_embeds
         if inputs_embeds is None:
@@ -116,17 +116,8 @@ class JinaEmbeddingsV3Embeddings(XLMRobertaEmbeddings):
         input_shape = embeddings.shape[:-1]
         device = embeddings.device
 
-        if position_ids is None:
-            position_ids = self.position_ids[:, : input_shape[1]]
-
         if token_type_ids is None:
-            if hasattr(self, "token_type_ids"):
-                # NOTE: We assume either pos ids to have bsz == 1 (broadcastable) or bsz == effective bsz (input_shape[0])
-                buffered_token_type_ids = self.token_type_ids.expand(input_shape[0], -1)
-                buffered_token_type_ids = torch.gather(buffered_token_type_ids, dim=1, index=position_ids)
-                token_type_ids = buffered_token_type_ids
-            else:
-                token_type_ids = torch.zeros(input_shape, dtype=torch.long, device=device)
+            token_type_ids = torch.zeros(input_shape, dtype=torch.long, device=device)
 
         token_type_embeddings = self.token_type_embeddings(token_type_ids)
 
@@ -215,7 +206,7 @@ class JinaEmbeddingsV3Layer(GPTNeoXLayer):
         attention_mask: torch.Tensor | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> torch.FloatTensor:
+    ) -> torch.Tensor:
         residual = hidden_states
         attention_output, _ = self.self_attn(
             hidden_states,
@@ -270,26 +261,31 @@ class JinaEmbeddingsV3Model(XLMRobertaModel):
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
+        if input_ids is not None:
+            seq_length = input_ids.shape[1]
+            device = input_ids.device
+        else:
+            seq_length = inputs_embeds.shape[1]
+            device = inputs_embeds.device
+
+        if position_ids is None:
+            position_ids = torch.arange(seq_length, dtype=torch.long, device=device)[None, :]
+
         embedding_output = self.embeddings(
             input_ids=input_ids,
             position_ids=position_ids,
             token_type_ids=token_type_ids,
             inputs_embeds=inputs_embeds,
         )
-        hidden_states = embedding_output
-
-        if position_ids is None:
-            # Default RoPE positions assume right padding; left padding requires explicit corrected position_ids for RoPE.
-            position_ids = torch.arange(hidden_states.shape[1], dtype=torch.long, device=hidden_states.device)
-            position_ids = position_ids.unsqueeze(0)
-
-        position_embeddings = self.rotary_emb(embedding_output, position_ids)
 
         attention_mask = create_bidirectional_mask(
             config=self.config,
             inputs_embeds=embedding_output,
             attention_mask=attention_mask,
         )
+
+        hidden_states = embedding_output
+        position_embeddings = self.rotary_emb(embedding_output, position_ids)
 
         for encoder_layer in self.layers[: self.config.num_hidden_layers]:
             hidden_states = encoder_layer(
@@ -316,7 +312,7 @@ class JinaEmbeddingsV3LMHead(XLMRobertaLMHead):
 
 
 class JinaEmbeddingsV3ForMaskedLM(XLMRobertaForMaskedLM):
-    def __init__(self, config):
+    def __init__(self, config: JinaEmbeddingsV3Config):
         JinaEmbeddingsV3PreTrainedModel.__init__(self, config=config)
 
         self.lm_head = JinaEmbeddingsV3LMHead(config)
@@ -330,10 +326,10 @@ class JinaEmbeddingsV3ForMaskedLM(XLMRobertaForMaskedLM):
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
-        attention_mask: torch.FloatTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
         token_type_ids: torch.LongTensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        inputs_embeds: torch.FloatTensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor] | MaskedLMOutput:
@@ -347,10 +343,6 @@ class JinaEmbeddingsV3ForMaskedLM(XLMRobertaForMaskedLM):
             >= 2. All the value in this tensor should be always < type_vocab_size.
 
             [What are token type IDs?](../glossary#token-type-ids)
-        labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
-            Labels for computing the masked language modeling loss. Indices should be in `[-100, 0, ...,
-            config.vocab_size]` (see `input_ids` docstring) Tokens with indices set to `-100` are ignored (masked), the
-            loss is only computed for the tokens with labels in `[0, ..., config.vocab_size]`
         """
         outputs = self.roberta(
             input_ids=input_ids,

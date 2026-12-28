@@ -13,7 +13,7 @@
 # limitations under the License.
 """Tokenization classes for XLNet model."""
 
-from tokenizers import AddedToken, Regex, Tokenizer, decoders, normalizers, pre_tokenizers, processors
+from tokenizers import AddedToken, Tokenizer, decoders, normalizers, pre_tokenizers, processors
 from tokenizers.models import Unigram
 
 from ...tokenization_utils_base import _get_prepend_scheme
@@ -94,6 +94,7 @@ class XLNetTokenizer(TokenizersBackend):
     """
 
     vocab_files_names = VOCAB_FILES_NAMES
+    model_input_names = ["input_ids", "token_type_ids", "attention_mask"]
     padding_side = "left"
     model = Unigram
 
@@ -111,6 +112,7 @@ class XLNetTokenizer(TokenizersBackend):
         pad_token="<pad>",
         cls_token="<cls>",
         mask_token="<mask>",
+        _spm_precompiled_charsmap=None,
         additional_special_tokens=None,
         **kwargs,
     ):
@@ -140,7 +142,8 @@ class XLNetTokenizer(TokenizersBackend):
         if do_lower_case:
             list_normalizers.append(normalizers.Lowercase())
 
-        list_normalizers.append(normalizers.Replace(Regex(" {2,}"), " "))
+        if _spm_precompiled_charsmap is not None:
+            list_normalizers.append(normalizers.Precompiled(_spm_precompiled_charsmap))
         self._tokenizer.normalizer = normalizers.Sequence(list_normalizers)
 
         add_prefix_space = True
@@ -153,7 +156,6 @@ class XLNetTokenizer(TokenizersBackend):
         )
 
         self._tokenizer.decoder = decoders.Metaspace(replacement="▁", prepend_scheme=prepend_scheme)
-        self._pad_token_type_id = 3
         self.do_lower_case = do_lower_case
         self.remove_space = remove_space
         self.keep_accents = keep_accents
@@ -173,6 +175,7 @@ class XLNetTokenizer(TokenizersBackend):
             additional_special_tokens=additional_special_tokens,
             **kwargs,
         )
+        self._pad_token_type_id = 3
 
         self._tokenizer.post_processor = processors.TemplateProcessing(
             single=f"$A:0 {str(self.sep_token)}:0 {str(self.cls_token)}:2",

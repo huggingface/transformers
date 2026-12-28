@@ -54,8 +54,8 @@ class FalconH1Config(PreTrainedConfig):
     """
 
     model_type = "falcon_h1"
+    base_model_tp_plan = {"embed_tokens": "embedding_rowwise"}
     attribute_map = {"layer_types": "layers_block_type"}
-    keys_to_ignore_at_inference = ["past_key_values"]
 
     vocab_size: int = 128000
     tie_word_embeddings: bool = False
@@ -86,8 +86,6 @@ class FalconH1Config(PreTrainedConfig):
     mamba_proj_bias: bool | None = False
     mamba_norm_before_gate: bool | None = True
     mamba_rms_norm: bool | None = False
-    time_step_min: float | None = 0.001
-    time_step_max: float | None = 0.1
     time_step_limit: list[float, float] | tuple[float, float] | None = (0.0, float("inf"))
     projectors_bias: bool | None = False
     rope_parameters: RopeParameters | dict | None = None

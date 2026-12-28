@@ -49,13 +49,15 @@ from ...image_utils import (
 )
 from ...processing_utils import ImagesKwargs, Unpack
 from ...utils import TensorType, auto_docstring, is_torch_available, is_vision_available
-from ...utils.import_utils import requires, requires_backends
+from ...utils.import_utils import requires
 
 
 if is_vision_available():
     import PIL.Image
 if is_torch_available():
     import torch
+
+SUPPORTED_ANNOTATION_FORMATS = (AnnotationFormat.COCO_DETECTION, AnnotationFormat.COCO_PANOPTIC)
 
 
 class DeformableDetrImageProcessorKwargs(ImagesKwargs, total=False):
@@ -72,10 +74,7 @@ class DeformableDetrImageProcessorKwargs(ImagesKwargs, total=False):
     do_convert_annotations: bool
 
 
-SUPPORTED_ANNOTATION_FORMATS = (AnnotationFormat.COCO_DETECTION, AnnotationFormat.COCO_PANOPTIC)
-
-
-# inspired by https://github.com/facebookresearch/deformable_detr/blob/master/datasets/coco.py#L33
+# inspired by https://github.com/facebookresearch/detr/blob/master/datasets/coco.py#L33
 def convert_coco_poly_to_mask(segmentations, height: int, width: int) -> np.ndarray:
     """
     Convert a COCO polygon annotation to a mask.
@@ -110,7 +109,7 @@ def convert_coco_poly_to_mask(segmentations, height: int, width: int) -> np.ndar
     return masks
 
 
-# inspired by https://github.com/facebookresearch/deformable_detr/blob/master/datasets/coco.py#L50
+# inspired by https://github.com/facebookresearch/detr/blob/master/datasets/coco.py#L50
 def prepare_coco_detection_annotation(
     image,
     target,
@@ -697,7 +696,6 @@ class DeformableDetrImageProcessorPil(PilBackend):
             `list[Dict]`: A list of dictionaries, each dictionary containing the scores, labels and boxes for an image
             in the batch as predicted by the model.
         """
-        requires_backends(self, ["torch"])
         out_logits, out_bbox = outputs.logits, outputs.pred_boxes
 
         if target_sizes is not None:

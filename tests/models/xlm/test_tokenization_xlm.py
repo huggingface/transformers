@@ -90,9 +90,9 @@ class XLMTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             vocab_file = os.path.join(tmpdir, VOCAB_FILES_NAMES["vocab_file"])
             merges_file = os.path.join(tmpdir, VOCAB_FILES_NAMES["merges_file"])
-            with open(vocab_file, "w") as fp:
+            with open(vocab_file, "w", encoding="utf-8") as fp:
                 fp.write(json.dumps(vocab_tokens))
-            with open(merges_file, "w") as fp:
+            with open(merges_file, "w", encoding="utf-8") as fp:
                 fp.write("\n".join(merges))
             tokenizer = XLMTokenizer(vocab_file, merges_file)
 
@@ -117,3 +117,8 @@ class XLMTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
 
         assert encoded_sentence == [0] + text + [1]
         assert encoded_pair == [0] + text + [1] + text_2 + [1]
+
+    def test_pair_returns_token_type_ids(self):
+        tokenizer = self.get_tokenizer()
+        encoding = tokenizer("lower", "newer")
+        self.assertEqual(encoding["token_type_ids"], [0] * 3 + [1] * 2)

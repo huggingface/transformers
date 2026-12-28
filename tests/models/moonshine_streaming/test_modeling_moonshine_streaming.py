@@ -16,16 +16,26 @@
 import copy
 import unittest
 
-from transformers import MoonshineStreamingConfig, MoonshineStreamingEncoderConfig, is_torch_available
-from transformers.testing_utils import Expectations, cleanup, require_torch, slow, torch_device
+import pytest
+from parameterized import parameterized
 
-from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    random_attention_mask,
+from transformers import MoonshineStreamingConfig, MoonshineStreamingEncoderConfig, is_torch_available
+from transformers.testing_utils import (
+    Expectations,
+    cleanup,
+    require_flash_attn,
+    require_torch,
+    require_torch_accelerator,
+    slow,
+    torch_device,
 )
+
+from ..._helpers import floats_tensor, random_attention_mask
+from ...model_tester_config import ModelTesterConfigMixin
+from ...test_configuration_common import ConfigTester
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -40,42 +50,30 @@ if is_torch_available():
 from datasets import load_dataset
 
 
-class MoonshineStreamingModelTester:
-    def __init__(
-        self,
-        parent,
-        batch_size=3,  # need batch_size != num_hidden_layers
-        seq_length=1040,
-        is_training=False,
-        use_labels=False,
-        vocab_size=147,
-        hidden_size=8,
-        intermediate_size=32,
-        num_hidden_layers=2,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-        head_dim=4,
-        decoder_start_token_id=85,
-        bos_token_id=98,
-        eos_token_id=98,
-        pad_token_id=0,
-    ):
+class MoonshineStreamingModelTester(ModelTesterConfigMixin):
+    defaults = {}
+    small_config_overrides = {
+        "batch_size": 3,  # need batch_size != num_hidden_layers
+        "seq_length": 1040,
+        "is_training": False,
+        "use_labels": False,
+        "vocab_size": 147,
+        "hidden_size": 8,
+        "intermediate_size": 32,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "head_dim": 4,
+        "decoder_start_token_id": 85,
+        "bos_token_id": 98,
+        "eos_token_id": 98,
+        "pad_token_id": 0,
+    }
+
+    def __init__(self, parent, **kwargs):
         self.parent = parent
-        self.batch_size = batch_size
-        self.seq_length = seq_length
-        self.is_training = is_training
-        self.hidden_size = hidden_size
-        self.intermediate_size = intermediate_size
-        self.use_labels = use_labels
-        self.vocab_size = vocab_size
-        self.num_hidden_layers = num_hidden_layers
-        self.num_attention_heads = num_attention_heads
-        self.num_key_value_heads = num_key_value_heads
-        self.head_dim = head_dim
-        self.decoder_start_token_id = decoder_start_token_id
-        self.bos_token_id = bos_token_id
-        self.eos_token_id = eos_token_id
-        self.pad_token_id = pad_token_id
+        for key, value in self.get_small_config_defaults(**kwargs).items():
+            setattr(self, key, value)
 
     def prepare_config_and_inputs(self):
         input_values = floats_tensor([self.batch_size, self.seq_length], scale=1.0)
@@ -134,7 +132,8 @@ class MoonshineStreamingModelTester:
 
 
 @require_torch
-class MoonshineStreamingModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class MoonshineStreamingModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
+    model_tester_class = MoonshineStreamingModelTester
     all_model_classes = (
         (MoonshineStreamingModel, MoonshineStreamingForConditionalGeneration) if is_torch_available() else ()
     )
@@ -155,6 +154,69 @@ class MoonshineStreamingModelTest(ModelTesterMixin, PipelineTesterMixin, unittes
 
     def test_config(self):
         self.config_tester.run_common_tests()
+
+    @require_flash_attn
+    @require_torch_accelerator
+    @pytest.mark.flash_attn_test
+    @slow
+    def test_flash_attn_2_encoder_sliding_windows(self):
+        # https://github.com/huggingface/transformers/issues/51560: FA ignored the encoder windows. The common FA tests
+        # miss it: the tester's 1040 samples give 4 encoder positions, all inside the default (16, 4) / (16, 0) windows
+        config = self.model_tester.get_config()
+        config.encoder_config.sliding_windows = [[2, 1], [2, 0]]
+        model = MoonshineStreamingModel(config).to(torch_device, torch.bfloat16).eval()
+        encoder = model.get_encoder()
+        input_values = floats_tensor([2, 80 * 64]).to(torch_device, torch.bfloat16)  # 16 encoder positions
+        attention_mask = torch.ones(input_values.shape, dtype=torch.long, device=torch_device)
+        attention_mask[1, 80 * 48 :] = 0
+
+        outputs = {}
+        for attn_implementation in ("sdpa", "flash_attention_2"):
+            model.set_attn_implementation(attn_implementation)
+            with torch.no_grad():
+                outputs[attn_implementation] = encoder(input_values, attention_mask=attention_mask)
+
+        valid = outputs["sdpa"].attention_mask.bool()
+        torch.testing.assert_close(
+            outputs["flash_attention_2"].last_hidden_state[valid],
+            outputs["sdpa"].last_hidden_state[valid],
+            atol=1e-2,
+            rtol=1e-2,
+        )
+
+    def test_training_loss_no_double_shift(self):
+        # forward shifts labels into decoder_input_ids, so loss must be plain CE against the labels (no second shift)
+        from torch.nn import CrossEntropyLoss
+
+        from transformers.models.moonshine_streaming.modeling_moonshine_streaming import (
+            MoonshineStreamingEncoderModelOutput,
+        )
+
+        config = self.model_tester.get_config()
+        config.pad_token_id = self.model_tester.pad_token_id
+        model = MoonshineStreamingForConditionalGeneration(config).to(torch_device).eval()
+        vocab_size = config.vocab_size
+
+        torch.manual_seed(0)
+        bsz, enc_len, dec_len = 2, 10, 6
+        enc_hidden = torch.randn(bsz, enc_len, config.hidden_size, device=torch_device)
+        encoder_outputs = MoonshineStreamingEncoderModelOutput(last_hidden_state=enc_hidden, attention_mask=None)
+        labels = torch.randint(3, vocab_size, (bsz, dec_len), device=torch_device)
+        padded = labels.clone()
+        padded[0, -1] = -100
+        padded[1, -2:] = -100
+
+        def aligned_ce(logits, lbl):
+            return CrossEntropyLoss()(logits.reshape(-1, vocab_size), lbl.reshape(-1))
+
+        def double_shift_ce(logits, lbl):
+            return CrossEntropyLoss()(logits[..., :-1, :].reshape(-1, vocab_size), lbl[..., 1:].reshape(-1))
+
+        for lbl in (labels, padded):
+            with torch.no_grad():
+                out = model(encoder_outputs=encoder_outputs, labels=lbl, use_cache=False)
+            self.assertTrue(torch.allclose(out.loss, aligned_ce(out.logits, lbl)))
+            self.assertFalse(torch.allclose(out.loss, double_shift_ce(out.logits, lbl)))
 
     def test_can_init_all_missing_weights(self):
         self.skipTest("MoonshineStreaming uses special parameter initialization that conflicts with this test")
@@ -216,8 +278,8 @@ class MoonshineStreamingModelTest(ModelTesterMixin, PipelineTesterMixin, unittes
             # loss is at first position
             if "labels" in inputs_dict:
                 correct_outlen += 1  # loss is added to beginning
-            if "past_key_values" in outputs:
-                correct_outlen += 1  # past_key_values have been returned
+            if "cache" in outputs:
+                correct_outlen += 1  # cache have been returned
 
             self.assertEqual(out_len, correct_outlen)
 
@@ -437,6 +499,13 @@ class MoonshineStreamingModelTest(ModelTesterMixin, PipelineTesterMixin, unittes
             # Check that the model can still do a forward pass successfully (every parameter should be resized)
             model(**self._prepare_for_class(inputs_dict, model_class))
 
+    @parameterized.expand([("linear",), ("dynamic",), ("yarn",)])
+    @unittest.skip(
+        "Model expects decoder inputs to be of certain shape and thus we cannot test scaling with long inputs"
+    )
+    def test_model_rope_scaling_from_config(self, scaling_type):
+        pass
+
 
 @require_torch
 class MoonshineStreamingModelIntegrationTests(unittest.TestCase):
@@ -558,6 +627,14 @@ class MoonshineStreamingModelIntegrationTests(unittest.TestCase):
                         [-9.9825, -1.4059, 3.5391, -9.4338, -9.4446, -9.4975, -9.4524, -9.4573, -9.4328, -9.4394],
                     ]
                 ),
+                ("cuda", (8, 6)): torch.tensor(
+                    [
+                        [-9.5963, -1.2973, 2.8171, -9.8262, -9.8024, -9.8025, -9.8129, -9.8202, -9.8017, -9.8099],
+                        [-9.6030, 0.3276, 3.0865, -9.7542, -9.8030, -9.8325, -9.7853, -9.7509, -9.8279, -9.8164],
+                        [-10.2473, -0.4238, 3.1180, -9.9895, -10.0012, -10.0405, -9.9965, -10.0520, -9.9861, -10.0361],
+                        [-9.9825, -1.4059, 3.5391, -9.4338, -9.4446, -9.4975, -9.4524, -9.4573, -9.4328, -9.4394],
+                    ]
+                ),
                 (None, None): torch.tensor(
                     [
                         [-9.5963, -1.2973, 2.8171, -9.8262, -9.8024, -9.8025, -9.8129, -9.8202, -9.8017, -9.8099],
@@ -584,6 +661,14 @@ class MoonshineStreamingModelIntegrationTests(unittest.TestCase):
         EXPECTED_LOGITS = Expectations(
             {
                 ("xpu", None): torch.tensor(
+                    [
+                        [-9.4235, -1.6021, 1.3190, -10.0322, -10.0858, -10.0422, -10.0573, -10.0898, -10.1419, -10.0034],
+                        [-9.8914, -2.2688, 2.4474, -10.1934, -10.2570, -10.1845, -10.2231, -10.2922, -10.3259, -10.2566],
+                        [-9.3967, -0.7291, 2.2988, -9.8157, -9.8541, -9.8216, -9.8118, -9.8388, -9.8544, -9.8559],
+                        [-8.9188, -0.6991, 1.3242, -8.9318, -9.0168, -8.9296, -8.9460, -8.9843, -8.9837, -8.9457],
+                    ]
+                ),
+                ("cuda", (8, 6)): torch.tensor(
                     [
                         [-9.4235, -1.6021, 1.3190, -10.0322, -10.0858, -10.0422, -10.0573, -10.0898, -10.1419, -10.0034],
                         [-9.8914, -2.2688, 2.4474, -10.1934, -10.2570, -10.1845, -10.2231, -10.2922, -10.3259, -10.2566],

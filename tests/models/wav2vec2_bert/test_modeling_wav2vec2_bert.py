@@ -28,14 +28,11 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -64,28 +61,27 @@ class Wav2Vec2BertModelTester:
         batch_size=13,
         seq_length=200,  # speech is longer
         is_training=False,
-        hidden_size=16,
-        feature_projection_input_dim=16,
+        hidden_size=120,
+        feature_projection_input_dim=10,
         num_conv_pos_embeddings=16,
         num_conv_pos_embedding_groups=2,
-        num_hidden_layers=2,
+        num_hidden_layers=4,
         num_attention_heads=2,
-        hidden_dropout_prob=0.1,
-        intermediate_size=20,
+        hidden_dropout_prob=0.0,
+        intermediate_size=216,
         layer_norm_eps=1e-5,
         hidden_act="gelu",
         initializer_range=0.02,
-        mask_time_prob=0.5,
+        mask_time_prob=0.0,
         mask_time_length=2,
-        vocab_size=32,
+        vocab_size=16,
         do_stable_layer_norm=False,
         num_adapter_layers=2,
         adapter_stride=2,
-        tdnn_dim=(32, 32),
-        tdnn_kernel=(5, 3),
+        tdnn_dim=(4, 4),
+        tdnn_kernel=(3, 3),
         tdnn_dilation=(1, 2),
-        xvector_output_dim=32,
-        position_embeddings_type="relative",
+        xvector_output_dim=2,
         scope=None,
     ):
         self.parent = parent
@@ -114,7 +110,6 @@ class Wav2Vec2BertModelTester:
         self.tdnn_kernel = tdnn_kernel
         self.tdnn_dilation = tdnn_dilation
         self.xvector_output_dim = xvector_output_dim
-        self.position_embeddings_type = position_embeddings_type
 
         self.output_seq_length = self.seq_length
         self.encoder_seq_length = self.output_seq_length
@@ -395,7 +390,7 @@ class Wav2Vec2BertModelTester:
 
 
 @require_torch
-class Wav2Vec2BertModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Wav2Vec2BertModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     # Ignore copy
     all_model_classes = (
         (
@@ -408,6 +403,8 @@ class Wav2Vec2BertModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
         if is_torch_available()
         else ()
     )
+
+    model_split_percents = [0.5, 0.8]
 
     pipeline_model_mapping = (
         {
@@ -514,6 +511,12 @@ class Wav2Vec2BertModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
     # Ignore copy
     @unittest.skip(reason="Wav2Vec2Bert has no inputs_embeds")
     def test_inputs_embeds(self):
+        pass
+
+    @unittest.skip(
+        reason="Wav2Vec2Bert uses relative position embeddings that produce a dense attention bias incompatible with Flash Attention"
+    )
+    def test_sdpa_can_dispatch_on_flash(self):
         pass
 
     # Ignore copy

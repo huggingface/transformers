@@ -209,6 +209,19 @@ def _get_adamw_torch(ctx: OptimizerContext) -> tuple[Any, dict[str, Any]]:
     return AdamW, ctx.optimizer_kwargs
 
 
+def has_mixed_dtensor(tensors) -> bool:
+    """
+    Whether `tensors` do not all share one device mesh, so whole-set ops (fused/foreach kernels, `clip_grad_norm_`)
+    cannot span them and the Trainer groups them by mesh. Expert parallelism leaves the experts sharded and everything
+    else as plain tensors; under a 2-D (fsdp, tp) mesh everything is a `DTensor`, but the experts live on the full mesh
+    and the rest on the `fsdp` sub-mesh.
+    """
+    from torch.distributed.tensor import DTensor
+
+    meshes = {t.device_mesh if isinstance(t, DTensor) else None for t in tensors}
+    return len(meshes) > 1
+
+
 def _get_adamw_torch_xla(ctx: OptimizerContext) -> tuple[Any, dict[str, Any]]:
     """Get Torch XLA syncfree AdamW optimizer."""
     try:
@@ -229,17 +242,6 @@ def _get_adamw_torch_npu_fused(ctx: OptimizerContext) -> tuple[Any, dict[str, An
         return NpuFusedAdamW, ctx.optimizer_kwargs
     except ImportError:
         raise ValueError("Trainer failed to import FusedAdamW from torch_npu.")
-
-
-def _get_adamw_apex_fused(ctx: OptimizerContext) -> tuple[Any, dict[str, Any]]:
-    """Get Apex Fused Adam optimizer."""
-    try:
-        from apex.optimizers import FusedAdam
-
-        ctx.optimizer_kwargs.update(ctx.adam_kwargs)
-        return FusedAdam, ctx.optimizer_kwargs
-    except ImportError:
-        raise ValueError("Trainer tried to instantiate apex FusedAdam but apex is not installed!")
 
 
 def _get_bitsandbytes_optimizer(ctx: OptimizerContext) -> tuple[Any, dict[str, Any]]:
@@ -454,12 +456,6 @@ def _get_torchao_optimizer(ctx: OptimizerContext) -> tuple[Any, dict[str, Any]]:
             "Install it with `pip install torchao` or follow the instructions here: "
             "https://github.com/pytorch/ao"
         )
-    if version.parse(importlib.metadata.version("torch")) <= version.parse("2.4"):
-        raise ImportError(
-            "You need to have `torch>2.4` in order to use torch 4-bit optimizers. "
-            "Install it with `pip install --upgrade torch` it is available on pipy. "
-            "Otherwise, you need to install torch nightly."
-        )
 
     if version.parse(importlib.metadata.version("torchao")) >= version.parse("0.11.0"):
         from torchao.optim import AdamW4bit, AdamW8bit
@@ -471,12 +467,11 @@ def _get_torchao_optimizer(ctx: OptimizerContext) -> tuple[Any, dict[str, Any]]:
     else:
         optimizer_cls = AdamW8bit
 
-    ctx.optimizer_kwargs.update(
-        {
-            "block_size": ctx.optim_args.get("block_size", 256),
-            "bf16_stochastic_round": strtobool(ctx.optim_args.get("bf16_stochastic_round", "False")),
-        }
-    )
+    # Only forward what the user set, so torchao keeps its per-class defaults (AdamW4bit: 128, AdamW8bit: 256).
+    if "block_size" in ctx.optim_args:
+        ctx.optimizer_kwargs["block_size"] = int(ctx.optim_args["block_size"])
+    if "bf16_stochastic_round" in ctx.optim_args:
+        ctx.optimizer_kwargs["bf16_stochastic_round"] = bool(strtobool(ctx.optim_args["bf16_stochastic_round"]))
     ctx.optimizer_kwargs.update(ctx.adam_kwargs)
     return optimizer_cls, ctx.optimizer_kwargs
 
@@ -554,41 +549,14 @@ def _get_stable_adamw(ctx: OptimizerContext) -> tuple[Any, dict[str, Any]]:
     return StableAdamW, ctx.optimizer_kwargs
 
 
-def _patch_flashoptim_state_dict():
-    """
-    Patch FlashOptim's state_dict to handle empty optimizer state.
-
-    FlashOptim's `_state_dict_for_param` raises a KeyError when called before
-    the first optimizer step (empty state). This is triggered by accelerate's
-    `AcceleratedOptimizer.__init__`, which calls `state_dict()` for device placement.
-    """
-    from flashoptim.optimizers import FlashOptimizer
-
-    if getattr(FlashOptimizer, "_hf_patched", False):
-        return
-
-    orig = FlashOptimizer._state_dict_for_param
-
-    def _safe_state_dict_for_param(self, param_number, opt_state, *args, **kwargs):
-        if param_number not in opt_state:
-            return {}
-        return orig(self, param_number, opt_state, *args, **kwargs)
-
-    FlashOptimizer._state_dict_for_param = _safe_state_dict_for_param
-    FlashOptimizer._hf_patched = True
-
-
 def _get_flashoptim_optimizer(ctx: OptimizerContext) -> tuple[Any, dict[str, Any]]:
     """Get FlashOptim optimizer (FlashAdamW, FlashAdam, FlashSGD, FlashSGDW, FlashLion)."""
     if not is_flashoptim_available():
         raise ImportError(
-            "You need to install `flashoptim` in order to use FlashOptim optimizers. "
-            "Install it with `pip install flashoptim`"
+            "FlashOptim optimizers require flashoptim>=0.1.4. Install it with `pip install 'flashoptim>=0.1.4'`."
         )
 
     from flashoptim import FlashAdam, FlashAdamW, FlashLion, FlashSGD, FlashSGDW
-
-    _patch_flashoptim_state_dict()
 
     optimizer_mapping = {
         OptimizerNames.FLASH_ADAMW: FlashAdamW,
@@ -607,26 +575,20 @@ def _get_flashoptim_optimizer(ctx: OptimizerContext) -> tuple[Any, dict[str, Any
     else:
         master_weight_bits = int(master_weight_bits)
 
-    # master_weight_bits has no effect when all model params are fp32 (FlashOptim
-    # raises an error in this case). Auto-disable it and warn the user.
+    # Trainer only passes trainable parameters to the optimizer.
     if master_weight_bits is not None and ctx.model is not None:
-        all_fp32 = all(p.dtype == torch.float32 for p in ctx.model.parameters())
+        all_fp32 = all(p.dtype == torch.float32 for p in ctx.model.parameters() if p.requires_grad)
         if all_fp32:
             logger.warning(
-                f"FlashOptim: master_weight_bits={master_weight_bits} has no effect with fp32 parameters. "
+                f"FlashOptim: master_weight_bits={master_weight_bits} has no effect when all trainable parameters are fp32. "
                 "Setting master_weight_bits=None. Use bf16/fp16 model weights to enable master weight correction."
             )
             master_weight_bits = None
 
-    flashoptim_kwargs = {
-        "master_weight_bits": master_weight_bits,
-    }
-
-    # Only FlashAdamW and FlashSGDW accept compress_state_dict and decouple_lr directly.
-    # Other variants pass **kwargs to the base class which does not accept these.
-    if ctx.args.optim in (OptimizerNames.FLASH_ADAMW, OptimizerNames.FLASH_SGDW):
-        flashoptim_kwargs["compress_state_dict"] = strtobool(ctx.optim_args.get("compress_state_dict", "True"))
-        flashoptim_kwargs["decouple_lr"] = strtobool(ctx.optim_args.get("decouple_lr", "False"))
+    flashoptim_kwargs = {"master_weight_bits": master_weight_bits}
+    for key in ("compress_state_dict", "decouple_lr"):
+        if key in ctx.optim_args:
+            flashoptim_kwargs[key] = bool(strtobool(ctx.optim_args[key]))
 
     # Add optimizer-family-specific kwargs
     if ctx.args.optim in (OptimizerNames.FLASH_ADAMW, OptimizerNames.FLASH_ADAM):
@@ -703,7 +665,6 @@ _OPTIMIZER_HANDLERS: dict[str, OptimizerHandler] = {
     OptimizerNames.ADAMW_TORCH_FUSED: _get_adamw_torch,
     OptimizerNames.ADAMW_TORCH_XLA: _get_adamw_torch_xla,
     OptimizerNames.ADAMW_TORCH_NPU_FUSED: _get_adamw_torch_npu_fused,
-    OptimizerNames.ADAMW_APEX_FUSED: _get_adamw_apex_fused,
     OptimizerNames.ADAMW_ANYPRECISION: _get_adamw_anyprecision,
     OptimizerNames.SGD: _get_sgd,
     OptimizerNames.ADAGRAD: _get_adagrad,

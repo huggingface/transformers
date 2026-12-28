@@ -31,7 +31,6 @@ from ...modeling_outputs import (
     BackboneOutput,
     BaseModelOutputWithNoAttention,
 )
-from ...modeling_utils import PreTrainedModel
 from ...processing_utils import ImagesKwargs, Unpack
 from ...utils import (
     TransformersKwargs,
@@ -39,9 +38,9 @@ from ...utils import (
     can_return_tuple,
 )
 from ...utils.generic import TensorType, merge_with_config_defaults
-from ...utils.import_utils import requires
 from ...utils.output_capturing import capture_outputs
 from ..mobilenet_v2.modeling_mobilenet_v2 import make_divisible
+from ..pp_ocrv5_mobile_det.modeling_pp_ocrv5_mobile_det import PPOCRV5MobileDetPreTrainedModel
 from ..resnet.modeling_resnet import ResNetConvLayer
 
 
@@ -138,7 +137,6 @@ class PPLCNetImageProcessorKwargs(ImagesKwargs, total=False):
 
 
 @auto_docstring
-@requires(backends=("torch",))
 class PPLCNetImageProcessor(TorchvisionBackend):
     resample = 2
     image_mean = [0.406, 0.456, 0.485]
@@ -229,17 +227,20 @@ class PPLCNetConvLayer(ResNetConvLayer):
         out_channels: int,
         kernel_size: int = 3,
         stride: int = 1,
-        activation: str = "hardswish",
+        bias: bool = False,
+        dilation: int | tuple[int, int] = 1,
         groups: int = 1,
+        activation: str = "hardswish",
     ):
         super().__init__()
         self.convolution = nn.Conv2d(
-            in_channels,
-            out_channels,
+            in_channels=in_channels,
+            out_channels=out_channels,
             kernel_size=kernel_size,
             stride=stride,
             padding=kernel_size // 2,
-            bias=False,
+            bias=bias,
+            dilation=dilation,
             groups=groups,
         )
 
@@ -354,7 +355,7 @@ class PPLCNetBlock(nn.Module):
 
 
 @auto_docstring
-class PPLCNetPreTrainedModel(PreTrainedModel):
+class PPLCNetPreTrainedModel(PPOCRV5MobileDetPreTrainedModel):
     """
     An abstract base class for PP-LCNet models that inherits from Hugging Face PreTrainedModel.
     Provides common functionality for weight initialization and loading.
@@ -362,9 +363,6 @@ class PPLCNetPreTrainedModel(PreTrainedModel):
 
     config: PPLCNetConfig
     base_model_prefix = "model"
-    main_input_name = "pixel_values"
-    input_modalities = ("image",)
-    _can_compile_fullgraph = True
     supports_gradient_checkpointing = True
     _no_split_modules = ["PPLCNetDepthwiseSeparableConvLayer"]
     _can_record_outputs = {
@@ -447,7 +445,6 @@ class PPLCNetBackbone(BackboneMixin, PPLCNetPreTrainedModel):
         >>> feature_maps = outputs.feature_maps
         >>> list(feature_maps[-1].shape)
         ```"""
-        kwargs["output_hidden_states"] = True  # required to extract layers for the stages
         hidden_states = self.encoder(pixel_values, **kwargs).hidden_states
 
         feature_maps = ()
@@ -493,14 +490,15 @@ class PPLCNetForImageClassification(PPLCNetPreTrainedModel):
     @auto_docstring
     def forward(
         self,
-        pixel_values: torch.FloatTensor | None = None,
+        pixel_values: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithNoAttention:
         r"""
         Examples:
 
         ```python
-        >>> import requests
+        >>> from huggingface_hub.utils import httpx
+        >>> from io import BytesIO
         >>> from PIL import Image
         >>> from transformers import AutoModelForImageClassification, AutoImageProcessor
 
@@ -508,8 +506,9 @@ class PPLCNetForImageClassification(PPLCNetPreTrainedModel):
         >>> model = AutoModelForImageClassification.from_pretrained(model_path)
         >>> image_processor = AutoImageProcessor.from_pretrained(model_path)
 
-        >>> url = "https://paddle-model-ecology.bj.bcebos.com/paddlex/imgs/demo_image/img_rot180_demo.jpg"
-        >>> image = Image.open(requests.get(url, stream=True).raw)
+        >>> url = "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/paddle_img_rot180_demo.jpg"
+        >>> with httpx.stream("GET", url) as response:
+        ...     image = Image.open(BytesIO(response.read()))
 
         >>> inputs = image_processor(images=image, return_tensors="pt")
         >>> outputs = model(**inputs)

@@ -17,7 +17,6 @@
 import inspect
 import unittest
 
-import requests
 from parameterized import parameterized
 
 from transformers import (
@@ -27,6 +26,7 @@ from transformers import (
     is_torch_available,
     is_vision_available,
 )
+from transformers.image_utils import load_image
 from transformers.testing_utils import (
     require_cv2,
     require_torch,
@@ -36,45 +36,39 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
+from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
+from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
     import torch
 
-if is_vision_available():
-    from PIL import Image
 
+class PPOCRV5MobileDetModelTester(ModelTesterConfigMixin):
+    defaults = {}
 
-class PPOCRV5MobileDetModelTester:
-    def __init__(
-        self,
-        parent,
-        batch_size=3,
-        image_size=128,
-        num_channels=3,
-        num_stages=5,
-        is_training=False,
-        reduction=4,
-        hidden_act="hardswish",
-        layer_list_out_channels=[12, 24, 42, 360],
-        neck_out_channels=96,
-        kernel_list=[3, 2, 2],
-        interpolate_mode="nearest",
-    ):
+    small_config_overrides = {
+        "batch_size": 3,
+        "image_size": 128,
+        "num_channels": 3,
+        "num_stages": 5,
+        "is_training": False,
+        "reduction": 4,
+        "hidden_act": "hardswish",
+        "layer_list_out_channels": [12, 24, 42, 360],
+        "neck_out_channels": 96,
+        "kernel_list": [3, 2, 2],
+        "interpolate_mode": "nearest",
+    }
+
+    def __init__(self, parent, **kwargs):
         self.parent = parent
-        self.batch_size = batch_size
-        self.image_size = image_size
-        self.num_channels = num_channels
-        self.num_stages = num_stages
-        self.is_training = is_training
-        self.reduction = reduction
-        self.hidden_act = hidden_act
-        self.layer_list_out_channels = layer_list_out_channels
-        self.neck_out_channels = neck_out_channels
-        self.kernel_list = kernel_list
-        self.interpolate_mode = interpolate_mode
+        for key, value in self.get_small_config_defaults(**kwargs).items():
+            setattr(self, key, value)
 
     def prepare_config_and_inputs_for_common(self):
         config, pixel_values = self.prepare_config_and_inputs()
@@ -130,7 +124,9 @@ class PPOCRV5MobileDetModelTester:
 
 
 @require_torch
-class PPOCRV5MobileDetModelTest(ModelTesterMixin, unittest.TestCase):
+class PPOCRV5MobileDetModelTest(ModelTesterMixin, UnittestCompatMixin):
+    model_tester_class = PPOCRV5MobileDetModelTester
+
     all_model_classes = (PPOCRV5MobileDetForObjectDetection,) if is_torch_available() else ()
     pipeline_model_mapping = {"object-detection": PPOCRV5MobileDetForObjectDetection} if is_torch_available() else {}
 
@@ -166,10 +162,6 @@ class PPOCRV5MobileDetModelTest(ModelTesterMixin, unittest.TestCase):
 
     @unittest.skip(reason="PPOCRV5MobileDet does not support input and output embeddings")
     def test_model_get_set_embeddings(self):
-        pass
-
-    @unittest.skip(reason="PPOCRV5MobileDet does not support.")
-    def test_multi_gpu_data_parallel_forward(self):
         pass
 
     def test_forward_signature(self):
@@ -242,8 +234,10 @@ class PPOCRV5MobileDetModelIntegrationTest(unittest.TestCase):
         self.image_processor = (
             PPOCRV5ServerDetImageProcessor.from_pretrained(model_path) if is_vision_available() else None
         )
-        url = "https://paddle-model-ecology.bj.bcebos.com/paddlex/imgs/demo_image/general_ocr_001.png"
-        self.image = Image.open(requests.get(url, stream=True).raw)
+        img_url = url_to_local_path(
+            "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/paddle_general_ocr_001.png"
+        )
+        self.image = load_image(img_url)
 
     def test_inference_object_detection_head(self):
         inputs = self.image_processor(images=self.image, return_tensors="pt").to(torch_device)
@@ -271,10 +265,10 @@ class PPOCRV5MobileDetModelIntegrationTest(unittest.TestCase):
         expected_shape_boxes = torch.Size((4, 4, 2))
         expected_boxes = torch.tensor(
             [
-                [[76, 550], [451, 539], [452, 576], [77, 587]],
-                [[11, 504], [518, 483], [520, 534], [13, 555]],
-                [[189, 452], [401, 445], [402, 482], [190, 490]],
-                [[38, 408], [488, 387], [490, 433], [40, 454]],
+                [[83, 362], [309, 362], [309, 433], [83, 433]],
+                [[82, 265], [266, 267], [265, 339], [81, 336]],
+                [[82, 173], [274, 177], [273, 244], [81, 240]],
+                [[87, 90], [577, 90], [577, 152], [87, 152]],
             ],
             dtype=torch.short,
             device=torch_device,
@@ -283,7 +277,7 @@ class PPOCRV5MobileDetModelIntegrationTest(unittest.TestCase):
         self.assertEqual(results[0]["boxes"].shape, expected_shape_boxes)
         torch.testing.assert_close(results[0]["boxes"], expected_boxes, rtol=2e-2, atol=2e-2)
 
-        expected_scores = torch.tensor([0.8363, 0.8170, 0.8746, 0.8694]).to(torch_device)
+        expected_scores = torch.tensor([0.8882, 0.8907, 0.9146, 0.8886]).to(torch_device)
         self.assertEqual(len(results[0]["scores"]), 4)
         torch.testing.assert_close(
             torch.tensor(results[0]["scores"]).to(device=torch_device), expected_scores, rtol=2e-2, atol=2e-2

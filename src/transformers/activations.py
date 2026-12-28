@@ -214,6 +214,40 @@ class ReLUSquaredActivation(nn.Module):
         return squared
 
 
+class SqrtSoftplusActivation(nn.Module):
+    """sqrt(softplus(x)) — the router scoring function used by DeepSeek V4."""
+
+    def forward(self, input):
+        return nn.functional.softplus(input).sqrt()
+
+
+class SoftcapActivation(nn.Module):
+    """
+    Applies a softcap, `beta * tanh(x / beta)`: close to the identity for small inputs, and bounded by `beta`.
+    """
+
+    def __init__(self, beta: float):
+        super().__init__()
+        self.beta = beta
+
+    def forward(self, input: Tensor) -> Tensor:
+        return torch.tanh(input / self.beta) * self.beta
+
+
+class SiTUActivation(nn.Module):
+    """
+    Applies the SiTU activation, `beta * tanh(x / beta) * sigmoid(x)`: SiLU with its linear factor softcapped at `beta`,
+    while the sigmoid reads the uncapped input.
+    """
+
+    def __init__(self, beta: float = 4.0):
+        super().__init__()
+        self.beta = beta
+
+    def forward(self, input: Tensor) -> Tensor:
+        return torch.tanh(input / self.beta) * self.beta * torch.sigmoid(input)
+
+
 class ClassInstantier(OrderedDict):
     def __getitem__(self, key):
         content = super().__getitem__(key)
@@ -243,8 +277,8 @@ class XIELUActivation(nn.Module):
         self.alpha_n = nn.Parameter(
             torch.log(torch.expm1(torch.tensor(alpha_n_init - beta, dtype=dtype))).unsqueeze(0)
         )
-        self.register_buffer("beta", torch.tensor(beta, dtype=dtype))
-        self.register_buffer("eps", torch.tensor(eps, dtype=dtype))
+        self.beta = nn.Buffer(torch.tensor(beta, dtype=dtype))
+        self.eps = nn.Buffer(torch.tensor(eps, dtype=dtype))
         self.with_vector_loads = with_vector_loads
         # Temporary until xIELU CUDA fully implemented
         self._beta_scalar = float(beta)
@@ -334,6 +368,9 @@ ACT2CLS = {
     "relu6": nn.ReLU6,
     "sigmoid": nn.Sigmoid,
     "silu": SiLUActivation,
+    "situ": SiTUActivation,
+    "softcap": SoftcapActivation,
+    "sqrtsoftplus": SqrtSoftplusActivation,
     "swish": nn.SiLU,
     "tanh": nn.Tanh,
     "prelu": nn.PReLU,
@@ -354,6 +391,7 @@ gelu_python = get_activation("gelu_python")
 gelu_new = get_activation("gelu_new")
 gelu = get_activation("gelu")
 gelu_fast = get_activation("gelu_fast")
+gelu_pytorch_tanh = get_activation("gelu_pytorch_tanh")
 quick_gelu = get_activation("quick_gelu")
 silu = get_activation("silu")
 mish = get_activation("mish")

@@ -19,7 +19,6 @@ from typing import Union
 
 import torch
 import torchvision.transforms.v2.functional as tvF
-from huggingface_hub import hf_hub_download
 from PIL import Image, ImageDraw, ImageFont
 
 from ...image_processing_backends import TorchvisionBackend
@@ -28,6 +27,7 @@ from ...image_transforms import group_images_by_shape, reorder_images
 from ...image_utils import ChannelDimension, ImageInput, SizeDict
 from ...processing_utils import ImagesKwargs, Unpack
 from ...utils import TensorType, auto_docstring
+from ...utils.hub import hf_api
 from ...utils.import_utils import requires_backends
 
 
@@ -104,7 +104,7 @@ def render_text(
     elif font_path is not None:
         font = font_path
     else:
-        font = hf_hub_download(DEFAULT_FONT_PATH, "Arial.TTF")
+        font = hf_api().hf_hub_download(DEFAULT_FONT_PATH, "Arial.TTF")
     font = ImageFont.truetype(font, encoding="UTF-8", size=text_size)
 
     # Use a temporary canvas to determine the width and height in pixels when
@@ -139,10 +139,10 @@ def torch_extract_patches(image_tensor, patch_height, patch_width):
             Width of patches to extract.
     """
     batch_size, channels, height, width = image_tensor.shape
-    patches = torch.nn.functional.unfold(image_tensor, (patch_height, patch_width), stride=(patch_height, patch_width))
-    patches = patches.reshape(batch_size, channels, patch_height, patch_width, -1)
-    patches = patches.permute(0, 4, 2, 3, 1).reshape(
-        batch_size, height // patch_height, width // patch_width, channels * patch_height * patch_width
+    rows, columns = height // patch_height, width // patch_width
+    patches = image_tensor.reshape(batch_size, channels, rows, patch_height, columns, patch_width)
+    patches = patches.permute(0, 2, 4, 3, 5, 1).reshape(
+        batch_size, rows, columns, channels * patch_height * patch_width
     )
     return patches
 

@@ -19,8 +19,10 @@ from typing import ClassVar
 from huggingface_hub import hf_hub_download
 from PIL import Image
 
+from tests._helpers import floats_tensor, ids_tensor
 from tests.test_configuration_common import ConfigTester
-from tests.test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from tests.test_modeling_common import ModelTesterMixin
+from tests.unittest_compat import UnittestCompatMixin
 from transformers import (
     is_torch_available,
 )
@@ -49,6 +51,7 @@ class ColModernVBertForRetrievalModelTester:
         parent,
         batch_size=2,
         num_images=2,
+        seq_length=7,
         ignore_index=-100,
         text_config=None,
         is_training=False,
@@ -62,11 +65,10 @@ class ColModernVBertForRetrievalModelTester:
                 "pad_token_id": 0,
                 "hidden_size": 32,
                 "num_hidden_layers": 2,
-                "num_attention_heads": 4,
+                "num_attention_heads": 2,
                 "intermediate_size": 64,
                 "hidden_activation": "gelu",
                 "mlp_dropout": 0.1,
-                "attention_dropout": 0.1,
                 "embedding_dropout": 0.1,
                 "classifier_dropout": 0.1,
                 "max_position_embeddings": 512,
@@ -96,12 +98,14 @@ class ColModernVBertForRetrievalModelTester:
         self.num_images = num_images
         self.image_size = vision_config["image_size"]
         self.pixel_shuffle_factor = pixel_shuffle_factor
-        self.image_token_id = self.text_config["vocab_size"] - 1
+        # should be smaller than vocab size - 16 to survive clamping
+        self.image_token_id = 57
         self.pad_token_id = text_config["pad_token_id"]
-        self.seq_length = (
+        self.image_seq_length = (
             int(((vision_config["image_size"] // vision_config["patch_size"]) ** 2) / (pixel_shuffle_factor**2))
             * self.num_images
         )
+        self.seq_length = seq_length + self.image_seq_length
 
         self.hidden_size = text_config["hidden_size"]
         self.num_hidden_layers = text_config["num_hidden_layers"]
@@ -136,9 +140,9 @@ class ColModernVBertForRetrievalModelTester:
         input_ids = ids_tensor([self.batch_size, self.seq_length], config.vlm_config.text_config.vocab_size)
         attention_mask = torch.ones(input_ids.shape, dtype=torch.long).to(torch_device)
 
-        # For simplicity just set the last n tokens to the image token
-        n_image_tokens_per_batch = self.seq_length
-        input_ids[:, -n_image_tokens_per_batch:] = self.image_token_id
+        # For simplicity just set the first n tokens to the image token
+        input_ids[input_ids == self.image_token_id] = self.pad_token_id
+        input_ids[:, : self.image_seq_length] = self.image_token_id
         attention_mask = input_ids.ne(1).to(torch_device)
         inputs_dict = {
             "pixel_values": pixel_values,
@@ -149,7 +153,7 @@ class ColModernVBertForRetrievalModelTester:
 
 
 @require_torch
-class ColModernVBertForRetrievalModelTest(ModelTesterMixin, unittest.TestCase):
+class ColModernVBertForRetrievalModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Model tester for `ColModernVBertForRetrieval`.
     """
@@ -179,10 +183,6 @@ class ColModernVBertForRetrievalModelTest(ModelTesterMixin, unittest.TestCase):
                 outputs = model(**inputs, return_dict=True)
 
             self.assertIsInstance(outputs, ColModernVBertForRetrievalOutput)
-
-    @unittest.skip(reason="Error related to ModernBERT model parallelism: self.dtype is broken.")
-    def test_multi_gpu_data_parallel_forward(self):
-        pass
 
 
 @require_torch

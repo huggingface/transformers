@@ -13,25 +13,41 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import re
 from math import pi
 
+import torch.nn as nn
 from huggingface_hub.dataclasses import strict
 from torch import Tensor, broadcast_tensors
 
 from ... import initialization as init
 from ...cache_utils import Cache
-from ...modeling_outputs import BaseModelOutputWithPooling, CausalLMOutputWithPast
+from ...configuration_utils import PreTrainedConfig, SubConfigSpec
+from ...modeling_outputs import BaseModelOutputWithPooling
 from ...modeling_utils import PreTrainedModel
-from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, is_torch_available
+from ...processing_utils import ProcessingKwargs, Unpack
+from ...utils import (
+    TransformersKwargs,
+    auto_docstring,
+    can_return_tuple,
+    is_torch_available,
+    logging,
+    torch_compilable_check,
+)
+from ...utils.deprecation import deprecate_attr, deprecate_kwarg
+from ...utils.import_utils import requires
 from ..audioflamingo3.configuration_audioflamingo3 import AudioFlamingo3Config
 from ..audioflamingo3.modeling_audioflamingo3 import (
     AudioFlamingo3ForConditionalGeneration,
+    AudioFlamingo3Model,
+    AudioFlamingo3ModelOutputWithPast,
     AudioFlamingo3PreTrainedModel,
 )
 from ..audioflamingo3.processing_audioflamingo3 import AudioFlamingo3Processor
-from ..moonshine.modeling_moonshine import MoonshineRotaryEmbedding
+from ..auto.configuration_auto import AutoConfig
+from ..gpt_neox.modeling_gpt_neox import GPTNeoXRotaryEmbedding
+
+
+logger = logging.get_logger(__name__)
 
 
 if is_torch_available():
@@ -70,46 +86,30 @@ class MusicFlamingoConfig(AudioFlamingo3Config):
     >>> configuration = model.config
     ```"""
 
+    default_theta = 1200.0
+    sub_configs_defaults = {
+        "audio_config": SubConfigSpec(config_class=AutoConfig, model_type="audioflamingo3_encoder"),
+        "text_config": SubConfigSpec(config_class=AutoConfig, model_type="qwen2"),
+    }
+
     audio_bos_token_id: int = 151670
     audio_eos_token_id: int = 151671
     audio_frame_step: float = 0.01
     rope_parameters: dict | None = None
 
     def __post_init__(self, **kwargs):
-        super().__post_init__(**kwargs)
+        kwargs.setdefault("partial_rotary_factor", 0.2)
+        if isinstance(self.audio_config, dict) and self.audio_config["model_type"] in [None, "musicflamingo_encoder"]:
+            self.audio_config["model_type"] = "audioflamingo3_encoder"
+        PreTrainedConfig.__post_init__(self, **kwargs)
 
-        if self.rope_parameters is None:
-            self.rope_parameters = {"rope_type": "default", "rope_theta": 1200, "partial_rotary_factor": 0.2}
         self.max_position_embeddings = self.rope_parameters["rope_theta"]
         self.head_dim = self.audio_config.hidden_size
 
 
+@requires(backends=("torch",))
+@auto_docstring
 class MusicFlamingoProcessor(AudioFlamingo3Processor):
-    r"""
-    Constructs an MusicFlamingo processor which wraps an MusicFlamingo feature extractor and an MusicFlamingo
-    tokenizer into a single processor.
-
-    [`MusicFlamingoProcessor`] offers all the functionalities of [`WhisperFeatureExtractor`] and
-    [`Qwen2TokenizerFast`]. See the [`~MusicFlamingoProcessor.__call__`] for more information.
-
-    Args:
-        feature_extractor ([`WhisperFeatureExtractor`]):
-            The feature extractor is a required input.
-        tokenizer ([`Qwen2TokenizerFast`]):
-            The tokenizer is a required input.
-        chat_template (`Optional[str]`, *optional*):
-            The Jinja template to use for formatting the conversation. If not provided, the tokenizer's default chat
-            template will be used.
-        audio_token (`Optional[str]`, *optional*, defaults to `"<sound>"`):
-            Special token used to represent audio inputs in the chat template.
-        audio_bos_token (`Optional[str]`, *optional*, defaults to `"<|sound_bos|>"`):
-            Special token used to represent the beginning of audio.
-        audio_eos_token (`Optional[str]`, *optional*, defaults to `"<|sound_eos|>"`):
-            Special token used to represent the end of audio.
-        max_audio_len (`int`, *optional*, defaults to 1200):
-            Maximum length of audio sequences in seconds. Audio longer than this will be truncated.
-    """
-
     def __init__(
         self,
         feature_extractor,
@@ -120,6 +120,16 @@ class MusicFlamingoProcessor(AudioFlamingo3Processor):
         audio_eos_token="<|sound_eos|>",
         max_audio_len=1200,
     ):
+        r"""
+        audio_token (`Optional[str]`, *optional*, defaults to `"<sound>"`):
+            Special token used to represent audio inputs in the chat template.
+        audio_bos_token (`Optional[str]`, *optional*, defaults to `"<|sound_bos|>"`):
+            Special token used to represent the beginning of audio.
+        audio_eos_token (`Optional[str]`, *optional*, defaults to `"<|sound_eos|>"`):
+            Special token used to represent the end of audio.
+        max_audio_len (`int`, *optional*, defaults to 1200):
+            Maximum length of audio sequences in seconds. Audio longer than this will be truncated.
+        """
         super().__init__(
             feature_extractor,
             tokenizer,
@@ -133,23 +143,20 @@ class MusicFlamingoProcessor(AudioFlamingo3Processor):
         self.audio_bos_token_id = tokenizer.convert_tokens_to_ids(audio_bos_token)
         self.audio_eos_token_id = tokenizer.convert_tokens_to_ids(audio_eos_token)
 
-    def _expand_audio_tokens(self, text, padding_mask, per_sample_windows):
-        audio_lengths = torch.stack([s.sum() for s in torch.split(padding_mask.sum(-1), per_sample_windows)])
-        audio_tokens_lengths = self._get_audio_token_length(audio_lengths)
-        audio_token_pattern = re.compile(re.escape(self.audio_token))
-        for i, audio_length in enumerate(audio_tokens_lengths):
-            text[i] = audio_token_pattern.sub(
-                self.audio_bos_token + self.audio_token * audio_length + self.audio_eos_token,
-                text[i],
-            )
-        return text
+    def replace_audio_token(self, audio_inputs: dict, audio_idx: int, **kwargs) -> str:
+        num_audio_tokens = audio_inputs["num_audio_tokens"][audio_idx]
+        return self.audio_bos_token + self.audio_token * num_audio_tokens + self.audio_eos_token
 
-    def _get_audio_tokens_mask(self, input_ids):
-        return (
-            (input_ids == self.audio_token_id)
-            | (input_ids == self.audio_bos_token_id)
-            | (input_ids == self.audio_eos_token_id)
-        )
+    @property
+    def audio_token_ids(self):
+        return [self.audio_token_id, self.audio_bos_token_id, self.audio_eos_token_id]
+
+    # Alias for BC
+    @property
+    def audio_ids(self):
+        """Deprecated alias for `audio_token_ids`; will be removed in a future release."""
+        logger.warning_once("`audio_ids` is deprecated; please use `audio_token_ids` instead.")
+        return self.audio_token_ids
 
     def apply_transcription_request(self, *args, **kwargs):
         raise NotImplementedError("This method is not supported for MusicFlamingo.")
@@ -173,7 +180,8 @@ def rotate_half(x):
 
 def apply_rotary_time_emb(hidden_states, cos, sin):
     original_dtype = hidden_states.dtype
-    hidden_states = hidden_states.to(torch.float64)
+    dtype = torch.float32 if hidden_states.device.type == "mps" else torch.float64
+    hidden_states = hidden_states.to(dtype)
     cos = cos.to(hidden_states)
     sin = sin.to(hidden_states)
     rot_dim = cos.shape[-1]
@@ -184,7 +192,7 @@ def apply_rotary_time_emb(hidden_states, cos, sin):
     return torch.cat((rotated, passthrough), dim=-1).to(original_dtype)
 
 
-class MusicFlamingoRotaryEmbedding(MoonshineRotaryEmbedding):
+class MusicFlamingoRotaryEmbedding(GPTNeoXRotaryEmbedding):
     """Rotary time embedding module used by MusicFlamingo checkpoints.
 
     This is a checkpoint-faithful integration, not a direct implementation of the RoTE formulation described in
@@ -193,10 +201,10 @@ class MusicFlamingoRotaryEmbedding(MoonshineRotaryEmbedding):
     timestamps in seconds.
     """
 
-    def __init__(self, config: MusicFlamingoConfig, device=None):
-        super().__init__(config, device=device)
+    def __init__(self, config: MusicFlamingoConfig):
+        super().__init__(config)
         position_angles = self._compute_position_angles(self.inv_freq)
-        self.register_buffer("position_angles", position_angles, persistent=False)
+        self.position_angles = nn.Buffer(position_angles, persistent=False)
 
     def _compute_position_angles(self, inv_freq):
         positions = torch.arange(int(self.max_seq_len_cached), device=inv_freq.device, dtype=inv_freq.dtype)
@@ -229,7 +237,6 @@ class MusicFlamingoRotaryEmbedding(MoonshineRotaryEmbedding):
 class MusicFlamingoPreTrainedModel(AudioFlamingo3PreTrainedModel):
     _no_split_modules = None
 
-    @torch.no_grad()
     def _init_weights(self, module):
         PreTrainedModel._init_weights(self, module)
         if isinstance(module, MusicFlamingoRotaryEmbedding):
@@ -237,27 +244,56 @@ class MusicFlamingoPreTrainedModel(AudioFlamingo3PreTrainedModel):
             init.copy_(module.position_angles, buffer_value)
 
 
-@auto_docstring(
-    custom_intro="""
-    The MusicFlamingo model which consists of a fine-tuned Whisper encoder, rotary time embedding, a multi-modal projector, and a Qwen2 language model.
-    """
-)
-class MusicFlamingoForConditionalGeneration(AudioFlamingo3ForConditionalGeneration):
+class MusicFlamingoModelOutputWithPast(AudioFlamingo3ModelOutputWithPast):
+    pass
+
+
+class MusicFlamingoModel(AudioFlamingo3Model):
     def __init__(self, config: MusicFlamingoConfig):
         super().__init__(config)
-        self.pos_emb = MusicFlamingoRotaryEmbedding(config)
+        self.rotary_emb = MusicFlamingoRotaryEmbedding(config)
+
+    def get_placeholder_mask(
+        self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, audio_features: torch.Tensor | None = None
+    ):
+        """
+        Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`. `audio_features` is optional since the
+        mask is needed before encoding the audio (to build the rotary time timestamps); the placeholder count is then
+        checked against the audio features in `_build_audio_timestamps`.
+        """
+        if input_ids is None:
+            special_audio_mask = inputs_embeds == self.get_input_embeddings()(
+                torch.full((), self.config.audio_token_id, dtype=torch.long, device=inputs_embeds.device)
+            )
+            special_audio_mask = special_audio_mask.all(-1)
+        else:
+            special_audio_mask = input_ids == self.config.audio_token_id
+
+        special_audio_mask = special_audio_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
+        if audio_features is not None:
+            torch_compilable_check(
+                inputs_embeds[special_audio_mask].numel() == audio_features.numel(),
+                f"Audio features and audio tokens do not match, tokens: {special_audio_mask[..., 0].sum()}, features: {audio_features.shape[0]}",
+            )
+        return special_audio_mask
 
     def _build_audio_timestamps(
         self,
-        input_ids: torch.LongTensor,
+        audio_token_mask: torch.BoolTensor,
         post_lengths: torch.LongTensor,
         max_post_length: int,
-    ) -> torch.FloatTensor:
-        audio_token_mask = input_ids == self.config.audio_token_id
+    ) -> torch.Tensor:
         diff = torch.diff(torch.nn.functional.pad(audio_token_mask.int(), (1, 1), value=0), dim=1)
         _, starts = torch.where(diff == 1)
         _, ends = torch.where(diff == -1)
         sample_lengths = (ends - starts).to(torch.long)
+
+        n_audio_tokens = audio_token_mask.sum()
+        n_audio_features = post_lengths.sum()
+        torch_compilable_check(
+            n_audio_tokens == n_audio_features,
+            f"Audio features and audio tokens do not match, tokens: {n_audio_tokens}, features: {n_audio_features}",
+        )
 
         # Account for 4x downsampling in audio encoder (conv2 and avg pooling)
         audio_embed_frame_step = self.config.audio_frame_step * 4
@@ -287,17 +323,25 @@ class MusicFlamingoForConditionalGeneration(AudioFlamingo3ForConditionalGenerati
     )
     def get_audio_features(
         self,
-        input_features: torch.FloatTensor,
+        input_features: torch.Tensor,
         input_features_mask: torch.Tensor,
-        input_ids: torch.LongTensor,
+        input_ids: torch.LongTensor | None = None,
+        special_audio_mask: torch.BoolTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
         r"""
         input_features_mask (`torch.Tensor` of shape `(batch_size, feature_sequence_length)`):
             Mask to avoid performing attention on padded feature indices.
-        input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
+        input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
             Token ids containing the audio token ID placeholders, for reconstructing rotary time embedding timestamps.
+            Ignored if `special_audio_mask` is passed.
+        special_audio_mask (`torch.BoolTensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*):
+            Mask of the audio token placeholders, as returned by `get_placeholder_mask`. Used instead of `input_ids`,
+            e.g. when only `inputs_embeds` is available.
         """
+        audio_token_mask = (
+            special_audio_mask[..., 0] if special_audio_mask is not None else input_ids == self.config.audio_token_id
+        )
         audio_output = self.audio_tower(
             input_features,
             input_features_mask=input_features_mask,
@@ -306,8 +350,8 @@ class MusicFlamingoForConditionalGeneration(AudioFlamingo3ForConditionalGenerati
         )
         hidden_states = audio_output.last_hidden_state
         _, post_lengths = self.audio_tower._get_feat_extract_output_lengths(input_features_mask.sum(-1).to(torch.long))
-        audio_timestamps = self._build_audio_timestamps(input_ids, post_lengths, hidden_states.shape[-2])
-        cos, sin = self.pos_emb(audio_timestamps.to(hidden_states.device), seq_len=hidden_states.shape[-2])
+        audio_timestamps = self._build_audio_timestamps(audio_token_mask, post_lengths, hidden_states.shape[-2])
+        cos, sin = self.rotary_emb(audio_timestamps.to(hidden_states.device), seq_len=hidden_states.shape[-2])
         hidden_states = apply_rotary_time_emb(hidden_states, cos, sin)
         audio_embeds = self.multi_modal_projector(hidden_states)
 
@@ -319,101 +363,74 @@ class MusicFlamingoForConditionalGeneration(AudioFlamingo3ForConditionalGenerati
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
-        input_features: torch.FloatTensor | None = None,
+        input_features: torch.Tensor | None = None,
         input_features_mask: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
-        inputs_embeds: torch.FloatTensor | None = None,
-        labels: torch.LongTensor | None = None,
+        cache: Cache | None = None,
+        inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
-        logits_to_keep: int | torch.Tensor = 0,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> CausalLMOutputWithPast:
+    ):
         r"""
-        input_features_mask (`torch.Tensor` of shape `(batch_size, feature_sequence_length)`, *optional*):
-            Mask to avoid performing attention on padding feature indices. Mask values selected in `[0, 1]`:
-
-            - 1 for tokens that are **not masked**,
-            - 0 for tokens that are **masked**.
-        labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
-            Labels for computing the masked language modeling loss. Indices should either be in `[0, ...,
-            config.vocab_size]` or -100 (see `input_ids` docstring). Tokens with indices set to `-100` are ignored
-            (masked), the loss is only computed for the tokens with labels in `[0, ..., config.vocab_size]`.
-
-        Example:
-
-        ```python
-        >>> from transformers import MusicFlamingoForConditionalGeneration, AutoProcessor
-
-        >>> model_id = "nvidia/music-flamingo-2601-hf"
-        >>> processor = AutoProcessor.from_pretrained(model_id)
-        >>> model = MusicFlamingoForConditionalGeneration.from_pretrained(model_id, device_map="auto")
-
-        >>> conversation = [
-        >>>     {
-        >>>         "role": "user",
-        >>>         "content": [
-        >>>             {
-        >>>                 "type": "text",
-        >>>                 "text": "Describe this track in full detail - tell me the genre, tempo, and key, then dive into the instruments, production style, and overall mood it creates.",
-        >>>             },
-        >>>             {
-        >>>                 "type": "audio",
-        >>>                 "path": "https://huggingface.co/datasets/nvidia/AudioSkills/resolve/main/assets/song_1.mp3",
-        >>>             },
-        >>>         ],
-        >>>     }
-        >>> ]
-
-        >>> inputs = processor.apply_chat_template(
-        >>>     conversation,
-        >>>     tokenize=True,
-        >>>     add_generation_prompt=True,
-        >>>     return_dict=True,
-        >>> ).to(model.device, model.dtype)
-
-        >>> outputs = model.generate(**inputs, max_new_tokens=100)
-
-        >>> decoded_outputs = processor.batch_decode(
-        >>>     outputs[:, inputs.input_ids.shape[1]:], skip_special_tokens=True
-        >>> )
-        >>> print(decoded_outputs)
-        ["This track is an uplifting Eurodance-style Trance-Pop anthem..."]
-        ```"""
+        input_features_mask (`torch.Tensor` of shape `(batch_size, feature_sequence_length)`):
+            Mask to avoid performing attention on padding feature indices.
+        """
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
-        if input_features is not None and input_ids is not None:
-            audio_embeds = self.get_audio_features(
-                input_features, input_features_mask, input_ids=input_ids, return_dict=True
-            ).pooler_output
-
-            # replace text-audio token placeholders with audio embeddings
-            audio_token_mask = (input_ids == self.config.audio_token_id).unsqueeze(-1)
-            inputs_embeds = inputs_embeds.masked_scatter(
-                audio_token_mask.to(inputs_embeds.device), audio_embeds.to(inputs_embeds.device)
+        audio_outputs = None
+        if input_features is not None:
+            special_audio_mask = self.get_placeholder_mask(input_ids, inputs_embeds=inputs_embeds)
+            audio_outputs = self.get_audio_features(
+                input_features, input_features_mask, special_audio_mask=special_audio_mask, return_dict=True
             )
+            audio_embeds = audio_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            inputs_embeds = inputs_embeds.masked_scatter(special_audio_mask, audio_embeds)
 
-        outputs: CausalLMOutputWithPast = self.language_model(
+        outputs = self.language_model(
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
-            labels=labels,
+            cache=cache,
             use_cache=use_cache,
-            logits_to_keep=logits_to_keep,
             **kwargs,
         )
-        return outputs
 
+        return MusicFlamingoModelOutputWithPast(
+            last_hidden_state=outputs.last_hidden_state,
+            cache=outputs.cache,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            audio_outputs=audio_outputs,
+        )
+
+
+@auto_docstring(
+    custom_intro="""
+    The MusicFlamingo model which consists of a fine-tuned Whisper encoder, rotary time embedding, a multi-modal projector, and a Qwen2 language model.
+    """
+)
+class MusicFlamingoForConditionalGeneration(AudioFlamingo3ForConditionalGeneration):
+    def __init__(self, config: MusicFlamingoConfig):
+        super().__init__(config)
+        self.model = MusicFlamingoModel(config)
+        self.post_init()
+
+    def get_audio_features(self, input_features, input_features_mask, input_ids=None, **kwargs):
+        return self.model.get_audio_features(input_features, input_features_mask, input_ids, **kwargs)
+
+
+__getattr__ = deprecate_attr(__name__, rename={"MusicFlamingoProcessorKwargs": (ProcessingKwargs, "5.29.0")})
 
 __all__ = [
     "MusicFlamingoConfig",
     "MusicFlamingoProcessor",
     "MusicFlamingoForConditionalGeneration",
+    "MusicFlamingoModel",
     "MusicFlamingoPreTrainedModel",
 ]

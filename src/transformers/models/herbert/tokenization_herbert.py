@@ -59,7 +59,7 @@ class HerbertTokenizer(TokenizersBackend):
     """
 
     vocab_files_names = VOCAB_FILES_NAMES
-    model_input_names = ["input_ids", "attention_mask"]
+    model_input_names = ["input_ids", "token_type_ids", "attention_mask"]
     model = BPE
 
     def __init__(
@@ -103,8 +103,8 @@ class HerbertTokenizer(TokenizersBackend):
         )
 
         self._tokenizer.post_processor = processors.BertProcessing(
-            sep=(self.sep_token, 2),
-            cls=(self.cls_token, 0),
+            (self.sep_token, 2),
+            (self.cls_token, 0),
         )
 
 

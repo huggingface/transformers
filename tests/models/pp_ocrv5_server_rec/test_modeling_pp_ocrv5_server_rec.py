@@ -17,7 +17,6 @@
 import inspect
 import unittest
 
-import requests
 from parameterized import parameterized
 
 from transformers import (
@@ -28,6 +27,7 @@ from transformers import (
     is_torch_available,
     is_vision_available,
 )
+from transformers.image_utils import load_image
 from transformers.testing_utils import (
     require_torch,
     require_torch_accelerator,
@@ -36,48 +36,41 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
+from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
     import torch
 
-if is_vision_available():
-    from PIL import Image
 
+class PPOCRV5ServerRecModelTester(ModelTesterConfigMixin):
+    defaults = {}
+    small_config_overrides = {
+        "batch_size": 3,
+        "num_channels": 3,
+        "image_size": [48, 320],
+        "is_training": False,
+        "hidden_act": "silu",
+        "hidden_size": 10,
+        "mlp_ratio": 2.0,
+        "depth": 2,
+        "head_out_channels": 18385,
+        "conv_kernel_size": [1, 3],
+        "qkv_bias": True,
+        "num_attention_heads": 2,
+        "attention_dropout": 0.0,
+    }
 
-class PPOCRV5ServerRecModelTester:
-    def __init__(
-        self,
-        batch_size=3,
-        image_size=[48, 320],
-        num_channels=3,
-        is_training=False,
-        hidden_act="silu",
-        hidden_size=10,
-        mlp_ratio=2.0,
-        depth=2,
-        head_out_channels=18385,
-        conv_kernel_size=[1, 3],
-        qkv_bias=True,
-        num_attention_heads=2,
-        attention_dropout=0.0,
-    ):
-        self.batch_size = batch_size
-        self.num_channels = num_channels
-        self.image_size = image_size
-        self.is_training = is_training
-        self.hidden_act = hidden_act
-        self.hidden_size = hidden_size
-        self.mlp_ratio = mlp_ratio
-        self.depth = depth
-        self.head_out_channels = head_out_channels
-        self.conv_kernel_size = conv_kernel_size
-        self.qkv_bias = qkv_bias
-        self.num_attention_heads = num_attention_heads
-        self.attention_dropout = attention_dropout
+    def __init__(self, parent, **kwargs):
+        self.parent = parent
+        for key, value in self.get_small_config_defaults(**kwargs).items():
+            setattr(self, key, value)
 
     def prepare_config_and_inputs_for_common(self):
         config, pixel_values = self.prepare_config_and_inputs()
@@ -127,7 +120,9 @@ class PPOCRV5ServerRecModelTester:
 
 
 @require_torch
-class PPOCRV5ServerRecModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class PPOCRV5ServerRecModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
+    model_tester_class = PPOCRV5ServerRecModelTester
+
     all_model_classes = (PPOCRV5ServerRecForTextRecognition,) if is_torch_available() else ()
     pipeline_model_mapping = (
         {"image-feature-extraction": PPOCRV5ServerRecForTextRecognition} if is_torch_available() else {}
@@ -138,8 +133,7 @@ class PPOCRV5ServerRecModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.
     model_split_percents = [0.5, 0.8]
 
     def setUp(self):
-        self.model_tester = PPOCRV5ServerRecModelTester()
-        self.model_tester.parent = self
+        self.model_tester = PPOCRV5ServerRecModelTester(self)
         self.config_tester = ConfigTester(
             self,
             config_class=PPOCRV5ServerRecConfig,
@@ -250,8 +244,10 @@ class PPOCRV5ServerRecModelIntegrationTest(unittest.TestCase):
         self.image_processor = (
             AutoImageProcessor.from_pretrained(model_path, return_tensors="pt") if is_vision_available() else None
         )
-        url = "https://paddle-model-ecology.bj.bcebos.com/paddlex/imgs/demo_image/general_ocr_rec_001.png"
-        self.image = Image.open(requests.get(url, stream=True).raw).convert("RGB")
+        img_url = url_to_local_path(
+            "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/paddle_general_ocr_rec_001.png"
+        )
+        self.image = load_image(img_url)
 
     def test_inference_text_recognition_head(self):
         inputs = self.image_processor(images=self.image, return_tensors="pt").to(torch_device)

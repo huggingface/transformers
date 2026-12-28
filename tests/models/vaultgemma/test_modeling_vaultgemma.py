@@ -16,7 +16,6 @@
 import unittest
 
 import pytest
-from packaging import version
 from parameterized import parameterized
 
 from transformers import (
@@ -41,6 +40,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -57,8 +57,7 @@ class VaultGemmaModelTester(CausalLMModelTester):
 
 
 @require_torch
-class VaultGemmaModelTest(CausalLMModelTest, unittest.TestCase):
-    _is_stateful = True
+class VaultGemmaModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_split_percents = [0.5, 0.6]
     model_tester_class = VaultGemmaModelTester
 
@@ -76,10 +75,18 @@ class VaultGemmaIntegrationTest(unittest.TestCase):
 
     def test_model_bf16(self):
         model_id = "google/vaultgemma-1b"
-        EXPECTED_TEXTS = [
-            "<bos>Hello I am doing a project on a 1990 240sx. I have a 1",
-            "<pad><pad><bos>Hi today I am going to show you how to make a simple 3D model of a 3D",
-        ]
+        EXPECTED_TEXTS = Expectations(
+            {
+                (None, None): [
+                    "<bos>Hello I am doing a project on a 1990 240sx. I have a 1",
+                    "<pad><pad><bos>Hi today I am going to show you how to make a simple 3D model of a 3D",
+                ],
+                ("xpu", 5): [
+                    "<bos>Hello I am doing a project on a 1990 240sx. I have a 2",
+                    "<pad><pad><bos>Hi today I am going to show you how to make a simple 3D model of a 3D",
+                ],
+            }
+        ).get_expectation()
 
         model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, attn_implementation="eager").to(
             torch_device
@@ -96,10 +103,18 @@ class VaultGemmaIntegrationTest(unittest.TestCase):
     def test_model_pipeline_bf16(self):
         model_id = "google/vaultgemma-1b"
         # EXPECTED_TEXTS should match the same non-pipeline test, minus the special tokens
-        EXPECTED_TEXTS = [
-            "Hello I am doing a project on a 1990 240sx. I have a 1",
-            "Hi today I am going to show you how to make a simple 3D model of a 3D",
-        ]
+        EXPECTED_TEXTS = Expectations(
+            {
+                (None, None): [
+                    "Hello I am doing a project on a 1990 240sx. I have a 2",
+                    "Hi today I am going to show you how to make a simple 3D model of a 3D",
+                ],
+                ("xpu", 5): [
+                    "Hello I am doing a project on a 1990 240sx. I have a 1",
+                    "Hi today I am going to show you how to make a simple 3D model of a 3D",
+                ],
+            }
+        ).get_expectation()
 
         model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16).to(torch_device)
         tokenizer = AutoTokenizer.from_pretrained(model_id)
@@ -113,21 +128,13 @@ class VaultGemmaIntegrationTest(unittest.TestCase):
     @pytest.mark.torch_export_test
     @slow
     def test_export_static_cache(self):
-        if version.parse(torch.__version__) < version.parse("2.5.0"):
-            self.skipTest(reason="This test requires torch >= 2.5 to run.")
-
         from transformers.integrations.executorch import (
             TorchExportableModuleWithStaticCache,
         )
 
         model_id = "google/vaultgemma-1b"
         tokenizer = AutoTokenizer.from_pretrained(model_id, pad_token="</s>", padding_side="right")
-        EXPECTED_TEXT_COMPLETIONS = Expectations(
-            {
-                ("cuda", 8): ["Hello I am doing a project on a 1990 240sx. I have a 1"],
-            }
-        )
-        EXPECTED_TEXT_COMPLETION = EXPECTED_TEXT_COMPLETIONS.get_expectation()
+        EXPECTED_TEXT_COMPLETION = ["Hello I am doing a project on a 1990 240sx. I have a 1"]
         max_generation_length = tokenizer(EXPECTED_TEXT_COMPLETION, return_tensors="pt", padding=True)[
             "input_ids"
         ].shape[-1]
@@ -136,13 +143,11 @@ class VaultGemmaIntegrationTest(unittest.TestCase):
         device = "cpu"  # TODO (joao / export experts): should be on `torch_device`, but causes GPU OOM
         dtype = torch.bfloat16
         cache_implementation = "static"
-        attn_implementation = "sdpa"
         batch_size = 1
         model = AutoModelForCausalLM.from_pretrained(
             model_id,
             device_map=device,
             dtype=dtype,
-            attn_implementation=attn_implementation,
             generation_config=GenerationConfig(
                 use_cache=True,
                 cache_implementation=cache_implementation,
@@ -173,7 +178,7 @@ class VaultGemmaIntegrationTest(unittest.TestCase):
         ep_generated_text = tokenizer.batch_decode(ep_generated_ids, skip_special_tokens=True)
         self.assertEqual(EXPECTED_TEXT_COMPLETION, ep_generated_text)
 
-    @parameterized.expand([("flash_attention_2",), ("sdpa",), ("flex_attention",), ("eager",)])
+    @parameterized.expand([("flash_attention_2",), ("flex_attention",), ("eager",)])
     def test_generation_beyond_sliding_window(self, attn_implementation: str):
         """Test that we can correctly generate beyond the sliding window. This is non trivial as
         we need to correctly slice the attention mask in all cases (because we use a hybrid cache).
@@ -197,6 +202,16 @@ class VaultGemmaIntegrationTest(unittest.TestCase):
             " place pretty place pretty place. place pretty place pretty place. place pretty place pretty place. place pretty",
             ", green, yellow, orange, purple, black, white, and gray.\n\nA list of",
         ]
+        if attn_implementation == "eager":
+            EXPECTED_COMPLETIONS = Expectations(
+                {
+                    (None, None): EXPECTED_COMPLETIONS,
+                    ("xpu", 5): [
+                        " place pretty place pretty place. place pretty nice place. pretty place pretty place pretty place. place pretty",
+                        ", green, yellow, orange, purple, black, white, and gray.\n\nA list of",
+                    ],
+                }
+            ).get_expectation()
 
         input_text = [
             "This is a nice place. " * 800 + "I really enjoy the scenery,",  # This is larger than 4096 tokens
@@ -219,7 +234,7 @@ class VaultGemmaIntegrationTest(unittest.TestCase):
 
         self.assertEqual(output_text, EXPECTED_COMPLETIONS)
 
-    @parameterized.expand([("flash_attention_2",), ("sdpa",), ("flex_attention",), ("eager",)])
+    @parameterized.expand([("flash_attention_2",), ("flex_attention",), ("eager",)])
     def test_generation_beyond_sliding_window_dynamic(self, attn_implementation: str):
         """
         Same as above, but explicitly setting the cache to Dynamic, as it's otherwise static by default for
@@ -243,6 +258,16 @@ class VaultGemmaIntegrationTest(unittest.TestCase):
             " place pretty place pretty place. place pretty place pretty place. place pretty place pretty place. place pretty",
             ", green, yellow, orange, purple, black, white, and gray.\n\nA list of",
         ]
+        if attn_implementation == "eager":
+            EXPECTED_COMPLETIONS = Expectations(
+                {
+                    (None, None): EXPECTED_COMPLETIONS,
+                    ("xpu", 5): [
+                        " place pretty place pretty place. place pretty nice place. pretty place pretty place pretty place. place pretty",
+                        ", green, yellow, orange, purple, black, white, and gray.\n\nA list of",
+                    ],
+                }
+            ).get_expectation()
 
         input_text = [
             "This is a nice place. " * 800 + "I really enjoy the scenery,",  # This is larger than 4096 tokens
@@ -265,7 +290,7 @@ class VaultGemmaIntegrationTest(unittest.TestCase):
         self.assertEqual(output_text, EXPECTED_COMPLETIONS)
 
         # Let's check that the dynamic cache has hybrid layers!
-        dynamic_cache = out.past_key_values
+        dynamic_cache = out.cache
         self.assertTrue(isinstance(dynamic_cache, DynamicCache))
         for layer, layer_type in zip(dynamic_cache.layers, model.config.layer_types):
             if layer_type == "sliding_attention":

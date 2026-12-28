@@ -262,7 +262,7 @@ class FastSpeech2ConformerConfig(PreTrainedConfig):
             raise ValueError("Either use_masking or use_weighted_masking can be True, but not both.")
 
 
-@auto_docstring(checkpoint="espnet/fastspeech2_conformer")
+@auto_docstring(checkpoint="espnet/fastspeech2_conformer_with_hifigan")
 @strict
 class FastSpeech2ConformerHifiGanConfig(PreTrainedConfig):
     r"""
@@ -304,7 +304,7 @@ class FastSpeech2ConformerHifiGanConfig(PreTrainedConfig):
     >>> configuration = model.config
     ```"""
 
-    model_type = "hifigan"
+    model_type = "fastspeech2_conformer_hifigan"
     base_config_key = "vocoder_config"
 
     model_in_dim: int = 80
@@ -323,7 +323,7 @@ class FastSpeech2ConformerHifiGanConfig(PreTrainedConfig):
         super().__post_init__(**kwargs)
 
 
-@auto_docstring(checkpoint="espnet/fastspeech2_conformer")
+@auto_docstring(checkpoint="espnet/fastspeech2_conformer_with_hifigan")
 @strict
 class FastSpeech2ConformerWithHifiGanConfig(PreTrainedConfig):
     r"""
@@ -358,25 +358,13 @@ class FastSpeech2ConformerWithHifiGanConfig(PreTrainedConfig):
     """
 
     model_type = "fastspeech2_conformer_with_hifigan"
-    sub_configs = {"model_config": FastSpeech2ConformerConfig, "vocoder_config": FastSpeech2ConformerHifiGanConfig}
+    sub_configs_defaults = {
+        "model_config": FastSpeech2ConformerConfig,
+        "vocoder_config": FastSpeech2ConformerHifiGanConfig,
+    }
 
     model_config: dict | PreTrainedConfig | None = None
     vocoder_config: dict | PreTrainedConfig | None = None
-
-    def __post_init__(self, **kwargs):
-        if self.model_config is None:
-            self.model_config = FastSpeech2ConformerConfig()
-            logger.info("model_config is None. initializing the model with default values.")
-        elif isinstance(self.model_config, dict):
-            self.model_config = FastSpeech2ConformerConfig(**self.model_config)
-
-        if self.vocoder_config is None:
-            self.vocoder_config = FastSpeech2ConformerHifiGanConfig()
-            logger.info("vocoder_config is None. initializing the coarse model with default values.")
-        elif isinstance(self.vocoder_config, dict):
-            self.vocoder_config = FastSpeech2ConformerHifiGanConfig(**self.vocoder_config)
-
-        super().__post_init__(**kwargs)
 
 
 __all__ = ["FastSpeech2ConformerConfig", "FastSpeech2ConformerHifiGanConfig", "FastSpeech2ConformerWithHifiGanConfig"]

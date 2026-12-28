@@ -20,9 +20,11 @@ from transformers import HGNetV2Config
 from transformers.testing_utils import require_torch, torch_device
 from transformers.utils.import_utils import is_torch_available
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...test_backbone_common import BackboneTesterMixin
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -168,7 +170,7 @@ class RTDetrResNetBackboneTest(BackboneTesterMixin, unittest.TestCase):
 
 
 @require_torch
-class HGNetV2ForImageClassificationTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class HGNetV2ForImageClassificationTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some tests of test_modeling_common.py, as TextNet does not use input_ids, inputs_embeds,
     attention_mask and seq_length.

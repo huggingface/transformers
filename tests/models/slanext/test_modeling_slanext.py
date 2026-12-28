@@ -19,7 +19,6 @@ import inspect
 import tempfile
 import unittest
 
-import requests
 from parameterized import parameterized
 
 from transformers import (
@@ -28,8 +27,8 @@ from transformers import (
     SLANeXtConfig,
     SLANeXtForTableRecognition,
     is_torch_available,
-    is_vision_available,
 )
+from transformers.image_utils import load_image
 from transformers.testing_utils import (
     require_torch,
     require_torch_accelerator,
@@ -38,41 +37,45 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
+from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
     import torch
 
-if is_vision_available():
-    from PIL import Image
 
+class SLANeXtModelTester(ModelTesterConfigMixin):
+    defaults = {}
+    small_config_overrides = {
+        "batch_size": 1,
+        "image_size": 512,
+        "num_channels": 3,
+        "is_training": False,
+        "vision_config": {
+            "hidden_size": 2,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 1,
+            "global_attn_indexes": [1, 1, 1, 1],
+            "mlp_dim": 4,
+        },
+    }
 
-class SLANeXtModelTester:
-    def __init__(
-        self,
-        batch_size=2,
-        image_size=512,
-        num_channels=3,
-        is_training=False,
-        vision_config=None,
-    ):
-        if vision_config is None:
-            vision_config = {
-                "hidden_size": 1,
-                "num_hidden_layers": 1,
-                "num_attention_heads": 1,
-                "global_attn_indexes": [1, 1, 1, 1],
-                "mlp_dim": 4,
-            }
-        self.vision_config = vision_config
-        self.num_hidden_layers = vision_config["num_hidden_layers"]
-        self.batch_size = batch_size
-        self.num_channels = num_channels
-        self.image_size = image_size
-        self.is_training = is_training
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        values["num_hidden_layers"] = values["vision_config"]["num_hidden_layers"]
+        return values
+
+    def __init__(self, parent, **kwargs):
+        self.parent = parent
+        for key, value in self.get_small_config_defaults(**kwargs).items():
+            setattr(self, key, value)
 
     def prepare_config_and_inputs_for_common(self):
         config, pixel_values = self.prepare_config_and_inputs()
@@ -88,8 +91,8 @@ class SLANeXtModelTester:
     def get_config(self) -> SLANeXtConfig:
         config = SLANeXtConfig(
             vision_config=self.vision_config,
-            out_channels=1,
-            hidden_size=1,
+            out_channels=2,
+            hidden_size=2,
             max_text_length=1,
         )
 
@@ -97,19 +100,16 @@ class SLANeXtModelTester:
 
 
 @require_torch
-class SLANeXtModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class SLANeXtModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
+    model_tester_class = SLANeXtModelTester
+
     all_model_classes = (SLANeXtForTableRecognition,) if is_torch_available() else ()
     pipeline_model_mapping = {"image-feature-extraction": SLANeXtForTableRecognition} if is_torch_available() else {}
 
     test_resize_embeddings = False
-    test_torch_exportable = False
 
     def setUp(self):
-        self.model_tester = SLANeXtModelTester(
-            batch_size=1,
-            image_size=512,
-        )
-        self.model_tester.parent = self
+        self.model_tester = SLANeXtModelTester(self)
         self.config_tester = ConfigTester(
             self,
             config_class=SLANeXtConfig,
@@ -293,8 +293,10 @@ class SLANeXtModelIntegrationTest(unittest.TestCase):
         model_path = "PaddlePaddle/SLANeXt_wired_safetensors"
         self.model = AutoModelForTableRecognition.from_pretrained(model_path, dtype=torch.float32).to(torch_device)
         self.image_processor = AutoImageProcessor.from_pretrained(model_path)
-        url = "https://paddle-model-ecology.bj.bcebos.com/paddlex/imgs/demo_image/table_recognition.jpg"
-        self.image = Image.open(requests.get(url, stream=True).raw)
+        img_url = url_to_local_path(
+            "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/paddle_table_recognition.jpg"
+        )
+        self.image = load_image(img_url)
 
     def test_inference_table_recognition_head(self):
         inputs = self.image_processor(images=self.image, return_tensors="pt").to(torch_device)
@@ -308,10 +310,16 @@ class SLANeXtModelIntegrationTest(unittest.TestCase):
             "<body>",
             "<table>",
             "<tr>",
-            "<td",
-            ' colspan="4"',
-            ">",
-            "</td>",
+            "<td></td>",
+            "<td></td>",
+            "<td></td>",
+            "<td></td>",
+            "</tr>",
+            "<tr>",
+            "<td></td>",
+            "<td></td>",
+            "<td></td>",
+            "<td></td>",
             "</tr>",
             "<tr>",
             "<td></td>",
