@@ -25,7 +25,7 @@ from ..auto import AutoConfig
 logger = logging.get_logger(__name__)
 
 
-@auto_docstring(checkpoint="omlab/omdet-turbo-swin-tiny-hf")
+@auto_docstring(checkpoint="om-ai-lab/omdet-turbo-swin-tiny-hf")
 @strict
 class OmDetTurboConfig(PreTrainedConfig):
     r"""
@@ -89,10 +89,10 @@ class OmDetTurboConfig(PreTrainedConfig):
     ```python
     >>> from transformers import OmDetTurboConfig, OmDetTurboForObjectDetection
 
-    >>> # Initializing a OmDet-Turbo omlab/omdet-turbo-swin-tiny-hf style configuration
+    >>> # Initializing a OmDet-Turbo om-ai-lab/omdet-turbo-swin-tiny-hf style configuration
     >>> configuration = OmDetTurboConfig()
 
-    >>> # Initializing a model (with random weights) from the omlab/omdet-turbo-swin-tiny-hf style configuration
+    >>> # Initializing a model (with random weights) from the om-ai-lab/omdet-turbo-swin-tiny-hf style configuration
     >>> model = OmDetTurboForObjectDetection(configuration)
 
     >>> # Accessing the model configuration

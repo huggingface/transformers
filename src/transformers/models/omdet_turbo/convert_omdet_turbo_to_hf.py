@@ -265,8 +265,8 @@ def convert_omdet_turbo_checkpoint(args):
 
     checkpoint_mapping = {
         "omdet-turbo-tiny": [
-            "https://huggingface.co/omlab/OmDet-Turbo_tiny_SWIN_T/resolve/main/OmDet-Turbo_tiny_SWIN_T.pth",
-            "https://huggingface.co/omlab/OmDet-Turbo_tiny_SWIN_T/resolve/main/ViT-B-16.pt",
+            "https://huggingface.co/om-ai-lab/OmDet-Turbo_tiny_SWIN_T/resolve/main/OmDet-Turbo_tiny_SWIN_T.pth",
+            "https://huggingface.co/om-ai-lab/OmDet-Turbo_tiny_SWIN_T/resolve/main/ViT-B-16.pt",
         ],
     }
     # Define default OmDetTurbo configuration
@@ -322,8 +322,8 @@ def convert_omdet_turbo_checkpoint(args):
         processor.save_pretrained(pytorch_dump_folder_path)
 
     if push_to_hub:
-        model.push_to_hub(f"omlab/{model_name}")
-        processor.push_to_hub(f"omlab/{model_name}")
+        model.push_to_hub(f"om-ai-lab/{model_name}")
+        processor.push_to_hub(f"om-ai-lab/{model_name}")
 
 
 if __name__ == "__main__":
