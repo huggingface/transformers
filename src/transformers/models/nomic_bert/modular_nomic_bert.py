@@ -18,8 +18,12 @@ import torch.nn as nn
 from huggingface_hub.dataclasses import strict
 from torch.nn import CrossEntropyLoss
 
+from ... import initialization as init
+from ...activations import ACT2FN
 from ...configuration_utils import PreTrainedConfig
+from ...integrations import use_experts_implementation
 from ...masking_utils import create_bidirectional_mask
+from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MaskedLMOutput,
@@ -29,7 +33,7 @@ from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
 from ...utils.generic import can_return_tuple, merge_with_config_defaults
-from ...utils.output_capturing import capture_outputs
+from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..bert.configuration_bert import BertConfig
 from ..bert.modeling_bert import (
     BertForMaskedLM,
@@ -47,12 +51,19 @@ from ..jina_embeddings_v3.modeling_jina_embeddings_v3 import (
     JinaEmbeddingsV3Model,
 )
 from ..llama.modeling_llama import LlamaRotaryEmbedding
+from ..nemotron_h.modeling_nemotron_h import NemotronHExperts
+from ..qwen2_moe.modeling_qwen2_moe import Qwen2MoeTopKRouter
 
 
 @auto_docstring(checkpoint="nomic-ai/nomic-embed-text-v1.5")
 @strict
 class NomicBertConfig(BertConfig):
     r"""
+    use_gated_mlp (`bool`, *optional*, defaults to `True`):
+        Whether the dense MLP is gated (`down_proj(act(gate_proj(x)) * up_proj(x))`) or not (`down_proj(act(up_proj(x)))`).
+    mlp_layer_types (`list[str]`, *optional*):
+        Per-layer MLP types, `"dense"` or `"sparse"` (mixture of experts). Defaults to `"dense"` for every layer.
+
     Examples:
 
     ```python
@@ -90,6 +101,13 @@ class NomicBertConfig(BertConfig):
     rope_parameters: RopeParameters | dict | None = None
     max_position_embeddings: int = 2048
     head_dim: int | None = None
+    attention_bias: bool = False
+    mlp_bias: bool = False
+    use_gated_mlp: bool = True
+    num_experts: int = 0
+    num_experts_per_tok: int = 2
+    norm_topk_prob: bool = False
+    mlp_layer_types: list[str] | None = None
     is_decoder = AttributeError()
     add_cross_attention = AttributeError()
     use_cache = AttributeError()
@@ -98,6 +116,8 @@ class NomicBertConfig(BertConfig):
         PreTrainedConfig.__post_init__(self, **kwargs)
         if self.head_dim is None:
             self.head_dim = self.hidden_size // self.num_attention_heads
+        if self.mlp_layer_types is None:
+            self.mlp_layer_types = ["dense"] * self.num_hidden_layers
 
 
 class NomicBertEmbeddings(JinaEmbeddingsV3Embeddings):
@@ -111,18 +131,80 @@ class NomicBertRotaryEmbedding(LlamaRotaryEmbedding):
 class NomicBertAttention(JinaEmbeddingsV3Attention):
     def __init__(self, config):
         super().__init__(config)
-        self.q_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=False)
-        self.k_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=False)
-        self.v_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=False)
-        self.o_proj = nn.Linear(config.num_attention_heads * self.head_dim, config.hidden_size, bias=False)
+        self.q_proj = nn.Linear(
+            config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
+        )
+        self.k_proj = nn.Linear(
+            config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
+        )
+        self.v_proj = nn.Linear(
+            config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
+        )
+        self.o_proj = nn.Linear(
+            config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
+        )
 
 
 class NomicBertMLP(GemmaMLP):
     pass
 
 
-class NomicBertLayer(JinaEmbeddingsV3Layer):
+class NomicBertUngatedMLP(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size, bias=config.mlp_bias)
+        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=config.mlp_bias)
+        self.act_fn = ACT2FN[config.hidden_act]
+
+    def forward(self, x):
+        return self.down_proj(self.act_fn(self.fc1(x)))
+
+
+class NomicBertTopKRouter(Qwen2MoeTopKRouter):
     pass
+
+
+@use_experts_implementation(has_gate=False)
+class NomicBertExperts(NemotronHExperts):
+    def __init__(self, config):
+        nn.Module.__init__(self)
+        self.num_experts = config.num_experts
+        self.hidden_dim = config.hidden_size
+        self.intermediate_dim = config.intermediate_size
+        self.up_proj = nn.Parameter(torch.empty(self.num_experts, self.intermediate_dim, self.hidden_dim))
+        self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
+        self.act_fn = ACT2FN[config.hidden_act]
+
+
+class NomicBertSparseMoeBlock(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.gate = NomicBertTopKRouter(config)
+        self.experts = NomicBertExperts(config)
+        self.bias = nn.Parameter(torch.zeros(config.hidden_size))
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        batch_size, sequence_length, hidden_dim = hidden_states.shape
+        hidden_states = hidden_states.view(-1, hidden_dim)
+        _, routing_weights, selected_experts = self.gate(hidden_states)
+        hidden_states = self.experts(hidden_states, selected_experts, routing_weights) + self.bias
+        return hidden_states.reshape(batch_size, sequence_length, hidden_dim)
+
+
+class NomicBertLayer(JinaEmbeddingsV3Layer):
+    def __init__(self, config, layer_idx: int):
+        GradientCheckpointingLayer.__init__(self)
+        self.post_attention_layernorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
+        self.post_attention_dropout = nn.Dropout(config.hidden_dropout_prob)
+        self.post_mlp_dropout = nn.Dropout(config.hidden_dropout_prob)
+        if config.mlp_layer_types[layer_idx] == "sparse":
+            self.mlp = NomicBertSparseMoeBlock(config)
+        elif config.use_gated_mlp:
+            self.mlp = NomicBertMLP(config)
+        else:
+            self.mlp = NomicBertUngatedMLP(config)
+        self.self_attn = NomicBertAttention(config=config)
+        self.post_mlp_layernorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
 
 
 class NomicBertPreTrainedModel(BertPreTrainedModel):
@@ -135,7 +217,19 @@ class NomicBertPreTrainedModel(BertPreTrainedModel):
     _can_record_outputs = {
         "hidden_states": NomicBertLayer,
         "attentions": NomicBertAttention,
+        "router_logits": OutputRecorder(NomicBertTopKRouter, index=0),
     }
+
+    def _init_weights(self, module):
+        super()._init_weights(module)
+        std = self.config.initializer_range
+        if isinstance(module, NomicBertExperts):
+            init.normal_(module.up_proj, mean=0.0, std=std)
+            init.normal_(module.down_proj, mean=0.0, std=std)
+        elif isinstance(module, NomicBertTopKRouter):
+            init.normal_(module.weight, mean=0.0, std=std)
+        elif isinstance(module, NomicBertSparseMoeBlock):
+            init.zeros_(module.bias)
 
 
 @auto_docstring
@@ -146,6 +240,7 @@ class NomicBertModel(JinaEmbeddingsV3Model):
             Whether to add a pooling layer.
         """
         super().__init__(config, add_pooling_layer=add_pooling_layer)
+        self.layers = nn.ModuleList([NomicBertLayer(config, i) for i in range(config.num_hidden_layers)])
 
     @merge_with_config_defaults
     @capture_outputs

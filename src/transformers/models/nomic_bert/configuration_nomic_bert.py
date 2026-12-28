@@ -30,6 +30,11 @@ from ...utils import auto_docstring
 @strict
 class NomicBertConfig(PreTrainedConfig):
     r"""
+    use_gated_mlp (`bool`, *optional*, defaults to `True`):
+        Whether the dense MLP is gated (`down_proj(act(gate_proj(x)) * up_proj(x))`) or not (`down_proj(act(up_proj(x)))`).
+    mlp_layer_types (`list[str]`, *optional*):
+        Per-layer MLP types, `"dense"` or `"sparse"` (mixture of experts). Defaults to `"dense"` for every layer.
+
     Examples:
 
     ```python
@@ -67,11 +72,20 @@ class NomicBertConfig(PreTrainedConfig):
     default_theta = 1000.0
     rope_parameters: RopeParameters | dict | None = None
     head_dim: int | None = None
+    attention_bias: bool = False
+    mlp_bias: bool = False
+    use_gated_mlp: bool = True
+    num_experts: int = 0
+    num_experts_per_tok: int = 2
+    norm_topk_prob: bool = False
+    mlp_layer_types: list[str] | None = None
 
     def __post_init__(self, **kwargs):
         super().__post_init__(**kwargs)
         if self.head_dim is None:
             self.head_dim = self.hidden_size // self.num_attention_heads
+        if self.mlp_layer_types is None:
+            self.mlp_layer_types = ["dense"] * self.num_hidden_layers
 
 
 __all__ = ["NomicBertConfig"]
