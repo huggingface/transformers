@@ -170,6 +170,7 @@ def select_compression_indices(
     attention_mask: torch.Tensor,
     budget: int,
     group_size: int,
+    deterministic: bool = False,
     **kwargs: Unpack[TransformersKwargs],
 ) -> torch.Tensor:
     """
@@ -185,7 +186,8 @@ def select_compression_indices(
         Selected group:     1 [CD]
         Final selection:    [1]
 
-    Unavailable selections are represented by -1.
+    Unavailable selections are represented by -1. In deterministic mode, prefer earlier
+    groups at a tie so adding unavailable groups cannot change which keys are read.
     """
     counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
     increments = counts.diff(dim=1)
@@ -197,7 +199,7 @@ def select_compression_indices(
     candidates = torch.arange(scores.shape[-1], device=scores.device)
     scores = scores.masked_fill(candidates >= complete_groups, float("-inf"))
 
-    return select_topk_indices(scores, budget)
+    return select_topk_indices(scores, budget, deterministic=deterministic)
 
 
 class DeepseekV4IndexerSelector(nn.Module):

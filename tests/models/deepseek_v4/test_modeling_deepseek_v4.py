@@ -309,6 +309,20 @@ class DeepseekV4ModelTest(CausalLMModelTest, UnittestCompatMixin):
         torch.testing.assert_close(weights.sum(-1), torch.full_like(weights[:, 0], config.routed_scaling_factor))
         self.assertTrue(torch.isfinite(outputs.last_hidden_state).all())
 
+    def test_deterministic_compression_tie(self):
+        from transformers.models.deepseek_v4.modeling_deepseek_v4 import select_compression_indices
+
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        group_size = config.compress_rates["compressed_sparse_attention"]
+        tokens = 3 * group_size
+        counts = torch.tensor([[tokens - 1, tokens]], device=torch_device)
+
+        # The fourth group is unavailable. The two tied groups compete for the last slot.
+        for values in ([1.0, 1.0, 2.0], [1.0, 1.0, 2.0, 9.0]):
+            scores = torch.tensor([[values]], device=torch_device)
+            selected = select_compression_indices(scores, counts, config.index_topk, group_size, deterministic=True)
+            torch.testing.assert_close(selected, torch.tensor([[[2, 0]]], device=torch_device))
+
     @parameterized.expand(["heavily_compressed_attention", "compressed_sparse_attention"])
     def test_compressed_attention_causality(self, layer_type):
         """Check that compressed attention only attends to completed groups within its budget."""
