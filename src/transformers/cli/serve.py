@@ -49,6 +49,17 @@ class Serve:
             ),
         ] = None,
         # Model options
+        adapter: Annotated[
+            list[str] | None,
+            typer.Option(
+                "--adapter",
+                help=(
+                    "A PEFT adapter to load on the model of the command line, as `name=path_or_repo` (repeat the option "
+                    "for several). A request selects it with its name as the `model`; the model's own name runs it "
+                    "without an adapter."
+                ),
+            ),
+        ] = None,
         continuous_batching: Annotated[
             bool,
             typer.Option(help="Enable continuous batching with paged attention. Configure with --cb-* flags."),
@@ -180,6 +191,14 @@ class Serve:
             max_model_len=max_model_len,
         )
 
+        adapters = self.parse_adapters(adapter)
+        if adapters and force_model is None:
+            raise typer.BadParameter("--adapter needs a model on the command line")
+        if adapters and force_model in adapters:
+            raise typer.BadParameter("An adapter can't have the name of the model")
+        if adapters and continuous_batching:
+            raise typer.BadParameter("--adapter doesn't work with --continuous-batching")
+
         self.loader = ModelLoader(
             device=device,
             dtype=dtype,
@@ -187,6 +206,7 @@ class Serve:
             attn_implementation=attn_implementation,
             quantization=quantization,
             continuous_batching=continuous_batching,
+            adapters=adapters,
         )
 
         self.chat_template_kwargs = self.parse_chat_template_kwargs(chat_template_kwargs, reasoning)
@@ -348,6 +368,19 @@ class Serve:
                     process.kill()
                     process.join()
             socket.close()
+
+    @staticmethod
+    def parse_adapters(adapters: list[str] | None) -> dict[str, str]:
+        """`--adapter name=path_or_repo` options, as a dict."""
+        parsed = {}
+        for option in adapters or []:
+            name, _, path = option.partition("=")
+            if not name or not path or "." in name:  # PEFT makes the name a part of the parameters' names
+                raise typer.BadParameter(f"--adapter takes `name=path_or_repo`, without a dot in the name: '{option}'")
+            if name in parsed:
+                raise typer.BadParameter(f"Two adapters are named '{name}'")
+            parsed[name] = path
+        return parsed
 
     @staticmethod
     def parse_chat_template_kwargs(chat_template_kwargs: str | None, reasoning: ReasoningMode) -> dict:

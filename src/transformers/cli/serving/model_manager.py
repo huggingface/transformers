@@ -510,7 +510,7 @@ class ModelManager:
         if engine_connection is None:
             engine.start()
 
-    def get_engine(self, model: str | None) -> EngineClient:
+    def get_engine(self, model: str | None, allow_adapter: bool = False) -> EngineClient:
         """
         A model, as handlers use it. Created on first use, reading its config and processor; its process starts with
         its first request. With a `force_model`, it's the only model served, and the one a request without a model
@@ -519,7 +519,11 @@ class ModelManager:
         Args:
             model (`str`): The model, as requests name it: ``'repo'`` or ``'repo@revision'``, with ``':file.gguf'``
                 for a GGUF file (see `canonical_model_id`).
+            allow_adapter (`bool`, *optional*, defaults to `False`): Whether `model` can be the name of an adapter,
+                which gets the model it's loaded on. The caller then selects the adapter.
         """
+        if allow_adapter and model in self.loader.adapters:
+            model = self.force_model
         if self.force_model is not None:
             if model is not None and model != self.force_model:
                 raise ModelNotServedError(f"Server is pinned to '{self.force_model}'; requested '{model}'.")
@@ -549,7 +553,7 @@ class ModelManager:
         """
         try:
             # In a thread: a model's first time, it downloads its config and processor, which would stall the streams
-            engine = await asyncio.to_thread(self.get_engine, model)
+            engine = await asyncio.to_thread(self.get_engine, model, allow_adapter=True)
         except Exception as error:  # its config can't be read
             logger.error(f"Failed to load {model}: {error}", exc_info=True)
             yield f"data: {json.dumps({'status': 'error', 'model': model, 'message': str(error)})}\n\n"
@@ -632,15 +636,17 @@ class ModelManager:
 
         if self.force_model is not None:
             # A pinned server only answers for its model, under the name it was given: list it alone.
+            # Its adapters come with it, as models of their own.
             repo, _, _ = parse_model_id(self.force_model)
             return [
                 {
                     "owned_by": model_owner(repo),
-                    "id": self.force_model,
+                    "id": name,
                     "object": "model",
                     "created": 0,
                     "status": {"value": "loaded" if canonical_model_id(self.force_model) in loaded else "unloaded"},
                 }
+                for name in (self.force_model, *self.loader.adapters)
             ]
 
         try:
@@ -685,6 +691,8 @@ class ModelLoader:
         quantization: Quantization method ("bnb-4bit" or "bnb-8bit").
         continuous_batching: Whether models generate with continuous batching, to default to a Metal flash kernel on
             MPS.
+        adapters: PEFT adapters to load on the model, by name: a local path or a Hub repo. Each request selects one,
+            or none (see `GenerateRunner.generate`).
     """
 
     def __init__(
@@ -695,7 +703,9 @@ class ModelLoader:
         attn_implementation: str | None = None,
         quantization: str | None = None,
         continuous_batching: bool = False,
+        adapters: dict[str, str] | None = None,
     ):
+        self.adapters = adapters or {}
         # A GPU index, as `device_map` takes it
         self.device = int(device) if device.isdigit() else device
         self.dtype = self._resolve_dtype(dtype)
@@ -725,6 +735,11 @@ class ModelLoader:
         finally:
             if tqdm_class is not None:
                 logging.set_tqdm_hook(previous_hook)
+        for name, path in self.adapters.items():
+            logger.info(f"Loading the adapter {name} from {path}")
+            model.load_adapter(path, adapter_name=name)
+        if self.adapters:
+            model.disable_adapters()
         return model, processor
 
     def load_config(self, model_id: str) -> "tuple[PretrainedConfig, GenerationConfig]":

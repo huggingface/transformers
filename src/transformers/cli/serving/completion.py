@@ -87,7 +87,7 @@ class CompletionHandler(BaseHandler):
         if not isinstance(prompt, str):
             raise HTTPException(status_code=400, detail="prompt must be a string.")
 
-        engine = self.model_manager.get_engine(body.get("model"))
+        engine = self.model_manager.get_engine(body.get("model"), allow_adapter=True)
         tokenizer = getattr(engine.processor, "tokenizer", engine.processor)
         inputs = await self.run_in_thread(tokenizer, prompt, return_tensors=None if engine.use_cb else "pt")
         generation_kwargs = self._build_generation_kwargs(body, engine.generation_config)
@@ -115,7 +115,7 @@ class CompletionHandler(BaseHandler):
     ) -> "StreamingResponse":
         """Stream tokens as SSE. With ``stream_options={"include_usage": True}``, a last chunk has the usage."""
         include_usage = bool(stream_options and stream_options.get("include_usage"))
-        model_id = engine.model_id
+        model_id = self._served_name(engine, generation_kwargs)
         queue, streamer = engine.generate_streaming(inputs, generation_kwargs)
         input_len = prompt_length(inputs)
         text_template = self.sse_template(self._build_chunk_sse(request_id, model_id, text="<text>"), text="<text>")
@@ -168,7 +168,7 @@ class CompletionHandler(BaseHandler):
         suffix: str | None = None,
     ) -> "JSONResponse":
         """Run generation and return a JSONResponse."""
-        model_id = engine.model_id
+        model_id = self._served_name(engine, generation_kwargs)
         text, input_len, generated_ids = await engine.generate_non_streaming(inputs, generation_kwargs)
 
         if suffix is not None:
