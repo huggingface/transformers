@@ -44,7 +44,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults
+from ...utils.generic import is_flash_attention_requested, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from .configuration_moonshine_streaming import MoonshineStreamingConfig, MoonshineStreamingEncoderConfig
 
@@ -193,6 +193,8 @@ class MoonshineStreamingEncoderAttention(nn.Module):
         self.scaling = self.head_dim**-0.5
         self.attention_dropout = config.attention_dropout
         self.is_causal = False
+        # Flash Attention takes the window as inclusive (left, right) bounds, the other implementations use the mask
+        self.sliding_window = tuple(max(window_size - 1, 0) for window_size in config.sliding_windows[layer_idx])
 
         self.q_proj = nn.Linear(
             config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
@@ -232,6 +234,7 @@ class MoonshineStreamingEncoderAttention(nn.Module):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
+            sliding_window=self.sliding_window,
             **kwargs,
         )
 
@@ -414,7 +417,10 @@ class MoonshineStreamingEncoder(MoonshineStreamingPreTrainedModel):
             }
             per_layer_attention_mask = [
                 create_bidirectional_mask(
-                    and_mask_function=sliding_window_mask_function(self.config.sliding_windows[layer_idx]),
+                    # Flash Attention applies the windows itself, from the `sliding_window` of the attention layers
+                    and_mask_function=None
+                    if is_flash_attention_requested(self.config)
+                    else sliding_window_mask_function(self.config.sliding_windows[layer_idx]),
                     **mask_kwargs,
                 )
                 for layer_idx in range(self.config.num_hidden_layers)
@@ -483,9 +489,7 @@ class MoonshineStreamingRotaryEmbedding(nn.Module):
         self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
 
     @staticmethod
-    def compute_default_rope_parameters(
-        config: MoonshineStreamingConfig, device=None, **kwargs
-    ) -> tuple[torch.Tensor, float]:
+    def compute_default_rope_parameters(config: MoonshineStreamingConfig, **kwargs) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
         Args:
@@ -503,7 +507,7 @@ class MoonshineStreamingRotaryEmbedding(nn.Module):
         attention_factor = 1.0  # Unused in this type of RoPE
         # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids):
@@ -885,20 +889,6 @@ class MoonshineStreamingModel(MoonshineStreamingPreTrainedModel):
 
     def set_input_embeddings(self, value):
         self.decoder.embed_tokens = value
-
-    def freeze_encoder(self):
-        """
-        Calling this function will disable the gradient computation for the MoonshineStreaming encoder so that its parameters will
-        not be updated during training.
-        """
-        self.encoder._freeze_parameters()
-
-    def _mask_input_features(self):
-        """
-        Masks extracted features along time axis and/or along feature axis according to
-        [SpecAugment](https://huggingface.co/papers/1904.08779).
-        """
-        raise AttributeError("Not needed for MoonshineStreaming")
 
     @can_return_tuple
     @auto_docstring

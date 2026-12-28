@@ -417,10 +417,7 @@ class MobileViTV2Encoder(MobileViTEncoder):
 class MobileViTV2PreTrainedModel(MobileViTPreTrainedModel):
     config: MobileViTV2Config
     base_model_prefix = "mobilevitv2"
-    main_input_name = "pixel_values"
-    input_modalities = ("image",)
-    supports_gradient_checkpointing = True
-    _no_split_modules = ["MobileViTV2Layer"]
+    _no_split_modules = ["MobileViTV2Layer", "MobileViTV2InvertedResidual", "MobileViTV2ASPP"]
 
 
 @auto_docstring

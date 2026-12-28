@@ -22,8 +22,6 @@ from parameterized import parameterized
 
 from transformers import (
     MistralLarge4Config,
-    MistralLarge4TextConfig,
-    PixtralVisionConfig,
     is_torch_available,
 )
 from transformers.testing_utils import (
@@ -31,6 +29,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -38,18 +37,18 @@ if is_torch_available():
     import torch
 
     from transformers import MistralLarge4ForConditionalGeneration, MistralLarge4Model
-    from transformers.models.mistral_large4.modeling_mistral_large4 import MistralLarge4TextIndexer
+    from transformers.models.mistral_large4.modeling_mistral_large4 import MistralLarge4TextIndexerSelector
 
 
 @contextmanager
 def indexer_leaky_relu():
-    """Swaps `F.relu` for `F.leaky_relu` in the body of the indexer forward (whatever decorators wrap it).
+    """Swaps `F.relu` for `F.leaky_relu` in the body of the indexer selector forward (whatever decorators wrap it).
 
     With random weights, the indexer's ReLU zeroes many scores and `topk` breaks those exact ties differently depending
     on tensor shapes (cache type, padding). A leaky ReLU keeps the scores distinct, so tests comparing such code paths
     select the same tokens. The real ReLU is covered by the integration tests, on trained weights.
     """
-    forward = inspect.unwrap(MistralLarge4TextIndexer.forward)
+    forward = inspect.unwrap(MistralLarge4TextIndexerSelector.forward)
     code = forward.__code__
     forward.__code__ = code.replace(co_names=tuple("leaky_relu" if n == "relu" else n for n in code.co_names))
     try:
@@ -61,8 +60,6 @@ def indexer_leaky_relu():
 class MistralLarge4VisionText2TextModelTester(VLMModelTester):
     base_model_class = MistralLarge4Model
     config_class = MistralLarge4Config
-    text_config_class = MistralLarge4TextConfig
-    vision_config_class = PixtralVisionConfig
     conditional_generation_class = MistralLarge4ForConditionalGeneration
 
     small_config_overrides = {
@@ -104,12 +101,13 @@ class MistralLarge4VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class MistralLarge4ModelTest(VLMModelTest, unittest.TestCase):
+class MistralLarge4ModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = MistralLarge4VisionText2TextModelTester
     # Pixtral concatenates all images in a single sequence
     skip_test_image_features_output_shape = True
     # The DSA indexer runs under `torch.no_grad`
     test_all_params_have_gradient = False
+    is_compression_based = True
 
     @parameterized.expand([("no_checkpointing", False), ("checkpointing", True)])
     def test_lerope_training(self, name, activation_checkpointing):
@@ -235,10 +233,6 @@ class MistralLarge4ModelTest(VLMModelTest, unittest.TestCase):
 
     def test_reverse_loading_mapping(self):
         super().test_reverse_loading_mapping(skip_base_model=True)
-
-    @unittest.skip("Pixtral does not support attention interfaces.")
-    def test_sdpa_can_dispatch_on_flash(self):
-        pass
 
     @unittest.skip("Pixtral backbone already overrides this test, no need to test again.")
     def test_vision_axial_rope(self):

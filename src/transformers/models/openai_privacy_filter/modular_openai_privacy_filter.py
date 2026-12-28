@@ -24,7 +24,7 @@ from ...configuration_utils import PreTrainedConfig
 from ...integrations import use_experts_implementation
 from ...masking_utils import create_bidirectional_sliding_window_mask
 from ...modeling_layers import GenericForTokenClassification
-from ...modeling_outputs import BaseModelOutput
+from ...modeling_outputs import MoEModelOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, logging
@@ -37,12 +37,12 @@ from ..gpt_oss.modeling_gpt_oss import (
     GptOssExperts,
     GptOssModel,
     GptOssPreTrainedModel,
-    GptOssRMSNorm,
     GptOssRotaryEmbedding,
     GptOssTopKRouter,
     apply_rotary_pos_emb,
     repeat_kv,
 )
+from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
 
 
 logger = logging.get_logger(__name__)
@@ -112,7 +112,7 @@ class OpenAIPrivacyFilterConfig(GptOssConfig):
         PreTrainedConfig.__post_init__(self, **kwargs)
 
 
-class OpenAIPrivacyFilterRMSNorm(GptOssRMSNorm):
+class OpenAIPrivacyFilterRMSNorm(Olmo2RMSNorm):
     pass
 
 
@@ -171,6 +171,7 @@ class OpenAIPrivacyFilterAttention(GptOssAttention):
         self.is_causal = False
         self.sliding_window = config.sliding_window + 1  # Account for FA symmetry using -1
         self.scaling = config.head_dim**-0.25
+        self.sinks = nn.Parameter(torch.empty(config.num_attention_heads, dtype=torch.float32))
 
     def forward(
         self,
@@ -367,7 +368,7 @@ class OpenAIPrivacyFilterModel(GptOssModel):
         position_ids: torch.LongTensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutput:
+    ) -> MoEModelOutput:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
@@ -397,7 +398,7 @@ class OpenAIPrivacyFilterModel(GptOssModel):
 
         hidden_states = self.norm(hidden_states)
 
-        return BaseModelOutput(last_hidden_state=hidden_states)
+        return MoEModelOutput(last_hidden_state=hidden_states)
 
 
 class OpenAIPrivacyFilterForTokenClassification(GenericForTokenClassification, OpenAIPrivacyFilterPreTrainedModel): ...

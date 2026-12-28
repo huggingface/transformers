@@ -185,7 +185,6 @@ class RegNetStage(nn.Module):
 class RegNetPreTrainedModel(ResNetPreTrainedModel):
     config: RegNetConfig
     base_model_prefix = "regnet"
-    main_input_name = "pixel_values"
     _no_split_modules = ["RegNetYLayer"]
 
     def _init_weights(self, module):
@@ -241,8 +240,6 @@ class RegNetModel(RegNetPreTrainedModel, ResNetModel):
     """
 )
 class RegNetForImageClassification(RegNetPreTrainedModel, ResNetForImageClassification):
-    accepts_loss_kwargs = False
-
     def __init__(self, config: RegNetConfig):
         super().__init__(config)
         self.num_labels = config.num_labels

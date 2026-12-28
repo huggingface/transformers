@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -52,7 +53,7 @@ class SolarOpenModelTester(CausalLMModelTester):
 
 
 @require_torch
-class SolarOpenModelTest(CausalLMModelTest, unittest.TestCase):
+class SolarOpenModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = SolarOpenModelTester
     model_split_percents = [0.5, 0.85, 0.9]  # it tries to offload everything with the default value
 
@@ -92,6 +93,10 @@ class SolarOpenIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("xpu", 3): [
                     "Orange is the new blackRIB yshift yshift merits catheter merits yshiftCCTVCCTVCCTVCCTVCCTVCCTVCCTVCCTVCCTVCCTV SyllabusCCTVCCTV",
                     "Lorem ipsum dolor sit amet=√=√ 치수=√ 치수 치수 치수 치수 치수 Shelley Shelley Shelley Shelley Shelley Shelley Shelley Shelley Shelley площа площа",
+                ],
+                ("tpu", None): [
+                    "Orange is the new blackRIB yshift yshift merits merits yshift catheterCCTVCCTVCCTVCCTVCCTVCCTVCCTVCCTV SyllabusCCTVCCTVCCTVCCTV",
+                    "Lorem ipsum dolor sit amet=√=√=√ 치수 치수 치수 치수 치수 치수 치수 Shelley Shelley Shelley Shelley Shelley Shelley Shelley Shelley площа площа",
                 ],
             }
         ).get_expectation()

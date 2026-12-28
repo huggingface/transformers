@@ -89,7 +89,13 @@ NAMES_TO_NEVER_REPLACE = (
     "mamba2_split_conv1d_scan_combined",
     "mamba2_selective_state_update",
     "mamba2_chunk_scan",
+    "mamba_scan_forward",
+    "mamba2_scan_forward",
 )
+
+
+# Matches the URLs found in docstrings and comments
+URL_REGEX = re.compile(r"(https?://\S+)")
 
 
 def preserve_case_replace(text, patterns: dict, default_name: str):
@@ -117,7 +123,9 @@ def preserve_case_replace(text, patterns: dict, default_name: str):
 
         return new_pattern + next_char
 
-    return compiled_regex.sub(replace, text)
+    # We do not rename inside URLs: a link to the original repo, paper or blog post must keep pointing to it
+    pieces = URL_REGEX.split(text)
+    return "".join(piece if piece.startswith("http") else compiled_regex.sub(replace, piece) for piece in pieces)
 
 
 def get_cased_name(lowercase_name: str) -> str:
@@ -209,6 +217,17 @@ DOCSTRING_NODE = m.SimpleStatementLine(
             )
         )
     ]
+)
+
+# A method that only raises, e.g. `raise AttributeError("Not needed for Gemma")`, which removes the parent's method
+DELETED_METHOD_NODE = m.FunctionDef(
+    body=m.IndentedBlock(
+        body=[
+            m.SimpleStatementLine(
+                body=[m.Raise(exc=m.Call(func=m.Name(value=m.MatchIfTrue(lambda name: name.endswith("Error")))))]
+            )
+        ]
+    ),
 )
 
 
@@ -1089,7 +1108,10 @@ def replace_class_node(
     for node in modular_class_node.body.body:
         target_node = get_assign_target(node)
         if target_node is not None:
-            if hasattr(node.body[0].value, "func") and node.body[0].value.func.value == "AttributeError":
+            if (
+                isinstance(getattr(node.body[0].value, "func", None), cst.Name)
+                and node.body[0].value.func.value == "AttributeError"
+            ):
                 original_modeling_class_attributes.pop(target_node.value)
                 continue  # delete unnecessary cls attribute, especially in configs
             modular_class_attributes[target_node.value] = node
@@ -1141,9 +1163,7 @@ def replace_class_node(
             modular_node = modular_methods[name]
 
             # If we match the pattern, we should avoid inheriting the method
-            if re.match(
-                r"\ndef .*\(.*\).*:.*\n    raise.*Error\(.*", mapper.python_module.code_for_node(modular_node)
-            ):
+            if m.matches(modular_node, DELETED_METHOD_NODE):
                 continue
 
             # Compute new method docstring

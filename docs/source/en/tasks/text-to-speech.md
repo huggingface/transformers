@@ -648,6 +648,9 @@ Visualize the spectrogram, if you'd like to:
 Finally, use the vocoder to turn the spectrogram into sound.
 
 ```py
+>>> from transformers import SpeechT5HifiGan
+
+>>> vocoder = SpeechT5HifiGan.from_pretrained("microsoft/speecht5_hifigan")
 >>> with torch.no_grad():
 ...     speech = vocoder(spectrogram)
 

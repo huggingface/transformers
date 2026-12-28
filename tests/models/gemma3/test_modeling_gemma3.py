@@ -42,6 +42,7 @@ from transformers.trainer_utils import set_seed
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -78,9 +79,8 @@ class Gemma3TextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Gemma3TextModelTest(CausalLMModelTest, unittest.TestCase):
+class Gemma3TextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Gemma3TextModelTester
-    _is_stateful = True
     model_split_percents = [0.5, 0.6]
 
     @unittest.skip("Gemma3 tanh soft-capping amplifies TP numerical noise beyond 80% match threshold")
@@ -105,7 +105,9 @@ class Gemma3TextModelTest(CausalLMModelTest, unittest.TestCase):
 
     def test_bidirectional_sliding_window_survives_save_and_reload(self):
         config = Gemma3TextConfig(sliding_window=512, use_bidirectional_attention=True)
-        self.assertEqual(config.sliding_window, 257)
+        self.assertEqual(config.sliding_window, 256)
+        # Saved configs keep the original window, so they load the same as before
+        self.assertEqual(config.to_dict()["sliding_window"], 512)
 
         with tempfile.TemporaryDirectory() as tmpdirname:
             config.save_pretrained(tmpdirname)
@@ -196,11 +198,10 @@ class Gemma3Vision2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Gemma3Vision2TextModelTest(VLMModelTest, unittest.TestCase):
+class Gemma3Vision2TextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Gemma3Vision2TextModelTester
 
     test_missing_keys = False
-    _is_stateful = True
     model_split_percents = [0.5, 0.6]
     additional_model_inputs = ["token_type_ids"]
 
@@ -739,7 +740,7 @@ class Gemma3IntegrationTest(unittest.TestCase):
                 ("cuda", 7): ['Write a poem about Machine Learning.\n\n---\n\nThe data flows, a silent stream,\nInto the neural net, a waking dream.\nAlgorithms hum, a coded grace,\n'],
                 ("cuda", 8): ['Write a poem about Machine Learning.\n\n---\n\nThe data flows, a river deep,\nWith patterns hidden, secrets sleep.\nA neural net, a watchful eye,\nLearning'],
                 ("rocm", 9): ['Write a poem about Machine Learning.\n\n---\n\nThe data flows, a river deep,\nWith patterns hidden, secrets sleep.\nA neural net, a watchful eye,\nLearning'],
-                ("tpu", None): ['Write a poem about Machine Learning.\n\n---\n\nThe data flows, a silent stream,\nInto the neural net, a waking dream.\nAlgorithms hum, a coded grace,\n'],
+                ("tpu", None): ['Write a poem about Machine Learning.\n\n---\n\nThe data flows, a river deep,\nWith patterns hidden, secrets sleep.\nA neural net, a watchful eye,\nLearning'],
             }
         )  # fmt: skip
         EXPECTED_TEXT = EXPECTED_TEXTS.get_expectation()

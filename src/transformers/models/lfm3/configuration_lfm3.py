@@ -51,7 +51,19 @@ class Lfm3Config(PreTrainedConfig):
     """
 
     model_type = "lfm3"
-    base_model_tp_plan = {"embed_tokens": "embedding_rowwise"}
+    base_model_tp_plan = {
+        "layers.*.self_attn.q_proj": "colwise",
+        "layers.*.self_attn.k_proj": "colwise",
+        "layers.*.self_attn.v_proj": "colwise",
+        # The attention gate has one output per head, so it splits with the heads
+        "layers.*.self_attn.g_proj": "colwise",
+        "layers.*.self_attn.q_norm": "replicated_with_grad_allreduce",
+        "layers.*.self_attn.k_norm": "replicated_with_grad_allreduce",
+        "layers.*.self_attn.o_proj": "rowwise",
+        "layers.*.feed_forward.w1": "colwise",
+        "layers.*.feed_forward.w3": "colwise",
+        "layers.*.feed_forward.w2": "rowwise",
+    }
     default_theta = 1000000.0
 
     vocab_size: int = 128_000

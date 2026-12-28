@@ -22,8 +22,8 @@ from threading import Thread
 from transformers import is_datasets_available, is_torch_available
 from transformers.testing_utils import cleanup, require_torch, slow, torch_device
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import floats_tensor
 from ..parakeet.test_modeling_parakeet import (
     ParakeetEncoderModelTest,
     ParakeetEncoderModelTester,

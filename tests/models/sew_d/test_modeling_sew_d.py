@@ -22,14 +22,11 @@ import pytest
 from transformers import SEWDConfig, is_torch_available
 from transformers.testing_utils import require_torch, require_torchcodec, slow, torch_device
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -293,7 +290,7 @@ class SEWDModelTester:
 
 
 @require_torch
-class SEWDModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class SEWDModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (SEWDForCTC, SEWDModel, SEWDForSequenceClassification) if is_torch_available() else ()
     pipeline_model_mapping = (
         {

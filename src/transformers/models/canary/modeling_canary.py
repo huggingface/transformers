@@ -468,20 +468,6 @@ class CanaryModel(CanaryPreTrainedModel):
     def set_input_embeddings(self, value):
         self.decoder.embed_tokens = value
 
-    def freeze_encoder(self):
-        """
-        Calling this function will disable the gradient computation for the Canary encoder so that its parameters will
-        not be updated during training.
-        """
-        self.encoder._freeze_parameters()
-
-    def _mask_input_features(self):
-        """
-        Masks extracted features along time axis and/or along feature axis according to
-        [SpecAugment](https://huggingface.co/papers/1904.08779).
-        """
-        raise AttributeError("Not needed for Canary")
-
     @can_return_tuple
     @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -499,34 +485,9 @@ class CanaryModel(CanaryPreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> Seq2SeqModelOutput:
         r"""
-        input_features (`torch.Tensor` of shape `(batch_size, audio_length)`):
-            Float values of the raw speech waveform. Raw speech waveform can be
-            obtained by loading a `.flac` or `.wav` audio file into an array of type `list[float]`, a
-            `numpy.ndarray` or a `torch.Tensor`, *e.g.* via the torchcodec library (`pip install torchcodec`) or
-            the soundfile library (`pip install soundfile`). To prepare the array into
-            `input_features`, the [`AutoFeatureExtractor`] should be used for padding
-            and conversion into a tensor of type `torch.Tensor`.
         decoder_position_ids (`torch.LongTensor` of shape `(batch_size, target_sequence_length)`):
             Indices of positions of each input sequence tokens in the position embeddings.
             Used to calculate the position embeddings up to `config.decoder_config.max_position_embeddings`
-
-        Example:
-
-        ```python
-        >>> import torch
-        >>> from transformers import AutoFeatureExtractor, CanaryModel
-        >>> from datasets import load_dataset
-
-        >>> model = CanaryModel.from_pretrained("UsefulSensors/canary-tiny")
-        >>> feature_extractor = AutoFeatureExtractor.from_pretrained("UsefulSensors/canary-tiny")
-        >>> ds = load_dataset("hf-internal-testing/librispeech_asr_dummy", "clean", split="validation")
-        >>> inputs = feature_extractor(ds[0]["audio"]["array"], return_tensors="pt")
-        >>> input_features = inputs.input_features
-        >>> decoder_input_ids = torch.tensor([[1, 1]]) * model.config.decoder_start_token_id
-        >>> last_hidden_state = model(input_features, decoder_input_ids=decoder_input_ids).last_hidden_state
-        >>> list(last_hidden_state.shape)
-        [1, 2, 288]
-        ```
         """
         # Main difference: uses `input_features` instead of `input_values`
         if encoder_outputs is None:
@@ -616,38 +577,10 @@ class CanaryForConditionalGeneration(CanaryPreTrainedModel, GenerationMixin):
         **kwargs: Unpack[TransformersKwargs],
     ) -> Seq2SeqLMOutput:
         r"""
-        input_features (`torch.Tensor` of shape `(batch_size, audio_length)`):
-            Float values of the raw speech waveform. Raw speech waveform can be
-            obtained by loading a `.flac` or `.wav` audio file into an array of type `list[float]`, a
-            `numpy.ndarray` or a `torch.Tensor`, *e.g.* via the torchcodec library (`pip install torchcodec`) or
-            the soundfile library (`pip install soundfile`). To prepare the array into
-            `input_features`, the [`AutoFeatureExtractor`] should be used for padding
-            and conversion into a tensor of type `torch.Tensor`.
         decoder_position_ids (`torch.LongTensor` of shape `(batch_size, target_sequence_length)`):
             Indices of positions of each input sequence tokens in the position embeddings.
             Used to calculate the position embeddings up to `config.decoder_config.max_position_embeddings`
-
-        Example:
-
-        ```python
-        >>> import torch
-        >>> from transformers import AutoProcessor, CanaryForConditionalGeneration
-        >>> from datasets import load_dataset
-
-        >>> processor = AutoProcessor.from_pretrained("UsefulSensors/canary-tiny")
-        >>> model = CanaryForConditionalGeneration.from_pretrained("UsefulSensors/canary-tiny")
-
-        >>> ds = load_dataset("hf-internal-testing/librispeech_asr_dummy", "clean", split="validation")
-
-        >>> inputs = processor(ds[0]["audio"]["array"], return_tensors="pt")
-        >>> input_features = inputs.input_features
-
-        >>> generated_ids = model.generate(input_features, max_new_tokens=100)
-
-        >>> transcription = processor.batch_decode(generated_ids, skip_special_tokens=True)[0]
-        >>> transcription
-        'Mr. Quilter is the apostle of the middle classes, and we are glad to welcome his gospel.'
-        ```"""
+        """
         # Main difference: uses `input_features` instead of `input_values`
         if labels is not None:
             if decoder_input_ids is None and decoder_inputs_embeds is None:

@@ -146,9 +146,9 @@ def resolve_internal_import(module: ModuleType | None, chained_path: str) -> Cal
     return final_module
 
 
-def is_env_variable_true(env_variable: str) -> bool:
+def is_env_variable_true(env_variable: str, default: str | None = None) -> bool:
     """Detect whether `env_variable` has been set to a true value in the environment"""
-    return os.getenv(env_variable, "false").lower() in ("true", "1", "y", "yes", "on")
+    return os.getenv(env_variable, default or "false").lower() in ("true", "1", "y", "yes", "on")
 
 
 def is_env_variable_false(env_variable: str) -> bool:
@@ -174,8 +174,8 @@ TORCHAO_MIN_VERSION = "0.15.0"
 COMPRESSED_TENSORS_MIN_VERSION = "0.15.0"
 AUTOROUND_MIN_VERSION = "0.5.0"
 TRITON_MIN_VERSION = "1.0.0"
-KERNELS_MIN_VERSION = "0.18.2"
-KERNELS_MAX_VERSION = "0.19.0"
+KERNELS_MIN_VERSION = "0.19.1"
+KERNELS_MAX_VERSION = "0.20.0"
 MISTRAL_COMMON_MIN_VERSION = "1.11.5"
 
 
@@ -350,13 +350,13 @@ def get_current_accelerator() -> "torch.device | None":
         return None
 
 
-def get_device_type(device: "torch.device | str | None" = None) -> str:
+def get_device_type(device: "torch.device | str | int | None" = None) -> str:
     """Type of a device (the current accelerator by default, else cpu), with AMD GPUs reported as rocm."""
     import torch
 
     if device is None:
         device = get_current_accelerator() or torch.device("cpu")
-    device_type = torch.device(device).type if isinstance(device, str) else device.type
+    device_type = torch.device(device).type if isinstance(device, (str, int)) else device.type
     return "rocm" if device_type == "cuda" and is_rocm_platform() else device_type
 
 
@@ -660,7 +660,7 @@ def is_torch_bf16_gpu_available() -> bool:
     import torch
 
     if is_torch_supa_available():
-        return torch.supa.is_bf16_supported()
+        return torch.supa.is_bf16_supported()  # ty: ignore
     if torch.cuda.is_available():
         return torch.cuda.is_bf16_supported()
     if is_torch_xpu_available():
@@ -828,6 +828,12 @@ def is_yt_dlp_available() -> bool:
 
 @lru_cache
 @_make_compile_constant
+def is_zyphra_textnorm_available() -> bool:
+    return _is_package_available("zyphra_textnorm")[0]
+
+
+@lru_cache
+@_make_compile_constant
 def is_libcst_available() -> bool:
     return _is_package_available("libcst")[0]
 
@@ -987,8 +993,20 @@ def is_openai_available() -> bool:
 
 @lru_cache
 @_make_compile_constant
+def is_safehttpx_available() -> bool:
+    return _is_package_available("safehttpx")[0]
+
+
+@lru_cache
+@_make_compile_constant
 def is_serve_available() -> bool:
-    return is_pydantic_available() and is_fastapi_available() and is_uvicorn_available() and is_openai_available()
+    return (
+        is_pydantic_available()
+        and is_fastapi_available()
+        and is_uvicorn_available()
+        and is_openai_available()
+        and is_safehttpx_available()
+    )
 
 
 @lru_cache
@@ -1931,7 +1949,8 @@ def is_cuda_stream_capturing() -> bool:
     try:
         import torch
 
-        return torch.cuda.is_current_stream_capturing()
+        # Dynamo can't trace the query, and captures a compiled graph only after tracing it
+        return not is_torchdynamo_compiling() and torch.cuda.is_current_stream_capturing()
     except Exception:
         return False
 
@@ -1960,6 +1979,19 @@ def is_tracing(tensor=None) -> bool:
         _is_tracing |= is_jax_jitting(tensor)
 
     return _is_tracing
+
+
+def is_exporting(tensor=None) -> bool:
+    """Checks whether we are tracing a graph for export: `torch.export`, `torch.jit` or `torch.fx`. Unlike
+    [`is_tracing`], not when compiling or capturing a CUDA graph"""
+    return is_torchdynamo_exporting() or is_jit_tracing() or (tensor is not None and is_torch_fx_proxy(tensor))
+
+
+def is_training(*tensors) -> bool:
+    """Checks whether autograd records the ops on these tensors"""
+    import torch
+
+    return torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors)
 
 
 def torch_compilable_check(cond: Any, msg: str | Callable[[], str], error_type: type[Exception] = ValueError) -> None:
@@ -2283,6 +2315,13 @@ UROMAN_IMPORT_ERROR = """
 `pip install uroman`. Please note that you may need to restart your runtime after installation.
 """
 
+# docstyle-ignore
+ZYPHRA_TEXTNORM_IMPORT_ERROR = """
+{0} requires the zyphra-textnorm library to normalize the text but it was not found in your environment. You can
+install it with pip: `pip install zyphra-textnorm`. If the text is already in spoken form, pass
+`text_normalization=False` instead.
+"""
+
 
 # docstyle-ignore
 SACREMOSES_IMPORT_ERROR = """
@@ -2459,6 +2498,7 @@ BACKENDS_MAPPING = OrderedDict(
         ("pandas", (is_pandas_available, PANDAS_IMPORT_ERROR)),
         ("phonemizer", (is_phonemizer_available, PHONEMIZER_IMPORT_ERROR)),
         ("uroman", (is_uroman_available, UROMAN_IMPORT_ERROR)),
+        ("zyphra_textnorm", (is_zyphra_textnorm_available, ZYPHRA_TEXTNORM_IMPORT_ERROR)),
         ("pretty_midi", (is_pretty_midi_available, PRETTY_MIDI_IMPORT_ERROR)),
         ("levenshtein", (is_levenshtein_available, LEVENSHTEIN_IMPORT_ERROR)),
         ("librosa", (is_librosa_available, LIBROSA_IMPORT_ERROR)),

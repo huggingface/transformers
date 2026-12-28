@@ -158,6 +158,7 @@ class GraniteSpeech5EncoderAttention(MoonshineStreamingEncoderAttention):
 
     def __init__(self, config: GraniteSpeech5EncoderConfig, layer_idx: int):
         super().__init__(config, layer_idx)
+        del self.sliding_window
         self.context_size = config.context_size
         self.q_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=False)
         self.k_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=False)
@@ -237,7 +238,7 @@ class GraniteSpeech5EncoderConvolutionModule(nn.Module):
             groups=inner_dim,
             bias=False,
         )
-        self.norm = nn.BatchNorm1d(inner_dim)
+        self.norm = nn.BatchNorm1d(inner_dim, dtype=torch.float32)
         self.pointwise_lin2 = nn.Linear(inner_dim, config.hidden_size)
 
     def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:

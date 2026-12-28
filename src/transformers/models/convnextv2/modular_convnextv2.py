@@ -154,8 +154,6 @@ class ConvNextV2Stage(ConvNextStage):
 class ConvNextV2PreTrainedModel(ConvNextPreTrainedModel):
     config: ConvNextV2Config
     base_model_prefix = "convnextv2"
-    main_input_name = "pixel_values"
-    input_modalities = ("image",)
     _no_split_modules = ["ConvNextV2Layer"]
 
     def _init_weights(self, module):
@@ -181,8 +179,6 @@ class ConvNextV2Model(ConvNextModel):
     """
 )
 class ConvNextV2ForImageClassification(ConvNextV2PreTrainedModel, ConvNextForImageClassification):
-    accepts_loss_kwargs = False
-
     def __init__(self, config: ConvNextV2Config):
         super().__init__(config)
         self.num_labels = config.num_labels

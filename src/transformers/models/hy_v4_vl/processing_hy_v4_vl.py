@@ -18,12 +18,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from ...processing_utils import MultiModalData, ProcessorMixin
-from ...utils import auto_docstring
+from ...utils import auto_docstring, logging
+
+
+logger = logging.get_logger(__name__)
 
 
 @auto_docstring
 class HYV4VLProcessor(ProcessorMixin):
     return_mm_token_type_ids = True
+    videos_kwargs = {"return_metadata": True}
 
     def __init__(self, image_processor=None, tokenizer=None, video_processor=None, chat_template=None, **kwargs):
         self.image_token = "<|image_pad|>" if not hasattr(tokenizer, "image_token") else tokenizer.image_token
@@ -48,16 +52,32 @@ class HYV4VLProcessor(ProcessorMixin):
     def replace_video_token(self, video_inputs: dict, video_idx: int, **kwargs) -> str:
         grid_t, grid_h, grid_w = video_inputs["video_grid_thw"][video_idx]
         merge_size = kwargs.get("merge_size") or self.video_processor.merge_size
-        return self.video_token * (grid_t * self._num_frame_tokens(grid_h, grid_w, merge_size))
+        tokens = self.video_token * self._num_frame_tokens(grid_h, grid_w, merge_size)
+        frame = self.tokenizer.image_start_token + tokens + self.tokenizer.image_end_token
+        if not kwargs.get("add_timestamps", self.video_processor.add_timestamps):
+            return frame * grid_t
+
+        metadata = video_inputs.get("video_metadata")
+        meta = metadata[video_idx] if metadata else None
+        patch_size = kwargs.get("temporal_patch_size") or self.video_processor.temporal_patch_size
+        times = meta.timestamps if meta and meta.fps and meta.fps > 0 and meta.frames_indices is not None else []
+        if not times or (len(times) + patch_size - 1) // patch_size != grid_t:
+            logger.warning_once("Invalid video timing. Using temporal patch indices.")
+            timestamps = range(grid_t)
+        else:
+            times.extend([times[-1]] * (-len(times) % patch_size))
+            timestamps = [(times[i] + times[i + patch_size - 1]) / 2 for i in range(0, len(times), patch_size)]
+        return "".join(f"<{time:.1f} seconds>{frame}" for time in timestamps)
 
     def _get_num_multimodal_tokens(self, image_sizes=None, video_sizes=None, **kwargs):
         """
         Computes the number of placeholder tokens needed for multimodal inputs with the given sizes.
         """
+        merged_kwargs = self._merge_kwargs(**kwargs)
         vision_data = {}
         if image_sizes is not None:
-            images_kwargs = {**kwargs, **kwargs.get("images_kwargs", {})}
-            merge_size = images_kwargs.get("merge_size") or self.image_processor.merge_size
+            images_kwargs = self.image_processor._merge_and_standardize_kwargs(**merged_kwargs["images_kwargs"])
+            merge_size = images_kwargs["merge_size"]
             grids = [
                 self.image_processor.get_number_of_image_patches(height, width, images_kwargs)
                 for height, width in image_sizes
@@ -65,8 +85,8 @@ class HYV4VLProcessor(ProcessorMixin):
             vision_data["num_image_patches"] = [grid_h * grid_w for grid_h, grid_w in grids]
             vision_data["num_image_tokens"] = [self._num_frame_tokens(*grid, merge_size) for grid in grids]
         if video_sizes is not None:
-            videos_kwargs = {**kwargs, **kwargs.get("videos_kwargs", {})}
-            merge_size = videos_kwargs.get("merge_size") or self.video_processor.merge_size
+            videos_kwargs = self.video_processor._merge_and_standardize_kwargs(**merged_kwargs["videos_kwargs"])
+            merge_size = videos_kwargs["merge_size"]
             num_video_tokens = []
             for num_frames, height, width in video_sizes:
                 _, grid_t, grid_h, grid_w = self.video_processor.get_num_of_video_patches(
@@ -111,6 +131,11 @@ class HYV4VLProcessor(ProcessorMixin):
     def _num_frame_tokens(grid_h: int, grid_w: int, merge_size: int) -> int:
         # One extra newline token per merged row
         return (grid_h // merge_size) * (grid_w // merge_size + 1)
+
+    def _process_videos(self, videos, **kwargs):
+        # An explicit return_metadata=False controls the output, not the timing used in the prompt.
+        kwargs["return_metadata"] = self.videos_kwargs["return_metadata"]
+        return super()._process_videos(videos, **kwargs)
 
 
 __all__ = ["HYV4VLProcessor"]

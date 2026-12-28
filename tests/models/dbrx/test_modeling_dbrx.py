@@ -19,6 +19,7 @@ from transformers import is_torch_available
 from transformers.testing_utils import require_torch, slow
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -72,7 +73,7 @@ class DbrxModelTester(CausalLMModelTester):
 
 
 @require_torch
-class DbrxModelTest(CausalLMModelTest, unittest.TestCase):
+class DbrxModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = DbrxModelTester
 
     @slow

@@ -36,20 +36,19 @@ from ...utils import TransformersKwargs, auto_docstring, logging, torch_compilab
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import can_return_tuple, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
+from ..aria.modeling_aria import AriaCausalLMOutputWithPast, AriaModelOutputWithPast
 from ..auto import AutoModel
 from ..clip.modeling_clip import CLIPMLP
 from ..deepseek_v3.modeling_deepseek_v3 import DeepseekV3Experts
+from ..gemma.modeling_gemma import GemmaRMSNorm
 from ..minimax_m2.modeling_minimax_m2 import MiniMaxM2TopKRouter
 from ..muse_glimmer.configuration_muse_glimmer import MuseGlimmerConfig, MuseGlimmerTextConfig, MuseGlimmerVisionConfig
 from ..muse_glimmer.modeling_muse_glimmer import (
-    MuseGlimmerCausalLMOutputWithPast,
     MuseGlimmerForConditionalGeneration,
     MuseGlimmerModel,
-    MuseGlimmerModelOutputWithPast,
     MuseGlimmerPreTrainedModel,
     MuseGlimmerRMSNorm,
     MuseGlimmerTextAttention,
-    MuseGlimmerTextCenteredRMSNorm,
     MuseGlimmerTextDecoderLayer,
     MuseGlimmerTextMLP,
     MuseGlimmerTextModel,
@@ -276,33 +275,39 @@ class MuseSparkProcessor(MuseGlimmerProcessor):
         return self.audio_start_token + self.audio_token * num_audio_tokens + self.audio_end_token
 
 
-class MuseSparkModelOutputWithPast(MuseGlimmerModelOutputWithPast):
-    router_logits: tuple[torch.Tensor] | None = None
+class MuseSparkModelOutputWithPast(AriaModelOutputWithPast):
+    pass
 
 
-class MuseSparkCausalLMOutputWithPast(MuseGlimmerCausalLMOutputWithPast):
-    router_logits: tuple[torch.Tensor] | None = None
+class MuseSparkCausalLMOutputWithPast(AriaCausalLMOutputWithPast):
+    pass
 
 
 class MuseSparkRMSNorm(MuseGlimmerRMSNorm):
     pass
 
 
-class MuseSparkTextCenteredRMSNorm(MuseGlimmerTextCenteredRMSNorm):
-    def forward(self, x):
-        output = self._norm(x.float())
+class MuseSparkTextCenteredRMSNorm(GemmaRMSNorm):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
         # (x * w).to(bfloat16) instead of x.to(bfloat16) * w
         # See https://github.com/huggingface/transformers/pull/29402
-        output = output * (1.0 + self.weight).float()
-        return output.type_as(x)
+        hidden_states = hidden_states * (1.0 + self.weight).float()
+        return hidden_states.to(input_dtype)
 
 
-class MuseSparkTextInputScaledRMSNorm(MuseGlimmerTextCenteredRMSNorm):
-    def forward(self, x):
+class MuseSparkTextInputScaledRMSNorm(GemmaRMSNorm):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
         # Different order from MuseSparkTextCenteredRMSNorm: first scale, then normalize.
-        output = x.float() * (1.0 + self.weight).float()
-        output = self._norm(output.type_as(x).float())  # round with fp32->bf16->f32 before norm
-        return output.type_as(x)
+        hidden_states = hidden_states.to(torch.float32) * (1.0 + self.weight).float()
+        hidden_states = hidden_states.to(input_dtype).to(torch.float32)  # round with fp32->bf16->f32 before norm
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
+        return hidden_states.to(input_dtype)
 
 
 class MuseSparkTextMLP(MuseGlimmerTextMLP):
@@ -316,13 +321,14 @@ class MuseSparkTopkRouter(MiniMaxM2TopKRouter):
         super().__init__(config)
         self.output_multiplier = config.output_multiplier
         self.scoring_function = ACT2FN["sigmoid"]
-        self.e_score_correction_bias = nn.Buffer(torch.zeros(self.num_experts))
+        self.e_score_correction_bias = nn.Buffer(torch.zeros(self.num_experts, dtype=torch.float32))
         self.norm_topk_prob_eps = 1e-15
         self.routed_scaling_factor = config.routed_scaling_factor
+        self.weight = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, dtype=torch.float32))
 
     def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         hidden_states = hidden_states.view(-1, self.hidden_dim)
-        # Different from MiniMaxM2: convert to float32 before linear projection and scale by output multiplier.
+        # Different from MiniMaxM2: scale by output multiplier.
         router_logits = F.linear(hidden_states.type(torch.float32), self.weight.type(torch.float32))
         router_logits = router_logits * self.output_multiplier
         routing_weights = self.scoring_function(router_logits)
@@ -364,11 +370,14 @@ class MuseSparkExperts(DeepseekV3Experts):
             current_hidden_states = self.act_fn(gate) * up
             current_hidden_states = nn.functional.linear(current_hidden_states, self.down_proj[expert_idx])
             # Different from DeepseekV3 which has no post expert norm
-            current_hidden_states = self.post_expert_norm(current_hidden_states)
+            current_hidden_states = self._apply_post_expert_norm(current_hidden_states, expert_idx)
             current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
             final_hidden_states.index_add_(0, token_idx, current_hidden_states.to(final_hidden_states.dtype))
 
         return final_hidden_states
+
+    def _apply_post_expert_norm(self, proj_out: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
+        return self.post_expert_norm(proj_out)
 
 
 class MuseSparkMoE(nn.Module):
@@ -467,9 +476,9 @@ class MuseSparkTextDecoderLayer(MuseGlimmerTextDecoderLayer):
         self.post_attention_layernorm = MuseSparkRMSNorm(
             config.hidden_size, eps=config.post_norm_eps, with_scale=False
         )
-        self.post_attention_residual_gate = MuseSparkResidualGate(config)
+        self.post_attention_residual_gate = MuseSparkResidualGate(config).to(dtype=torch.float32)
         self.post_feedforward_layernorm = MuseSparkTextInputScaledRMSNorm(config.hidden_size, eps=config.post_norm_eps)
-        self.post_feedforward_residual_gate = MuseSparkResidualGate(config)
+        self.post_feedforward_residual_gate = MuseSparkResidualGate(config).to(dtype=torch.float32)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -919,13 +928,7 @@ class MuseSparkModel(MuseGlimmerModel):
             use_cache=use_cache,
             **kwargs,
         )
-        return MuseSparkModelOutputWithPast(
-            last_hidden_state=outputs.last_hidden_state,
-            cache=outputs.cache,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            router_logits=outputs.router_logits,
-        )
+        return MuseSparkModelOutputWithPast(**outputs, image_outputs=mm_encoder_outputs.get("image"))
 
 
 class MuseSparkForConditionalGeneration(MuseGlimmerForConditionalGeneration):
@@ -1044,7 +1047,7 @@ class MuseSparkForConditionalGeneration(MuseGlimmerForConditionalGeneration):
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            image_hidden_states=outputs.image_hidden_states,
+            image_outputs=outputs.image_outputs,
             router_logits=outputs.router_logits,
         )
 

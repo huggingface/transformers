@@ -232,8 +232,6 @@ class RTDetrResNetPreTrainedModel(ResNetPreTrainedModel):
     config: RTDetrResNetConfig
     # Keep "resnet" for checkpoint BC (weight keys under resnet.*)
     base_model_prefix = "resnet"
-    main_input_name = "pixel_values"
-    input_modalities = ("image",)
     _no_split_modules = ["RTDetrResNetConvLayer", "RTDetrResNetShortCut"]
 
 

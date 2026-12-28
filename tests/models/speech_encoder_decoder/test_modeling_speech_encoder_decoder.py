@@ -24,7 +24,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 
-from ...test_modeling_common import floats_tensor, ids_tensor, random_attention_mask
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ..bert.test_modeling_bert import BertModelTester
 from ..speech_to_text.test_modeling_speech_to_text import Speech2TextModelTester
 from ..wav2vec2.test_modeling_wav2vec2 import Wav2Vec2ModelTester

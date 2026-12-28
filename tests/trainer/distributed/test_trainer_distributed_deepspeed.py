@@ -32,6 +32,7 @@ import datasets
 from parameterized import parameterized
 
 from transformers import (
+    AutoConfig,
     AutoModel,
     AutoModelForCausalLM,
     LlamaConfig,
@@ -89,6 +90,7 @@ set_seed(42)
 T5_TINY = "patrickvonplaten/t5-tiny-random"
 GPT2_TINY = "sshleifer/tiny-gpt2"
 GPTJ_TINY = "hf-internal-testing/tiny-random-gptj"
+GEMMA3_TINY = "hf-internal-testing/tiny-random-Gemma3ForConditionalGeneration"
 
 # Accelerate config paths
 DS_ZERO2_CONFIG_FILE = os.path.join(CONFIGS_DIR, "deepspeed_zero2.yaml")
@@ -1130,9 +1132,10 @@ class TestTrainerDistributedDeepSpeedCommon(DeepSpeedCommandsMixin, TrainerDistr
         # ZeRO inference only works with ZeRO-3
         self.check_eval(config_file=DS_CONFIGS[ZERO3])
 
-    def test_alst_ulysses_sp(self):
-        """Test that ALST/Ulysses sequence parallelism produces the same losses as without it."""
-        sp_config = os.path.join(CONFIGS_DIR, "deepspeed_zero2_sp.yaml")
+    @parameterized.expand(stages, name_func=_parameterized_custom_name_func)
+    def test_alst_ulysses_sp(self, stage):
+        """Test that ALST/Ulysses sequence parallelism produces the same losses and gradients as without it."""
+        sp_config = os.path.join(CONFIGS_DIR, f"deepspeed_{stage}_sp.yaml")
         common_args = [
             "--max_steps",
             "10",
@@ -1148,11 +1151,14 @@ class TestTrainerDistributedDeepSpeedCommon(DeepSpeedCommandsMixin, TrainerDistr
             "sdpa",
             "--pad_to_multiple_of",
             "4",
+            "--model_dtype",
+            "fp32",
         ]
 
         # Step 1: Run with SP enabled
         sp_yes_dir = self.get_auto_remove_tmp_dir()
         sp_yes_losses = os.path.join(sp_yes_dir, "losses.json")
+        sp_yes_grad_norms = os.path.join(sp_yes_dir, "grad_norms.json")
         sp_yes_eval = os.path.join(sp_yes_dir, "eval_metrics.json")
         cmd = self.get_accelerate_cmd(
             TRAIN_SCRIPT,
@@ -1165,37 +1171,46 @@ class TestTrainerDistributedDeepSpeedCommon(DeepSpeedCommandsMixin, TrainerDistr
                 "1",
                 "--loss_output_file",
                 sp_yes_losses,
+                "--grad_norm_output_file",
+                sp_yes_grad_norms,
                 "--eval_output_file",
                 sp_yes_eval,
             ],
         )
         execute_subprocess_async(cmd, env=self.get_env())
 
-        # Step 2: Run without SP
+        # Step 2: Run without SP on a single process, which trains on the same batches as the SP group
         sp_no_dir = self.get_auto_remove_tmp_dir()
         sp_no_losses = os.path.join(sp_no_dir, "losses.json")
+        sp_no_grad_norms = os.path.join(sp_no_dir, "grad_norms.json")
         cmd = self.get_accelerate_cmd(
             TRAIN_SCRIPT,
-            config_file=DS_CONFIGS[ZERO2],
+            config_file=DS_CONFIGS[stage],
+            num_processes=1,
             script_args=common_args
             + [
                 "--output_dir",
                 sp_no_dir,
                 "--loss_output_file",
                 sp_no_losses,
+                "--grad_norm_output_file",
+                sp_no_grad_norms,
             ],
         )
         execute_subprocess_async(cmd, env=self.get_env())
 
-        # Compare losses — SP splits sequences across GPUs so expect some numerical divergence
-        sp_yes_losses_data = read_json_file(sp_yes_losses)
-        sp_no_losses_data = read_json_file(sp_no_losses)
-        self.assertEqual(len(sp_yes_losses_data), len(sp_no_losses_data))
+        # Compare losses and gradient norms
         torch.testing.assert_close(
-            torch.tensor(sp_yes_losses_data),
-            torch.tensor(sp_no_losses_data),
-            atol=0.5,
-            rtol=0.05,
+            torch.tensor(read_json_file(sp_yes_losses)),
+            torch.tensor(read_json_file(sp_no_losses)),
+            rtol=1e-3,
+            atol=1e-4,
+        )
+        torch.testing.assert_close(
+            torch.tensor(read_json_file(sp_yes_grad_norms)),
+            torch.tensor(read_json_file(sp_no_grad_norms)),
+            rtol=1e-3,
+            atol=1e-4,
         )
 
         # Eval should succeed even though eval sequences are not divisible by sp_size,
@@ -1356,6 +1371,54 @@ class TestNonTrainerIntegrationDeepSpeed(TestCasePlus):
                 f"baseline_std={baseline_std:.6f}, zero3_std={zero3_std:.6f}, ratio={ratio:.4f}"
             ),
         )
+
+    def test_from_config_zero3_composite_model(self):
+        # test that a composite model is initialized under zero3. The `_init_weights` of its vision tower initializes
+        # the parameters of child modules, which fails on the empty partitioned shards if they are not gathered
+        import deepspeed
+
+        ds_config = self._get_zero3_ds_config()
+
+        with mockenv_context(**self.dist_env_1_gpu):
+            dschf = HfDeepSpeedConfig(ds_config)  # noqa: F841 — prevent GC of weak-ref config
+            config = AutoConfig.from_pretrained(GEMMA3_TINY)
+            model = AutoModel.from_config(config)
+
+            embeddings = model.get_input_embeddings()
+            with deepspeed.zero.GatheredParameters(embeddings.weight, modifier_rank=None):
+                self.assertEqual(embeddings.weight.shape[0], config.get_text_config().vocab_size)
+
+    def test_from_config_zero3_nested_child_parameters_init(self):
+        # `_init_weights` can initialize a parameter several modules below the one it is called on (here
+        # `module.cross_attention_layer.mlp.fc2.weight` for the VJEPA2 pooler). If that parameter is not gathered,
+        # the init runs on an empty shard and is silently lost
+        import deepspeed
+
+        from transformers import VJEPA2Config, VJEPA2ForVideoClassification
+
+        config = VJEPA2Config(
+            patch_size=8,
+            crop_size=32,
+            frames_per_clip=4,
+            hidden_size=64,
+            num_attention_heads=4,
+            num_hidden_layers=2,
+            pred_hidden_size=32,
+            pred_num_attention_heads=4,
+            pred_num_hidden_layers=2,
+        )
+        baseline_model = VJEPA2ForVideoClassification._from_config(config)
+        baseline_std = baseline_model.pooler.cross_attention_layer.mlp.fc2.weight.std().item()
+
+        dschf = HfDeepSpeedConfig(self._get_zero3_ds_config())  # noqa: F841 — prevent GC of weak-ref config
+        with mockenv_context(**self.dist_env_1_gpu):
+            model = VJEPA2ForVideoClassification._from_config(config)
+
+        param = model.pooler.cross_attention_layer.mlp.fc2.weight
+        with deepspeed.zero.GatheredParameters(param, modifier_rank=None):
+            zero3_std = param.data.float().std().item()
+
+        self.assertAlmostEqual(zero3_std / baseline_std, 1.0, delta=0.3)
 
     def test_init_zero3_missing_params(self):
         # test that zero.Init() for missing parameters works correctly under zero3
