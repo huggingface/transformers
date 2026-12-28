@@ -586,8 +586,6 @@ class TestTrainerDistributedFSDPCommon(
             script_args=["--output_dir", output_dir, "--expected_cp_size", str(cp_size)],
         )
         execute_subprocess_async(cmd, env=self.get_env())
-        with open(os.path.join(output_dir, "prediction_checks.json"), encoding="utf-8") as result_file:
-            self.assertEqual(json.load(result_file)["cp_size"], cp_size)
 
     def test_cp_equivalence(self):
         """Test that CP produces the same losses as without CP."""

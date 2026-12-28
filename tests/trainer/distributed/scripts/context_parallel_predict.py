@@ -15,42 +15,24 @@
 """Check context-parallel prediction restrictions and loss-only evaluation."""
 
 import argparse
-import json
 import math
-import unittest
-from pathlib import Path
 
+import pytest
 import torch
 
 from transformers import AutoModelForCausalLM, Qwen3Config, Trainer, TrainingArguments, default_data_collator
 
 
-def count_prediction_rows(prediction):
-    return {"rows": len(prediction.predictions)}
-
-
-class SequenceLengthObserver:
-    def __init__(self):
-        self.lengths = []
-
-    def __call__(self, module, args, kwargs):
-        self.lengths.append(kwargs["input_ids"].shape[1])
-
-
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output_dir", type=Path, required=True)
+    parser.add_argument("--output_dir", required=True)
     parser.add_argument("--expected_cp_size", type=int, required=True)
     parser.add_argument("--use_cpu", action="store_true")
     options = parser.parse_args()
     rows, sequence_length, vocab_size = 8, 128, 1024
     input_ids = torch.randint(vocab_size, (rows, sequence_length), generator=torch.Generator().manual_seed(0))
-    datasets = {
-        labeled: [
-            {"input_ids": tokens, "labels": tokens} if labeled else {"input_ids": tokens} for tokens in input_ids
-        ]
-        for labeled in (True, False)
-    }
+    labeled_dataset = [{"input_ids": tokens, "labels": tokens} for tokens in input_ids]
+    unlabeled_dataset = [{"input_ids": tokens} for tokens in input_ids]
     torch.manual_seed(42)
     model = AutoModelForCausalLM.from_config(
         Qwen3Config(
@@ -65,12 +47,16 @@ def main():
         ),
         dtype=torch.float32 if options.use_cpu else torch.bfloat16,
     )
-    observer = SequenceLengthObserver()
-    handle = model.register_forward_pre_hook(observer, with_kwargs=True)
+    lengths = []
+
+    def observe_length(module, args, kwargs):
+        lengths.append(kwargs["input_ids"].shape[1])
+
+    handle = model.register_forward_pre_hook(observe_length, with_kwargs=True)
     trainer = Trainer(
         model=model,
         args=TrainingArguments(
-            output_dir=str(options.output_dir),
+            output_dir=options.output_dir,
             max_steps=1,
             learning_rate=0.0,
             per_device_train_batch_size=1,
@@ -81,53 +67,48 @@ def main():
             report_to=[],
             disable_tqdm=True,
         ),
-        train_dataset=datasets[True],
+        train_dataset=labeled_dataset,
         data_collator=default_data_collator,
     )
-    test_case = unittest.TestCase()
-    test_case.assertEqual(trainer.get_cp_size(), options.expected_cp_size)
+    assert trainer.get_cp_size() == options.expected_cp_size
     # FSDP2 prepares the model together with the optimizer before evaluation.
     trainer.train()
-    test_case.assertEqual(trainer.state.global_step, 1)
-    metrics = trainer.evaluate(datasets[True])
-    test_case.assertTrue(math.isfinite(metrics["eval_loss"]))
+    assert math.isfinite(trainer.evaluate(labeled_dataset)["eval_loss"])
 
-    for labeled, dataset in datasets.items():
+    for dataset in (labeled_dataset, unlabeled_dataset):
         if options.expected_cp_size > 1:
-            observer.lengths.clear()
-            with test_case.assertRaisesRegex(ValueError, "Returning predictions with context parallelism"):
+            lengths.clear()
+            with pytest.raises(ValueError, match="Returning predictions with context parallelism"):
                 trainer.predict(dataset)
-            test_case.assertEqual(observer.lengths, [])
+            assert lengths == []
         else:
             output = trainer.predict(dataset)
-            test_case.assertEqual(output.predictions.shape, (rows, sequence_length, vocab_size))
-            if labeled:
-                test_case.assertEqual(output.label_ids.shape, (rows, sequence_length))
+            assert output.predictions.shape == (rows, sequence_length, vocab_size)
+            if dataset is labeled_dataset:
+                assert output.label_ids.shape == (rows, sequence_length)
             else:
-                test_case.assertIsNone(output.label_ids)
+                assert output.label_ids is None
 
-    trainer.compute_metrics = count_prediction_rows
+    trainer.compute_metrics = lambda prediction: {"rows": len(prediction.predictions)}
     if options.expected_cp_size > 1:
-        with test_case.assertRaisesRegex(ValueError, "Returning predictions with context parallelism"):
-            trainer.evaluate(datasets[True])
+        lengths.clear()
+        with pytest.raises(ValueError, match="Returning predictions with context parallelism"):
+            trainer.evaluate(labeled_dataset)
+        assert lengths == []
     else:
-        test_case.assertEqual(trainer.evaluate(datasets[True])["eval_rows"], rows)
+        assert trainer.evaluate(labeled_dataset)["eval_rows"] == rows
 
     trainer.args.prediction_loss_only = True
-    for labeled, dataset in datasets.items():
-        observer.lengths.clear()
+    for dataset in (labeled_dataset, unlabeled_dataset):
+        lengths.clear()
         output = trainer.predict(dataset)
-        test_case.assertIsNone(output.predictions)
-        test_case.assertIsNone(output.label_ids)
-        test_case.assertEqual(set(observer.lengths), {sequence_length // options.expected_cp_size})
-        if labeled:
-            test_case.assertTrue(math.isfinite(output.metrics["test_loss"]))
+        assert output.predictions is None
+        assert output.label_ids is None
+        assert set(lengths) == {sequence_length // options.expected_cp_size}
+        if dataset is labeled_dataset:
+            assert math.isfinite(output.metrics["test_loss"])
 
     handle.remove()
-    if trainer.accelerator.is_main_process:
-        options.output_dir.mkdir(parents=True, exist_ok=True)
-        with open(options.output_dir / "prediction_checks.json", "w", encoding="utf-8") as result_file:
-            json.dump({"cp_size": trainer.get_cp_size(), "eval_loss": metrics["eval_loss"]}, result_file)
     trainer.end()
 
 

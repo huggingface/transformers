@@ -2794,6 +2794,13 @@ class Trainer:
 
     # ---- Evaluation & Prediction ----
 
+    def _validate_cp_predictions(self, prediction_loss_only: bool) -> None:
+        if not prediction_loss_only and self.get_cp_size() > 1:
+            raise ValueError(
+                "Returning predictions with context parallelism is not supported. "
+                "Set `prediction_loss_only=True` to evaluate loss only."
+            )
+
     def evaluate(
         self,
         eval_dataset: Dataset | dict[str, Dataset] | None = None,
@@ -2850,6 +2857,10 @@ class Trainer:
                 )
                 metrics.update(dataset_metrics)
             return metrics
+
+        # Reject unsupported predictions before starting the memory monitor thread.
+        if self.compute_metrics is not None:
+            self._validate_cp_predictions(self.args.prediction_loss_only)
 
         # memory metrics - must set up as early as possible
         self._memory_tracker.start()
@@ -2909,12 +2920,8 @@ class Trainer:
         args = self.args
 
         prediction_loss_only = prediction_loss_only if prediction_loss_only is not None else args.prediction_loss_only
-
-        if self.get_cp_size() > 1 and not prediction_loss_only:
-            raise ValueError(
-                "Returning predictions with context parallelism is not supported. "
-                "Set `prediction_loss_only=True` to evaluate loss only."
-            )
+        # The loop can also be called directly.
+        self._validate_cp_predictions(prediction_loss_only)
 
         # if eval is called w/o train, handle model prep here
         if self.is_deepspeed_enabled and self.deepspeed is None:
@@ -3162,6 +3169,8 @@ class Trainer:
             - metrics (`dict[str, float]`, *optional*): The potential dictionary of metrics (if the dataset contained
               labels).
         """
+        self._validate_cp_predictions(self.args.prediction_loss_only)
+
         # memory metrics - must set up as early as possible
         self._memory_tracker.start()
 
