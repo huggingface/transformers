@@ -29,9 +29,10 @@ from transformers import (
 from transformers.testing_utils import Expectations, cleanup, require_torch, slow, torch_device
 from transformers.utils import is_torch_available
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 

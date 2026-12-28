@@ -19,9 +19,10 @@ import unittest
 from transformers import is_torch_available
 from transformers.testing_utils import require_torch, slow, torch_device
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -84,7 +85,12 @@ class SplinterModelTester(ModelTesterConfigMixin):
             end_positions = ids_tensor([self.batch_size, self.num_questions], self.type_sequence_label_size)
             question_positions = ids_tensor([self.batch_size, self.num_questions], self.num_labels)
 
-        config = SplinterConfig(
+        config = self.get_config()
+
+        return (config, input_ids, token_type_ids, input_mask, start_positions, end_positions, question_positions)
+
+    def get_config(self):
+        return SplinterConfig(
             vocab_size=self.vocab_size,
             hidden_size=self.hidden_size,
             num_hidden_layers=self.num_hidden_layers,
@@ -99,8 +105,6 @@ class SplinterModelTester(ModelTesterConfigMixin):
             initializer_range=self.initializer_range,
             question_token_id=self.question_token_id,
         )
-
-        return (config, input_ids, token_type_ids, input_mask, start_positions, end_positions, question_positions)
 
     def create_and_check_model(
         self,

@@ -52,12 +52,15 @@ class MiniCPMV2_6VisionConfig(Idefics2VisionConfig):
 @strict
 class MiniCPMV2_6Config(MiniCPMV2_5Config):
     r"""
-    resampler_n_latents (`int`, *optional*, defaults to 64):
+    resampler_num_latents (`int`, *optional*, defaults to 64):
         Number of learned latent queries of the resampler, i.e. the number of tokens each image slice becomes.
-    resampler_n_heads (`int`, *optional*, defaults to 28):
+    resampler_num_heads (`int`, *optional*, defaults to 28):
         Number of attention heads of the resampler's cross-attention.
+    resampler_rope_theta (`float`, *optional*, defaults to 10000.0):
+        Base period of the resampler's 2D sin-cos position embedding. Kept apart from `rope_parameters`: the
+        checkpoints also store the language model's `rope_theta` at the top level of their config.
     image_token_id (`int`, *optional*, defaults to 128244):
-        Token id of the image placeholder (`<unk>`), repeated `resampler_n_latents` times per image slice.
+        Token id of the image placeholder (`<unk>`), repeated `resampler_num_latents` times per image slice.
 
     Example:
 
@@ -91,8 +94,8 @@ class MiniCPMV2_6Config(MiniCPMV2_5Config):
         ),
     }
 
-    resampler_n_latents: int = 64
-    resampler_n_heads: int = 28
+    resampler_num_latents: int = 64
+    resampler_num_heads: int = 28
     image_token_id: int = 128244
 
     def __post_init__(self, **kwargs):
@@ -147,7 +150,9 @@ class MiniCPMV2_6VisionTransformer(Idefics2VisionTransformer):
 
 class MiniCPMV2_6Model(MiniCPMV2_5Model):
     @can_return_tuple
-    @auto_docstring(custom_intro="Encodes image slices and resamples each one to `config.resampler_n_latents` tokens.")
+    @auto_docstring(
+        custom_intro="Encodes image slices and resamples each one to `config.resampler_num_latents` tokens."
+    )
     def get_image_features(
         self,
         pixel_values: torch.Tensor,

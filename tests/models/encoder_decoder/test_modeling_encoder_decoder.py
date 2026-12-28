@@ -26,7 +26,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 
-from ...test_modeling_common import ids_tensor
+from ..._helpers import ids_tensor
 from ..bart.test_modeling_bart import BartStandaloneDecoderModelTester
 from ..bert.test_modeling_bert import BertModelTester
 from ..bert_generation.test_modeling_bert_generation import BertGenerationEncoderTester

@@ -75,12 +75,6 @@ class GlmAsrForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
     model_tester_class = GlmAsrModelTester
     pipeline_model_mapping = {"audio-text-to-text": GlmAsrForConditionalGeneration} if is_torch_available() else {}
 
-    @unittest.skip(
-        reason="This test does not apply to GlmAsr since inputs_embeds corresponding to audio tokens are replaced when input features are provided."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
-
 
 @require_torch
 class GlmAsrForConditionalGenerationIntegrationTest(unittest.TestCase):

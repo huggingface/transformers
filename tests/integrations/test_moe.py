@@ -25,9 +25,16 @@ from unittest.mock import patch
 
 import torch
 
+from transformers import Qwen3MoeConfig
 from transformers.activations import ACT2FN
-from transformers.integrations.moe import batched_mm_experts_forward, grouped_mm_experts_forward
-from transformers.testing_utils import require_torch, torch_device
+from transformers.integrations.moe import (
+    _DEVICE_STRATEGIES,
+    batched_mm_experts_forward,
+    get_best_experts_implementation,
+    grouped_mm_experts_forward,
+)
+from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeExperts
+from transformers.testing_utils import require_torch, require_torch_gpu, torch_device
 
 
 def make_experts(num_experts, hidden, inter, is_expert_parallel):
@@ -148,3 +155,79 @@ class GroupedMmFallbackCompileTest(unittest.TestCase):
         # Unused experts should have zero gradients
         for grad in compiled_results[2:]:
             self.assertTrue(torch.all(grad[1::2] == 0))
+
+    @require_torch_gpu
+    def test_forward_backward_reduce_overhead(self):
+        tensors = [self.hidden_states, self.experts.gate_up_proj, self.experts.down_proj]
+
+        def run(fn, top_k_index):
+            for tensor in tensors:
+                tensor.grad = None
+            output = fn(self.experts, self.hidden_states, top_k_index, self.top_k_weights)
+            output.square().sum().backward()
+            return [output.detach().clone()] + [tensor.grad.clone() for tensor in tensors]
+
+        routings = [self.top_k_index, self.top_k_index.flip(-1), (self.top_k_index + 1) % NUM_EXPERTS]
+        compiled = torch.compile(grouped_mm_experts_forward, mode="reduce-overhead")
+        for top_k_index in routings * 2:
+            expected = run(grouped_mm_experts_forward, top_k_index)
+            torch.testing.assert_close(run(compiled, top_k_index), expected, rtol=1e-4, atol=1e-4)
+
+
+@require_torch
+class AutoExpertsTest(unittest.TestCase):
+    """`experts_implementation="auto"` runs `batched_mm` only where its few kernel launches outweigh copying the
+    selected experts' weights."""
+
+    def setUp(self):
+        # The strategies cache each device's properties, which some tests patch
+        for strategy in _DEVICE_STRATEGIES.values():
+            strategy.cache_clear()
+            self.addCleanup(strategy.cache_clear)
+
+    def best(self, device, num_tokens, hidden_size=16, intermediate_size=32, num_experts=8, dtype=torch.bfloat16):
+        config = Qwen3MoeConfig(
+            hidden_size=hidden_size,
+            moe_intermediate_size=intermediate_size,
+            num_experts=num_experts,
+            num_experts_per_tok=2,
+        )
+        with torch.device(device):
+            experts = Qwen3MoeExperts(config).to(dtype)
+            hidden_states = torch.zeros(num_tokens, hidden_size)
+            top_k_index = torch.zeros(num_tokens, 2, dtype=torch.long)
+        return get_best_experts_implementation(experts, hidden_states, top_k_index)
+
+    def test_cpu_runs_grouped_mm(self):
+        with torch.no_grad():
+            self.assertEqual(self.best("cpu", num_tokens=1), "grouped_mm")
+
+    @require_torch_gpu
+    def test_gradients_run_grouped_mm(self):
+        # `batched_mm`'s backward would keep the copied weights
+        self.assertEqual(self.best("cuda", num_tokens=1), "grouped_mm")
+
+    @require_torch_gpu
+    def test_capture_runs_batched_mm_when_grouped_mm_syncs(self):
+        # torch's grouped matmul syncs on float32 weights on every GPU, which a CUDA graph can't capture: even with
+        # gradients, only `batched_mm` can run
+        with patch("transformers.integrations.moe.is_cuda_stream_capturing", return_value=True):
+            self.assertEqual(self.best("cuda", num_tokens=4, dtype=torch.float32), "batched_mm")
+
+    def test_xpu_decode_runs_batched_mm(self):
+        # XPU reports its memory clock in MHz: read as kHz, the bandwidth would be 1000x too low to ever copy experts
+        properties = types.SimpleNamespace(memory_clock_rate=2375, memory_bus_width=192)
+        with (
+            patch("transformers.integrations.moe.get_device_type", return_value="xpu"),
+            patch("torch.xpu.get_device_properties", return_value=properties),
+            torch.no_grad(),
+        ):
+            best = self.best("meta", num_tokens=1, hidden_size=1024, intermediate_size=512, num_experts=64)
+        self.assertEqual(best, "batched_mm")
+
+    @require_torch_gpu
+    def test_large_experts_run_grouped_mm(self):
+        # Mixtral-8x7B-sized experts (352 MB each in bf16): at 16 tokens, `batched_mm` would copy ~11 GB per layer
+        with torch.no_grad():
+            best = self.best("cuda", num_tokens=16, hidden_size=4096, intermediate_size=14336, num_experts=2)
+        self.assertEqual(best, "grouped_mm")

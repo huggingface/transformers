@@ -266,10 +266,11 @@ def causal_conv1d_fn(
     weight: nn.Parameter,
     bias: nn.Parameter | None = None,
     activation: str | None = None,
+    dilation: int = 1,
     **kwargs,
 ):
     _, hidden_size, seq_len = hidden_states.shape
-    padding = weight.shape[-1] - 1
+    padding = (weight.shape[-1] - 1) * dilation
 
     out = F.conv1d(
         hidden_states.to(weight.dtype),
@@ -277,6 +278,7 @@ def causal_conv1d_fn(
         bias=bias,
         padding=padding,
         groups=hidden_size,
+        dilation=dilation,
     )[:, :, :seq_len]
     if activation is not None:
         out = ACT2FN[activation](out)
@@ -323,6 +325,7 @@ def causal_conv1d_forward(
 
     # Single-token cached decode: the fused per-step kernel updates the conv state in-place.
     if conv_state is not None and seq_len == 1 and not cache.is_recording_past(layer_idx):
+        cache.increase_count(layer_idx, state_idx)
         return causal_conv1d_update(hidden_states, conv_state, weight, conv1d.bias, activation=activation)
 
     if cache is not None:
@@ -393,6 +396,69 @@ class Inkling2ShortConvolution(nn.Module):
         return hidden_states.to(dtype=input_dtype)
 
 
+@use_kernel_forward_from_hub("dynamic_causal_conv1d_update")
+def dynamic_causal_conv1d_update(
+    hidden_states: torch.Tensor,
+    static_weight: torch.Tensor,
+    dynamic_weights: torch.Tensor,
+    **kwargs,
+) -> torch.Tensor:
+    batch_size, channels = hidden_states.shape[:2]
+    num_heads, kernel_size = dynamic_weights.shape[-2:]
+    weights = static_weight.float().T.view(num_heads, -1, kernel_size) + dynamic_weights.float().unsqueeze(-2)
+
+    # The last `kernel_size` inputs end with the token, window[..., lag] is the token `lag` steps back
+    window = F.pad(hidden_states, (kernel_size - 1, 0))[..., -kernel_size:].flip(-1).float()
+    window = window.view(batch_size, 1, num_heads, -1, kernel_size)
+
+    return (window * weights).sum(-1).view(batch_size, 1, channels)
+
+
+@use_kernel_forward_from_hub("dynamic_causal_conv1d_fn")
+def dynamic_causal_conv1d_fn(
+    hidden_states: torch.Tensor,
+    static_weight: torch.Tensor,
+    dynamic_weights: torch.Tensor,
+    **kwargs,
+) -> torch.Tensor:
+    batch_size, channels = hidden_states.shape[:2]
+    seq_len, num_heads, kernel_size = dynamic_weights.shape[1:]
+    weights = static_weight.float().T.view(num_heads, -1, kernel_size) + dynamic_weights.float().unsqueeze(-2)
+
+    # `hidden_states` may start with a conv state, windows[..., lag] is the token `lag` steps back
+    context = F.pad(hidden_states, (kernel_size - 1, 0))[..., -(seq_len + kernel_size - 1) :]
+    windows = context.unfold(-1, kernel_size, 1).flip(-1).transpose(1, 2)
+    windows = windows.reshape(*weights.shape)
+
+    return (windows * weights).sum(-1).reshape(batch_size, seq_len, channels)
+
+
+@use_kernel_forward_from_hub("dynamic_causal_conv1d_forward")
+def dynamic_causal_conv1d_forward(
+    hidden_states: torch.Tensor,
+    static_weight: torch.Tensor,
+    dynamic_weights: torch.Tensor,
+    cache: Cache | None,
+    layer_idx: int,
+    state_idx: int = 0,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    seq_len = hidden_states.shape[1]
+    kernel_size = dynamic_weights.shape[-1]
+    has_previous_state = cache is not None and cache.get_conv_state(layer_idx, state_idx=state_idx) is not None
+
+    context = hidden_states.transpose(1, 2)
+    if cache is not None:
+        context = cache.update_conv_state(context, layer_idx, state_idx=state_idx, conv_kernel_size=kernel_size)
+
+    # Single-token cached decode
+    if has_previous_state and seq_len == 1:
+        return dynamic_causal_conv1d_update(context, static_weight, dynamic_weights, **kwargs)
+
+    return dynamic_causal_conv1d_fn(context, static_weight, dynamic_weights, **kwargs)
+
+
+@use_kernelized_func([dynamic_causal_conv1d_update, dynamic_causal_conv1d_forward, dynamic_causal_conv1d_fn])
 class Inkling2DynamicShortConvolution(nn.Module):
     """
     Short causal convolution whose taps are the sum of static per-channel weights and per-token weights projected from
@@ -427,30 +493,20 @@ class Inkling2DynamicShortConvolution(nn.Module):
         """
         input_dtype = hidden_states.dtype
         batch_size, seq_len, hidden_size = hidden_states.shape
-        dynamic_weights = self.weight_proj(dynamic_input).float()
-        dynamic_weights = dynamic_weights.view(batch_size, seq_len, self.num_heads, 1, self.conv_kernel_size)
-        weights = self.static_weight.float().T.view(self.num_heads, -1, self.conv_kernel_size) + dynamic_weights
+        dynamic_weights = self.weight_proj(dynamic_input).view(batch_size, seq_len, self.num_heads, -1)
 
         hidden_states = hidden_states.float()
         residual = hidden_states
-        context = apply_mask_to_padding_states(hidden_states, conv_mask).transpose(1, 2)
-        if cache is not None:
-            context = cache.update_conv_state(
-                context,
-                self.layer_idx + cache_offset,
-                state_idx=self.conv_idx,
-                conv_kernel_size=self.conv_kernel_size,
-            )
-        context = F.pad(context, (self.conv_kernel_size - 1, 0))[..., -(seq_len + self.conv_kernel_size - 1) :]
-        # windows[..., lag] is the token `lag` steps back
-        windows = context.unfold(-1, self.conv_kernel_size, 1).flip(-1).transpose(1, 2)
-        windows = windows.reshape(batch_size, seq_len, self.num_heads, -1, self.conv_kernel_size)
-        if (seq_idx := kwargs.get("seq_idx")) is not None:
-            seq_idx = seq_idx.to(windows.device)
-            context_seq_idx = torch.cat([seq_idx[:, :1].expand(-1, self.conv_kernel_size - 1), seq_idx], dim=1)
-            window_seq_idx = context_seq_idx.unfold(-1, self.conv_kernel_size, 1).flip(-1)
-            windows = windows * (window_seq_idx == seq_idx[..., None])[:, :, None, None, :]
-        hidden_states = (windows * weights).sum(-1).reshape(batch_size, seq_len, hidden_size)
+        hidden_states = apply_mask_to_padding_states(hidden_states, conv_mask)
+        hidden_states = dynamic_causal_conv1d_forward(
+            hidden_states,
+            self.static_weight,
+            dynamic_weights,
+            cache,
+            self.layer_idx + cache_offset,
+            state_idx=self.conv_idx,
+            **kwargs,
+        )
         hidden_states = (hidden_states + residual) / math.sqrt(2 * self.conv_kernel_size + 1)
         return hidden_states.to(input_dtype)
 
@@ -1044,9 +1100,7 @@ class Inkling2VisionRotaryEmbedding(nn.Module):
         self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
 
     @staticmethod
-    def compute_axial_rope_parameters(
-        config: Inkling2VisionConfig, device=None, **kwargs
-    ) -> tuple[torch.Tensor, float]:
+    def compute_axial_rope_parameters(config: Inkling2VisionConfig, **kwargs) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
         Args:
@@ -1062,10 +1116,10 @@ class Inkling2VisionRotaryEmbedding(nn.Module):
 
         attention_factor = 1.0  # Unused in this type of RoPE
         inv_freq = 1.0 / (base ** (torch.arange(0, spatial_dim, 2, dtype=torch.float) / spatial_dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
     def forward(self, x, position_ids):
-        # position_ids: (2, N) — row 0 = h coords, row 1 = w coords
+        # position_ids: (N, 2) — column 0 = h coords, column 1 = w coords
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
         cos = freqs.cos() * self.attention_scaling
         sin = freqs.sin() * self.attention_scaling
@@ -1365,7 +1419,10 @@ class Inkling2NormedEmbedding(nn.Embedding):
         return self.embed_norm(super().forward(input_ids))
 
 
-def get_relative_distance(inputs_embeds: torch.Tensor, cache: Cache | None, is_sliding: bool) -> torch.Tensor:
+@use_kernel_forward_from_hub("inkling2_relative_distance")
+def get_relative_distance(
+    inputs_embeds: torch.Tensor, cache: Cache | None, is_sliding: bool, **kwargs: Unpack[TransformersKwargs]
+) -> torch.Tensor:
     """
     Distance from each query position to each key position, of shape `(query_length, key_length)`, for the full or
     sliding attention layers. The sizes and offsets come from the same cache layer as for the attention masks.
@@ -1388,6 +1445,7 @@ def get_relative_distance(inputs_embeds: torch.Tensor, cache: Cache | None, is_s
 
 
 @auto_docstring
+@use_kernelized_func(get_relative_distance)
 class Inkling2TextModel(Inkling2PreTrainedModel):
     config: Inkling2TextConfig
 
@@ -1456,8 +1514,8 @@ class Inkling2TextModel(Inkling2PreTrainedModel):
                 "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
             }
         relative_distance_mapping = {
-            "full_attention": get_relative_distance(inputs_embeds, cache, is_sliding=False),
-            "sliding_attention": get_relative_distance(inputs_embeds, cache, is_sliding=True),
+            "full_attention": get_relative_distance(inputs_embeds, cache, is_sliding=False, **kwargs),
+            "sliding_attention": get_relative_distance(inputs_embeds, cache, is_sliding=True, **kwargs),
         }
 
         hidden_states = inputs_embeds
@@ -1626,7 +1684,7 @@ class Inkling2VisionModel(Inkling2PreTrainedModel):
         patch_index = torch.arange(num_patches) + torch.repeat_interleave(image_ids, patches_per_image)
         patch_index = patch_index.to(device, non_blocking=True)
 
-        pixel_values = pixel_values.to(self.embeddings.patch_embedding.weight.dtype)
+        pixel_values = pixel_values.to(self.dtype)
         hidden_states = self.embeddings(pixel_values, patch_grid_thw, patch_index, **kwargs)
         hidden_states = self.pre_layernorm(hidden_states)
 
@@ -1694,7 +1752,7 @@ class Inkling2Model(Inkling2PreTrainedModel):
         n_tokens = special_mask.sum()
         special_mask = special_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
         torch_compilable_check(
-            inputs_embeds[special_mask].numel() == features.numel(),
+            n_tokens * inputs_embeds.shape[-1] == features.numel(),
             f"Multimodal features and placeholder tokens do not match, tokens: {n_tokens}, features: {features.shape[0]}",
         )
         return special_mask

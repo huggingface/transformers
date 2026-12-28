@@ -41,10 +41,11 @@ from transformers.testing_utils import (
 from transformers.utils import is_torch_available, is_torch_xpu_available, is_torchaudio_available
 from transformers.utils.import_utils import is_datasets_available
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -3322,7 +3323,6 @@ class WhisperStandaloneDecoderModelTester(ModelTesterConfigMixin):
         )
 
         config = self.get_config()
-        config.is_encoder_decoder = False
         inputs_dict = prepare_whisper_inputs_dict(
             config,
             attention_mask=None,
@@ -3365,6 +3365,7 @@ class WhisperStandaloneDecoderModelTester(ModelTesterConfigMixin):
             encoder_ffn_dim=self.hidden_size,
             decoder_start_token_id=self.decoder_start_token_id,
             suppress_tokens=self.suppress_tokens,
+            is_encoder_decoder=False,  # force to test StandaloneDecoder!
         )
 
     def prepare_config_and_inputs_for_common(self):

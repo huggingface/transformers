@@ -91,13 +91,6 @@ class AudioFlamingo3ForConditionalGenerationModelTest(ALMModelTest, unittest.Tes
         else {}
     )
 
-    @unittest.skip(
-        reason="This test does not apply to AudioFlamingo3 since inputs_embeds corresponding to audio tokens "
-        "are replaced when input features are provided."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
-
     def test_embed_positions_loaded_in_requested_dtype(self):
         audio_config = AudioFlamingo3EncoderConfig(
             d_model=16,

@@ -20,8 +20,9 @@ from pathlib import Path
 import numpy as np
 from datasets import Audio, load_dataset
 
+from tests._helpers import floats_tensor
 from tests.test_configuration_common import ConfigTester
-from tests.test_modeling_common import ModelTesterMixin, floats_tensor
+from tests.test_modeling_common import ModelTesterMixin
 from tests.utils.test_audio_utils import compute_rmse
 from transformers import AutoFeatureExtractor, Xcodec2Config, Xcodec2Model
 from transformers.testing_utils import (

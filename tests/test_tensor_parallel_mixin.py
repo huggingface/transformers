@@ -54,11 +54,14 @@ TP_DISTRIBUTED_TEST_MODEL_TYPES = {
     "qwen3",
     "qwen2",
     "granite_swa",
+    "lfm3",
     # MoE
     "qwen4_exp_text",
     "qwen3_moe",
     "glm_moe_dsa",
     "dots3_note_text",
+    "axk1",
+    "deepseek_v3",
     "deepseek_v4",
     "glm4_moe_lite",
     "glm4_moe",
@@ -68,6 +71,7 @@ TP_DISTRIBUTED_TEST_MODEL_TYPES = {
     "beam",
     # VLM
     "glm4v_moe",
+    "qwen3_vl",
     # ALM
     "qwen2_audio",
     "voxtral",

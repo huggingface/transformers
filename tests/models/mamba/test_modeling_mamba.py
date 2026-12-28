@@ -22,10 +22,11 @@ from parameterized import parameterized
 from transformers import AutoTokenizer, MambaConfig, is_torch_available
 from transformers.testing_utils import require_torch, require_torch_greater_or_equal, slow, torch_device
 
+from ..._helpers import ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -352,15 +353,6 @@ class MambaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixi
 
     @unittest.skip("The `inputs_embeds` when fed don't produce the same results.")
     def test_beam_sample_generate(self):
-        pass
-
-    @unittest.skip(
-        "Mamba1's conv path has no chunked-continuation support: on a cached multi-token forward it "
-        "rebuilds conv_state from the zero-padded current chunk instead of bridging the previous window "
-        "(and multiplies the raw full-history mask against the local chunk), so the split-vs-single "
-        "comparison cannot match regardless of padding masking — the scenario is out of Mamba1's contract."
-    )
-    def test_recurrent_layers_mask_padding_on_continued_forward(self):
         pass
 
 
