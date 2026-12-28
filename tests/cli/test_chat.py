@@ -48,9 +48,8 @@ def test_save_and_clear_chat():
 
 
 def test_unknown_example_does_not_query_the_model(monkeypatch):
-    user_inputs = iter(["!example does_not_exist", "!exit"])
-    monkeypatch.setattr(RichInterface, "input", lambda self: next(user_inputs))
-    monkeypatch.setattr(RichInterface, "print_model_load", lambda self, model: None)
+    monkeypatch.setattr(RichInterface, "input", Mock(side_effect=["!example does_not_exist", "!exit"]))
+    monkeypatch.setattr(RichInterface, "print_model_load", Mock())
     monkeypatch.setattr(AsyncInferenceClient, "chat_completion", Mock(side_effect=AssertionError("model queried")))
 
     Chat(model_id="test-model", base_url="http://localhost:1/v1")
