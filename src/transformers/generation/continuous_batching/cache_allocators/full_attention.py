@@ -269,5 +269,6 @@ class FullAttentionCacheAllocator(CacheAllocator):
         return self._region_page_view if use_block_table else self._region_token_view
 
     def get_compile_region_layout(self) -> tuple:
-        """The layout holds the number of tokens per page, and the sentinel index, which only sliding attention has."""
-        return ("kv", self.tokens_per_page, None)
+        """The layout holds the number of tokens per page, the size of the KV latents, which only MLA has, and the
+        sentinel index, which only sliding attention has."""
+        return (self.tokens_per_page, None, None)

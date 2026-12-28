@@ -111,6 +111,5 @@ class MLACacheAllocator(FullAttentionCacheAllocator):
         return self.cache_tensor
 
     def get_compile_region_layout(self) -> tuple:
-        """The layout holds the number of tokens per page, and the size of the KV latents, which come first in each
-        row."""
-        return ("latents", self.tokens_per_page, self.kv_lora_rank)
+        """Same layout as full attention, with the size of the KV latents, which come first in each row."""
+        return (self.tokens_per_page, self.kv_lora_rank, None)

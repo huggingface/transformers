@@ -219,7 +219,6 @@ class LinearAttentionCacheAllocator(CacheAllocator):
         regions."""
         conv_bytes = self.conv_state_dtype.itemsize * prod(self.conv_state_shape)
         return (
-            "states",
             self.bytes_per_page,
             conv_bytes,
             self.conv_state_dtype,

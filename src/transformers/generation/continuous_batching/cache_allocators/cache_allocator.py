@@ -378,6 +378,5 @@ class CacheAllocator(ABC):
 
     @abstractmethod
     def get_compile_region_layout(self) -> tuple:
-        """Returns the layout of the view of `get_compile_region_view`: the kind of layout, then the constants needed
-        to select the tensors a layer reads and writes in the view, given the position of the layer in
-        `layer_indices`."""
+        """Returns the layout of the view of `get_compile_region_view`: the constants needed to select the tensors a
+        layer reads and writes in the view, given the position of the layer in `layer_indices`."""

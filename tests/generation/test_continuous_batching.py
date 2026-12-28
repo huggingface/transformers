@@ -1546,8 +1546,8 @@ class ContinuousBatchingCompileRegionsTest(unittest.TestCase):
 
         full = _make_allocator(FullAttentionCacheAllocator, 8, 2, page_size=4, layer_indices=layer_indices)
         _setup_cache_pool([full], num_sectors=4)
-        kind, tokens_per_page, sentinel_index = full.get_compile_region_layout()
-        self.assertEqual((kind, tokens_per_page, sentinel_index), ("kv", 4, None))
+        tokens_per_page, kv_lora_rank, sentinel_index = full.get_compile_region_layout()
+        self.assertEqual((tokens_per_page, kv_lora_rank, sentinel_index), (4, None, None))
         token_view = full.get_compile_region_view(use_block_table=False)
         page_view = full.get_compile_region_view(use_block_table=True)
         for position, layer_idx in enumerate(layer_indices):
@@ -1567,7 +1567,7 @@ class ContinuousBatchingCompileRegionsTest(unittest.TestCase):
             SlidingAttentionCacheAllocator, 8, 2, page_size=4, layer_indices=layer_indices, sliding_window=4
         )
         _setup_cache_pool([sliding], num_sectors=4)
-        self.assertEqual(sliding.get_compile_region_layout(), ("kv", 4, sliding.sentinel_index))
+        self.assertEqual(sliding.get_compile_region_layout(), (4, None, sliding.sentinel_index))
 
         latents_meta = [
             (torch.Size([1, 1, 1, 6]), torch.float16, torch.device("cpu")),
@@ -1583,8 +1583,8 @@ class ContinuousBatchingCompileRegionsTest(unittest.TestCase):
             allow_block_sharing=True,
         )
         _setup_cache_pool([mla], num_sectors=4)
-        kind, tokens_per_page, kv_lora_rank = mla.get_compile_region_layout()
-        self.assertEqual((kind, tokens_per_page, kv_lora_rank), ("latents", 4, 6))
+        tokens_per_page, kv_lora_rank, sentinel_index = mla.get_compile_region_layout()
+        self.assertEqual((tokens_per_page, kv_lora_rank, sentinel_index), (4, 6, None))
         row_view = mla.get_compile_region_view(use_block_table=False)
         for position, layer_idx in enumerate(layer_indices):
             rows = row_view[position * tokens_per_page :]
@@ -1595,10 +1595,9 @@ class ContinuousBatchingCompileRegionsTest(unittest.TestCase):
 
         linear = _make_linear_allocator(layer_indices)
         _setup_cache_pool([linear], num_sectors=4)
-        kind, bytes_per_page, conv_bytes, conv_dtype, conv_shape, recurrent_dtype, recurrent_shape = (
+        bytes_per_page, conv_bytes, conv_dtype, conv_shape, recurrent_dtype, recurrent_shape = (
             linear.get_compile_region_layout()
         )
-        self.assertEqual(kind, "states")
         byte_view = linear.get_compile_region_view(use_block_table=False)
         for position, layer_idx in enumerate(layer_indices):
             layer_bytes = byte_view[:, position * bytes_per_page : (position + 1) * bytes_per_page]

@@ -202,4 +202,4 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
 
     def get_compile_region_layout(self) -> tuple:
         """Same layout as full attention, with the sentinel index that marks the slots of the new tokens."""
-        return ("kv", self.tokens_per_page, self.sentinel_index)
+        return (self.tokens_per_page, None, self.sentinel_index)

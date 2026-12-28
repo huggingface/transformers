@@ -88,19 +88,46 @@ def packed_gated_delta_rule_forward(
     with cache indices. The regular Cache is not supported because it does not plan for packed sequences. Without a
     cache, every sequence starts from a zeroed initial state and its next state is discarded.
     """
-    _, num_tokens, num_v_heads, v_head_dim = value.shape
-    k_head_dim = key.shape[-1]
-
-    max_length_q = kwargs.get("max_length_q", 0)
-    cu_seq_lens_q, cu_seq_lens_q_cpu = kwargs.get("cu_seq_lens_q"), kwargs.get("cu_seq_lens_q_cpu")
+    cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
+    if cu_seq_lens_q is None:
+        raise ValueError("`cu_seq_lens_q` is required for the packed-sequence gated delta rule.")
     recurrent_state = (
         cache.get_recurrent_state(layer_idx, state_idx=state_idx, kwargs=kwargs) if cache is not None else None
     )
     # For CB, the read and write indices are selected when `get_recurrent_state` is called, so this must come after
-    read_index, write_index = kwargs.get("read_index"), kwargs.get("write_index")
+    return gated_delta_rule_and_update(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        recurrent_state,
+        cu_seq_lens_q,
+        cu_seq_lens_q_cpu=kwargs.get("cu_seq_lens_q_cpu"),
+        max_length_q=kwargs.get("max_length_q", 0),
+        read_index=kwargs.get("read_index"),
+        write_index=kwargs.get("write_index"),
+    )
 
-    if cu_seq_lens_q is None:
-        raise ValueError("`cu_seq_lens_q` is required for the packed-sequence gated delta rule.")
+
+def gated_delta_rule_and_update(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    recurrent_state: torch.Tensor | None,
+    cu_seq_lens_q: torch.Tensor,
+    cu_seq_lens_q_cpu: torch.Tensor | None,
+    max_length_q: int,
+    read_index: torch.Tensor | None,
+    write_index: torch.Tensor | None,
+) -> torch.Tensor:
+    """Gated delta rule over packed sequences of shape [1, num_tokens, num_heads, head_dim]. Each sequence starts from
+    its recurrent state at the read index, and its final state is written in place at the write index. This picks the
+    decode function when every sequence has one token, and the varlen function otherwise."""
+    _, num_tokens, num_v_heads, v_head_dim = value.shape
+    k_head_dim = key.shape[-1]
 
     update_cache = recurrent_state is not None and write_index is not None
     # Use the `fla` kernels if they load, otherwise the PyTorch functions of this file
