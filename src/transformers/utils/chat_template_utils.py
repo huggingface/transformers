@@ -58,10 +58,11 @@ _CONTROL_TOKEN_END = "\U000f0001"
 
 
 BASIC_TYPES = (int, float, str, bool, Any, type(None), ...)
+# In the patterns below, a section header only counts at the start of a line, so "Returns:" inside a sentence is just text
 # Extracts the initial segment of the docstring, containing the function description
-description_re = re.compile(r"^(.*?)[\n\s]*(Args:|Returns:|Raises:|\Z)", re.DOTALL)
+description_re = re.compile(r"\A(.*?)\s*(^[ \t]*(?:Args:|Returns:|Raises:)|\Z)", re.DOTALL | re.MULTILINE)
 # Extracts the Args: block from the docstring
-args_re = re.compile(r"\n\s*Args:\n(.*?)[\n\s]*(Returns:|Raises:|\Z)", re.DOTALL)
+args_re = re.compile(r"\n\s*Args:\n(.*?)\s*(^[ \t]*(?:Returns:|Raises:)|\Z)", re.DOTALL | re.MULTILINE)
 # Splits the Args: block into individual arguments
 args_split_re = re.compile(
     r"""
@@ -73,7 +74,7 @@ args_split_re = re.compile(
     re.DOTALL | re.VERBOSE,
 )
 # Extracts the Returns: block from the docstring, if present. Note that most chat templates ignore the return type/doc!
-returns_re = re.compile(r"\n\s*Returns:\n\s*(.*?)[\n\s]*(Raises:|\Z)", re.DOTALL)
+returns_re = re.compile(r"\n\s*Returns:\n\s*(.*?)\s*(^[ \t]*Raises:|\Z)", re.DOTALL | re.MULTILINE)
 
 
 class TypeHintParsingException(Exception):
