@@ -137,7 +137,7 @@ class Gemma3nTextConfig(Gemma3TextConfig):
     num_hidden_layers: int = 35
     num_key_value_heads: int = 2
     max_position_embeddings: int = 32_768
-    sliding_window: int = 512
+    sliding_window: int | None = 512
     layer_types: list[str] | None = None
     final_logit_softcapping: float = 30.0
     altup_active_idx: int = 0
