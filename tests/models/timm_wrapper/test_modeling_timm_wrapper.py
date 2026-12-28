@@ -166,6 +166,7 @@ class TimmWrapperModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompat
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
         model = TimmWrapperModel._from_config(config)
         self.assertTrue(model.supports_activation_checkpointing)
+        self.assertTrue(model.supports_gradient_checkpointing)
 
     def test_gradient_checkpointing_on_non_supported_model(self):
         config = TimmWrapperConfig.from_pretrained("timm/hrnet_w18.ms_aug_in1k")

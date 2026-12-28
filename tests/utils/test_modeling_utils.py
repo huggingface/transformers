@@ -4602,6 +4602,7 @@ class GradientCheckpointingDeprecatedAliasTest(unittest.TestCase):
         from transformers import ActivationCheckpointingLayer, GradientCheckpointingLayer, LlamaModel
 
         self.assertIs(GradientCheckpointingLayer, ActivationCheckpointingLayer)
+        self.assertFalse(PreTrainedModel.supports_gradient_checkpointing)
 
         # A subclass that still sets the old flag (e.g. remote code) gets the new one, and the old one stays readable
         class OldStyleModel(PreTrainedModel):

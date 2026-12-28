@@ -95,6 +95,8 @@ class TimmWrapperPreTrainedModel(PreTrainedModel):
 
     def post_init(self):
         self.supports_activation_checkpointing = self._timm_model_supports_gradient_checkpointing()
+        # Support depends on the wrapped model, so update the deprecated alias on the instance until v6.
+        self.supports_gradient_checkpointing = self.supports_activation_checkpointing
         # trf-ignore: TRF051 (warning only, `timm` owns its own attention dispatch)
         if self.config._attn_implementation == "eager":
             # `timm` resolves the attention implementation on its own, there is no model level API to change it yet

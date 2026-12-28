@@ -1139,6 +1139,7 @@ class PreTrainedModel(
 
     # Advanced functionalities support
     supports_activation_checkpointing: bool = False
+    supports_gradient_checkpointing: bool = supports_activation_checkpointing  # Deprecated, remove in v6.
     _can_compile_fullgraph: bool = False
     # This flag signal that the model can be used as an efficient backend in TGI and vLLM
     # In practice, it means that they support attention (mask) interface functions, fully pass the kwargs
