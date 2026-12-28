@@ -1568,7 +1568,7 @@ def _patch_sdpa(original):
         (a ``Gather``) between the cache and the attention leaves every attention decomposed.
     """
 
-    def patch(query, key, value, attn_mask=None, *args, **kwargs):
+    def patch(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
         # OV's SDPA diverges from aten on a *boolean* mask and returns NaN for fully masked rows
         # (legit under left padding + causal), poisoning the batch entry
         # (https://github.com/openvinotoolkit/openvino/issues/31630). Pass an additive mask with a
@@ -1588,20 +1588,17 @@ def _patch_sdpa(original):
             reps = q_heads // k_heads
             key = repeat_kv(key, reps)
             value = repeat_kv(value, reps)
-        if query.shape[-3] == key.shape[-3]:
-            if len(args) >= 4:
-                args = (*args[:3], False, *args[4:])
-            kwargs.pop("enable_gqa", None)
         # OV's SDPA op takes no `scale` from the traced graph (the aten node's scalar `scale` isn't
         # surfaced as a frontend input), so it always applies its own default ``head_dim**-0.5``. Models
         # with a non-default scale (T5-family fold ``1/sqrt(d)`` into init and pass ``scale=1.0``) would be
         # silently mis-scaled. Fold the intended scale into the query so OV's default gives the right total.
-        scale = kwargs.pop("scale", None)
         if scale is not None:
             default_scale = query.shape[-1] ** -0.5
             if scale != default_scale:
                 query = query * (scale / default_scale)
-        return original(query, key, value, attn_mask, *args, **kwargs)
+        # `enable_gqa` isn't passed on: heads match after `repeat_kv`, and OV 2026.5 lowers it to a rank-5 SDPA the
+        # CPU plugin doesn't fuse with the KV cache
+        return original(query, key, value, attn_mask, dropout_p, is_causal)
 
     return patch
 
