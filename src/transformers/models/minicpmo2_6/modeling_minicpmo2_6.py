@@ -78,8 +78,10 @@ def eager_attention_forward(
 
 class MiniCPMO2_6CrossAttention(nn.Module):
     """
-    Multi-headed cross-attention, as in DETR: keys can get position embeddings, values never do. The resampler adds the
-    slice's 2D position embedding to the keys only.
+    Multi-headed cross-attention from 'Attention Is All You Need' paper.
+
+    In MINICPMO2_6, queries get their own position embeddings, while keys get encoder position embeddings.
+    Values don't get any position embeddings.
     """
 
     def __init__(
@@ -160,11 +162,11 @@ class MiniCPMO2_6PositionEmbedding(nn.Module):
     (the same for rows and columns), laid out as [sin_col | cos_col | sin_row | cos_row] like the original.
     """
 
-    def __init__(self, embed_dim: int, theta: float = 10000.0):
+    def __init__(self, config: MiniCPMO2_6Config):
         super().__init__()
-        self.embed_dim = embed_dim
-        self.theta = theta
-        self.inv_freq = nn.Buffer(self.compute_inv_freq(embed_dim, theta), persistent=False)
+        self.embed_dim = config.text_config.hidden_size
+        self.theta = config.resampler_rope_theta
+        self.inv_freq = nn.Buffer(self.compute_inv_freq(self.embed_dim, self.theta), persistent=False)
 
     @staticmethod
     def compute_inv_freq(embed_dim: int, theta: float) -> torch.Tensor:
@@ -172,16 +174,16 @@ class MiniCPMO2_6PositionEmbedding(nn.Module):
         return 1.0 / (theta ** (torch.arange(0, spatial_dim, 2, dtype=torch.float) / spatial_dim))
 
     def forward(self, patch_position_ids: torch.Tensor) -> torch.Tensor:
-        inv_freq = self.inv_freq.to(patch_position_ids.device)
-        row_angles = patch_position_ids[..., 0, None].float() * inv_freq
-        col_angles = patch_position_ids[..., 1, None].float() * inv_freq
-        return torch.cat([col_angles.sin(), col_angles.cos(), row_angles.sin(), row_angles.cos()], dim=-1)
+        # (..., 2, embed_dim // 4): the same frequencies for rows (index 0) and columns (index 1)
+        freqs = patch_position_ids[..., None].float() * self.inv_freq
+        cos, sin = freqs.cos(), freqs.sin()
+        return torch.cat([sin[..., 1, :], cos[..., 1, :], sin[..., 0, :], cos[..., 0, :]], dim=-1)
 
 
 class MiniCPMO2_6Resampler(nn.Module):
     """
-    Perceiver-style resampler: `resampler_n_latents` learned queries cross-attend to the patch features of one image
-    slice, so every slice becomes `resampler_n_latents` tokens at the language model's width. Keys get a 2D sin-cos
+    Perceiver-style resampler: `resampler_num_latents` learned queries cross-attend to the patch features of one image
+    slice, so every slice becomes `resampler_num_latents` tokens at the language model's width. Keys get a 2D sin-cos
     position embedding of the slice's patch grid; values do not.
     """
 
@@ -189,14 +191,14 @@ class MiniCPMO2_6Resampler(nn.Module):
         super().__init__()
         self.config = config
         self.embed_dim = config.text_config.hidden_size
-        self.query = nn.Parameter(torch.zeros(config.resampler_n_latents, self.embed_dim))
+        self.query = nn.Parameter(torch.zeros(config.resampler_num_latents, self.embed_dim))
         self.kv_proj = nn.Linear(config.vision_config.hidden_size, self.embed_dim, bias=False)
-        self.ln_q = nn.LayerNorm(self.embed_dim, eps=1e-6)
-        self.ln_kv = nn.LayerNorm(self.embed_dim, eps=1e-6)
-        self.attn = MiniCPMO2_6CrossAttention(config, self.embed_dim, config.resampler_n_heads)
-        self.ln_post = nn.LayerNorm(self.embed_dim, eps=1e-6)
+        self.q_norm = nn.LayerNorm(self.embed_dim, eps=1e-6)
+        self.kv_norm = nn.LayerNorm(self.embed_dim, eps=1e-6)
+        self.attn = MiniCPMO2_6CrossAttention(config, self.embed_dim, config.resampler_num_heads)
+        self.norm = nn.LayerNorm(self.embed_dim, eps=1e-6)
         self.proj = nn.Parameter(torch.zeros(self.embed_dim, self.embed_dim))
-        self.position_embedding = MiniCPMO2_6PositionEmbedding(self.embed_dim)
+        self.position_embedding = MiniCPMO2_6PositionEmbedding(config)
 
     def forward(
         self,
@@ -206,16 +208,12 @@ class MiniCPMO2_6Resampler(nn.Module):
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         key_value_states = self.kv_proj(vision_features)
-        key_value_states = self.ln_kv(key_value_states)
-
-        # Position embeddings of the real patches only (padding gets none)
-        position_embeddings = self.position_embedding(patch_position_ids)
-        position_embeddings = position_embeddings * pixel_attention_mask[..., None]
-        position_embeddings = position_embeddings.to(key_value_states.dtype)
+        key_value_states = self.kv_norm(key_value_states)
+        position_embeddings = self.position_embedding(patch_position_ids).to(key_value_states.dtype)
 
         # The same learned queries for every slice
         num_slices = key_value_states.shape[0]
-        query_states = self.ln_q(self.query)
+        query_states = self.q_norm(self.query)
         query_states = query_states.unsqueeze(0).expand(num_slices, -1, -1)
 
         attention_mask = create_bidirectional_mask(
@@ -231,7 +229,7 @@ class MiniCPMO2_6Resampler(nn.Module):
             encoder_position_embeddings=position_embeddings,
             **kwargs,
         )
-        resampled_features = self.ln_post(attention_output) @ self.proj
+        resampled_features = self.norm(attention_output) @ self.proj
         return resampled_features
 
 
@@ -552,7 +550,9 @@ class MiniCPMO2_6Model(MiniCPMO2_6PreTrainedModel):
         self.post_init()
 
     @can_return_tuple
-    @auto_docstring(custom_intro="Encodes image slices and resamples each one to `config.resampler_n_latents` tokens.")
+    @auto_docstring(
+        custom_intro="Encodes image slices and resamples each one to `config.resampler_num_latents` tokens."
+    )
     def get_image_features(
         self,
         pixel_values: torch.Tensor,
