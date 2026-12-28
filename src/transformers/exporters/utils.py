@@ -411,8 +411,7 @@ def module_dtype(model: PreTrainedModel | torch.nn.Module) -> torch.dtype | None
 def patch_model_outputs(model):
     """Wrap `model.forward` to return a flat `dict[str, Tensor]` with duplicated outputs,
     and capture the input/output tensor names from the traced forward in the yielded
-    `(inputs_names, outputs_names, traced_outputs)` lists, with what the model returned. Traced ints in it (a sliding
-    cache's length) are no graph outputs, so they are made concrete.
+    `(inputs_names, outputs_names, traced_outputs)` lists, with what the model returned.
     """
 
     inputs_names: list[str] = []
@@ -425,9 +424,7 @@ def patch_model_outputs(model):
         # Before the forward: a lazily initialized cache grows its tensors during it, which aren't graph inputs.
         inputs_names.extend(get_leaf_tensors(kwargs).keys())
         original_outputs = original_forward(*args, **kwargs)
-        traced_outputs.append(
-            torch.utils._pytree.tree_map_only(torch.SymInt, lambda value: value.node.hint, original_outputs)
-        )
+        traced_outputs.append(original_outputs)
         outputs = get_leaf_tensors(duplicate_leaf_tensors(original_outputs))
         outputs_names.extend(outputs.keys())
         return outputs

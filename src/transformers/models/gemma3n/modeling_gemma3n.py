@@ -946,6 +946,7 @@ class Gemma3nTextMLP(nn.Module):
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
         self.act_fn = ACT2FN[config.hidden_activation]
         self.activation_sparsity = config.activation_sparsity_pattern[layer_idx]
+        self.std_multiplier = nn.Buffer(self._compute_std_multiplier(), persistent=False)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         gate_proj = self.gate_proj(hidden_states)
@@ -956,17 +957,18 @@ class Gemma3nTextMLP(nn.Module):
         down_proj = self.down_proj(activations * up_proj)
         return down_proj
 
-    def _gaussian_topk(self, inputs: torch.Tensor) -> torch.Tensor:
-        target_sparsity_tensor = torch.tensor(self.activation_sparsity, dtype=torch.float32, device=inputs.device)
+    def _compute_std_multiplier(self) -> torch.Tensor:
         # normal_dist and std_multiplier are adapted from jax.scipy.stats.norm.ppf().
         #
         # References:
         #   *   https://docs.jax.dev/en/latest/_autosummary/jax.scipy.stats.norm.ppf.html
         #   *   https://pytorch.org/docs/stable/distributions.html#torch.distributions.normal.Normal
         #   *   https://pytorch.org/docs/stable/distributions.html#torch.distributions.transformed_distribution.TransformedDistribution.icdf
-        normal_dist = torch.distributions.normal.Normal(0, 1)
-        std_multiplier: torch.Tensor = normal_dist.icdf(target_sparsity_tensor)
-        std_multiplier = std_multiplier.type(inputs.dtype)
+        target_sparsity_tensor = torch.tensor(self.activation_sparsity, dtype=torch.float32)
+        return torch.distributions.normal.Normal(0, 1, validate_args=False).icdf(target_sparsity_tensor)
+
+    def _gaussian_topk(self, inputs: torch.Tensor) -> torch.Tensor:
+        std_multiplier = self.std_multiplier.to(dtype=inputs.dtype)
         inputs_mean = torch.mean(inputs, dim=-1, keepdim=True)
         inputs_std = torch.std(inputs, dim=-1, keepdim=True, unbiased=False)
         cutoff_x = inputs_mean + inputs_std * std_multiplier
@@ -1353,6 +1355,8 @@ class Gemma3nPreTrainedModel(PreTrainedModel):
             init.copy_(module.local_causal_valid_mask, module.create_local_causal_valid_mask())
         elif isinstance(module, Gemma3nTextScaledWordEmbedding):
             init.constant_(module.embed_scale, module.scalar_embed_scale)
+        elif isinstance(module, Gemma3nTextMLP):
+            init.copy_(module.std_multiplier, module._compute_std_multiplier())
         elif isinstance(module, Gemma3nTextAltUp):
             init.zeros_(module.correct_output_scale)
             init.constant_(module.router_input_scale, self.config.hidden_size**-1.0)
@@ -1501,7 +1505,7 @@ class Gemma3nAudioEncoder(Gemma3nPreTrainedModel):
 
 
 class Gemma3nRotaryEmbedding(nn.Module):
-    def __init__(self, config: Gemma3nTextConfig, device=None):
+    def __init__(self, config: Gemma3nTextConfig):
         super().__init__()
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
@@ -1517,14 +1521,14 @@ class Gemma3nRotaryEmbedding(nn.Module):
             rope_init_fn: Callable = self.compute_default_rope_parameters
             if self.rope_type[layer_type] != "default":
                 rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type[layer_type]]
-            curr_inv_freq, curr_attention_scaling = rope_init_fn(self.config, device, layer_type=layer_type)
+            curr_inv_freq, curr_attention_scaling = rope_init_fn(self.config, layer_type=layer_type)
             setattr(self, f"{layer_type}_inv_freq", nn.Buffer(curr_inv_freq, persistent=False))
             setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(curr_inv_freq.clone(), persistent=False))
             setattr(self, f"{layer_type}_attention_scaling", curr_attention_scaling)
 
     @staticmethod
     def compute_default_rope_parameters(
-        config: Gemma3nTextConfig, device=None, layer_type: str | None = None, **kwargs
+        config: Gemma3nTextConfig, layer_type: str | None = None, **kwargs
     ) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
@@ -1546,7 +1550,7 @@ class Gemma3nRotaryEmbedding(nn.Module):
         attention_factor = 1.0  # Unused in this type of RoPE
         # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids, layer_type):

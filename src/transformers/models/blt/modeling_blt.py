@@ -405,7 +405,7 @@ class BltCrossAttention(nn.Module):
 class BltPreTrainedModel(PreTrainedModel):
     config: BltConfig
     base_model_prefix = "model"
-    input_modalities = ("image", "text")
+    input_modalities = ("text",)
     supports_gradient_checkpointing = True
     _no_split_modules = ["BltTransformerLayer", "BltCrossAttention"]
     _supports_sdpa = True

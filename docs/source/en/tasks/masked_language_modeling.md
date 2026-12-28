@@ -202,7 +202,7 @@ If you aren't familiar with finetuning a model with the [`Trainer`], take a look
 You're ready to start training your model now! Load DistilRoBERTa with [`AutoModelForMaskedLM`]:
 
 ```py
->>> from transformers import AutoModelForMaskedLM
+>>> from transformers import AutoModelForMaskedLM, TrainingArguments, Trainer
 
 >>> model = AutoModelForMaskedLM.from_pretrained("distilbert/distilroberta-base")
 ```
@@ -292,6 +292,7 @@ The simplest way to try out your finetuned model for inference is to use it in a
 Tokenize the text and return the `input_ids` as PyTorch tensors. You'll also need to specify the position of the `<mask>` token:
 
 ```py
+>>> import torch
 >>> from transformers import AutoTokenizer
 
 >>> tokenizer = AutoTokenizer.from_pretrained("username/my_awesome_eli5_mlm_model")

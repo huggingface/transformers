@@ -47,6 +47,7 @@ MISSING_FEATURE_EXTRACTOR_MAPPING_NAMES = OrderedDict(
         ("apertus1p5", "WavTokenizerFeatureExtractor"),
         ("audioflamingo3", "WhisperFeatureExtractor"),
         ("canary", "ParakeetFeatureExtractor"),
+        ("cohere_asr_v2", "CohereAsrFeatureExtractor"),
         ("csm", "EncodecFeatureExtractor"),
         ("data2vec-audio", "Wav2Vec2FeatureExtractor"),
         ("embedding_gemma2", "Gemma4AudioFeatureExtractor"),
@@ -89,6 +90,7 @@ MISSING_FEATURE_EXTRACTOR_MAPPING_NAMES = OrderedDict(
         ("wav2vec2-bert", "Wav2Vec2FeatureExtractor"),
         ("wav2vec2-conformer", "Wav2Vec2FeatureExtractor"),
         ("wavlm", "Wav2Vec2FeatureExtractor"),
+        ("weathernext2", "WeatherNext2FeatureExtractor"),
         ("xcodec", "DacFeatureExtractor"),
     ]
 )

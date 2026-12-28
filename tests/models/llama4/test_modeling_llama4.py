@@ -160,18 +160,6 @@ class Llama4ForConditionalGenerationModelTest(VLMModelTest, unittest.TestCase):
         with self.assertRaises(AssertionError):
             torch.testing.assert_close(yarn_freqs_cis_long, original_freqs_cis_long)
 
-    @unittest.skip("`PreTrainedModel.get_compiled_call` never compiles Llama 4, so generation does not auto-compile")
-    def test_generate_compilation_all_outputs(self):
-        pass
-
-    @unittest.skip("`PreTrainedModel.get_compiled_call` never compiles Llama 4, so generation does not auto-compile")
-    def test_generate_compile_model_forward_fullgraph(self):
-        pass
-
-    @unittest.skip("`PreTrainedModel.get_compiled_call` never compiles Llama 4, so generation does not auto-compile")
-    def test_static_cache_no_recompile_with_smaller_length(self):
-        pass
-
 
 @slow
 @require_torch_large_accelerator

@@ -37,10 +37,11 @@ from transformers.testing_utils import (
 )
 from transformers.utils import ModelOutput, logging
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
 
 
@@ -186,6 +187,7 @@ class EmbeddingGemma2ModelTester(ModelTesterConfigMixin):
             "dropout": 0.1,
             "attention_dropout": 0.1,
             "initializer_range": 0.02,
+            "pooling_kernel_size": 2,
         },
         "audio_config": {
             "hidden_size": 32,
@@ -238,7 +240,6 @@ class EmbeddingGemma2ModelTester(ModelTesterConfigMixin):
 
     def prepare_config_and_inputs(self):
         config = self.get_config()
-        config.vision_config.pooling_kernel_size = 2
 
         # (num_images, max_num_patches, patch_size * patch_size * num_channels)
         patch_size = config.vision_config.patch_size

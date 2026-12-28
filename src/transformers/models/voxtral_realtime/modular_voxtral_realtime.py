@@ -25,7 +25,7 @@ from ...cache_utils import Cache, DynamicCache, StaticCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, CausalLMOutputWithPast
+from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...models.llama.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding
 from ...models.mistral.modeling_mistral import (
@@ -35,6 +35,8 @@ from ...models.mistral.modeling_mistral import (
     MistralModel,
 )
 from ...models.voxtral.modeling_voxtral import (
+    VoxtralCausalLMOutputWithPast,
+    VoxtralModelOutputWithPast,
     VoxtralMultiModalProjector,
     VoxtralPreTrainedModel,
 )
@@ -118,33 +120,26 @@ class VoxtralRealtimeEncoderOutput(BaseModelOutputWithPast):
     padding_cache: VoxtralRealtimeConv1dPaddingCache | None = None
 
 
-@dataclass
-class VoxtralRealtimeModelOutputWithPast(BaseModelOutputWithPast):
+class VoxtralRealtimeModelOutputWithPast(VoxtralModelOutputWithPast):
     r"""
-    Args:
-        encoder_cache (`Cache`, *optional*):
-            Pre-computed hidden-states (key and value in the self-attention blocks) for the audio encoder
-            that can be used to speed up sequential decoding.
-        padding_cache (`VoxtralRealtimeConv1dPaddingCache`, *optional*):
-            Cache for padding in convolutional layers to maintain state across streaming chunks.
-        audio_hidden_states (`torch.Tensor`, *optional*):
-            Projected audio hidden states before they are added to the text embeddings.
+    encoder_cache (`Cache`, *optional*):
+        Pre-computed hidden-states (key and value in the self-attention blocks) for the audio encoder
+        that can be used to speed up sequential decoding.
+    padding_cache (`VoxtralRealtimeConv1dPaddingCache`, *optional*):
+        Cache for padding in convolutional layers to maintain state across streaming chunks.
     """
 
     encoder_cache: Cache | None = None
     padding_cache: VoxtralRealtimeConv1dPaddingCache | None = None
-    audio_hidden_states: torch.Tensor | None = None
 
 
-@dataclass
-class VoxtralRealtimeCausalLMOutputWithPast(CausalLMOutputWithPast):
+class VoxtralRealtimeCausalLMOutputWithPast(VoxtralCausalLMOutputWithPast):
     r"""
-    Args:
-        encoder_cache (`Cache`, *optional*):
-            Pre-computed hidden-states (key and value in the self-attention blocks) for the audio encoder
-            that can be used to speed up sequential decoding.
-        padding_cache (`VoxtralRealtimeConv1dPaddingCache`, *optional*):
-            Cache for padding in convolutional layers to maintain state across streaming chunks.
+    encoder_cache (`Cache`, *optional*):
+        Pre-computed hidden-states (key and value in the self-attention blocks) for the audio encoder
+        that can be used to speed up sequential decoding.
+    padding_cache (`VoxtralRealtimeConv1dPaddingCache`, *optional*):
+        Cache for padding in convolutional layers to maintain state across streaming chunks.
     """
 
     encoder_cache: Cache | None = None
@@ -635,7 +630,7 @@ class VoxtralRealtimeModel(VoxtralRealtimePreTrainedModel):
             attentions=outputs.attentions,
             encoder_cache=audio_outputs.cache if (audio_outputs is not None and use_cache) else None,
             padding_cache=audio_outputs.padding_cache if (audio_outputs is not None and use_cache) else None,
-            audio_hidden_states=audio_embeds,
+            audio_outputs=audio_outputs,
         )
 
 
@@ -736,6 +731,7 @@ class VoxtralRealtimeForConditionalGeneration(VoxtralRealtimePreTrainedModel, Ge
             attentions=outputs.attentions,
             encoder_cache=outputs.encoder_cache,
             padding_cache=outputs.padding_cache,
+            audio_outputs=outputs.audio_outputs,
         )
 
     def prepare_inputs_for_generation(

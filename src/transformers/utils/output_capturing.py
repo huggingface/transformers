@@ -171,7 +171,10 @@ def recursively_install_hooks(
         if not isinstance(module, PreTrainedModel):
             recursively_install_hooks(module, f"{module_name}.{name}", capture_tasks)
         # New Submodel: we need to dispatch its own `capture_tasks`
-        else:
+        # Note that in some very rare cases a submodel may have installed hooks already while the main one does not have them - this is
+        # why we need this additional check again to avoid installing twice. Since `maybe_install_capturing_hooks` is the only entry-point
+        # and is under a lock, we cannot have race condition under this scenario, i.e. the submodel would have necesarily finished and set the flag
+        elif not getattr(module, "_output_capturing_hooks_installed", False):
             install_all_output_capturing_hooks(module, prefix=f"{module_name}.{name}")
 
     # Potentially install the hook on current `parent_module`
@@ -232,7 +235,7 @@ def maybe_install_capturing_hooks(model: PreTrainedModel) -> None:
     case.
     Note that this is thread-safe, in case 2 (or more) threads want to install them concurrently.
     """
-    # First check
+    # First check to avoid getting the lock at all if not needed
     if getattr(model, "_output_capturing_hooks_installed", False):
         return
 
@@ -316,10 +319,10 @@ def capture_outputs(func=None, *, tie_last_hidden_states=True):
 
     Args:
         tie_last_hidden_states (`bool`, *optional*, defaults to `True`):
-            Whether to overwrite `out.hidden_states[-1]` with the `out.last_hidden_state`. This is true for all language models
-            and should be toggled off only if `out.hidden_states[-1]` has to be the hidden state before last layer norm, which
-            is needed for some vision models (e.g. CLIP, SigLIP). A model config can override this default per-model by setting
-            `config.tie_last_hidden_states`.
+            Whether to overwrite `out.hidden_states[-1]` with `out.last_hidden_state`. This can be disabled when the hidden
+            state before the final normalization or mixing operation is needed (e.g. CLIP, SigLIP or HC-based MTP).
+            This default can be overridden by `config.tie_last_hidden_states` or a forward kwarg of the same name, with
+            the forward kwarg taking precedence.
     """
 
     def wrapped_fn(func):
@@ -327,6 +330,7 @@ def capture_outputs(func=None, *, tie_last_hidden_states=True):
         def wrapper(self, *args, **kwargs):
             # Pop it so that internal modules always return a dict even if False is requested
             return_dict = kwargs.pop("return_dict", getattr(self.config, "return_dict", True))
+            tie_last = kwargs.pop("tie_last_hidden_states", None)
 
             capturable_flags = _CAN_RECORD_REGISTRY.get(self)
             recordable_keys = {
@@ -367,7 +371,8 @@ def capture_outputs(func=None, *, tie_last_hidden_states=True):
             # Inject collected outputs into model output (return everything as tuples for BC)
             for key in collected_outputs:
                 if key == "hidden_states":
-                    tie_last = getattr(self.config, "tie_last_hidden_states", None)
+                    if tie_last is None:
+                        tie_last = getattr(self.config, "tie_last_hidden_states", None)
                     tie_last = tie_last_hidden_states if tie_last is None else tie_last
                     if not tie_last or not collected_outputs[key] or collected_outputs[key][-1] is None:
                         pass

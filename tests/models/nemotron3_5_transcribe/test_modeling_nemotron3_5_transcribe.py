@@ -38,9 +38,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import floats_tensor
 from ..nemotron_h import test_modeling_nemotron_h
 
 
@@ -162,13 +162,6 @@ class Nemotron3_5TranscribeForConditionalGenerationModelTest(ALMModelTest, unitt
 
     @unittest.skip(reason="Nemotron-H needs at least 3 layers to test (mamba, moe, attention)")
     def test_num_layers_is_small(self):
-        pass
-
-    @unittest.skip(
-        reason="As AudioFlamingo3: the audio embeddings replace the audio tokens of `input_ids`, an `inputs_embeds` "
-        "input without `input_ids` gets no audio."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
         pass
 
     # TODO: @eustlb, unskip once `revert_weight_conversion` lets a root converter win over a scoped sub-model converter

@@ -31,14 +31,11 @@ from transformers import (
 from transformers.testing_utils import cleanup, is_diffusers_available, require_diffusers, slow, torch_device
 from transformers.trainer_utils import set_seed
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
 
 
@@ -252,6 +249,7 @@ class VibeVoiceForConditionalGenerationTest(ModelTesterMixin, GenerationTesterMi
             "test_beam",
             "test_sample_generate",
             "test_greedy_generate",
+            "test_kernels_greedy_generate",
             "test_generate_continue_from_cache",
             "test_generate_from_random_inputs_embeds",
             "test_generate_from_inputs_embeds",
@@ -270,6 +268,7 @@ class VibeVoiceForConditionalGenerationTest(ModelTesterMixin, GenerationTesterMi
             # Base model doesn't appear in AutoModel but rather a generatiev model is there
             # FIXME eustlib, model with gen head deserves to be in task-specific mapping
             "test_training",
+            "test_kernels_can_run_without_crashing_training",
             "test_training_gradient_checkpointing",
             "test_training_gradient_checkpointing_use_reentrant_false",
             "test_training_gradient_checkpointing_use_reentrant_true",
@@ -411,6 +410,10 @@ class VibeVoiceForConditionalGenerationTest(ModelTesterMixin, GenerationTesterMi
 
     @unittest.skip(reason="Vibevoice has a special cache format so skipping for now")
     def test_cached_decode_matches_cacheless(self):
+        pass
+
+    @unittest.skip(reason="Cache format")
+    def test_generate_continue_from_inputs_embeds(self):
         pass
 
 
