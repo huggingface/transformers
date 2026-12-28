@@ -28,6 +28,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -98,7 +99,7 @@ class Exaone4_5_ModelTester(VLMModelTester):
 
 
 @require_torch
-class Exaone4_5_ModelTest(VLMModelTest, unittest.TestCase):
+class Exaone4_5_ModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Exaone4_5_ModelTester
 
     def test_reverse_loading_mapping(self):

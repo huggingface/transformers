@@ -993,8 +993,20 @@ def is_openai_available() -> bool:
 
 @lru_cache
 @_make_compile_constant
+def is_safehttpx_available() -> bool:
+    return _is_package_available("safehttpx")[0]
+
+
+@lru_cache
+@_make_compile_constant
 def is_serve_available() -> bool:
-    return is_pydantic_available() and is_fastapi_available() and is_uvicorn_available() and is_openai_available()
+    return (
+        is_pydantic_available()
+        and is_fastapi_available()
+        and is_uvicorn_available()
+        and is_openai_available()
+        and is_safehttpx_available()
+    )
 
 
 @lru_cache

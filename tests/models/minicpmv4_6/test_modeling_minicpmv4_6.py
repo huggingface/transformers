@@ -31,6 +31,7 @@ from transformers.testing_utils import (
 
 from ..._helpers import floats_tensor
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -100,7 +101,7 @@ class MiniCPMV4_6VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class MiniCPMV4_6ModelTest(VLMModelTest, unittest.TestCase):
+class MiniCPMV4_6ModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = MiniCPMV4_6VisionText2TextModelTester
 
     def _image_features_prepare_config_and_inputs(self):

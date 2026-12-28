@@ -44,6 +44,7 @@ from transformers.video_utils import load_video
 from ..._helpers import floats_tensor
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -179,7 +180,7 @@ class Molmo2VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Molmo2ModelTest(VLMModelTest, unittest.TestCase):
+class Molmo2ModelTest(VLMModelTest, UnittestCompatMixin):
     """
     Model tester for `Molmo2ForConditionalGeneration`.
     """

@@ -31,6 +31,7 @@ from transformers.testing_utils import require_torch, require_torch_accelerator,
 from ..._helpers import floats_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_datasets_available():
@@ -79,7 +80,7 @@ class OmniASRModelTester(ALMModelTester):
 
 
 @require_torch
-class OmniASRForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class OmniASRForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     model_tester_class = OmniASRModelTester
 
     @unittest.skip(

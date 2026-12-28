@@ -43,6 +43,7 @@ from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -160,7 +161,7 @@ class LiquidCodecModelTester:
 
 
 @require_torch
-class LiquidCodecModelTest(ModelTesterMixin, unittest.TestCase):
+class LiquidCodecModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (LiquidCodecModel,) if is_torch_available() else ()
     _is_composite = True
     test_resize_embeddings = False

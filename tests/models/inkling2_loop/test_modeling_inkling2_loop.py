@@ -214,7 +214,7 @@ class Inkling2LoopVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Inkling2LoopVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
+class Inkling2LoopVisionText2TextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Inkling2LoopVisionText2TextModelTester
     # `copy.deepcopy` of the cache layers appended for the loop layers in `forward` fails on export's fake tensors
     test_torch_exportable = False

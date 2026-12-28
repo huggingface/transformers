@@ -263,7 +263,7 @@ class CohereCompassModelTester(VLMModelTester):
 
 
 @require_torch
-class CohereCompassModelTest(VLMModelTest, unittest.TestCase):
+class CohereCompassModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = CohereCompassModelTester
 
     @unittest.skip("CohereCompass does not support video modeling.")

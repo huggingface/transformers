@@ -33,6 +33,7 @@ from transformers.testing_utils import (
 from ..._helpers import floats_tensor
 from ...test_image_processing_common import load_coco_image
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -85,7 +86,7 @@ class MuseGlimmerVision2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class MuseGlimmerVision2TextModelTest(VLMModelTest, unittest.TestCase):
+class MuseGlimmerVision2TextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = MuseGlimmerVision2TextModelTester
 
     def test_reverse_loading_mapping(self):

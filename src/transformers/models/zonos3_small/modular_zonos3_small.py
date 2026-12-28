@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -42,6 +43,14 @@ from ..auto import AutoModel
 from ..lara_mini.modeling_lara_mini import LaraMiniRMSNormGated
 from ..llama.modeling_llama import apply_rotary_pos_emb, eager_attention_forward
 from ..pixtral.modeling_pixtral import PixtralAttentionLayer
+from ..zac.configuration_zac import ZacEncoderConfig
+from ..zac.modeling_zac import (
+    ZacAttention,
+    ZacEncoderStage,
+    ZacLayerScale,
+    ZacResampler,
+    ZacTransformerLayer,
+)
 from ..zonos3_mini.configuration_zonos3_mini import Zonos3MiniConfig
 from ..zonos3_mini.modeling_zonos3_mini import (
     Zonos3MiniAttention,
@@ -65,7 +74,7 @@ from .generation_zonos3_small import Zonos3SmallGenerationMixin
 class Zonos3SmallAudioEncoderConfig(PreTrainedConfig):
     r"""
     audio_latent_size (`int`, *optional*, defaults to 1024):
-        Size of the codec latent frames of the context audio.
+        Size of the latent frames of the context audio (the wave encoder's `latent_size`).
     qk_norm_eps (`float`, *optional*, defaults to 1e-06):
         Epsilon of the (unweighted) query and key norms of the attention layers.
 
@@ -106,6 +115,84 @@ class Zonos3SmallAudioEncoderConfig(PreTrainedConfig):
                 f"`hidden_size` ({self.hidden_size}) must be a multiple of `num_attention_heads` "
                 f"({self.num_attention_heads})."
             )
+
+
+def per_stage_to_per_layer_config(config: "Zonos3SmallWaveEncoderConfig") -> dict[int, dict]:
+    """
+    `per_layer_config` of the transformer layers: each layer takes the width, head count, MLP size and sliding window of
+    its stage.
+    """
+    stage_configs = [
+        {
+            "hidden_size": hidden_size,
+            "num_attention_heads": hidden_size // config.head_dim,
+            "num_key_value_heads": hidden_size // config.head_dim,
+            "intermediate_size": hidden_size * config.mlp_ratio,
+            "sliding_window": window,
+        }
+        for hidden_size, window in zip(config.hidden_sizes, config.sliding_windows)
+    ]
+    layer_configs = [stage_config for stage_config, depth in zip(stage_configs, config.depths) for _ in range(depth)]
+    return {layer_idx: dict(layer_config) for layer_idx, layer_config in enumerate(layer_configs)}
+
+
+@auto_docstring(checkpoint="Zyphra/ZONOS3-Small")
+@strict
+class Zonos3SmallWaveEncoderConfig(ZacEncoderConfig):
+    r"""
+    patch_sizes (`list[int]`, *optional*, defaults to `[92, 2, 2, 2, 2, 2]`):
+        Downsampling of each stage: it merges `patch_size` consecutive samples (first stage) or tokens into one.
+    hidden_sizes (`list[int]`, *optional*, defaults to `[512, 768, 768, 768, 768, 1280]`):
+        Hidden width of each stage.
+    depths (`list[int]`, *optional*, defaults to `[2, 2, 2, 2, 2, 2]`):
+        Number of layers of each stage.
+    sliding_windows (`list[int]`, *optional*, defaults to `[480, 480, 480, 480, 300, 150]`):
+        Number of tokens each token of a stage attends to, itself and the ones before it.
+    lookahead (`int`, *optional*, defaults to 4):
+        Number of tokens after it each token also attends to.
+    latent_size (`int`, *optional*, defaults to 1024):
+        Width of the latent frames the encoder returns, the audio encoder's `audio_latent_size`.
+    mlp_ratio (`int`, *optional*, defaults to 4):
+        Ratio of the MLP hidden size to the hidden width of a stage.
+    frame_rate (`int`, *optional*, defaults to 15):
+        Number of latent frames per second. With the patch sizes, it sets the rate the encoder runs at internally
+        (`internal_sampling_rate`): the input audio, at `sampling_rate`, is resampled to it.
+    """
+
+    model_type = "zonos3_small_wave_encoder"
+    base_config_key = "wave_encoder_config"
+    sub_configs_defaults = AttributeError()
+
+    patch_sizes: list[int] | tuple[int, ...] = (92, 2, 2, 2, 2, 2)
+    hidden_sizes: list[int] | tuple[int, ...] = (512, 768, 768, 768, 768, 1280)
+    depths: list[int] | tuple[int, ...] = (2, 2, 2, 2, 2, 2)
+    sliding_windows: list[int] | tuple[int, ...] = (480, 480, 480, 480, 300, 150)
+    lookahead: int = interval(min=0)(default=4)
+    semantic_model_config = AttributeError()
+    subsampling_conv_channels = AttributeError()
+    downsampling_ratios = AttributeError()
+    semantic_hidden_size = AttributeError()
+    semantic_adapter_intermediate_size = AttributeError()
+    semantic_adapter_num_layers = AttributeError()
+    chunk_length = AttributeError()
+    chunk_stride = AttributeError()
+    semantic_chunk_length = AttributeError()
+
+    def validate_architecture(self):
+        if not len(self.patch_sizes) == len(self.depths) == len(self.sliding_windows) == len(self.hidden_sizes):
+            raise ValueError("`patch_sizes`, `hidden_sizes`, `depths` and `sliding_windows` need one value per stage.")
+        if any(size % patch_size for size, patch_size in zip(self.hidden_sizes[1:], self.patch_sizes[1:])):
+            raise ValueError("The width of a stage must be a multiple of its patch size.")
+
+    @property
+    def input_sizes(self) -> list[int]:
+        """Width of the frames each stage merges, after merging: samples, then the output of the previous stage."""
+        return [self.patch_sizes[0], *self.hidden_sizes[1:]]
+
+    @property
+    def hop_length(self) -> int:
+        """Number of `internal_sampling_rate` samples per latent frame."""
+        return math.prod(self.patch_sizes)
 
 
 @auto_docstring(checkpoint="Zyphra/ZONOS3-Small")
@@ -150,7 +237,7 @@ class Zonos3SmallConfig(Zonos3MiniConfig):
         The id of the `⟨audio⟩` control token that opens every audio span.
     context_audio_token_id (`int`, *optional*, defaults to 41087):
         The id of the context-audio tokens of `input_ids`: each one takes one embedding of the audio the model listens
-        to (see `audio_latents`).
+        to (see `audio_values`).
     context_codebooks (`int`, *optional*, defaults to 2):
         Number of codebooks of a frame that are embedded as input; all `num_codebooks` are predicted.
     attention_residual_block_size (`int`, *optional*, defaults to 8):
@@ -158,7 +245,9 @@ class Zonos3SmallConfig(Zonos3MiniConfig):
     audio_latents_per_token (`int`, *optional*, defaults to 8):
         Most latent frames one context-audio token holds: the stride of a clip (`audio_latents_stride`) is at most this.
     audio_config (`Union[dict, Zonos3SmallAudioEncoderConfig]`, *optional*):
-        The configuration of the audio encoder, which encodes the codec latent frames of the context audio.
+        The configuration of the audio encoder, which encodes the latent frames of the context audio.
+    wave_encoder_config (`Union[dict, Zonos3SmallWaveEncoderConfig]`, *optional*):
+        The configuration of the wave encoder, which turns the waveform of the context audio into latent frames.
     text_loss_weight (`float`, *optional*, defaults to 12.0):
         Weight of each text target in the training loss, relative to an audio code.
     semantic_codebook_loss_weight (`float`, *optional*, defaults to 3.0):
@@ -174,10 +263,11 @@ class Zonos3SmallConfig(Zonos3MiniConfig):
     ```
     """
 
-    # config-defaults-check: skip(gated) Checkpoint not public
-
     model_type = "zonos3_small"
-    sub_configs_defaults = {"audio_config": SubConfigSpec(config_class=Zonos3SmallAudioEncoderConfig)}
+    sub_configs_defaults = {
+        "audio_config": SubConfigSpec(config_class=Zonos3SmallAudioEncoderConfig),
+        "wave_encoder_config": SubConfigSpec(config_class=Zonos3SmallWaveEncoderConfig),
+    }
 
     vocab_size: int = 41089
     hidden_size: int = 2560
@@ -202,6 +292,7 @@ class Zonos3SmallConfig(Zonos3MiniConfig):
     attention_residual_block_size: int = positive_int_field(default=8)
     audio_latents_per_token: int = positive_int_field(default=8)
     audio_config: dict | PreTrainedConfig | None = None
+    wave_encoder_config: dict | PreTrainedConfig | None = None
     text_loss_weight: float = interval(min=0.0)(default=12.0)
     semantic_codebook_loss_weight: float = interval(min=0.0)(default=3.0)
 
@@ -221,6 +312,11 @@ class Zonos3SmallConfig(Zonos3MiniConfig):
                 f"The audio encoder's heads must have the decoder's head size, `head_dim` ({self.head_dim}): got "
                 f"{audio_head_dim}."
             )
+        if self.wave_encoder_config.latent_size != self.audio_config.audio_latent_size:
+            raise ValueError(
+                f"The wave encoder's `latent_size` ({self.wave_encoder_config.latent_size}) must be the audio "
+                f"encoder's `audio_latent_size` ({self.audio_config.audio_latent_size})."
+            )
 
 
 @auto_docstring
@@ -237,6 +333,17 @@ class Zonos3SmallOutputWithPast(MoeCausalLMOutputWithPast):
     """
 
     audio_logits: torch.FloatTensor | None = None
+
+
+@auto_docstring
+@dataclass
+class Zonos3SmallWaveEncoderOutput(BaseModelOutput):
+    r"""
+    latents_mask (`torch.BoolTensor` of shape `(num_clips, num_frames)`):
+        Mask of the valid latent frames of `last_hidden_state`.
+    """
+
+    latents_mask: torch.BoolTensor | None = None
 
 
 class Zonos3SmallRMSNorm(nn.RMSNorm):
@@ -373,6 +480,63 @@ class Zonos3SmallAudioEncoderLayer(PixtralAttentionLayer):
         self.ffn_norm = Zonos3SmallRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
 
+class Zonos3SmallWaveResampler(ZacResampler):
+    pass
+
+
+class Zonos3SmallWaveLayerScale(ZacLayerScale):
+    def __init__(self, config: Zonos3SmallWaveEncoderConfig):
+        super().__init__(config)
+
+
+class Zonos3SmallWaveAttention(ZacAttention):
+    def __init__(self, config: Zonos3SmallWaveEncoderConfig, layer_idx: int | None = None):
+        super().__init__(config, layer_idx)
+        self.is_causal = False
+
+
+class Zonos3SmallWaveTransformerLayer(ZacTransformerLayer):
+    def __init__(self, config: Zonos3SmallWaveEncoderConfig, layer_idx: int):
+        super().__init__(config, layer_idx)
+
+
+class Zonos3SmallWaveEncoderStage(ZacEncoderStage):
+    """
+    An encoder stage: `patch_size` consecutive frames merged into one, then an input projection, transformer layers
+    and an output projection. Each token attends to the `sliding_window` tokens up to itself and to the `lookahead`
+    tokens after it.
+    """
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        padding_mask: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        hidden_states = hidden_states.unflatten(1, (-1, self.patch_size)).flatten(2)
+        hidden_states = self.input_proj(hidden_states)
+
+        sliding_window, lookahead = self.sliding_window, self.config.lookahead
+        attention_mask = create_bidirectional_mask(
+            config=self.config,
+            inputs_embeds=hidden_states,
+            attention_mask=padding_mask,
+            and_mask_function=lambda batch_idx, head_idx, q_idx, kv_idx: (
+                (kv_idx > q_idx - sliding_window) & (kv_idx <= q_idx + lookahead)
+            ),
+        )
+
+        position_embeddings = tuple(
+            embedding[:, : hidden_states.shape[1]].to(hidden_states.dtype) for embedding in position_embeddings
+        )
+        for layer in self.layers:
+            hidden_states = layer(
+                hidden_states, attention_mask=attention_mask, position_embeddings=position_embeddings, **kwargs
+            )
+        return self.output_proj(hidden_states)
+
+
 class Zonos3SmallAudioProjector(nn.Module):
     """
     Maps each group of `stride` consecutive frames of a clip to one context-audio token: an MLP of the stacked
@@ -488,7 +652,7 @@ class Zonos3SmallDecoderLayer(Zonos3MiniDecoderLayer):
 @auto_docstring
 class Zonos3SmallPreTrainedModel(Zonos3MiniPreTrainedModel):
     config: Zonos3SmallConfig
-    _no_split_modules = ["Zonos3SmallDecoderLayer", "Zonos3SmallAudioEncoderLayer"]
+    _no_split_modules = ["Zonos3SmallDecoderLayer", "Zonos3SmallAudioEncoderLayer", "Zonos3SmallWaveTransformerLayer"]
     # as the original: the routers' balancing biases and the DeltaNet decays stay in float32
     _keep_in_fp32_modules_strict = ["balancing_biases", "A_log", "dt_bias"]
     _keys_to_ignore_on_load_missing = AttributeError()
@@ -520,6 +684,77 @@ class Zonos3SmallPreTrainedModel(Zonos3MiniPreTrainedModel):
             )
         elif isinstance(module, Zonos3SmallModel):
             init.zeros_(module.attention_residual_queries)
+        elif isinstance(module, Zonos3SmallWaveResampler):
+            init.copy_(module.kernel, Zonos3SmallWaveResampler(module.orig_freq, module.new_freq).kernel)
+        elif isinstance(module, Zonos3SmallWaveLayerScale):
+            init.constant_(module.scale, module.initial_scale)
+
+
+@auto_docstring(
+    custom_intro="""
+    The ZONOS3-Small wave encoder: the waveform of each context-audio clip is resampled, cut into patches of samples
+    and passed through transformer stages, each merging consecutive tokens of the previous one, down to the latent
+    frames the audio encoder reads.
+    """
+)
+class Zonos3SmallWaveEncoder(Zonos3SmallPreTrainedModel):
+    config: Zonos3SmallWaveEncoderConfig
+    main_input_name = "audio_values"
+    input_modalities = ("audio",)
+    # the stages pass their attention window as a mask overlay, which Flash Attention does not take
+    _supports_flash_attn = False
+    _can_record_outputs = {
+        "hidden_states": Zonos3SmallWaveTransformerLayer,
+        "attentions": Zonos3SmallWaveAttention,
+    }
+
+    def __init__(self, config: Zonos3SmallWaveEncoderConfig):
+        super().__init__(config)
+        self.resampler = Zonos3SmallWaveResampler(config.sampling_rate, config.internal_sampling_rate)
+        self.rotary_emb = Zonos3SmallRotaryEmbedding(config)
+        self.stages = nn.ModuleList([Zonos3SmallWaveEncoderStage(config, idx) for idx in range(len(config.depths))])
+        self.post_init()
+
+    @merge_with_config_defaults
+    @capture_outputs
+    @auto_docstring
+    def forward(
+        self,
+        audio_values: torch.FloatTensor,
+        audio_values_mask: torch.BoolTensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple | Zonos3SmallWaveEncoderOutput:
+        r"""
+        audio_values (`torch.FloatTensor` of shape `(num_clips, num_samples)`):
+            Waveforms of the context-audio clips, right-padded (see [`Zonos3SmallProcessor`]).
+        audio_values_mask (`torch.BoolTensor` of shape `(num_clips, num_samples)`, *optional*):
+            Mask of the valid samples of `audio_values`.
+        """
+        samples_per_frame, hop_length = self.config.sampling_rate // self.config.frame_rate, self.config.hop_length
+        if audio_values_mask is None:
+            audio_values_mask = torch.ones_like(audio_values, dtype=torch.bool)
+        audio_values = audio_values * audio_values_mask
+        num_frames = -(-audio_values_mask.sum(-1) // samples_per_frame)
+        max_frames = int(num_frames.max())
+        latents_mask = torch.arange(max_frames, device=audio_values.device) < num_frames[:, None]
+
+        # resampled with one frame of silence before the clip and two after
+        num_samples = (max_frames + 3) * samples_per_frame
+        audio_values = nn.functional.pad(audio_values, (samples_per_frame, 0))[:, :num_samples]
+        audio_values = nn.functional.pad(audio_values, (0, num_samples - audio_values.shape[-1]))
+        hidden_states = self.resampler(audio_values.float())[:, hop_length : (max_frames + 1) * hop_length, None]
+        hidden_states = hidden_states.to(self.stages[0].input_proj.weight.dtype)
+
+        # positions of the first stage, the longest: each stage takes as many as it has tokens
+        tokens_per_frame = hop_length // self.config.patch_sizes[0]
+        position_ids = torch.arange(max_frames * tokens_per_frame, device=hidden_states.device)[None]
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        for stage in self.stages:
+            hop_length = hop_length // stage.patch_size
+            padding_mask = latents_mask.repeat_interleave(hop_length, dim=1)
+            hidden_states = stage(hidden_states, padding_mask, position_embeddings, **kwargs)
+        return Zonos3SmallWaveEncoderOutput(last_hidden_state=hidden_states, latents_mask=latents_mask)
 
 
 @auto_docstring
@@ -547,8 +782,8 @@ class Zonos3SmallAudioEncoderPreTrainedModel(PreTrainedModel):
 
 @auto_docstring(
     custom_intro="""
-    The ZONOS3-Small audio encoder: a bidirectional transformer over the codec latent frames of each context-audio
-    clip (the role of [`Qwen2AudioEncoder`], on codec latents instead of mel features).
+    The ZONOS3-Small audio encoder: a bidirectional transformer over the latent frames of each context-audio clip
+    (the role of [`Qwen2AudioEncoder`], on the wave encoder's latents instead of mel features).
     """
 )
 class Zonos3SmallAudioEncoder(Zonos3SmallAudioEncoderPreTrainedModel):
@@ -572,7 +807,7 @@ class Zonos3SmallAudioEncoder(Zonos3SmallAudioEncoderPreTrainedModel):
     ) -> tuple | BaseModelOutput:
         r"""
         audio_latents (`torch.FloatTensor` of shape `(num_clips, num_frames, audio_latent_size)`):
-            Codec latent frames of the context-audio clips (see [`Zonos3SmallProcessor`]).
+            Latent frames of the context-audio clips, as the wave encoder of [`Zonos3SmallModel`] gives them.
         audio_latents_mask (`torch.BoolTensor` of shape `(num_clips, num_frames)`, *optional*):
             Mask of the valid frames of `audio_latents`: the padded frames of the output hold no meaningful values.
         """
@@ -605,6 +840,7 @@ class Zonos3SmallModel(Zonos3SmallPreTrainedModel):
         )
         self.audio_tower = AutoModel.from_config(config.audio_config)
         self.audio_projector = Zonos3SmallAudioProjector(config)
+        self.wave_encoder = Zonos3SmallWaveEncoder(config.wave_encoder_config)
         self.post_init()
 
     def get_placeholder_mask(
@@ -652,21 +888,22 @@ class Zonos3SmallModel(Zonos3SmallPreTrainedModel):
     @auto_docstring(custom_intro="Embeds the context audio: one embedding per context-audio token.")
     def get_audio_features(
         self,
-        audio_latents: torch.FloatTensor,
-        audio_latents_mask: torch.BoolTensor,
+        audio_values: torch.FloatTensor,
+        audio_values_mask: torch.BoolTensor | None,
         audio_latents_stride: torch.LongTensor,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
         r"""
-        audio_latents (`torch.FloatTensor` of shape `(num_clips, num_frames, audio_latent_size)`):
-            Codec latent frames of the context audio clips, right-padded (see [`Zonos3SmallProcessor`]).
-        audio_latents_mask (`torch.BoolTensor` of shape `(num_clips, num_frames)`):
-            Mask of the valid frames of `audio_latents`.
+        audio_values (`torch.FloatTensor` of shape `(num_clips, num_samples)`):
+            Waveforms of the context audio clips, right-padded (see [`Zonos3SmallProcessor`]).
+        audio_values_mask (`torch.BoolTensor` of shape `(num_clips, num_samples)`):
+            Mask of the valid samples of `audio_values`.
         audio_latents_stride (`torch.LongTensor` of shape `(num_clips,)`):
-            Number of frames per context-audio token of each clip (2 for a voice reference, 8 for listened audio).
+            Number of latent frames per context-audio token of each clip (2 for a voice reference, 4 for listened
+            audio).
         """
-        # the processor returns float32 latents; the model may run in another dtype
-        audio_latents = audio_latents.to(self.audio_projector.latents_proj.weight.dtype)
+        wave_outputs = self.wave_encoder(audio_values, audio_values_mask, return_dict=True)
+        audio_latents, audio_latents_mask = wave_outputs.last_hidden_state, wave_outputs.latents_mask
         encoded = self.audio_tower(audio_latents, audio_latents_mask, return_dict=True).last_hidden_state
         audio_embeds = self.audio_projector(encoded, audio_latents, audio_latents_mask, audio_latents_stride)
         return BaseModelOutputWithPooling(last_hidden_state=encoded, pooler_output=audio_embeds)
@@ -681,8 +918,8 @@ class Zonos3SmallModel(Zonos3SmallPreTrainedModel):
         input_ids: torch.LongTensor | None = None,
         audio_input_ids: torch.LongTensor | None = None,
         audio_input_ids_mask: torch.BoolTensor | None = None,
-        audio_latents: torch.FloatTensor | None = None,
-        audio_latents_mask: torch.BoolTensor | None = None,
+        audio_values: torch.FloatTensor | None = None,
+        audio_values_mask: torch.BoolTensor | None = None,
         audio_latents_stride: torch.LongTensor | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         attention_mask: torch.Tensor | None = None,
@@ -698,14 +935,14 @@ class Zonos3SmallModel(Zonos3SmallPreTrainedModel):
             `config.context_codebooks` codebooks are embedded.
         audio_input_ids_mask (`torch.BoolTensor` of shape `(batch_size, num_audio_frames)`, *optional*):
             Mask of the valid frames of `audio_input_ids` (they are left-padded). All frames are valid if not given.
-        audio_latents (`torch.FloatTensor` of shape `(num_clips, num_frames, audio_latent_size)`, *optional*):
-            Codec latent frames of the audio the model listens to, right-padded: their embeddings (see
+        audio_values (`torch.FloatTensor` of shape `(num_clips, num_samples)`, *optional*):
+            Waveforms of the audio the model listens to, right-padded: their embeddings (see
             [`~Zonos3SmallModel.get_audio_features`]) take the context-audio tokens (`config.context_audio_token_id`)
             of `input_ids`, in order.
-        audio_latents_mask (`torch.BoolTensor` of shape `(num_clips, num_frames)`, *optional*):
-            Mask of the valid frames of `audio_latents`.
+        audio_values_mask (`torch.BoolTensor` of shape `(num_clips, num_samples)`, *optional*):
+            Mask of the valid samples of `audio_values`.
         audio_latents_stride (`torch.LongTensor` of shape `(num_clips,)`, *optional*):
-            Number of frames per context-audio token of each clip.
+            Number of latent frames per context-audio token of each clip.
         """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
@@ -721,9 +958,9 @@ class Zonos3SmallModel(Zonos3SmallPreTrainedModel):
                 audio_embeds = audio_embeds[audio_input_ids_mask.to(audio_embeds.device)]
 
         audio_features = None
-        if audio_latents is not None:
+        if audio_values is not None:
             audio_features = self.get_audio_features(
-                audio_latents, audio_latents_mask, audio_latents_stride, return_dict=True
+                audio_values, audio_values_mask, audio_latents_stride, return_dict=True
             ).pooler_output
 
         audio_token_mask, context_audio_mask = self.get_placeholder_mask(
@@ -809,20 +1046,21 @@ class Zonos3SmallForConditionalGeneration(Zonos3SmallPreTrainedModel, Zonos3Smal
     @auto_docstring
     def get_audio_features(
         self,
-        audio_latents: torch.FloatTensor,
-        audio_latents_mask: torch.BoolTensor,
+        audio_values: torch.FloatTensor,
+        audio_values_mask: torch.BoolTensor | None,
         audio_latents_stride: torch.LongTensor,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
         r"""
-        audio_latents (`torch.FloatTensor` of shape `(num_clips, num_frames, audio_latent_size)`):
-            Codec latent frames of the context audio clips, right-padded (see [`Zonos3SmallProcessor`]).
-        audio_latents_mask (`torch.BoolTensor` of shape `(num_clips, num_frames)`):
-            Mask of the valid frames of `audio_latents`.
+        audio_values (`torch.FloatTensor` of shape `(num_clips, num_samples)`):
+            Waveforms of the context audio clips, right-padded (see [`Zonos3SmallProcessor`]).
+        audio_values_mask (`torch.BoolTensor` of shape `(num_clips, num_samples)`):
+            Mask of the valid samples of `audio_values`.
         audio_latents_stride (`torch.LongTensor` of shape `(num_clips,)`):
-            Number of frames per context-audio token of each clip (2 for a voice reference, 8 for listened audio).
+            Number of latent frames per context-audio token of each clip (2 for a voice reference, 4 for listened
+            audio).
         """
-        return self.model.get_audio_features(audio_latents, audio_latents_mask, audio_latents_stride, **kwargs)
+        return self.model.get_audio_features(audio_values, audio_values_mask, audio_latents_stride, **kwargs)
 
     @can_return_tuple
     @auto_docstring
@@ -832,8 +1070,8 @@ class Zonos3SmallForConditionalGeneration(Zonos3SmallPreTrainedModel, Zonos3Smal
         input_ids: torch.LongTensor | None = None,
         audio_input_ids: torch.LongTensor | None = None,
         audio_input_ids_mask: torch.BoolTensor | None = None,
-        audio_latents: torch.FloatTensor | None = None,
-        audio_latents_mask: torch.BoolTensor | None = None,
+        audio_values: torch.FloatTensor | None = None,
+        audio_values_mask: torch.BoolTensor | None = None,
         audio_latents_stride: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
@@ -852,13 +1090,14 @@ class Zonos3SmallForConditionalGeneration(Zonos3SmallPreTrainedModel, Zonos3Smal
             `config.context_codebooks` codebooks are embedded.
         audio_input_ids_mask (`torch.BoolTensor` of shape `(batch_size, num_audio_frames)`, *optional*):
             Mask of the valid frames of `audio_input_ids` (they are left-padded). All frames are valid if not given.
-        audio_latents (`torch.FloatTensor` of shape `(num_clips, num_frames, audio_latent_size)`, *optional*):
-            Codec latent frames of the audio the model listens to, right-padded: their embeddings take the
-            context-audio tokens (`config.context_audio_token_id`) of `input_ids`, in order.
-        audio_latents_mask (`torch.BoolTensor` of shape `(num_clips, num_frames)`, *optional*):
-            Mask of the valid frames of `audio_latents`.
+        audio_values (`torch.FloatTensor` of shape `(num_clips, num_samples)`, *optional*):
+            Waveforms of the audio the model listens to, right-padded: their embeddings (see
+            [`~Zonos3SmallModel.get_audio_features`]) take the context-audio tokens (`config.context_audio_token_id`)
+            of `input_ids`, in order.
+        audio_values_mask (`torch.BoolTensor` of shape `(num_clips, num_samples)`, *optional*):
+            Mask of the valid samples of `audio_values`.
         audio_latents_stride (`torch.LongTensor` of shape `(num_clips,)`, *optional*):
-            Number of frames per context-audio token of each clip.
+            Number of latent frames per context-audio token of each clip.
         labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
             The text token at each position (each position predicts the token of the next one); `-100` entries are
             ignored.
@@ -870,8 +1109,8 @@ class Zonos3SmallForConditionalGeneration(Zonos3SmallPreTrainedModel, Zonos3Smal
             input_ids=input_ids,
             audio_input_ids=audio_input_ids,
             audio_input_ids_mask=audio_input_ids_mask,
-            audio_latents=audio_latents,
-            audio_latents_mask=audio_latents_mask,
+            audio_values=audio_values,
+            audio_values_mask=audio_values_mask,
             audio_latents_stride=audio_latents_stride,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
@@ -939,6 +1178,7 @@ class Zonos3SmallForConditionalGeneration(Zonos3SmallPreTrainedModel, Zonos3Smal
 
 __all__ = [
     "Zonos3SmallAudioEncoderConfig",
+    "Zonos3SmallWaveEncoderConfig",
     "Zonos3SmallConfig",
     "Zonos3SmallAudioEncoderPreTrainedModel",
     "Zonos3SmallAudioEncoder",

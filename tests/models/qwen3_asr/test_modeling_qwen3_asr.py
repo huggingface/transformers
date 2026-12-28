@@ -33,6 +33,7 @@ from transformers.testing_utils import (
 )
 
 from ...alm_tester import ALMModelTest, ALMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -75,7 +76,7 @@ class Qwen3ASRModelTester(ALMModelTester):
 
 
 @require_torch
-class Qwen3ASRForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class Qwen3ASRForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen3ASRModelTester
     all_model_classes = (
         (Qwen3ASRForConditionalGeneration, Qwen3ASRModel, Qwen3ASRForTokenClassification)

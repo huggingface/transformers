@@ -982,7 +982,7 @@ class ProphetNetModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTeste
 
 
 @require_torch
-class ProphetNetStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class ProphetNetStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = ProphetNetStandaloneDecoderModelTester
 
     all_model_classes = (ProphetNetDecoder, ProphetNetForCausalLM) if is_torch_available() else ()
@@ -1022,7 +1022,7 @@ class ProphetNetStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMix
 
 
 @require_torch
-class ProphetNetStandaloneEncoderModelTest(ModelTesterMixin, unittest.TestCase):
+class ProphetNetStandaloneEncoderModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = ProphetNetStandaloneEncoderModelTester
 
     all_model_classes = (ProphetNetEncoder,) if is_torch_available() else ()

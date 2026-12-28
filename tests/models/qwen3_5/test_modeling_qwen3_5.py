@@ -379,7 +379,7 @@ class Qwen3_5VisionText2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Qwen3_5ModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class Qwen3_5ModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     """
     Model tester for `Qwen3_5ForConditionalGeneration`.
     """

@@ -34,6 +34,7 @@ from transformers.testing_utils import (
 
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -101,7 +102,7 @@ class UnlimitedOcrVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class UnlimitedOcrModelTest(VLMModelTest, unittest.TestCase):
+class UnlimitedOcrModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = UnlimitedOcrVisionText2TextModelTester
 
     @unittest.skip(

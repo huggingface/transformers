@@ -39,6 +39,7 @@ from transformers.testing_utils import (
 
 from ..._helpers import floats_tensor
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -124,7 +125,7 @@ class HunYuanVLVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class HunYuanVLModelTest(VLMModelTest, unittest.TestCase):
+class HunYuanVLModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = HunYuanVLVisionText2TextModelTester
     test_all_params_have_gradient = False
     # HunYuanVL packs all images into one flat patch stream; pixel_values.shape[0] is total patches, not batch size.
