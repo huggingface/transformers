@@ -20,15 +20,18 @@ import torch
 
 
 # ggml type ids, as numbered by `enum ggml_type` in ggml.h
-GGML_Q4_0, GGML_Q4_1, GGML_Q8_0 = 2, 3, 8
+GGML_Q4_0, GGML_Q4_1, GGML_Q5_0, GGML_Q5_1, GGML_Q8_0 = 2, 3, 6, 7, 8
 GGML_Q2_K, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K = 10, 11, 12, 13, 14
 GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ3_XXS, GGML_IQ1_S = 16, 17, 18, 19
 GGML_IQ4_NL, GGML_IQ3_S, GGML_IQ2_S, GGML_IQ4_XS, GGML_IQ1_M = 20, 21, 22, 23, 29
+GGML_MXFP4 = 39
 
 # ggml type id -> (elements per block, bytes per block)
 GGML_BLOCK = {
     GGML_Q4_0: (32, 18),
     GGML_Q4_1: (32, 20),
+    GGML_Q5_0: (32, 22),
+    GGML_Q5_1: (32, 24),
     GGML_Q8_0: (32, 34),
     GGML_Q2_K: (256, 84),
     GGML_Q3_K: (256, 110),
@@ -44,6 +47,7 @@ GGML_BLOCK = {
     GGML_IQ2_S: (256, 82),
     GGML_IQ4_XS: (256, 136),
     GGML_IQ1_M: (256, 56),
+    GGML_MXFP4: (32, 17),
 }
 
 
@@ -56,6 +60,8 @@ def row_bytes(ggml_type: int, in_features: int) -> int:
 GGML_NAME = {
     GGML_Q4_0: "Q4_0",
     GGML_Q4_1: "Q4_1",
+    GGML_Q5_0: "Q5_0",
+    GGML_Q5_1: "Q5_1",
     GGML_Q8_0: "Q8_0",
     GGML_Q2_K: "Q2_K",
     GGML_Q3_K: "Q3_K",
@@ -71,10 +77,13 @@ GGML_NAME = {
     GGML_IQ2_S: "IQ2_S",
     GGML_IQ4_XS: "IQ4_XS",
     GGML_IQ1_M: "IQ1_M",
+    GGML_MXFP4: "MXFP4",
 }
 
 # The 16 levels an IQ4 nibble indexes, shared by IQ4_NL and IQ4_XS (ggml's `kvalues_iq4nl`).
 _IQ4_LEVELS = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
+# The 16 E2M1 values an MXFP4 nibble indexes, doubled so they are integers (ggml's `kvalues_mxfp4`).
+_MXFP4_LEVELS = (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12)
 
 
 def dequantize(data: torch.Tensor, ggml_type: int, dtype: torch.dtype = torch.float32) -> torch.Tensor:
@@ -156,6 +165,20 @@ def _dequant_q4_1(blocks: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     return _half(blocks, 0, dtype) * nibbles + _half(blocks, 2, dtype)
 
 
+def _dequant_q5_0(blocks: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    qh = _shifted(blocks[:, 2:6], tuple(range(8)), 1).reshape(-1, 32) & 1
+    ql = _shifted(blocks[:, 6:22], (0, 4), 16).reshape(-1, 32) & 0xF
+    q = (ql | (qh << 4)).to(torch.int8) - 16
+    return _half(blocks, 0, dtype) * q
+
+
+def _dequant_q5_1(blocks: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    qh = _shifted(blocks[:, 4:8], tuple(range(8)), 1).reshape(-1, 32) & 1
+    ql = _shifted(blocks[:, 8:24], (0, 4), 16).reshape(-1, 32) & 0xF
+    q = ql | (qh << 4)
+    return _half(blocks, 0, dtype) * q + _half(blocks, 2, dtype)
+
+
 def _dequant_q2_k(blocks: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     scales, qs = blocks[:, 0:16], blocks[:, 16:80]
     d, dmin = _half(blocks, 80, dtype), _half(blocks, 82, dtype)
@@ -199,6 +222,19 @@ def _dequant_iq4_xs(blocks: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
 
     nibbles = _shifted(blocks[:, 8:136], (0, 4), 16).reshape(-1, 8, 32) & 0xF
     return ((d.to(dtype) * scale)[..., None] * _iq4_levels(nibbles, dtype)).reshape(blocks.shape[0], -1)
+
+
+def _dequant_mxfp4(blocks: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    # The scale is a bare E8M0 exponent, halved for the doubled levels: 2 ** (e - 128). Built from its
+    # float32 bits like ggml's `ggml_e8m0_to_fp32_half`, since e = 0 and e = 1 give subnormals.
+    e = blocks[:, :1].to(torch.int32)
+    bits = torch.where(e < 2, torch.full_like(e, 0x00200000) << e, (e - 1) << 23)
+    nibbles = _shifted(blocks[:, 1:17], (0, 4), 16).reshape(-1, 32) & 0xF
+    # BF16 represents every scale exactly. FP16 needs FP32 arithmetic to avoid overflowing the scale.
+    compute_dtype = torch.bfloat16 if dtype == torch.bfloat16 else torch.float32
+    levels = torch.tensor(_MXFP4_LEVELS, device=blocks.device, dtype=compute_dtype)
+    values = levels[nibbles.long()]
+    return values.mul_(bits.view(torch.float32).to(compute_dtype)).to(dtype)
 
 
 # The fixed codebooks the IQ types index. An IQ block stores indices rather than values: each names a
@@ -672,6 +708,8 @@ def _dequant_iq3_s(blocks: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
 _DEQUANT = {
     GGML_Q4_0: _dequant_q4_0,
     GGML_Q4_1: _dequant_q4_1,
+    GGML_Q5_0: _dequant_q5_0,
+    GGML_Q5_1: _dequant_q5_1,
     GGML_Q8_0: _dequant_q8_0,
     GGML_Q2_K: _dequant_q2_k,
     GGML_Q3_K: _dequant_q3_k,
@@ -687,4 +725,5 @@ _DEQUANT = {
     GGML_IQ2_S: _dequant_iq2_s,
     GGML_IQ1_M: _dequant_iq1_m,
     GGML_IQ4_XS: _dequant_iq4_xs,
+    GGML_MXFP4: _dequant_mxfp4,
 }

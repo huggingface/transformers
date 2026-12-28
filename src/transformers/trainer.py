@@ -109,7 +109,6 @@ from .trainer_pt_utils import (
     find_batch_size,
     get_model_param_count,
     get_parameter_names,
-    is_attention_mask_causal,
     nested_detach,
     nested_gather,
     reissue_pt_warnings,
@@ -549,9 +548,12 @@ class Trainer:
         ) is ForCausalLMLoss and not getattr(getattr(model_to_inspect, "config", None), "is_encoder_decoder", False)
 
         if self.args.label_smoothing_factor != 0:
-            if getattr(self.model.config, "problem_type", None) == "multi_label_classification":
+            problem_type = getattr(getattr(self.model, "config", None), "problem_type", None)
+            if problem_type == "regression":
+                # Regression targets with several values have the shape of multi-label targets, so
+                # `LabelSmoother` would smooth them and apply a classification loss.
                 warnings.warn(
-                    "Label smoothing is not compatible with multi-label classification. "
+                    "Label smoothing is not compatible with regression. "
                     "Disabling label smoothing for this training run.",
                     UserWarning,
                 )
@@ -1167,6 +1169,7 @@ class Trainer:
                 effective_batch_size=effective_batch_size,
                 dp_size=world_size,
                 grad_accum=grad_accum,
+                seed=self.args.data_seed if self.args.data_seed is not None else self.args.seed,
                 rank=rank,
                 drop_last=self.args.dataloader_drop_last,
             )
@@ -2545,31 +2548,17 @@ class Trainer:
             if "shift_labels" in inputs:
                 buffers.append(inputs["shift_labels"])
                 buffer_seq_dims.append(1)
-            # Add attention_mask to buffers for context parallel splitting (only if causal)
             if "attention_mask" in inputs:
-                # Only validate causal mask once for performance
-                if not getattr(self, "_attn_mask_causal_checked", False):
-                    # Context parallel currently doesn't support other masks than causal
-                    # Accelerate applies hooks to replace mask with is_causal arg in SDPA
-                    # Check if the mask is really causal and if not throw an error
-                    attention_mask = inputs["attention_mask"]
-                    if not is_attention_mask_causal(attention_mask):
-                        raise ValueError(
-                            "Context parallelism only supports causal attention masks. "
-                            "The provided attention_mask is not causal. "
-                            "Please ensure your data uses causal masking (lower triangular) "
-                            "or remove the attention_mask to use the model's default causal masking."
-                        )
-                    self._attn_mask_causal_checked = True
-                if self._attn_mask_causal_checked:
-                    # Add to buffers only after validation (or if validation already passed)
-                    attention_mask = inputs["attention_mask"]
-                    if attention_mask.dim() == 2:
-                        buffers.append(attention_mask)
-                        buffer_seq_dims.append(1)
-                    else:
-                        # Other dimensionality; keep as-is without sharding to avoid incorrect splits
-                        pass
+                attention_mask = inputs["attention_mask"]
+                # Accelerate drops the mask passed to `self_attn` and forces `is_causal=True`, so a custom attention
+                # pattern (e.g. block-causal, for packed sequences) would be silently ignored
+                if attention_mask.dim() != 2:
+                    raise ValueError(
+                        "Context parallelism always uses causal attention, so it only supports 2D attention masks of "
+                        f"shape (batch_size, sequence_length), but got a mask of shape {tuple(attention_mask.shape)}."
+                    )
+                buffers.append(attention_mask)
+                buffer_seq_dims.append(1)
             # Include position_ids in context parallelism splitting
             if "position_ids" in inputs and inputs["position_ids"] is not None:
                 buffers.append(inputs["position_ids"])
@@ -4580,6 +4569,10 @@ class Trainer:
         # Same for the training arguments
         torch.save(self.args, os.path.join(self.args.output_dir, TRAINING_ARGS_NAME))
 
+        def warn_on_upload_failure(folder, job):
+            if not job.cancelled() and (error := job.exception()) is not None:
+                logger.warning(f"Failed to upload '{folder}' to the Hub: {error}")
+
         if push_to_repo:
             if self.args.save_strategy == SaveStrategy.STEPS:
                 commit_message = f"Training in progress, step {self.state.global_step}"
@@ -4587,17 +4580,17 @@ class Trainer:
                 commit_message = f"Training in progress, epoch {int(self.state.epoch)}"
 
             # Model snapshot
-            push_jobs.append(
-                hf_api().upload_folder(
-                    repo_id=self.hub_model_id,
-                    folder_path=self.args.output_dir,
-                    commit_message=commit_message,
-                    token=self.args.hub_token,
-                    run_as_future=True,
-                    ignore_patterns=["_*", f"{PREFIX_CHECKPOINT_DIR}-*"],
-                    revision=self.args.hub_revision,
-                )
+            model_push_job = hf_api().upload_folder(
+                repo_id=self.hub_model_id,
+                folder_path=self.args.output_dir,
+                commit_message=commit_message,
+                token=self.args.hub_token,
+                run_as_future=True,
+                ignore_patterns=["_*", f"{PREFIX_CHECKPOINT_DIR}-*"],
+                revision=self.args.hub_revision,
             )
+            model_push_job.add_done_callback(partial(warn_on_upload_failure, self.args.output_dir))
+            push_jobs.append(model_push_job)
 
             # Full checkpoint
             if self.args.hub_strategy in [HubStrategy.CHECKPOINT, HubStrategy.ALL_CHECKPOINTS]:
@@ -4606,33 +4599,33 @@ class Trainer:
                     if self.args.hub_strategy == HubStrategy.CHECKPOINT
                     else Path(checkpoint_folder).name
                 )
-                push_jobs.append(
-                    hf_api().upload_folder(
-                        repo_id=self.hub_model_id,
-                        folder_path=checkpoint_folder,
-                        path_in_repo=repo_leaf,
-                        commit_message=commit_message + ", checkpoint",
-                        token=self.args.hub_token,
-                        run_as_future=True,
-                        revision=self.args.hub_revision,
-                    )
+                checkpoint_push_job = hf_api().upload_folder(
+                    repo_id=self.hub_model_id,
+                    folder_path=checkpoint_folder,
+                    path_in_repo=repo_leaf,
+                    commit_message=commit_message + ", checkpoint",
+                    token=self.args.hub_token,
+                    run_as_future=True,
+                    revision=self.args.hub_revision,
                 )
+                checkpoint_push_job.add_done_callback(partial(warn_on_upload_failure, checkpoint_folder))
+                push_jobs.append(checkpoint_push_job)
 
         # Sync output_dir (model snapshot + checkpoints), under the bucket prefix when one was given
         if self.args.push_to_bucket:
             bucket_dest = f"hf://buckets/{self._bucket_id}"
             if self._bucket_prefix:
                 bucket_dest = f"{bucket_dest}/{self._bucket_prefix}"
-            push_jobs.append(
-                hf_api().run_as_future(
-                    hf_api().sync_bucket,
-                    self.args.output_dir,
-                    bucket_dest,
-                    delete=False,
-                    token=self.args.hub_token,
-                    quiet=True,
-                )
+            bucket_sync_job = hf_api().run_as_future(
+                hf_api().sync_bucket,
+                self.args.output_dir,
+                bucket_dest,
+                delete=False,
+                token=self.args.hub_token,
+                quiet=True,
             )
+            bucket_sync_job.add_done_callback(partial(warn_on_upload_failure, self.args.output_dir))
+            push_jobs.append(bucket_sync_job)
 
         if not push_jobs:
             return

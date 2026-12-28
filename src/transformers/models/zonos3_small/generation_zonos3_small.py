@@ -230,8 +230,8 @@ class Zonos3SmallGenerationMixin(Zonos3MiniGenerationMixin):
     def prepare_inputs_for_generation(
         self,
         *args,
-        audio_latents: torch.FloatTensor | None = None,
-        audio_latents_mask: torch.BoolTensor | None = None,
+        audio_values: torch.FloatTensor | None = None,
+        audio_values_mask: torch.BoolTensor | None = None,
         audio_latents_stride: torch.LongTensor | None = None,
         is_first_iteration: bool | None = False,
         **kwargs,
@@ -246,8 +246,8 @@ class Zonos3SmallGenerationMixin(Zonos3MiniGenerationMixin):
             model_inputs["audio_input_ids_mask"] = model_inputs["input_ids"] == self.config.audio_token_id
         # the context audio is in the cache after the first step
         if is_first_iteration or not kwargs.get("use_cache", True):
-            model_inputs["audio_latents"] = audio_latents
-            model_inputs["audio_latents_mask"] = audio_latents_mask
+            model_inputs["audio_values"] = audio_values
+            model_inputs["audio_values_mask"] = audio_values_mask
             model_inputs["audio_latents_stride"] = audio_latents_stride
         return model_inputs
 

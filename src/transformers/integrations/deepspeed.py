@@ -297,12 +297,55 @@ def deepspeed_config():
         return None
 
 
+@contextlib.contextmanager
+def gather_zero3_params_on_init():
+    """
+    Under DeepSpeed ZeRO-3, a parameter is partitioned across the ranks and is empty until it is gathered. Make the
+    init functions of `transformers.initialization` gather such a parameter before writing to it, and partition it
+    again afterwards.
+
+    This is needed when `_init_weights` initializes a parameter of a child module (e.g. `module.q_proj.weight` for
+    an attention module), as only the parameters of the module itself are gathered at that point.
+    """
+    import deepspeed
+    from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
+
+    # This replaces the functions of `initialization.py` but lives here, so that all the DeepSpeed specific code
+    # stays in this file and `initialization.py` does not need to know about partitioned parameters.
+    from .. import initialization
+
+    def gather_before_init(init_fn):
+        def init_fn_with_gather(tensor, *args, **kwargs):
+            is_partitioned = getattr(tensor, "ds_status", None) == ZeroParamStatus.NOT_AVAILABLE
+            if not is_partitioned:
+                return init_fn(tensor, *args, **kwargs)
+            with deepspeed.zero.GatheredParameters(tensor, modifier_rank=0):
+                return init_fn(tensor, *args, **kwargs)
+
+        return init_fn_with_gather
+
+    init_fn_names = [*initialization.TORCH_INIT_FUNCTIONS, "copy_", "lecun_normal_", "default_flax_embed_init_"]
+    originals = {name: getattr(initialization, name) for name in init_fn_names}
+    try:
+        for name, init_fn in originals.items():
+            setattr(initialization, name, gather_before_init(init_fn))
+        yield
+    finally:
+        for name, init_fn in originals.items():
+            setattr(initialization, name, init_fn)
+
+
 def initialize_weights_zero3(model):
     """
     DeepSpeed ZeRO-3 variant of `PreTrainedModel.initialize_weights`. Mirrors the `smart_apply`
     dispatch logic but gathers each module's partitioned parameters before calling
     `_initialize_weights`, so initialization operates on full tensors instead of empty shards.
-    Only rank 0 performs the actual init.
+
+    `_init_weights` often initializes the parameters of a child as well (e.g. `module.q_proj.weight` for an
+    attention module). Those are gathered one at a time by `gather_zero3_params_on_init`, so that the model is
+    never gathered as a whole.
+
+    Every rank runs the init, and the values of rank 0 are kept.
     """
     import deepspeed
     import torch
@@ -319,21 +362,14 @@ def initialize_weights_zero3(model):
             else:
                 _apply_zero3(child, fn)
 
+        # Gathering is a collective operation, so `fn` has to run on every rank: it may gather a child parameter
         params = list(model_or_module.parameters(recurse=False))
-        # `_init_weights` may also touch direct children's params (e.g. `module.q_proj.weight`)
-        for child in model_or_module.children():
-            if not isinstance(child, PreTrainedModel):
-                params.extend(child.parameters(recurse=False))
-        if params:
-            with deepspeed.zero.GatheredParameters(params, modifier_rank=0):
-                if deepspeed.comm.get_rank() == 0:
-                    fn(model_or_module, is_remote_code)
-        else:
+        with deepspeed.zero.GatheredParameters(params, modifier_rank=0):
             fn(model_or_module, is_remote_code)
 
-    with torch.no_grad():
-        with guard_torch_init_functions():
-            _apply_zero3(model, model._initialize_weights)
+    # `guard_torch_init_functions` comes second, so that the `torch.nn.init` functions gather as well
+    with torch.no_grad(), gather_zero3_params_on_init(), guard_torch_init_functions():
+        _apply_zero3(model, model._initialize_weights)
 
 
 def _apply_weight_conversions_to_state_dict(model, state_dict, weight_mapping):
