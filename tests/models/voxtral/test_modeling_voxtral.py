@@ -83,12 +83,6 @@ class VoxtralForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
     )
 
     @unittest.skip(
-        reason="This test does not apply to Voxtral since inputs_embeds corresponding to audio tokens are replaced when input features are provided."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
-
-    @unittest.skip(
         reason="Voxtral need lots of steps to prepare audio/mask correctly to get pad-free inputs. Cf llava (reference multimodal model)"
     )
     def test_eager_padding_matches_padding_free_with_position_ids(self):

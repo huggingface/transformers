@@ -65,6 +65,7 @@ class MiniCPMOcrImageProcessorKwargs(ImagesKwargs, total=False):
     scale_resolution: int
     patch_size: int
     slice_mode: bool
+
     downsample_mode: str
     use_image_id: bool
 
@@ -148,10 +149,10 @@ class MiniCPMOcrImageProcessor(TorchvisionBackend):
     scale_resolution = 448
     patch_size = 14
     slice_mode = True
-    downsample_mode = "4x"
-    use_image_id = True
     valid_kwargs = MiniCPMOcrImageProcessorKwargs
     model_input_names = ["pixel_values", "target_sizes"]
+    downsample_mode = "4x"
+    use_image_id = True
     small_image_upsize = "always"
 
     def __init__(self, **kwargs: Unpack[MiniCPMOcrImageProcessorKwargs]):
@@ -235,12 +236,10 @@ class MiniCPMOcrImageProcessor(TorchvisionBackend):
 
     def reshape_by_patch(self, image: "torch.Tensor", patch_size: int) -> "torch.Tensor":
         """Reshape ``[C, H, W]`` into NaViT patchified format ``[C, patch_size, H*W/patch_size]``."""
-        num_channels = image.shape[0]
-        patches = torch.nn.functional.unfold(
-            image.unsqueeze(0), (patch_size, patch_size), stride=(patch_size, patch_size)
-        )
-        patches = patches.reshape(num_channels, patch_size, patch_size, -1)
-        patches = patches.permute(0, 1, 3, 2).reshape(num_channels, patch_size, -1)
+        num_channels, height, width = image.shape
+        num_patches_h, num_patches_w = height // patch_size, width // patch_size
+        patches = image.reshape(num_channels, num_patches_h, patch_size, num_patches_w, patch_size)
+        patches = patches.permute(0, 2, 1, 3, 4).reshape(num_channels, patch_size, -1)
         return patches
 
     @auto_docstring

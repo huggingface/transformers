@@ -28,9 +28,10 @@ from transformers import (
 )
 from transformers.testing_utils import require_torch, slow, torch_device
 
+from ..._helpers import floats_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_datasets_available():

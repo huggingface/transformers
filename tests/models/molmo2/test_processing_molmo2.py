@@ -20,6 +20,7 @@ from PIL import Image
 
 from transformers import Molmo2ImageProcessor, Molmo2Processor, Molmo2VideoProcessor
 from transformers.testing_utils import require_torch, require_torchvision, require_vision
+from transformers.video_utils import get_video_size
 
 from ...test_processing_common import ProcessorTesterMixin
 
@@ -36,6 +37,13 @@ class Molmo2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     )
     def test_apply_chat_template_assistant_mask(self):
         pass
+
+    # Frames sampled from the 0.37s tiny_video with the default `max_fps=2`: the first and the last, like the Hub processor
+    max_fps_capped_num_frames = 2
+
+    def get_video_frame_counts(self, inputs):
+        """The number of frames of each video, overridden by models that report them differently."""
+        return inputs["video_grids"][:, 0]
 
     @classmethod
     def _setup_image_processor(cls):
@@ -176,7 +184,7 @@ class Molmo2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertEqual(len(out_dict["input_ids"]), batch_size)
         self.assertEqual(len(out_dict["attention_mask"]), batch_size)
         if modality == "video":
-            expected_len = int(out_dict["video_grids"][:, 0].sum().item())
+            expected_len = int(self.get_video_frame_counts(out_dict).sum().item())
         else:
             expected_len = int(out_dict["image_num_crops"].sum().item())
         self.assertEqual(len(out_dict[input_name]), expected_len)
@@ -210,7 +218,7 @@ class Molmo2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             ]
         ]
 
-        # Default `max_fps=2` caps `num_frames=3` for the ~1s tiny_video to a single frame.
+        # Default `max_fps=2` caps `num_frames=3` for the 0.37s tiny_video.
         out_capped = processor.apply_chat_template(
             messages,
             add_generation_prompt=True,
@@ -220,8 +228,8 @@ class Molmo2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             processor_kwargs={"num_frames": 3, "fps": None},
         )
         self.assertIn(self.videos_input_name, out_capped)
-        self.assertEqual(out_capped["video_grids"].shape[0], 1)
-        self.assertEqual(int(out_capped["video_grids"][0, 0].item()), 1)
+        self.assertEqual(len(self.get_video_frame_counts(out_capped)), 1)
+        self.assertEqual(int(self.get_video_frame_counts(out_capped)[0].item()), self.max_fps_capped_num_frames)
 
         # Raising the cap above the video's native fps restores the requested `num_frames`.
         out_uncapped = processor.apply_chat_template(
@@ -232,7 +240,7 @@ class Molmo2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             return_tensors="pt",
             processor_kwargs={"num_frames": 3, "fps": None, "max_fps": 1000},
         )
-        self.assertEqual(int(out_uncapped["video_grids"][0, 0].item()), 3)
+        self.assertEqual(int(self.get_video_frame_counts(out_uncapped)[0].item()), 3)
 
         # `fps` mode bypasses the cap entirely (different code path in sample_frames).
         out_fps = processor.apply_chat_template(
@@ -243,7 +251,7 @@ class Molmo2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             return_tensors="pt",
             processor_kwargs={"fps": 10, "num_frames": None},
         )
-        self.assertGreaterEqual(int(out_fps["video_grids"][0, 0].item()), 1)
+        self.assertGreaterEqual(int(self.get_video_frame_counts(out_fps)[0].item()), 1)
 
         # `fps` and `num_frames` are mutually exclusive.
         with self.assertRaises(ValueError):
@@ -270,6 +278,24 @@ class Molmo2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             predicted = processor._get_num_multimodal_tokens(image_sizes=[(height, width)])
 
             self.assertEqual(predicted["num_image_patches"][0], inputs["pixel_values"].shape[0])
+
+    # Molmo2 takes at most one video per sample, so only the one-video-per-text half of the common test applies
+    def test_get_num_multimodal_tokens_matches_processor_call_video(self):
+        processor = self.get_processor()
+        video_inputs = self.prepare_videos_inputs(batch_size=2)
+        video_inputs = [video_inputs[0][:7], video_inputs[1][:7, :, :, :200]]
+        video_sizes = [(len(video), *get_video_size(video)) for video in video_inputs]
+
+        inputs = processor(
+            text=[f"This is a video {processor.video_token}"] * len(video_inputs),
+            videos=video_inputs,
+            padding=True,
+            do_sample_frames=False,
+            return_text_replacement_offsets=True,
+            return_tensors="pt",
+        )
+        num_video_tokens = processor._get_num_multimodal_tokens(video_sizes=video_sizes)["num_video_tokens"]
+        self.assertListEqual(self._count_embed_tokens(processor, inputs, "video"), num_video_tokens)
 
     @unittest.skip(
         reason="Hub processor_config.json has use_single_crop_col_tokens=False, which differs from the __init__ "

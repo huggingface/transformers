@@ -49,8 +49,9 @@ if is_vision_available():
 
 from transformers import RTDetrImageProcessorPil
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -186,7 +187,6 @@ class DFineModelTester:
                 labels.append(target)
 
         config = self.get_config()
-        config.num_labels = self.num_labels
         return config, pixel_values, pixel_mask, labels
 
     def get_config(self):
@@ -249,6 +249,7 @@ class DFineModelTester:
             image_size=self.image_size,
             disable_custom_kernels=self.disable_custom_kernels,
             with_box_refine=self.with_box_refine,
+            num_labels=self.num_labels,
         )
 
     def prepare_config_and_inputs_for_common(self):

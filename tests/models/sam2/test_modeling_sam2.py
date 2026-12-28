@@ -37,9 +37,10 @@ from transformers.testing_utils import (
 from transformers.utils import is_torch_available, is_vision_available
 from transformers.video_utils import load_video
 
+from ..._helpers import floats_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 

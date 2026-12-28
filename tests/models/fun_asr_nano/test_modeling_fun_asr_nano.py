@@ -17,8 +17,9 @@ import unittest
 from transformers import FunAsrNanoConfig
 from transformers.testing_utils import require_torch, require_torch_accelerator, slow
 
+from ..._helpers import floats_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
-from ...test_modeling_common import floats_tensor, is_torch_available, torch_device
+from ...test_modeling_common import is_torch_available, torch_device
 
 
 if is_torch_available():
@@ -86,13 +87,6 @@ class FunAsrNanoForConditionalGenerationModelTest(ALMModelTest, unittest.TestCas
     all_model_classes = (FunAsrNanoForConditionalGeneration, FunAsrNanoModel) if is_torch_available() else ()
     pipeline_model_mapping = {"audio-text-to-text": FunAsrNanoForConditionalGeneration} if is_torch_available() else {}
     model_split_percents = [0.5, 0.9]
-
-    @unittest.skip(
-        reason="This test does not apply to Fun-ASR-Nano since inputs_embeds corresponding to audio tokens "
-        "are replaced when input features are provided."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
 
 
 @slow

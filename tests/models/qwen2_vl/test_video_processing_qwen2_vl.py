@@ -20,7 +20,7 @@ import numpy as np
 
 from transformers.image_utils import OPENAI_CLIP_MEAN, OPENAI_CLIP_STD
 from transformers.testing_utils import require_torch, require_vision
-from transformers.utils import is_torch_available, is_torchvision_available, is_vision_available
+from transformers.utils import is_torch_available, is_torchvision_available, is_vision_available, logging
 
 from ...test_video_processing_common import VideoProcessingTestMixin, prepare_video_inputs
 
@@ -481,10 +481,14 @@ class Qwen2VLVideoProcessingTest(VideoProcessingTestMixin, unittest.TestCase):
             self.assertEqual(capped_out.shape[0], self._expected_capped_seq_len(8, 256, size, total_seq_len=128))
             self.assertLess(capped_out.shape[0], default_out.shape[0])
 
-    def test_cap_pixels_per_frame_unset_warns_and_false_is_silent(self):
-        from transformers.utils import logging as transformers_logging
+            smaller_cap_out = video_processing(
+                video, return_tensors="pt", cap_pixels_per_frame=True, max_video_tokens=32
+            )[self.input_name]
+            self.assertEqual(smaller_cap_out.shape[0], self._expected_capped_seq_len(8, 256, size, total_seq_len=32))
+            self.assertLess(smaller_cap_out.shape[0], capped_out.shape[0])
 
-        logger = transformers_logging.get_logger("transformers.models.qwen2_vl.video_processing_qwen2_vl")
+    def test_cap_pixels_per_frame_unset_warns_and_false_is_silent(self):
+        logger = logging.get_logger("transformers.models.qwen2_vl.video_processing_qwen2_vl")
         size = {"longest_edge": 768 * 28 * 28, "shortest_edge": 400}
         for video_processing_class in self.video_processor_list:
             logger.warning_once.cache_clear()

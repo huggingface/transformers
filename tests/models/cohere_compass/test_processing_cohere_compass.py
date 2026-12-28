@@ -58,8 +58,8 @@ class CohereCompassProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         return [
             {"num_frames": 3, "fps": None, "expected_dim": 0, "output_length": 640},
             {"num_frames": None, "fps": 2, "expected_dim": 0, "output_length": 640},
-            {"do_sample_frames": False, "fps": 10, "expected_dim": 0, "output_length": 1512},
-            {"do_sample_frames": False, "expected_dim": 0, "output_length": 1512},
+            {"do_sample_frames": False, "fps": 10, "expected_dim": 0, "output_length": 1296},
+            {"do_sample_frames": False, "expected_dim": 0, "output_length": 1296},
             {"expected_dim": 0, "output_length": 640},
         ]
 
