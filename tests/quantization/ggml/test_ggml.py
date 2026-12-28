@@ -13,11 +13,13 @@
 # limitations under the License.
 import tempfile
 import unittest
+from pathlib import Path
 
 from parameterized import parameterized
 
 from transformers import (
     AddedToken,
+    AutoConfig,
     AutoModelForCausalLM,
     AutoModelForSeq2SeqLM,
     AutoTokenizer,
@@ -26,6 +28,7 @@ from transformers import (
 )
 from transformers.testing_utils import (
     require_gguf,
+    require_torch,
     require_torch_accelerator,
     slow,
     torch_device,
@@ -38,6 +41,24 @@ if is_torch_available():
 
 if is_gguf_available():
     from gguf import GGMLQuantizationType as QuantType
+    from gguf import GGUFWriter
+
+
+@require_gguf
+@require_torch
+class GgufConfigTests(unittest.TestCase):
+    @parameterized.expand([("gemma2",), ("gemma3",)])
+    def test_gemma_softcap_config_mapping(self, architecture):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            writer = GGUFWriter(Path(tmpdir) / "model.gguf", architecture)
+            writer.add_vocab_size(32)
+            writer.add_attn_logit_softcapping(12.5)
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.close()
+
+            config = AutoConfig.from_pretrained(tmpdir, gguf_file="model.gguf")
+            self.assertEqual(config.attn_logit_softcapping, 12.5)
 
 
 @require_gguf
@@ -1039,22 +1060,6 @@ class GgufModelTests(unittest.TestCase):
             self.assertEqual(deci_mapping[gguf_key], transformers_key)
 
         self.assertIsNone(deci_mapping["rope.dimension_count"])
-
-    def test_gemma_softcap_config_mapping(self):
-        """Test that Gemma2/Gemma3 GGUF config mapping includes attn_logit_softcapping."""
-        from transformers.integrations.ggml import GGUF_CONFIG_MAPPING
-
-        # Test Gemma2
-        self.assertIn("gemma2", GGUF_CONFIG_MAPPING)
-        gemma2_mapping = GGUF_CONFIG_MAPPING["gemma2"]
-        self.assertIn("attention.logit_softcapping", gemma2_mapping)
-        self.assertEqual(gemma2_mapping["attention.logit_softcapping"], "attn_logit_softcapping")
-
-        # Test Gemma3
-        self.assertIn("gemma3", GGUF_CONFIG_MAPPING)
-        gemma3_mapping = GGUF_CONFIG_MAPPING["gemma3"]
-        self.assertIn("attention.logit_softcapping", gemma3_mapping)
-        self.assertEqual(gemma3_mapping["attention.logit_softcapping"], "attn_logit_softcapping")
 
     def test_deci_architecture_mapping(self):
         """Test that Deci architectures are mapped to GGUFLlamaConverter."""
