@@ -67,18 +67,16 @@ def _compile_config(core: openvino.Core, program: openvino.Model, device: str, t
     config = {}
     if program.has_rt_info("runtime_options"):
         options = dict(program.get_rt_info("runtime_options").value)
-
-        def supported_options(name: str) -> dict:
-            supported = set(core.get_property(name, "SUPPORTED_PROPERTIES"))
-            return {option: value for option, value in options.items() if option in supported}
-
-        if device == "AUTO":
-            per_device = {name: supported_options(name) for name in core.available_devices}
-            per_device = {name: device_options for name, device_options in per_device.items() if device_options}
-            if per_device:
-                config["DEVICE_PROPERTIES"] = per_device
-        else:
-            config = supported_options(device)
+        targets = core.available_devices if device == "AUTO" else [device]
+        per_device = {}
+        for target in targets:
+            supported = set(core.get_property(target, "SUPPORTED_PROPERTIES"))
+            if target_options := {name: value for name, value in options.items() if name in supported}:
+                per_device[target] = target_options
+        if device != "AUTO":
+            config = per_device.get(device, {})
+        elif per_device:
+            config["DEVICE_PROPERTIES"] = per_device
     if device == "CPU":
         config["PERFORMANCE_HINT"] = "LATENCY"
         if torch_threads is not None:
