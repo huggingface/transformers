@@ -153,6 +153,19 @@ class SamImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             self.assertTrue(encoding["labels"].min().item() >= 0)
             self.assertTrue(encoding["labels"].max().item() <= 255)
 
+    def test_filter_masks_with_both_thresholds(self):
+        masks = torch.stack([torch.full((4, 4), value) for value in (2.0, 2.0, 0.5)])[None]
+        iou_scores = torch.tensor([[0.5, 0.95, 0.99]])
+        crop_box = torch.tensor([0, 0, 4, 4])
+
+        for image_processing_class in self.image_processing_classes.values():
+            processor = image_processing_class()
+            rle_masks, scores, boxes = processor.filter_masks(masks, iou_scores, (4, 4), crop_box)
+
+            self.assertEqual(rle_masks, [{"size": [4, 4], "counts": [0, 16]}])
+            torch.testing.assert_close(scores, torch.tensor([0.95]))
+            torch.testing.assert_close(boxes, torch.tensor([[0, 0, 3, 3]]))
+
     def test_same_points_generated(self):
         image = torch.randint(256, (3, 100, 200), dtype=torch.uint8)
 
