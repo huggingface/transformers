@@ -101,28 +101,54 @@ class GgufHeader(NamedTuple):
 def read_gguf_metadata(
     gguf_path: str | list[str], string_arrays: "Container[str]" = ()
 ) -> tuple[dict, tuple[str, ...]]:
-    """First-file metadata and tensor names from one file or a complete list of shards."""
-    complete = isinstance(gguf_path, list)
-    paths = gguf_path if complete else [gguf_path]
-    metadata = {}
+    """Read GGUF metadata and tensor names without loading the tensor weights.
+
+    Pass a single file path to read only that file. Tokenizer loading can use this
+    to read the first shard without downloading the rest of the checkpoint.
+
+    Pass a list of all shard paths, in order, when loading a model configuration.
+    Only the first shard's metadata is returned, while tensor names are collected
+    from every shard. This matters when a tensor such as `output.weight` is in a
+    later shard and determines whether the model should tie its embeddings.
+
+    If the first file declares a split checkpoint, a list of paths is checked for
+    the declared shard count, shard order, duplicate tensor names, and total tensor
+    count. A single path is read without these completeness checks.
+
+    `string_arrays` selects metadata fields whose string arrays should be decoded
+    in full, such as tokenizer tokens or merges. Other string arrays are represented
+    by their lengths.
+
+    Returns the first file's metadata and a tuple of tensor names in file order.
+    Files are memory-mapped to read their metadata and tensor tables. This function
+    does not copy or dequantize tensor weights.
+    """
+    paths = gguf_path if isinstance(gguf_path, list) else [gguf_path]
+    first_metadata = {}
     tensor_names = []
-    for index, path in enumerate(paths):
+    validate_shards = False
+    for shard_index, path in enumerate(paths):
         blob = _mapped(path)
         shard_metadata, tensor_count, pos = _read_metadata(blob, path, string_arrays)
-        if index == 0:
-            metadata = shard_metadata
-            if "general.architecture" not in metadata:
+        if shard_index == 0:
+            first_metadata = shard_metadata
+            validate_shards = isinstance(gguf_path, list) and first_metadata.get("split.count", 0) > 0
+            if "general.architecture" not in first_metadata:
                 raise ValueError(f"{path} has no `general.architecture` in its metadata.")
-        if complete and metadata.get("split.count", 0) > 0:
-            if shard_metadata.get("split.count") != len(paths) or shard_metadata.get("split.no") != index:
-                raise ValueError(f"{path} does not match the expected GGUF shard {index + 1} of {len(paths)}.")
+
+        if validate_shards and shard_metadata.get("split.count") != len(paths):
+            raise ValueError(f"{path} declares a different shard count from the {len(paths)} files provided.")
+        if validate_shards and shard_metadata.get("split.no") != shard_index:
+            raise ValueError(f"{path} is not GGUF shard {shard_index + 1} of {len(paths)}.")
+
         entries, _ = _read_tensor_table(blob, tensor_count, pos)
         tensor_names.extend(name for name, *_ in entries)
 
-    if complete and metadata.get("split.count", 0) > 0:
-        if len(set(tensor_names)) != len(tensor_names) or len(tensor_names) != metadata["split.tensors.count"]:
-            raise ValueError("The GGUF shards contain duplicate tensors or an incorrect total tensor count.")
-    return metadata, tuple(tensor_names)
+    if validate_shards and len(set(tensor_names)) != len(tensor_names):
+        raise ValueError("The GGUF shards contain duplicate tensor names.")
+    if validate_shards and len(tensor_names) != first_metadata["split.tensors.count"]:
+        raise ValueError("The GGUF shards do not contain the declared total number of tensors.")
+    return first_metadata, tuple(tensor_names)
 
 
 def _read_tensor_table(blob: np.ndarray, tensor_count: int, pos: int) -> tuple[list[tuple], int]:
