@@ -1883,7 +1883,7 @@ def is_torchdynamo_exporting() -> bool:
     try:
         import torch
 
-        return torch.compiler.is_exporting()
+        return getattr(torch.compiler, "is_exporting", lambda: False)()
     except Exception:
         return False
 

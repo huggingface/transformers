@@ -2725,6 +2725,26 @@ class ModelUtilsTest(TestCasePlus):
             unset = model(input_ids, output_hidden_states=True)
         torch.testing.assert_close(unset.hidden_states[-1], unset.last_hidden_state)
 
+    def test_capture_outputs_supports_torch_compile(self):
+        from transformers import LlamaConfig, LlamaForCausalLM
+
+        config = LlamaConfig(
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=4,
+            hidden_size=8,
+            intermediate_size=16,
+            vocab_size=32,
+        )
+        model = LlamaForCausalLM(config).to(torch_device).eval()
+        input_ids = torch.tensor([[1, 2, 3]], device=torch_device)
+        compiled = torch.compile(model, backend="eager")
+        with torch.no_grad():
+            outputs = compiled(input_ids, output_hidden_states=True)
+        self.assertEqual(outputs.logits.shape, (1, 3, 32))
+        self.assertEqual(len(outputs.hidden_states), 2)
+
     def test_composite_model_does_not_duplicate_submodel_output_capturing_hooks(self):
         """Test that `install_all_output_capturing_hooks` skips child `PreTrainedModel`s that already have
         `_output_capturing_hooks_installed = True`, so calling a parent composite model with `output_hidden_states=True`
