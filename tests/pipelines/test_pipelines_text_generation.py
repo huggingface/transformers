@@ -647,6 +647,16 @@ class TextGenerationPipelineTests(unittest.TestCase):
         out = text_generator("Hello world", max_length=input_length + 2, do_sample=False, return_tensors=True)
         self.assertEqual(len(out[0]["generated_token_ids"]), input_length + 2)
 
+    def test_pipeline_generate_kwargs_dict(self):
+        generator = pipeline("text-generation", model="hf-internal-testing/tiny-random-gpt2")
+        generate_kwargs = {"max_new_tokens": 2, "do_sample": False}
+        expected = generator("Hello world", return_tensors=True, **generate_kwargs)
+        actual = generator("Hello world", return_tensors=True, generate_kwargs=generate_kwargs)
+        self.assertEqual(actual, expected)
+        overridden = generator("Hello world", return_tensors=True, generate_kwargs=generate_kwargs, max_new_tokens=1)
+        self.assertEqual(overridden[0]["generated_token_ids"], expected[0]["generated_token_ids"][:-1])
+        self.assertEqual(generate_kwargs["max_new_tokens"], 2)
+
     def test_pipeline_generation_parameters_passed_as_kwargs(self):
         # `generate()` receives the generation parameters as kwargs: those passed at call time on top of those passed
         # at creation, plus the pipeline's defaults for the parameters they don't set
@@ -767,13 +777,9 @@ class TextGenerationPipelineTests(unittest.TestCase):
         model = "hf-internal-testing/tiny-random-MistralForCausalLM"
         pipe = pipeline("text-generation", model=model, assistant_model=model, max_new_tokens=2)
 
-        # We can run the pipeline
-        prompt = "Hello world"
-        _ = pipe(prompt)
-
-        # It is running assisted generation under the hood (e.g. flags incompatible with assisted gen will crash)
-        with self.assertRaises(ValueError):
-            _ = pipe(prompt, generate_kwargs={"num_beams": 2})
+        with patch.object(pipe.assistant_model, "generate", wraps=pipe.assistant_model.generate) as generate:
+            _ = pipe("Hello world", generate_kwargs={"do_sample": False})
+        generate.assert_called()
 
     @require_torch
     def test_pipeline_skip_special_tokens(self):

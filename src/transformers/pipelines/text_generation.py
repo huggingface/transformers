@@ -142,8 +142,10 @@ class TextGenerationPipeline(Pipeline):
         tokenizer_encode_kwargs=None,
         tools=None,
         documents=None,
-        **generate_kwargs,
+        generate_kwargs=None,
+        **kwargs,
     ):
+        generate_kwargs = {**(generate_kwargs or {}), **kwargs}
         # preprocess kwargs
         preprocess_params = {}
         add_special_tokens = False
@@ -293,7 +295,7 @@ class TextGenerationPipeline(Pipeline):
                 a chat, it is passed to `apply_chat_template`. Otherwise, it is passed to `__call__`.
             generate_kwargs (`dict`, *optional*):
                 Additional keyword arguments to pass along to the generate method of the model (see the generate method
-                [here](./text_generation)).
+                [here](./text_generation)). Generation arguments passed directly take precedence over this dictionary.
 
         Return:
             A list or a list of lists of `dict`: Returns one of the following dictionaries (cannot return a combination
