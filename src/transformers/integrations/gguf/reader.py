@@ -101,27 +101,11 @@ class GgufHeader(NamedTuple):
 def read_gguf_metadata(
     gguf_path: str | list[str], string_arrays: "Container[str]" = ()
 ) -> tuple[dict, tuple[str, ...]]:
-    """Read GGUF metadata and tensor names without loading the tensor weights.
+    """Return the first file's metadata and all supplied files' tensor names without loading weights.
 
-    Pass a single file path to read only that file. Tokenizer loading can use this
-    to read the first shard without downloading the rest of the checkpoint.
-
-    Pass a list of all shard paths, in order, when loading a model configuration.
-    Only the first shard's metadata is returned, while tensor names are collected
-    from every shard. This matters when a tensor such as `output.weight` is in a
-    later shard and determines whether the model should tie its embeddings.
-
-    If the first file declares a split checkpoint, a list of paths is checked for
-    the declared shard count, shard order, duplicate tensor names, and total tensor
-    count. A single path is read without these completeness checks.
-
-    `string_arrays` selects metadata fields whose string arrays should be decoded
-    in full, such as tokenizer tokens or merges. Other string arrays are represented
-    by their lengths.
-
-    Returns the first file's metadata and a tuple of tensor names in file order.
-    Files are memory-mapped to read their metadata and tensor tables. This function
-    does not copy or dequantize tensor weights.
+    A single path reads only that file. A list represents a complete checkpoint
+    and enables shard validation. String arrays are returned as lengths unless
+    their keys are included in `string_arrays`.
     """
     paths = gguf_path if isinstance(gguf_path, list) else [gguf_path]
     first_metadata = {}
