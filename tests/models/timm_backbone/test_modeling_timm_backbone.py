@@ -16,19 +16,22 @@ import copy
 import inspect
 import unittest
 
-from transformers import AutoBackbone
+from transformers import AutoBackbone, MaskFormerConfig
+from transformers.backbone_utils import load_backbone
 from transformers.testing_utils import is_flaky, require_timm, require_torch, torch_device
 from transformers.utils.import_utils import is_torch_available
 
+from ..._helpers import floats_tensor
 from ...test_backbone_common import BackboneTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
     from transformers import TimmBackbone, TimmBackboneConfig
 
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 class TimmBackboneModelTester:
@@ -79,7 +82,7 @@ class TimmBackboneModelTester:
 
 @require_torch
 @require_timm
-class TimmBackboneModelTest(ModelTesterMixin, BackboneTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class TimmBackboneModelTest(ModelTesterMixin, BackboneTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (TimmBackbone,) if is_torch_available() else ()
     pipeline_model_mapping = {"feature-extraction": TimmBackbone} if is_torch_available() else {}
 
@@ -259,3 +262,26 @@ class TimmBackboneModelTest(ModelTesterMixin, BackboneTesterMixin, PipelineTeste
 
             self.assertEqual(len(result.feature_maps), 1)
             self.assertEqual(len(model.channels), 1)
+
+
+@require_torch
+@require_timm
+class TimmBackboneIntegrationTest(unittest.TestCase):
+    def test_load_timm_backbone_from_config(self):
+        config = MaskFormerConfig(backbone_config=TimmBackboneConfig(backbone="resnet18", out_indices=[0, 2]))
+        backbone = load_backbone(config)
+        self.assertEqual(backbone.out_indices, [0, 2])
+        self.assertIsInstance(backbone, TimmBackbone)
+
+    def test_load_timm_backbone_from_checkpoint(self):
+        config = MaskFormerConfig(backbone="resnet18", use_timm_backbone=True)
+        backbone = load_backbone(config)
+        self.assertEqual(backbone.out_indices, [-1])
+        self.assertEqual(backbone.out_features, ["layer4"])
+        self.assertIsInstance(backbone, TimmBackbone)
+
+    def test_load_timm_backbone_with_kwargs(self):
+        config = MaskFormerConfig(backbone="resnet18", use_timm_backbone=True, backbone_kwargs={"out_indices": (0, 1)})
+        backbone = load_backbone(config)
+        self.assertEqual(backbone.out_indices, [0, 1])
+        self.assertIsInstance(backbone, TimmBackbone)

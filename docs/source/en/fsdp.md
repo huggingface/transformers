@@ -9,137 +9,251 @@ Unless required by applicable law or agreed to in writing, software distributed 
 an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
 specific language governing permissions and limitations under the License.
 
-⚠️ Note that this file is in Markdown but contain specific syntax for our doc-builder (similar to MDX) that may not be
+⚠️ Note that this file is in Markdown but contains specific syntax for our doc-builder (similar to MDX) that may not be
 rendered properly in your Markdown viewer.
 
 -->
 
-# FullyShardedDataParallel
+# FSDP2
 
-[Fully Sharded Data Parallel (FSDP)](https://pytorch.org/blog/introducing-pytorch-fully-sharded-data-parallel-api/) is a [parallelism](./perf_train_gpu_many) method that combines the advantages of data and model parallelism for distributed training.
+[Fully Sharded Data Parallel (FSDP2)](https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html) shards the model, gradients, and optimizer states across GPUs. Before computation, each GPU gathers a complete set of parameters from all shards, then frees them afterward. Sharding lets you train models larger than a single GPU's memory, at the cost of more communication than [DDP](./ddp). Use FSDP when your model or optimizer states don't fit on a single GPU.
 
-Unlike [DistributedDataParallel (DDP)](./perf_train_gpu_many#distributeddataparallel), FSDP saves more memory because it doesn't replicate a model on each GPU. It shards the models parameters, gradients and optimizer states across GPUs. Each model shard processes a portion of the data and the results are synchronized to speed up training.
-
-This guide covers how to set up training a model with FSDP and [Accelerate](https://hf.co/docs/accelerate/index), a library for managing distributed training.
-
-```bash
-pip install accelerate
+```text
+                      ┌─────────────────┐
+                      │  training data  │
+                      └────────┬────────┘
+            ┌──────────────────┼──────────────────┐
+            │ shard 0          │ shard 1          │ shard 2
+            ▼                  ▼                  ▼
+     ┌─────────────┐    ┌─────────────┐    ┌─────────────┐
+     │  param      │    │  param      │    │  param      │
+     │  shard 0    │    │  shard 1    │    │  shard 2    │
+     │  GPU 0      │    │  GPU 1      │    │  GPU 2      │
+     └──────┬──────┘    └──────┬──────┘    └──────┬──────┘
+            │                  │                  │
+            └──────── all-gather (params) ────────┘
+                               │
+                    full params on each GPU
+                               │
+            ┌──────────────────┼──────────────────┐
+            ▼                  ▼                  ▼
+         forward             forward             forward
+            │                  │                  │
+            └───── reduce-scatter (grads) ────────┘
+                               │
+            ┌──────────────────┼──────────────────┐
+            ▼                  ▼                  ▼
+     grad shard 0       grad shard 1       grad shard 2
+     optim shard 0      optim shard 1      optim shard 2
+        step               step               step
 ```
 
-## Configuration options
+Transformers supports two ways to train with FSDP2.
 
-Always start by running the [accelerate config](https://hf.co/docs/accelerate/package_reference/cli#accelerate-config) command to help Accelerate set up the correct distributed training environment.
+- [Shard at load time](#shard-at-load-time) with [`DistributedConfig`]. [`~PreTrainedModel.from_pretrained`] applies FSDP2 as the model loads, and [`Trainer`] trains the sharded model as is. This path supports [HSDP](#multi-node-training-with-hsdp) for multi-node training and combines with [tensor](./tensor_parallelism) and [expert](./expert_parallelism) parallelism.
 
-```bash
-accelerate config
-```
+  Shard at load time if you're training a mixture-of-experts model with expert parallelism, or want the model's predefined FSDP plan instead of configuring wrapping yourself. Expert parallelism is only available through [`DistributedConfig`].
 
-The section below discusses some of the more important FSDP configuration options. Learn more about other available options in the [fsdp_config](https://hf.co/docs/transformers/main_classes/trainer#transformers.TrainingArguments.fsdp_config) parameter.
+- [Shard with Accelerate](#shard-with-accelerate) through [`~TrainingArguments.fsdp_config`]. [`Trainer`] loads the full model, and Accelerate wraps it with FSDP2 when training starts.
 
-### Sharding strategy
+  Shard with Accelerate if you need to resume training from a checkpoint or use [context parallelism](#evaluate-with-context-parallelism). A model sharded at load time can't save its optimizer state, so you can't pick up a failed run where it left off. [`DistributedConfig`] doesn't support context parallelism.
 
-FSDP offers several sharding strategies to distribute a model. Refer to the table below to help you choose the best strategy for your setup. Specify a strategy with the `fsdp_sharding_strategy` parameter in the configuration file.
+## Shard at load time
 
-| sharding strategy | description | parameter value |
-|---|---|---|
-| `FULL_SHARD` | shards model parameters, gradients, and optimizer states | `1` |
-| `SHARD_GRAD_OP` | shards gradients and optimizer states | `2` |
-| `NO_SHARD` | don't shard the model | `3` |
-| `HYBRID_SHARD` | shards model parameters, gradients, and optimizer states within each GPU | `4` |
-| `HYBRID_SHARD_ZERO2` | shards gradients and optimizer states within each GPU | `5` |
-
-### CPU offload
-
-Offload model parameters and gradients when they aren't being used to the CPU to save additional GPU memory. This is useful for scenarios where a model is too large even with FSDP.
-
-Specify `fsdp_offload_params: true` in the configuration file to enable offloading.
-
-### Wrapping policy
-
-FSDP is applied by wrapping each layer in the network. The wrapping is usually applied in a nested way where the full weights are discarded after each forward pass to save memory for the next layer.
-
-There are several wrapping policies available, but the *auto wrapping* policy is the simplest and doesn't require any changes to your code. Specify `fsdp_auto_wrap_policy: TRANSFORMER_BASED_WRAP` to wrap a Transformer layer and `fsdp_transformer_layer_cls_to_wrap` to determine which layer to wrap (for example, `BertLayer`).
-
-Size-based wrapping is also available. If a layer exceeds a certain number of parameters, it is wrapped. Specify `fsdp_wrap_policy: SIZED_BASED_WRAP` and `min_num_param` to set the minimum number of parameters for a layer to be wrapped.
-
-### Checkpoints
-
-Intermediate checkpoints should be saved as a sharded state dict because saving the full state dict - even with CPU offloading - is time consuming and can cause `NCCL Timeout` errors due to indefinite hanging during broadcasting.
-
-Specify `fsdp_state_dict_type: SHARDED_STATE_DICT` in the configuration file to save the sharded state dict. Now you can resume training from the sharded state dict with [`~accelerate.Accelerator.load_state`].
+Create a [`DistributedConfig`] with the number of GPUs in `fsdp_size` and pass it to [`~PreTrainedModel.from_pretrained`]. Transformers initializes the device mesh and shards the model with its predefined FSDP plan.
 
 ```py
-accelerator.load_state("directory/containing/checkpoints")
+from transformers import AutoModelForCausalLM, DistributedConfig, Trainer, TrainingArguments
+
+model = AutoModelForCausalLM.from_pretrained(
+    "Qwen/Qwen3-8B",
+    distributed_config=DistributedConfig(fsdp_size=4),
+)
+
+args = TrainingArguments(
+    output_dir="out",
+    save_only_model=True,
+    ...,
+)
+trainer = Trainer(model=model, args=args, train_dataset=train_dataset)
+trainer.train()
 ```
 
-Once training is complete though, you should save the full state dict because the sharded state dict is only compatible with FSDP.
+Don't set `fsdp` or `fsdp_config` in [`TrainingArguments`]. Transformers already sharded the model and handles its gradient reduction, so [`Trainer`] skips the Accelerate FSDP wrap. Set `save_only_model=True` or `save_strategy="no"`. Otherwise, [`Trainer`] raises an error when you create it, because a model sharded at load time can't save its optimizer state.
+
+Launch the script with `torchrun`, one process per GPU.
+
+```cli
+torchrun --nproc-per-node 4 train.py
+```
+
+These [`DistributedConfig`] fields control FSDP2.
+
+- `fsdp_size` is the number of GPUs that shard the parameters, gradients, and optimizer states.
+- `fsdp_plan` is a dictionary that maps module names to one of two values. Leave it as `None` to use the model's predefined plan, or pass a dictionary to override individual modules.
+
+  | value | behavior |
+  |---|---|
+  | `"free_full_weight"` | reshard the parameters after the forward pass and gather them again for the backward pass to save memory |
+  | `"keep_full_weight"` | keep the parameters gathered between the forward and backward passes to skip the second all-gather, at the cost of higher peak memory |
+
+  The predefined plan for a causal LM with untied embeddings, like Llama 3 8B, looks like this. If the input embeddings and `lm_head` share weights, the plan keeps `model.embed_tokens` gathered instead and drops the `lm_head` entry.
+
+  ```py
+  {
+      "model.embed_tokens": "free_full_weight",
+      "model.layers.*": "free_full_weight",
+      "model.norm": "keep_full_weight",
+      "lm_head": "keep_full_weight",
+  }
+  ```
+
+  The final norm and `lm_head` run last in the forward pass and first in the backward pass. Resharding them would only force a second all-gather right away, so the plan keeps them gathered.
+
+- `fsdp_cpu_offload` offloads parameters and gradients to CPU when they aren't in use.
+- `fsdp_mixed_precision` gathers parameters in bfloat16 for compute and reduces gradients in float32.
+
+[`~PreTrainedModel.save_pretrained`] gathers the full weights on rank 0 by default and writes a regular checkpoint. Call it on every rank. Saving a sharded model requires `torch>=2.8`. Pass `distributed_checkpoint=True` to have each rank write its own shard with distributed checkpointing (DCP) instead. DCP is faster for large models, but it's meant for saving and resuming training rather than sharing the model.
+
+> [!TIP]
+> For mixture-of-experts models, combine `fsdp_size` with `tp_size` and `ep_size` to shard the experts across one mesh dimension and everything else across the other. See [expert parallelism](./expert_parallelism#combining-with-fsdp2).
+
+### Multi-node training with HSDP
+
+Plain FSDP all-gathers parameters and reduce-scatters gradients across every GPU at every step. Across nodes, that traffic runs over the slower inter-node network. Hybrid Sharded Data Parallel (HSDP) shards the model within each node and replicates it across nodes. In other words, HSDP runs FSDP inside a node and [DDP](./ddp) between nodes. All-gathers and reduce-scatters stay on the fast intra-node links, and only a gradient all-reduce crosses the network.
+
+```text
+             node 0                               node 1
+  ┌──────────────────────────┐        ┌──────────────────────────┐
+  │  GPU 0          GPU 1    │        │  GPU 2          GPU 3    │
+  │  shard 0        shard 1  │        │  shard 0        shard 1  │
+  │    └── all-gather ──┘    │        │    └── all-gather ──┘    │
+  │    └ reduce-scatter ┘    │        │    └ reduce-scatter ┘    │
+  └────────────┬─────────────┘        └────────────┬─────────────┘
+               └────────── all-reduce (grads) ─────┘
+```
+
+Set `dp_replicate_size` to the number of nodes and `fsdp_size` to the number of GPUs per node. HSDP uses more memory per GPU than plain FSDP because each GPU splits the parameters only with the other GPUs in its node.
 
 ```py
-if trainer.is_fsdp_enabled:
-  trainer.accelerator.state.fsdp_plugin.set_state_dict_type("FULL_STATE_DICT")
+import os
+from transformers import AutoModelForCausalLM, DistributedConfig
 
-trainer.save_model(script_args.output_dir)
+local_gpus = int(os.environ["LOCAL_WORLD_SIZE"])
+num_nodes = int(os.environ["WORLD_SIZE"]) // local_gpus
+
+model = AutoModelForCausalLM.from_pretrained(
+    "Qwen/Qwen3-8B",
+    distributed_config=DistributedConfig(fsdp_size=local_gpus, dp_replicate_size=num_nodes),
+)
 ```
 
-### TPU
+Set `gradient_accumulation_steps` above 1 in [`TrainingArguments`]. [`Trainer`] reduce-scatters gradients within each node after every micro-batch, but waits to all-reduce across nodes until the last micro-batch of each step. The network traffic per optimizer step stays the same as you add micro-batches.
 
-[PyTorch XLA](https://pytorch.org/xla/release/2.1/index.html), a package for running PyTorch on XLA devices, enables FSDP on TPUs. Modify the configuration file to include the parameters below. Refer to the [xla_fsdp_settings](https://github.com/pytorch/xla/blob/2e6e183e0724818f137c8135b34ef273dea33318/torch_xla/distributed/fsdp/xla_fully_sharded_data_parallel.py#L128) parameter for additional XLA-specific parameters you can configure for FSDP.
+Launch one `torchrun` per node, and set `$MASTER_ADDR` to the hostname or IP address of node 0 on every node.
 
-```yaml
-xla: True # must be set to True to enable PyTorch/XLA
-xla_fsdp_settings: # XLA specific FSDP parameters
-xla_fsdp_grad_ckpt: True # enable gradient checkpointing
+```cli
+# node 0
+torchrun --nnodes 2 --nproc-per-node 2 --node-rank 0 --master-addr $MASTER_ADDR --master-port 29500 train.py
+# node 1
+torchrun --nnodes 2 --nproc-per-node 2 --node-rank 1 --master-addr $MASTER_ADDR --master-port 29500 train.py
 ```
 
-## Training
+## Shard with Accelerate
 
-After running [accelerate config](https://hf.co/docs/accelerate/package_reference/cli#accelerate-config), your configuration file should be ready. An example configuration file is shown below that fully shards the parameter, gradient and optimizer states on two GPUs. Your file may look different depending on how you set up your configuration.
+[`Trainer`] loads the full model, then Accelerate wraps it with FSDP2 when training starts.
 
-```yaml
-compute_environment: LOCAL_MACHINE
-debug: false
-distributed_type: FSDP
-downcast_bf16: 'no'
-fsdp_config:
-  fsdp_auto_wrap_policy: TRANSFORMER_BASED_WRAP
-  fsdp_backward_prefetch_policy: BACKWARD_PRE
-  fsdp_cpu_ram_efficient_loading: true
-  fsdp_forward_prefetch: false
-  fsdp_offload_params: true
-  fsdp_sharding_strategy: 1
-  fsdp_state_dict_type: SHARDED_STATE_DICT
-  fsdp_sync_module_states: true
-  fsdp_transformer_layer_cls_to_wrap: BertLayer
-  fsdp_use_orig_params: true
-machine_rank: 0
-main_training_function: main
-mixed_precision: bf16
-num_machines: 1
-num_processes: 2
-rdzv_backend: static
-same_network: true
-tpu_env: []
-tpu_use_cluster: false
-tpu_use_sudo: false
-use_cpu: false
+### Choose a resharding strategy
+
+[`~TrainingArguments.fsdp_config`] controls how FSDP2 shards the model. Set `fsdp=True` to enable FSDP, and set `reshard_after_forward` in the FSDP config to choose the memory and throughput tradeoff.
+
+| `reshard_after_forward` | behavior |
+|---|---|
+| `true` | reshard parameters after the forward pass to save more memory |
+| `false` | keep parameters gathered between forward and backward to avoid the re-all-gather, at the cost of higher peak memory |
+
+`auto_wrap_policy` controls how FSDP wraps modules into FSDP units. It defaults to `"TRANSFORMER_BASED_WRAP"`, which wraps the model's transformer layers. Without wrapping (`"NO_WRAP"`), the entire model is one FSDP unit and you lose the memory benefit of sharding.
+
+### Configure wrapping, offloading, and checkpoints
+
+These fields control how FSDP2 wraps, shards, and loads the model. [Choose a resharding strategy](#choose-a-resharding-strategy) covers `reshard_after_forward` and `auto_wrap_policy`.
+
+- `cpu_offload` offloads parameters and gradients to CPU when they aren't in use to save GPU memory.
+
+- `transformer_layer_cls_to_wrap` defines the transformer layer to wrap into an FSDP unit when `auto_wrap_policy` is `"TRANSFORMER_BASED_WRAP"`. Each unit manages its own gather and scatter ops. During the forward pass, FSDP gathers only the current unit's parameters and releases the previous units' parameters to save memory.
+
+  Wrapping only the top-level model saves no GPU memory. Wrapping every individual `Linear` layer adds so many units that communication between them dominates training time. Leave this field empty and FSDP reads the value from the model definition.
+
+- `min_num_params` sets the minimum number of parameters per module for size-based wrapping. FSDP only uses it when `auto_wrap_policy` is `"SIZE_BASED_WRAP"`.
+
+- `state_dict_type` controls the checkpoint format. It defaults to `"FULL_STATE_DICT"` for a single Transformers-compatible checkpoint. Use `"SHARDED_STATE_DICT"` for one checkpoint file per rank, which is faster for large models. Sharded checkpoints only load back into FSDP, so save a `"FULL_STATE_DICT"` for the final checkpoint you want to share or load outside FSDP.
+
+- `cpu_ram_efficient_loading` loads the checkpoint from disk on rank 0 only. Other GPUs initialize an empty model and receive the weights by broadcast, so only one process loads the model into CPU RAM.
+
+- `activation_checkpointing` recomputes activations during the backward pass instead of storing them. Use this instead of [gradient checkpointing](./grad_checkpointing) in [`TrainingArguments`]. Setting both raises an error.
+
+Configure FSDP training with either an [Accelerate config file](./accelerate#accelerate-config-file) or an FSDP config file passed to `fsdp_config`.
+
+<hfoptions id="launch">
+<hfoption id="Accelerate config file">
+
+Run the [accelerate config](https://huggingface.co/docs/accelerate/en/package_reference/cli#accelerate-config) command and answer questions about your hardware and training setup. This creates a `default_config.yaml` file in your cache.
+
+Run [accelerate launch](https://huggingface.co/docs/accelerate/en/package_reference/cli#accelerate-launch) with a [`Trainer`]-based script. The `fsdp_config` is unnecessary because the Accelerate config file covers the same settings.
+
+```cli
+accelerate launch train.py
 ```
 
-Run the [accelerate launch](https://hf.co/docs/accelerate/package_reference/cli#accelerate-launch) command to launch a training script with the FSDP configurations you chose in the configuration file.
+</hfoption>
+<hfoption id="FSDP config file">
 
-```bash
-accelerate launch my-training-script.py
+```json
+{
+  "version": 2,
+  "reshard_after_forward": true,
+  "cpu_offload": false,
+  "auto_wrap_policy": "TRANSFORMER_BASED_WRAP",
+  "transformer_layer_cls_to_wrap": ["LlamaDecoderLayer"],
+  "state_dict_type": "FULL_STATE_DICT",
+  "cpu_ram_efficient_loading": true,
+  "activation_checkpointing": true
+}
 ```
 
-It is also possible to directly specify some of the FSDP arguments in the command line.
+Set `fsdp=True` and pass the FSDP config file to `fsdp_config`.
 
-```bash
-accelerate launch --fsdp="full shard" --fsdp_config="path/to/fsdp_config/" my-training-script.py
+```py
+from transformers import TrainingArguments
+
+TrainingArguments(
+    ...,
+    fsdp=True,
+    fsdp_config="path/to/fsdp.json",
+)
 ```
 
-## Resources
+</hfoption>
+</hfoptions>
 
-FSDP is a powerful tool for training large models with fewer GPUs compared to other parallelism strategies. Refer to the following resources below to learn even more about FSDP.
+## Evaluate with context parallelism
 
-- Follow along with the more in-depth Accelerate guide for [FSDP](https://hf.co/docs/accelerate/usage_guides/fsdp).
-- Read the [Introducing PyTorch Fully Sharded Data Parallel (FSDP) API](https://pytorch.org/blog/introducing-pytorch-fully-sharded-data-parallel-api/) blog post.
-- Read the [Scaling PyTorch models on Cloud TPUs with FSDP](https://pytorch.org/blog/scaling-pytorch-models-on-cloud-tpus-with-fsdp/) blog post.
+Set context parallelism (CP) with FSDP2 through the `cp_size` field of Accelerate's [`~accelerate.ParallelismConfig`]. At launch, pass both `--use_parallelism_config` and `--parallelism_config_cp_size`. A non-empty `parallelism_config` in the Accelerate YAML also turns `use_parallelism_config` on. If you pass only `--parallelism_config_cp_size`, Accelerate ignores it and `cp_size` stays 1.
+
+Under FSDP2, CP shards the sequence across ranks so each GPU holds a slice of the context (`allgather` or `alltoall`). That differs from [Ulysses sequence parallelism](./deepspeed_alst), which runs through DeepSpeed ALST and uses `sp_size` on the same config. Pick CP or Ulysses SP. Don't set both `cp_size` and `sp_size` above 1.
+
+[`~Trainer.evaluate`] uses the same context-parallel context as [`~Trainer.train`] through [`~Trainer.prediction_step`]. Each rank runs its sequence shard while that context is active. `eval_loss` is the correct loss (not multiplied by `cp_size`). Early stopping and `load_best_model_at_end` use that metric.
+
+Logits stay sharded along the sequence, and nothing reassembles them into full-length predictions. Predictions and `compute_metrics` over logits aren't supported under CP.
+
+Reuse your existing FSDP2 launch with `cp_size` when you need `eval_loss`.
+
+If you subclass [`~Trainer.prediction_step`] and count tokens yourself, count `num_items_in_batch` before entering the context-parallel context. While that context is active, it shards the sequence buffers in place across ranks. Counting afterward undercounts the batch. The default [`Trainer`] already counts first, and you only need this if you override `prediction_step`.
+
+## Next steps
+
+- See [DDP](./ddp) for data-parallel training when your model fits on one GPU.
+- See [DeepSpeed](./deepspeed) for ZeRO optimization and NVMe offloading.
+- See [Multi-node training](https://huggingface.co/docs/hub/jobs-training#multi-node-training) in the Hub docs to run HSDP across several Hugging Face Jobs.
+- For FSDP on TPUs with PyTorch/XLA, set `xla`, `xla_fsdp_settings`, and `xla_fsdp_grad_ckpt` in [`~TrainingArguments.fsdp_config`].
+- Read the [FSDP chapter](https://nanotron-ultrascale-playbook.static.hf.space/index.html#zero-3:_adding_parameter_partitioning_(fsdp)) from The Ultra-Scale Playbook for more information about how FSDP works.

@@ -11,17 +11,28 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+
 from transformers import (
     AutoModelForSeq2SeqLM,
+    BertConfig,
     BertTokenizer,
     DataCollatorForSeq2Seq,
     EncoderDecoderModel,
     GenerationConfig,
     Seq2SeqTrainer,
     Seq2SeqTrainingArguments,
+    T5Config,
+    T5ForConditionalGeneration,
     T5Tokenizer,
 )
-from transformers.testing_utils import TestCasePlus, require_sentencepiece, require_torch, slow
+from transformers.testing_utils import (
+    TestCasePlus,
+    require_sentencepiece,
+    require_torch,
+    slow,
+)
+from transformers.trainer_utils import set_seed
 from transformers.utils import is_datasets_available, is_torch_available
 
 
@@ -32,13 +43,20 @@ if is_torch_available():
     import torch
 
 
+set_seed(42)
+
+
 @require_sentencepiece
 class Seq2seqTrainerTester(TestCasePlus):
     @slow
     @require_torch
     def test_finetune_bert2bert(self):
         bert2bert = EncoderDecoderModel.from_encoder_decoder_pretrained(
-            "prajjwal1/bert-tiny", "prajjwal1/bert-tiny", dtype=torch.float32
+            "prajjwal1/bert-tiny",
+            "prajjwal1/bert-tiny",
+            encoder_config=BertConfig.from_pretrained("prajjwal1/bert-tiny"),
+            decoder_config=BertConfig.from_pretrained("prajjwal1/bert-tiny"),
+            dtype=torch.float32,
         )
         tokenizer = BertTokenizer.from_pretrained("google-bert/bert-base-uncased")
 
@@ -77,6 +95,11 @@ class Seq2seqTrainerTester(TestCasePlus):
         def _compute_metrics(pred):
             labels_ids = pred.label_ids
             pred_ids = pred.predictions
+
+            # Replace -100 (ignore index) with pad_token_id before decoding
+            import numpy as np
+
+            labels_ids = np.where(labels_ids == -100, tokenizer.pad_token_id, labels_ids)
 
             # all unnecessary tokens are removed
             pred_str = tokenizer.batch_decode(pred_ids, skip_special_tokens=True)
@@ -123,7 +146,6 @@ class Seq2seqTrainerTester(TestCasePlus):
             warmup_steps=0,
             eval_steps=2,
             logging_steps=2,
-            report_to="none",
         )
 
         # instantiate trainer
@@ -157,7 +179,7 @@ class Seq2seqTrainerTester(TestCasePlus):
             "google-t5/t5-small", max_length=None, min_length=None, max_new_tokens=256, min_new_tokens=1, num_beams=5
         )
 
-        training_args = Seq2SeqTrainingArguments(".", predict_with_generate=True, report_to="none")
+        training_args = Seq2SeqTrainingArguments(".", predict_with_generate=True)
 
         trainer = Seq2SeqTrainer(
             model=model,
@@ -196,9 +218,7 @@ class Seq2seqTrainerTester(TestCasePlus):
         data_collator = DataCollatorForSeq2Seq(tokenizer, model=model, return_tensors="pt", padding="longest")
         gen_config = GenerationConfig(do_sample=False, top_p=0.9)  # bad: top_p is not compatible with do_sample=False
 
-        training_args = Seq2SeqTrainingArguments(
-            ".", predict_with_generate=True, generation_config=gen_config, report_to="none"
-        )
+        training_args = Seq2SeqTrainingArguments(".", predict_with_generate=True, generation_config=gen_config)
         with self.assertRaises(ValueError) as exc:
             _ = Seq2SeqTrainer(
                 model=model,
@@ -208,3 +228,31 @@ class Seq2seqTrainerTester(TestCasePlus):
                 compute_metrics=lambda x: {"samples": x[0].shape[0]},
             )
         self.assertIn("Fix these issues to train your model", str(exc.exception))
+
+
+@require_torch
+class Seq2SeqTrainerOptimizerClsAndKwargsTest(TestCasePlus):
+    def test_optimizer_cls_and_kwargs_forwarded(self):
+        # Regression test for https://github.com/huggingface/transformers/issues/50383
+        # Seq2SeqTrainer must accept and forward optimizer_cls_and_kwargs like Trainer.
+        config = T5Config(
+            vocab_size=128,
+            d_model=32,
+            d_ff=64,
+            d_kv=8,
+            num_layers=1,
+            num_decoder_layers=1,
+            num_heads=4,
+            decoder_start_token_id=0,
+            eos_token_id=1,
+            pad_token_id=0,
+        )
+        model = T5ForConditionalGeneration(config)
+        args = Seq2SeqTrainingArguments(self.get_auto_remove_tmp_dir(), report_to=[])
+        trainer = Seq2SeqTrainer(
+            model=model, args=args, optimizer_cls_and_kwargs=(torch.optim.SGD, {"lr": 0.01, "momentum": 0.9})
+        )
+        trainer.create_optimizer()
+        self.assertIsInstance(trainer.optimizer, torch.optim.SGD)
+        self.assertEqual(trainer.optimizer.param_groups[0]["lr"], 0.01)
+        self.assertEqual(trainer.optimizer.param_groups[0]["momentum"], 0.9)

@@ -28,9 +28,11 @@ from transformers.models.auto import get_values
 from transformers.testing_utils import is_flaky, require_torch, slow, torch_device
 from transformers.utils import check_torch_load_is_safe
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 TOLERANCE = 1e-4
@@ -63,6 +65,7 @@ if is_torch_available():
 class PatchTSMixerModelTester:
     def __init__(
         self,
+        parent,
         context_length: int = 32,
         patch_length: int = 8,
         num_input_channels: int = 3,
@@ -101,9 +104,9 @@ class PatchTSMixerModelTester:
         batch_size=13,
         is_training=True,
         seed_number=42,
-        post_init=True,
         num_parallel_samples=4,
     ):
+        self.parent = parent
         self.num_input_channels = num_input_channels
         self.context_length = context_length
         self.patch_length = patch_length
@@ -143,7 +146,6 @@ class PatchTSMixerModelTester:
         self.batch_size = batch_size
         self.is_training = is_training
         self.seed_number = seed_number
-        self.post_init = post_init
         self.num_parallel_samples = num_parallel_samples
 
     def get_config(self):
@@ -178,7 +180,6 @@ class PatchTSMixerModelTester:
             num_targets=self.num_targets,
             output_range=self.output_range,
             head_aggregation=self.head_aggregation,
-            post_init=self.post_init,
         )
         self.num_patches = config_.num_patches
         return config_
@@ -206,7 +207,7 @@ class PatchTSMixerModelTester:
 
 
 @require_torch
-class PatchTSMixerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class PatchTSMixerModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (
             PatchTSMixerModel,
@@ -226,11 +227,11 @@ class PatchTSMixerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
 
     test_resize_embeddings = True
     test_resize_position_embeddings = False
-    test_mismatched_shapes = True
+
     has_attentions = False
 
     def setUp(self):
-        self.model_tester = PatchTSMixerModelTester()
+        self.model_tester = PatchTSMixerModelTester(self)
         self.config_tester = ConfigTester(
             self,
             config_class=PatchTSMixerConfig,
@@ -325,8 +326,8 @@ class PatchTSMixerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
             with torch.no_grad():
                 tuple_output = model(**tuple_inputs, return_dict=False, **additional_kwargs)
                 output_ = model(**dict_inputs, return_dict=True, **additional_kwargs)
-                attributes_ = vars(output_)
-                dict_output = tuple(attributes_.values())
+                # ``ModelOutput.to_tuple()`` drops ``None`` entries; do the same on the dict side.
+                dict_output = output_.to_tuple()
 
                 def recursive_check(tuple_object, dict_object):
                     if isinstance(tuple_object, (list, tuple)):
@@ -340,18 +341,12 @@ class PatchTSMixerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
                     elif tuple_object is None:
                         return
                     else:
-                        self.assertTrue(
-                            torch.allclose(
-                                set_nan_tensor_to_zero(tuple_object),
-                                set_nan_tensor_to_zero(dict_object),
-                                atol=1e-5,
-                            ),
-                            msg=(
-                                "Tuple and dict output are not equal. Difference:"
-                                f" {torch.max(torch.abs(tuple_object - dict_object))}. Tuple has `nan`:"
-                                f" {torch.isnan(tuple_object).any()} and `inf`: {torch.isinf(tuple_object)}. Dict has"
-                                f" `nan`: {torch.isnan(dict_object).any()} and `inf`: {torch.isinf(dict_object)}."
-                            ),
+                        torch.testing.assert_close(
+                            set_nan_tensor_to_zero(tuple_object),
+                            set_nan_tensor_to_zero(dict_object),
+                            rtol=1e-5,
+                            atol=1e-5,
+                            msg=lambda m: f"Tuple and dict output are not equal.\n{m}",
                         )
 
                 recursive_check(tuple_output, dict_output)

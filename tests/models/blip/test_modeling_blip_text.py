@@ -21,8 +21,10 @@ from transformers import BlipTextConfig
 from transformers.testing_utils import require_torch, slow, torch_device
 from transformers.utils import is_torch_available
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -123,12 +125,12 @@ class BlipTextModelTester:
 
 
 @require_torch
-class BlipTextModelTest(ModelTesterMixin, unittest.TestCase):
+class BlipTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (BlipTextModel,) if is_torch_available() else ()
 
     def setUp(self):
         self.model_tester = BlipTextModelTester(self)
-        self.config_tester = ConfigTester(self, config_class=BlipTextConfig, hidden_size=37)
+        self.config_tester = ConfigTester(self, config_class=BlipTextConfig, hidden_size=32)
 
     def test_config(self):
         self.config_tester.run_common_tests()

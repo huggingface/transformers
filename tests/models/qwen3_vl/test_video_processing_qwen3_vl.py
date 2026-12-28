@@ -18,7 +18,7 @@ import numpy as np
 
 from transformers.image_utils import IMAGENET_STANDARD_MEAN, IMAGENET_STANDARD_STD
 from transformers.testing_utils import require_torch, require_vision
-from transformers.utils import is_torch_available, is_torchvision_available, is_vision_available
+from transformers.utils import is_torch_available, is_torchvision_available, is_vision_available, logging
 
 from ...test_video_processing_common import VideoProcessingTestMixin, prepare_video_inputs
 
@@ -169,6 +169,20 @@ class Qwen3VLVideoProcessingTest(VideoProcessingTestMixin, unittest.TestCase):
             self.video_processor_dict, size={"longest_edge": 42, "shortest_edge": 42}
         )
         self.assertEqual(video_processor.size, {"longest_edge": 42, "shortest_edge": 42})
+
+    def test_get_num_patches_without_videos(self):
+        video_processing = self.fast_video_processing_class(**self.video_processor_dict)
+        num_patches = video_processing.get_num_of_video_patches(num_frames=8, height=100, width=100, videos_kwargs={})
+        self.assertEqual(num_patches, 16)
+
+        num_patches = video_processing.get_num_of_video_patches(num_frames=7, height=200, width=50, videos_kwargs={})
+        self.assertEqual(num_patches, 16)
+
+        size = {"shortest_edge": 12544, "longest_edge": 47040000}
+        num_patches = video_processing.get_num_of_video_patches(
+            num_frames=8, height=480, width=640, videos_kwargs={"size": size}
+        )
+        self.assertEqual(num_patches, 4800)
 
     def test_call_pil(self):
         for video_processing_class in self.video_processor_list:
@@ -328,6 +342,93 @@ class Qwen3VLVideoProcessingTest(VideoProcessingTestMixin, unittest.TestCase):
             if prev_max_resolution is not None:
                 self.video_processor_tester.max_resolution = prev_max_resolution
 
+    def _process_frames(self, video_processing_class, num_frames, size, frame_size=256, **processor_kwargs):
+        video_processor_dict = self.video_processor_dict.copy()
+        video_processor_dict["size"] = size
+        video_processor_dict["do_sample_frames"] = False
+        video_processor_dict.update(processor_kwargs)
+        video_processing = video_processing_class(**video_processor_dict)
+        video = [np.random.randint(0, 256, (frame_size, frame_size, 3), dtype=np.uint8) for _ in range(num_frames)]
+        return video_processing(video, return_tensors="pt")[self.input_name]
+
+    def _expected_capped_seq_len(self, num_frames, frame_size, size, max_video_tokens=768):
+        frame_cap = max_video_tokens * 32 * 32
+        pixels_per_frame = max(min(frame_cap, size["longest_edge"] // num_frames), int(size["shortest_edge"] * 1.05))
+        expected_height, expected_width = smart_resize(
+            num_frames,
+            frame_size,
+            frame_size,
+            factor=32,
+            min_pixels=size["shortest_edge"],
+            max_pixels=pixels_per_frame * num_frames,
+        )
+        return (num_frames // 2) * (expected_height // 16) * (expected_width // 16)
+
+    def test_cap_pixels_per_frame_caps_short_videos(self):
+        # A huge budget over few frames: uncapped keeps near-native frames, capped holds each
+        # frame at the qwen-vl-utils 768-patch ceiling.
+        size = {"longest_edge": 768 * 32 * 32 * 100, "shortest_edge": 32 * 32}
+        for video_processing_class in self.video_processor_list:
+            uncapped = self._process_frames(video_processing_class, 4, size, frame_size=1024)
+            capped = self._process_frames(video_processing_class, 4, size, frame_size=1024, cap_pixels_per_frame=True)
+            self.assertEqual(capped.shape[0], self._expected_capped_seq_len(4, 1024, size))
+            self.assertLess(capped.shape[0], uncapped.shape[0])
+
+    def test_cap_pixels_per_frame_keeps_tiny_clips_usable(self):
+        # A 2-frame clip (e.g. a memory-profiling probe) stays at the per-frame ceiling instead
+        # of collapsing toward min_pixels.
+        size = {"longest_edge": 768 * 32 * 32 * 100, "shortest_edge": 32 * 32}
+        for video_processing_class in self.video_processor_list:
+            capped = self._process_frames(video_processing_class, 2, size, frame_size=1024, cap_pixels_per_frame=True)
+            self.assertEqual(capped.shape[0], self._expected_capped_seq_len(2, 1024, size))
+
+    def test_cap_pixels_per_frame_noop_when_not_binding(self):
+        # When the budget's even share per frame is already below the ceiling, capped and
+        # uncapped agree.
+        size = {"longest_edge": 64 * 32 * 32, "shortest_edge": 32 * 32}
+        for video_processing_class in self.video_processor_list:
+            uncapped = self._process_frames(video_processing_class, 8, size)
+            capped = self._process_frames(video_processing_class, 8, size, cap_pixels_per_frame=True)
+            self.assertEqual(list(capped.shape), list(uncapped.shape))
+
+    def test_cap_pixels_per_frame_call_time_override(self):
+        size = {"longest_edge": 768 * 32 * 32 * 100, "shortest_edge": 32 * 32}
+        for video_processing_class in self.video_processor_list:
+            video_processor_dict = self.video_processor_dict.copy()
+            video_processor_dict["size"] = size
+            video_processor_dict["do_sample_frames"] = False
+            video_processing = video_processing_class(**video_processor_dict)
+            video = [np.random.randint(0, 256, (1024, 1024, 3), dtype=np.uint8) for _ in range(4)]
+
+            default_out = video_processing(video, return_tensors="pt")[self.input_name]
+            capped_out = video_processing(video, return_tensors="pt", cap_pixels_per_frame=True)[self.input_name]
+
+            self.assertEqual(capped_out.shape[0], self._expected_capped_seq_len(4, 1024, size))
+            self.assertLess(capped_out.shape[0], default_out.shape[0])
+
+            video_kwargs = {"cap_pixels_per_frame": True, "max_video_tokens": 24}
+            expected = self._expected_capped_seq_len(4, 1024, size, max_video_tokens=24)
+            self.assertLess(expected, capped_out.shape[0])
+            with self.subTest(path="preprocess"):
+                smaller_cap_out = video_processing(video, return_tensors="pt", **video_kwargs)[self.input_name]
+                self.assertEqual(smaller_cap_out.shape[0], expected)
+            with self.subTest(path="estimate"):
+                patches = video_processing.get_num_of_video_patches(4, 1024, 1024, video_kwargs)
+                self.assertEqual(patches, expected)
+
+    def test_cap_pixels_per_frame_unset_warns_and_false_is_silent(self):
+        logger = logging.get_logger("transformers.models.qwen3_vl.video_processing_qwen3_vl")
+        size = {"longest_edge": 64 * 32 * 32, "shortest_edge": 32 * 32}
+        for video_processing_class in self.video_processor_list:
+            logger.warning_once.cache_clear()
+            with self.assertLogs(logger.name, level="WARNING") as logs:
+                self._process_frames(video_processing_class, 2, size)
+            self.assertTrue(any("cap_pixels_per_frame" in line for line in logs.output))
+
+            logger.warning_once.cache_clear()
+            with self.assertNoLogs(logger.name, level="WARNING"):
+                self._process_frames(video_processing_class, 2, size, cap_pixels_per_frame=False)
+
     def test_num_frames_equal_temporal_patch_size_plus_two(self):
         for video_processing_class in self.video_processor_list:
             video_processor_dict = self.video_processor_dict.copy()
@@ -346,3 +447,33 @@ class Qwen3VLVideoProcessingTest(VideoProcessingTestMixin, unittest.TestCase):
 
             video_grid_thw = video_processed["video_grid_thw"]
             self.assertEqual(video_grid_thw.tolist(), [[2, 2, 2]])
+
+    def test_odd_frames_padded_output_fits_pixel_budget(self):
+        # Frames are padded up to a multiple of temporal_patch_size, so the resized output must
+        # fit the pixel budget for the padded frame count, not the sampled one (#50871).
+        size = {"longest_edge": 20480, "shortest_edge": 4096}
+        for video_processing_class in self.video_processor_list:
+            encoded = self._process_frames(video_processing_class, 5, size, frame_size=64)
+            # 5 frames pad to 6 (3 temporal groups); the 32x32 output gives a 2x2 patch grid.
+            self.assertEqual(list(encoded.shape), [12, 3 * 2 * 16 * 16])
+
+    def test_odd_frames_downscale_fits_pixel_budget(self):
+        # Same downscale branch as the 57-frame 720x1280 report in #50871, at a CI-friendly size:
+        # 5 frames pad to 6, and 6 * 256 * 256 exceeds the budget, forcing beta = sqrt(3).
+        size = {"longest_edge": 131072, "shortest_edge": 4096}
+        for video_processing_class in self.video_processor_list:
+            encoded = self._process_frames(video_processing_class, 5, size, frame_size=256)
+            # 128x128 output: 3 temporal groups x 8x8 patches, and 6 * 128 * 128 <= 131072.
+            self.assertEqual(list(encoded.shape), [192, 3 * 2 * 16 * 16])
+
+    def test_even_frames_output_unchanged(self):
+        # Even frame counts keep their previous sizes: the padded count equals the sampled one,
+        # so the padded-frame budget fix is a no-op for them (also covers num_frames == 2).
+        for video_processing_class in self.video_processor_list:
+            size = {"longest_edge": 1048576, "shortest_edge": 4096}
+            encoded = self._process_frames(video_processing_class, 8, size, frame_size=256)
+            self.assertEqual(list(encoded.shape), [1024, 3 * 2 * 16 * 16])
+
+            size = {"longest_edge": 262144, "shortest_edge": 4096}
+            encoded = self._process_frames(video_processing_class, 2, size, frame_size=256)
+            self.assertEqual(list(encoded.shape), [256, 3 * 2 * 16 * 16])

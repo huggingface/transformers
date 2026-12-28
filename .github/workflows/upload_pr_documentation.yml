@@ -6,9 +6,12 @@ on:
     types:
       - completed
 
+permissions:
+  contents: read
+
 jobs:
   build:
-    uses: huggingface/doc-builder/.github/workflows/upload_pr_documentation.yml@main
+    uses: huggingface/doc-builder/.github/workflows/upload_pr_documentation.yml@d26805ec5ec7ff41528e68d4fccbafe495388713  # main
     with:
       package_name: transformers
     secrets:

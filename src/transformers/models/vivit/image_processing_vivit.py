@@ -33,31 +33,18 @@ from ...image_utils import (
     PILImageResampling,
     infer_channel_dimension_format,
     is_scaled_image,
-    is_valid_image,
     to_numpy_array,
     valid_images,
     validate_preprocess_arguments,
 )
 from ...utils import filter_out_non_signature_kwargs, logging
+from ...video_utils import make_batched_videos
 
 
 if is_vision_available():
     import PIL
 
 logger = logging.get_logger(__name__)
-
-
-def make_batched(videos) -> list[list[ImageInput]]:
-    if isinstance(videos, (list, tuple)) and isinstance(videos[0], (list, tuple)) and is_valid_image(videos[0][0]):
-        return videos
-
-    elif isinstance(videos, (list, tuple)) and is_valid_image(videos[0]):
-        return [videos]
-
-    elif is_valid_image(videos):
-        return [[videos]]
-
-    raise ValueError(f"Could not make batched video from {videos}")
 
 
 class VivitImageProcessor(BaseImageProcessor):
@@ -180,7 +167,6 @@ class VivitImageProcessor(BaseImageProcessor):
             **kwargs,
         )
 
-    # Copied from transformers.models.efficientnet.image_processing_efficientnet.EfficientNetImageProcessor.rescale
     def rescale(
         self,
         image: np.ndarray,
@@ -367,7 +353,7 @@ class VivitImageProcessor(BaseImageProcessor):
         if not valid_images(videos):
             raise ValueError("Invalid image type. Must be of type PIL.Image.Image, numpy.ndarray, or torch.Tensor")
 
-        videos = make_batched(videos)
+        videos = make_batched_videos(videos)
 
         videos = [
             [

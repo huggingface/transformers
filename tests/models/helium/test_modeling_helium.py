@@ -24,6 +24,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -40,8 +41,7 @@ class HeliumModelTester(CausalLMModelTester):
 
 
 @require_torch
-class HeliumModelTest(CausalLMModelTest, unittest.TestCase):
-    _is_stateful = True
+class HeliumModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_split_percents = [0.5, 0.6]
     model_tester_class = HeliumModelTester
 
@@ -56,7 +56,7 @@ class HeliumIntegrationTest(unittest.TestCase):
             {
                 ("rocm", (9, 5)): ["Hello, today is a great day to start a new project. I have been working on a new project for a while now, and I have"],
                 (None, None): ["Hello, today is a great day to start a new project. I have been working on a new project for a while now and I have"],
-                ("cuda", 8): ['Hello, today is a great day to start a new project. I have been working on a new project for a while now, and I'],
+                ("cuda", 8): ['Hello, today is a great day to start a new project. I have been working on a new project for a while now and I have'],
             }
         )  # fmt: skip
         EXPECTED_TEXTS = expected_texts.get_expectation()

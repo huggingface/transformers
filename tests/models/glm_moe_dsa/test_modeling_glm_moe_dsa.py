@@ -1,0 +1,134 @@
+# Copyright 2026 the HuggingFace Team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Testing suite for the PyTorch GlmMoeDsa model."""
+
+import os
+import unittest
+
+import torch
+
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    FineGrainedFP8Config,
+    GlmMoeDsaConfig,
+    is_torch_available,
+    set_seed,
+)
+from transformers.distributed import DistributedConfig
+from transformers.testing_utils import (
+    require_torch,
+    require_torch_accelerator,
+    slow,
+)
+
+from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
+
+
+if is_torch_available():
+    from transformers import GlmMoeDsaForCausalLM, GlmMoeDsaModel
+
+
+class GlmMoeDsaModelTester(CausalLMModelTester):
+    base_model_class = GlmMoeDsaModel
+    causal_lm_class = GlmMoeDsaForCausalLM
+
+    small_config_overrides = {
+        "n_routed_experts": 8,
+        "kv_lora_rank": 32,
+        "q_lora_rank": 16,
+        "qk_nope_head_dim": 64,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 128,
+        "mlp_layer_types": ["sparse", "dense"],
+        "index_topk": 8,
+        "num_hidden_layers": 2,
+    }
+
+
+@require_torch
+class GlmMoeDsaModelTest(CausalLMModelTest, UnittestCompatMixin):
+    model_tester_class = GlmMoeDsaModelTester
+    test_all_params_have_gradient = False
+    is_compression_based = True
+    model_split_percents = [0.5, 0.7, 0.8]
+
+    @unittest.skip("Float8 quantization + TP numerical noise exceeds match threshold")
+    def test_tp_generation_quantized(self):
+        pass
+
+    def test_default_mlp_layer_types(self):
+        config = GlmMoeDsaConfig(num_hidden_layers=8)
+        self.assertEqual(
+            config.mlp_layer_types, ["dense", "dense", "dense", "sparse", "sparse", "sparse", "sparse", "sparse"]
+        )
+
+    def test_indexer_types_respect_skip_topk_offset(self):
+        config = GlmMoeDsaConfig(num_hidden_layers=8, index_topk_freq=4, index_skip_topk_offset=3)
+        self.assertEqual(
+            config.indexer_types,
+            ["full", "full", "full", "shared", "shared", "shared", "full", "shared"],
+        )
+
+    @unittest.skip("Not sure MoE can pass this + indexer outputs are not deterministic wrt padding")
+    def test_training_overfit(
+        self,
+    ):
+        pass
+
+
+@require_torch_accelerator
+@slow
+class GlmMoeDsaIntegrationTest(unittest.TestCase):
+    @unittest.skip("Test requires 2 nodes")
+    def test_glm_moe_dsa_fp8_inference(self):
+        # TORCH_DISTRIBUTED_DEBUG=DETAIL python -m torch.distributed.run --nnodes=2 --nproc_per_node=8 --node_rank=0 --master_addr=ip-26-0-169-86 --master_port=29500
+        set_seed(0)  # different ranks need the same seed
+        model_id = "zai-org/GLM-5-FP8"
+
+        quantization_config = FineGrainedFP8Config(
+            modules_to_not_convert=[
+                "model.layers.*.mlp.gate$",
+                "model.layers.*.self_attn.indexer.selector.weights_proj$",
+                "lm_head",
+            ],
+            weight_block_size=(128, 128),
+        )
+
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        model = AutoModelForCausalLM.from_pretrained(
+            model_id,
+            quantization_config=quantization_config,
+            distributed_config=DistributedConfig(tp_size=int(os.environ["WORLD_SIZE"])),
+            attn_implementation="eager",
+        )
+
+        prompt = ["Hi, introduce yourself", "The capital of France is known for"]
+        inputs = tokenizer(prompt, return_tensors="pt", padding=True).to(model.device)
+
+        with torch.no_grad():
+            outputs = model.generate(
+                **inputs,
+                max_new_tokens=16,
+            )
+
+        output = tokenizer.batch_decode(outputs, skip_special_tokens=False)
+        self.assertEqual(
+            output,
+            [
+                "<|endoftext|><|endoftext|><|endoftext|>Hi, introduce yourself!\nI'm a 18 years old boy from Italy and I'm a student",
+                "The capital of France is known for its rich history, culture, and the city of the of the of the of",
+            ],
+        )

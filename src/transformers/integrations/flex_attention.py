@@ -26,18 +26,30 @@ Citation:
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Union
+from typing import Optional, Union
 
 import torch
 from packaging import version
 
 from ..utils import is_torch_flex_attn_available, logging
-from ..utils.import_utils import get_torch_version, is_torch_less_or_equal, is_torchdynamo_compiling
+from ..utils.import_utils import (
+    get_torch_version,
+    is_torch_greater_or_equal,
+    is_torchdynamo_compiling,
+)
+
+
+_TORCH_FLEX_USE_AUX = is_torch_greater_or_equal("2.9.0")
 
 
 if is_torch_flex_attn_available():
     from torch.nn.attention.flex_attention import _DEFAULT_SPARSE_BLOCK_SIZE as flex_default_block_size
     from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
+
+    if _TORCH_FLEX_USE_AUX:
+        from torch.nn.attention.flex_attention import AuxRequest
+    else:
+        AuxRequest = None
 
 
 logger = logging.get_logger(__name__)
@@ -65,12 +77,10 @@ class WrappedFlexAttention:
         """
         if not self._is_flex_compiled or training != self.training:
             self.training = training
-            if is_torch_less_or_equal("2.5.1"):
-                self._compiled_flex_attention = torch.compile(flex_attention, dynamic=False)
             # In PyTorch 2.6.0, there's a known issue with flex attention compilation which may
             # cause errors. The suggested fix is to compile with "max-autotune-no-cudagraphs"
             # see https://github.com/pytorch/pytorch/issues/146260 for training
-            elif version.parse(get_torch_version()).base_version == "2.6.0" and training:
+            if version.parse(get_torch_version()).base_version == "2.6.0" and training:
                 self._compiled_flex_attention = torch.compile(
                     flex_attention, dynamic=False, mode="max-autotune-no-cudagraphs"
                 )
@@ -82,6 +92,20 @@ class WrappedFlexAttention:
 
     def __call__(self):
         return self._compiled_flex_attention
+
+
+def get_flex_attention_lse_kwargs(return_lse: bool) -> dict[str, bool | Optional["AuxRequest"]]:
+    """
+    Requests the LSE from flex_attention in a version-agnostic fashion.
+
+    Before torch 2.9, the LSE was requested via the boolean return_lse field. However, starting with
+    torch 2.9, an AuxRequest object must be passed via the aux_request field. This method conditionally
+    returns the correct form based on the python version.
+    """
+    if _TORCH_FLEX_USE_AUX:
+        return {"return_aux": AuxRequest(lse=True) if return_lse else None}
+
+    return {"return_lse": return_lse}
 
 
 def compile_friendly_flex_attention(
@@ -208,15 +232,14 @@ def make_flex_block_causal_mask(
     else:
         mask_mod = mask_mod_maybe_combined
 
-    return create_block_mask(
+    block_mask_fn = create_block_mask if is_torchdynamo_compiling() else torch.compile(create_block_mask)
+    return block_mask_fn(
         mask_mod=mask_mod,
         B=batch_size,
         H=None,  # attention head
         Q_LEN=query_length,
         KV_LEN=key_length,
         device=device,
-        # compiling the mask is not BC with older torch
-        _compile=not is_torch_less_or_equal("2.5.1"),
     )
 
 
@@ -241,6 +264,7 @@ def flex_attention_forward(
     scaling: float | None = None,
     softcap: float | None = None,
     s_aux: torch.Tensor | None = None,
+    position_bias: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     if kwargs.get("dropout", 0.0) > 0:
@@ -264,6 +288,8 @@ def flex_attention_forward(
             score = softcap * torch.tanh(score / softcap)
         if score_mask is not None:
             score = score + score_mask[batch_idx][0][q_idx][kv_idx]
+        if position_bias is not None:
+            score = score + position_bias[batch_idx, head_idx, q_idx, kv_idx]
         # Note: attention sinks cannot be correctly implemented in score_mod
         # because it requires operating on the full attention matrix before softmax.
         # ==> this is done after flex attention
@@ -279,6 +305,17 @@ def flex_attention_forward(
         enable_gqa = False
 
     kernel_options = kwargs.get("kernel_options")
+    # The default block sizes fault at head_dim 512 on B300 (pytorch/pytorch#200348) and are 1.7x slower than 32-row
+    # blocks on H100 (e.g. Gemma 4 global layers). In half precision, 32-row blocks need about as much shared memory as
+    # the default ones. In fp32 they need more than consumer GPUs have, so fp32 keeps the default blocks
+    if (
+        kernel_options is None
+        and query.shape[-1] > 256
+        and query.dtype in (torch.float16, torch.bfloat16)
+        and query.device.type == "cuda"
+        and torch.version.hip is None
+    ):
+        kernel_options = {"BLOCK_M": 32, "BLOCK_N": 32, "num_stages": 2, "num_warps": 4}
     # On CPU we must skip returning LSE due to a runtime issue; elsewhere, follow PyTorch API and return it
     return_lse = query.device.type != "cpu"
 
@@ -298,12 +335,21 @@ def flex_attention_forward(
         kernel_options=kernel_options,
         # Last time checked on PyTorch == 2.5.1: Flex Attention always computes the lse regardless.
         # For simplification, we thus always return it as no additional computations are introduced.
-        return_lse=return_lse,
         training=module.training,
+        # inject the lse args
+        **get_flex_attention_lse_kwargs(return_lse),
     )
-    # lse is returned in float32
+
     if return_lse:
-        attention_output, lse = flex_attention_output  # type: ignore[misc]
+        # before torch 2.9, return_lse returns the LSE directly as a second tuple element
+        # in torch 2.9 and later, return_aux returns AuxOutput as a second tuple element -- the LSE must be extracted
+        if _TORCH_FLEX_USE_AUX:
+            attention_output, aux = flex_attention_output  # type: ignore[misc]
+            lse = aux.lse
+        else:
+            attention_output, lse = flex_attention_output  # type: ignore[misc]
+
+        # lse is returned in float32
         lse = lse.to(value.dtype)
 
         if s_aux is not None:
@@ -320,6 +366,7 @@ def flex_attention_forward(
             # Use new_norm / old_norm = exp(combined_lse - lse) to compute renorm and apply
             renorm_factor = torch.exp(lse_expanded - combined_lse)
             attention_output = attention_output * renorm_factor
+            attention_output = attention_output.to(query.dtype)
     else:
         attention_output = flex_attention_output  # type: ignore[assignment]
         lse = None
