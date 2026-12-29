@@ -31,6 +31,9 @@ from transformers import (
     AutoTokenizer,
     CohereAsrV2Config,
     CohereAsrV2ForConditionalGeneration,
+    OmniASRAudioConfig,
+    OmniASRCTCConfig,
+    OmniASRForCTC,
     ParakeetEncoderConfig,
     ParakeetForTDT,
     ParakeetTDTConfig,
@@ -567,6 +570,41 @@ class AutomaticSpeechRecognitionPipelineTests(unittest.TestCase):
             _ = speech_recognizer(np.zeros(16000, dtype=np.float32))
         self.assertEqual(generate.call_args.kwargs["max_new_tokens"], 3)
         self.assertNotIn("num_beams", generate.call_args.kwargs)
+
+    @require_torch
+    def test_omniasr_ctc_drops_blank_token(self):
+        # OmniASR CTC uses `<s>` (id 0) as the CTC blank and `<pad>` (id 1) for padding. The tokenizer only filters
+        # the pad token after collapsing repeats, so the pipeline has to skip special tokens to drop the blank.
+        tokenizer = AutoTokenizer.from_pretrained("hf-audio/omniasr-ctc-300m-v2")
+        feature_extractor = AutoFeatureExtractor.from_pretrained("hf-audio/omniasr-ctc-300m-v2")
+        config = OmniASRCTCConfig(
+            audio_config=OmniASRAudioConfig(
+                hidden_size=32,
+                conv_dim=[16, 16],
+                conv_kernel=[5, 3],
+                conv_stride=[3, 2],
+                num_attention_heads=2,
+                num_hidden_layers=1,
+                intermediate_size=32,
+                num_conv_pos_embeddings=8,
+                num_conv_pos_embedding_groups=2,
+                layerdrop=0.0,
+            ),
+            vocab_size=len(tokenizer),
+        )
+        model = OmniASRForCTC(config)
+        speech_recognizer = pipeline(
+            task="automatic-speech-recognition", model=model, tokenizer=tokenizer, feature_extractor=feature_extractor
+        )
+        # Chunk strides are converted from samples to logit frames with the product of the convolution strides
+        self.assertEqual(speech_recognizer._align_to, 6)
+
+        blank = config.blank_token_id
+        self.assertNotEqual(blank, tokenizer.pad_token_id)
+        # One token per frame, "_" is the blank: the blank between the two "d"s keeps them apart
+        frames = [blank if char == "_" else tokenizer.convert_tokens_to_ids(char) for char in "_mm_i_d_ddl_e_"]
+        output = speech_recognizer.postprocess([{"tokens": torch.tensor([frames]), "is_last": True}])
+        self.assertEqual(output["text"], "middle")
 
     def _get_tiny_cohere_asr_v2(self):
         processor = AutoProcessor.from_pretrained("hf-internal-testing/tiny-processor-cohere-transcribe-2.0")
