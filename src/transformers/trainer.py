@@ -109,7 +109,6 @@ from .trainer_pt_utils import (
     find_batch_size,
     get_model_param_count,
     get_parameter_names,
-    is_attention_mask_causal,
     nested_detach,
     nested_gather,
     reissue_pt_warnings,
@@ -1170,6 +1169,7 @@ class Trainer:
                 effective_batch_size=effective_batch_size,
                 dp_size=world_size,
                 grad_accum=grad_accum,
+                seed=self.args.data_seed if self.args.data_seed is not None else self.args.seed,
                 rank=rank,
                 drop_last=self.args.dataloader_drop_last,
             )
@@ -2548,31 +2548,17 @@ class Trainer:
             if "shift_labels" in inputs:
                 buffers.append(inputs["shift_labels"])
                 buffer_seq_dims.append(1)
-            # Add attention_mask to buffers for context parallel splitting (only if causal)
             if "attention_mask" in inputs:
-                # Only validate causal mask once for performance
-                if not getattr(self, "_attn_mask_causal_checked", False):
-                    # Context parallel currently doesn't support other masks than causal
-                    # Accelerate applies hooks to replace mask with is_causal arg in SDPA
-                    # Check if the mask is really causal and if not throw an error
-                    attention_mask = inputs["attention_mask"]
-                    if not is_attention_mask_causal(attention_mask):
-                        raise ValueError(
-                            "Context parallelism only supports causal attention masks. "
-                            "The provided attention_mask is not causal. "
-                            "Please ensure your data uses causal masking (lower triangular) "
-                            "or remove the attention_mask to use the model's default causal masking."
-                        )
-                    self._attn_mask_causal_checked = True
-                if self._attn_mask_causal_checked:
-                    # Add to buffers only after validation (or if validation already passed)
-                    attention_mask = inputs["attention_mask"]
-                    if attention_mask.dim() == 2:
-                        buffers.append(attention_mask)
-                        buffer_seq_dims.append(1)
-                    else:
-                        # Other dimensionality; keep as-is without sharding to avoid incorrect splits
-                        pass
+                attention_mask = inputs["attention_mask"]
+                # Accelerate drops the mask passed to `self_attn` and forces `is_causal=True`, so a custom attention
+                # pattern (e.g. block-causal, for packed sequences) would be silently ignored
+                if attention_mask.dim() != 2:
+                    raise ValueError(
+                        "Context parallelism always uses causal attention, so it only supports 2D attention masks of "
+                        f"shape (batch_size, sequence_length), but got a mask of shape {tuple(attention_mask.shape)}."
+                    )
+                buffers.append(attention_mask)
+                buffer_seq_dims.append(1)
             # Include position_ids in context parallelism splitting
             if "position_ids" in inputs and inputs["position_ids"] is not None:
                 buffers.append(inputs["position_ids"])
@@ -2904,6 +2890,13 @@ class Trainer:
 
     # ---- Evaluation & Prediction ----
 
+    def _validate_cp_predictions(self, prediction_loss_only: bool) -> None:
+        if not prediction_loss_only and self.get_cp_size() > 1:
+            raise ValueError(
+                "Returning predictions with context parallelism is not supported. "
+                "Set `prediction_loss_only=True` to evaluate loss only."
+            )
+
     def evaluate(
         self,
         eval_dataset: Dataset | dict[str, Dataset] | None = None,
@@ -2960,6 +2953,10 @@ class Trainer:
                 )
                 metrics.update(dataset_metrics)
             return metrics
+
+        # Reject unsupported predictions before starting the memory monitor thread.
+        if self.compute_metrics is not None:
+            self._validate_cp_predictions(self.args.prediction_loss_only)
 
         # memory metrics - must set up as early as possible
         self._memory_tracker.start()
@@ -3019,6 +3016,8 @@ class Trainer:
         args = self.args
 
         prediction_loss_only = prediction_loss_only if prediction_loss_only is not None else args.prediction_loss_only
+        # The loop can also be called directly.
+        self._validate_cp_predictions(prediction_loss_only)
 
         # if eval is called w/o train, handle model prep here
         if self.is_deepspeed_enabled and self.deepspeed is None:
@@ -3266,6 +3265,8 @@ class Trainer:
             - metrics (`dict[str, float]`, *optional*): The potential dictionary of metrics (if the dataset contained
               labels).
         """
+        self._validate_cp_predictions(self.args.prediction_loss_only)
+
         # memory metrics - must set up as early as possible
         self._memory_tracker.start()
 
@@ -3385,7 +3386,8 @@ class Trainer:
                         logits = outputs[1:]
                 else:
                     loss = None
-                    with self.compute_loss_context_manager():
+                    cp_context, inputs = self._prepare_context_parallel_inputs(model, inputs)
+                    with self.compute_loss_context_manager(), cp_context():
                         outputs = model(**inputs)
                     if isinstance(outputs, dict):
                         logits = tuple(v for k, v in outputs.items() if k not in ignore_keys)

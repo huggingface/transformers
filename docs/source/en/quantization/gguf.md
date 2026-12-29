@@ -16,7 +16,7 @@ rendered properly in your Markdown viewer.
 
 # GGUF
 
-[GGUF](https://github.com/ggerganov/ggml/blob/master/docs/gguf.md) is a single-file format used to store models for inference with [GGML](https://github.com/ggerganov/ggml), containing the model metadata and tensors. It supports many quantized data types (refer to the [quantization type table](https://hf.co/docs/hub/en/gguf#quantization-types)), which saves a significant amount of memory.
+[GGUF](https://github.com/ggerganov/ggml/blob/master/docs/gguf.md) is a format used to store models for inference with [GGML](https://github.com/ggerganov/ggml), containing the model metadata and tensors. It supports many quantized data types (refer to the [quantization type table](https://hf.co/docs/hub/en/gguf#quantization-types)), which saves a significant amount of memory.
 
 <div class="flex justify-center">
     <img src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/hub/gguf-spec.png"/>
@@ -54,6 +54,21 @@ moe_tokenizer = AutoTokenizer.from_pretrained(moe_model_id, gguf_file=moe_filena
 ```
 
 The packed path currently supports Qwen2, Qwen3, Qwen3.5, Qwen3.5 MoE, and LFM2. Packed loads use float32 automatically because it's faster on MPS. If you set another `dtype`, the loader returns a warning. Other architectures go through the legacy loader.
+
+### Sharded checkpoints
+
+Pass the first shard's filename to `gguf_file`. The model loader resolves all shards in the same folder automatically. Tokenizer loading only needs the first shard.
+
+```py
+from transformers import AutoModelForCausalLM
+
+model = AutoModelForCausalLM.from_pretrained(
+    "Qwen/Qwen2.5-7B-Instruct-GGUF",
+    gguf_file="qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf",
+)
+```
+
+For local checkpoints, keep all shards in the same directory and pass that directory as the model path.
 
 ## Attention
 
