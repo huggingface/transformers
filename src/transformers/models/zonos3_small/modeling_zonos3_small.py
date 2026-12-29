@@ -341,6 +341,18 @@ def torch_chunk_gated_delta_rule(
     batch_size, sequence_length, num_k_heads, k_head_dim = key.shape
     num_v_heads, v_head_dim = value.shape[-2:]
     recurrent_state_shape = (batch_size, num_v_heads, k_head_dim, v_head_dim)
+    # Assisted decoding can reserve every token for recurrent verification, leaving an empty chunked prefix.
+    # Preserve the export fallback, where autocast matmuls can change the state dtype.
+    if sequence_length == 0 and not is_torchdynamo_exporting():
+        state = None
+        if output_final_state:
+            state = (
+                query.new_zeros(recurrent_state_shape, dtype=torch.float32)
+                if initial_state is None
+                else initial_state.to(device=query.device, dtype=torch.float32)
+            )
+        output = query.new_empty((batch_size, num_v_heads, 0, v_head_dim), dtype=torch.float32)
+        return output.transpose(1, 2).to(initial_dtype, memory_format=torch.contiguous_format), state
     padded_output_shape = (batch_size, num_v_heads, -1, v_head_dim)  # -1 is the padded sequence length
     decay = g  # rename for clarity: argument name must stay "g" to match flash_linear_attention's API
 
