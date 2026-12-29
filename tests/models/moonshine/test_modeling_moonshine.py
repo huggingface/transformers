@@ -191,6 +191,89 @@ class MoonshineModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMi
         self.assertTrue(torch.allclose(out.loss, aligned_ce(out.logits, caller_shift_labels)))
         self.assertFalse(torch.allclose(out.loss, aligned_ce(out.logits, labels)))
 
+    def test_batched_padded_audio_matches_unbatched(self):
+        torch.manual_seed(0)
+        config = self.model_tester.get_config()
+        model = MoonshineForConditionalGeneration(config).to(torch_device).eval()
+        with torch.no_grad():
+            model.model.encoder.groupnorm.weight.copy_(
+                torch.linspace(0.5, 1.5, config.hidden_size, device=torch_device)
+            )
+            model.model.encoder.groupnorm.bias.copy_(
+                torch.linspace(-0.5, 0.5, config.hidden_size, device=torch_device)
+            )
+
+        short_len = 32000  # 2.0s at 16 kHz -> 82 encoder frames
+        long_len = 176000  # 11.0s at 16 kHz -> 457 encoder frames
+        short_audio = torch.randn(1, short_len, device=torch_device)
+        long_audio = torch.randn(1, long_len, device=torch_device)
+
+        batched_audio = torch.zeros(2, long_len, device=torch_device)
+        batched_audio[0, :short_len] = short_audio[0]
+        batched_audio[1] = long_audio[0]
+
+        short_mask = torch.ones(1, short_len, dtype=torch.long, device=torch_device)
+        batched_mask = torch.zeros(2, long_len, dtype=torch.long, device=torch_device)
+        batched_mask[0, :short_len] = 1
+        batched_mask[1, :] = 1
+
+        dec_single = torch.full((1, 1), config.decoder_start_token_id, dtype=torch.long, device=torch_device)
+        dec_batched = torch.full((2, 1), config.decoder_start_token_id, dtype=torch.long, device=torch_device)
+
+        with torch.no_grad():
+            enc_single_no_mask = model.model.encoder(input_values=short_audio)
+            enc_single = model.model.encoder(input_values=short_audio, attention_mask=short_mask)
+            enc_batched = model.model.encoder(input_values=batched_audio, attention_mask=batched_mask)
+            logits_single = model(
+                input_values=short_audio, attention_mask=short_mask, decoder_input_ids=dec_single
+            ).logits
+            logits_batched = model(
+                input_values=batched_audio, attention_mask=batched_mask, decoder_input_ids=dec_batched
+            ).logits
+
+        expected_short_frames = model._get_feat_extract_output_lengths(short_len)
+        expected_long_frames = model._get_feat_extract_output_lengths(long_len)
+        self.assertEqual(enc_single.last_hidden_state.shape[1], expected_short_frames)
+        self.assertEqual(int(enc_batched.attention_mask[0].sum().item()), expected_short_frames)
+        self.assertEqual(int(enc_batched.attention_mask[1].sum().item()), expected_long_frames)
+        torch.testing.assert_close(
+            enc_batched.last_hidden_state[0, :expected_short_frames],
+            enc_single.last_hidden_state[0],
+            atol=1e-5,
+            rtol=1e-5,
+        )
+        torch.testing.assert_close(
+            enc_batched.last_hidden_state[0, :expected_short_frames],
+            enc_single_no_mask.last_hidden_state[0],
+            atol=1e-5,
+            rtol=1e-5,
+        )
+        torch.testing.assert_close(logits_batched[0], logits_single[0], atol=1e-5, rtol=1e-5)
+
+    def test_get_feat_extract_output_lengths_tensor_and_short_mask(self):
+        torch.manual_seed(0)
+        config = self.model_tester.get_config()
+        model = MoonshineModel(config).to(torch_device)
+        encoder = model.encoder
+
+        lengths = torch.tensor([32000, 176000], dtype=torch.long, device=torch_device)
+        out_lengths = encoder._get_feat_extract_output_lengths(lengths)
+        self.assertEqual(out_lengths.tolist(), [82, 457])
+
+        # A sample shorter than the conv receptive field should produce 0 valid frames without NaNs
+        audio = torch.randn(2, 4000, device=torch_device, requires_grad=True)
+        mask = torch.zeros(2, 4000, dtype=torch.long, device=torch_device)
+        mask[0, :100] = 1
+        mask[1, :] = 1
+
+        outputs = encoder(input_values=audio, attention_mask=mask)
+        self.assertEqual(int(outputs.attention_mask[0].sum().item()), 0)
+        self.assertEqual(int(outputs.attention_mask[1].sum().item()), encoder._get_feat_extract_output_lengths(4000))
+        self.assertFalse(torch.isnan(outputs.last_hidden_state).any())
+
+        outputs.last_hidden_state[1].sum().backward()
+        self.assertFalse(torch.isnan(audio.grad).any())
+
     def test_attention_outputs(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         config.return_dict = True

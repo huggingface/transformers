@@ -311,13 +311,13 @@ class CohereAsrPreTrainedModel(PreTrainedModel):
     _keys_to_ignore_on_load_unexpected = [r"preprocessor\.featurizer\..*"]
     # TODO arthur, how do we separate when it cross / self coming from different layer?
 
-    def _get_feat_extract_output_lengths(self, input_lengths: torch.LongTensor):
+    def _get_feat_extract_output_lengths(self, input_lengths: torch.LongTensor | int):
         """
         Computes the output length of the convolutional layers
         """
-        output_conv1_length = int((input_lengths - 127) / 64 + 1)
-        output_conv2_length = int((output_conv1_length - 7) / 3 + 1)
-        output_conv3_length = int((output_conv2_length - 3) / 2 + 1)
+        output_conv1_length = (input_lengths - 127) // 64 + 1
+        output_conv2_length = (output_conv1_length - 7) // 3 + 1
+        output_conv3_length = (output_conv2_length - 3) // 2 + 1
 
         return output_conv3_length
 

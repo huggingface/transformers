@@ -489,13 +489,13 @@ class MoonshinePreTrainedModel(PreTrainedModel):
     _can_compile_fullgraph = True
     # TODO arthur, how do we separate when it cross / self coming from different layer?
 
-    def _get_feat_extract_output_lengths(self, input_lengths: torch.LongTensor):
+    def _get_feat_extract_output_lengths(self, input_lengths: torch.LongTensor | int):
         """
         Computes the output length of the convolutional layers
         """
-        output_conv1_length = int((input_lengths - 127) / 64 + 1)
-        output_conv2_length = int((output_conv1_length - 7) / 3 + 1)
-        output_conv3_length = int((output_conv2_length - 3) / 2 + 1)
+        output_conv1_length = (input_lengths - 127) // 64 + 1
+        output_conv2_length = (output_conv1_length - 7) // 3 + 1
+        output_conv3_length = (output_conv2_length - 3) // 2 + 1
 
         return output_conv3_length
 
@@ -538,6 +538,29 @@ class MoonshineEncoder(MoonshinePreTrainedModel):
     def set_input_embeddings(self, value: nn.Module):
         self.conv1 = value
 
+    def _apply_masked_groupnorm(self, hidden_states: torch.Tensor, valid_lengths: torch.Tensor) -> torch.Tensor:
+        batch_size, num_channels, seq_len = hidden_states.shape
+        num_groups = self.groupnorm.num_groups
+        input_dtype = hidden_states.dtype
+        norm_dtype = torch.float32 if input_dtype in (torch.float16, torch.bfloat16) else input_dtype
+
+        mask = (torch.arange(seq_len, device=hidden_states.device)[None, :] < valid_lengths[:, None]).to(norm_dtype)
+        mask_grouped = mask[:, None, None, :]
+
+        hidden_states = hidden_states.to(norm_dtype).view(batch_size, num_groups, num_channels // num_groups, seq_len)
+        valid_elements = (mask_grouped.sum(dim=-1, keepdim=True) * (num_channels // num_groups)).clamp(min=1.0)
+        mean = (hidden_states * mask_grouped).sum(dim=(2, 3), keepdim=True) / valid_elements
+        var = (((hidden_states - mean) * mask_grouped) ** 2).sum(dim=(2, 3), keepdim=True) / valid_elements
+        hidden_states = (hidden_states - mean) * torch.rsqrt(var + self.groupnorm.eps)
+        hidden_states = hidden_states.view(batch_size, num_channels, seq_len)
+
+        if self.groupnorm.weight is not None:
+            hidden_states = hidden_states * self.groupnorm.weight.to(norm_dtype).view(1, -1, 1)
+        if self.groupnorm.bias is not None:
+            hidden_states = hidden_states + self.groupnorm.bias.to(norm_dtype).view(1, -1, 1)
+
+        return (hidden_states * mask[:, None, :]).to(input_dtype)
+
     @merge_with_config_defaults
     @capture_outputs
     def forward(
@@ -563,7 +586,13 @@ class MoonshineEncoder(MoonshinePreTrainedModel):
         """
         input_values = input_values.unsqueeze(1)
         hidden_states = nn.functional.tanh(self.conv1(input_values))
-        hidden_states = self.groupnorm(hidden_states)
+        valid_input_lengths = None
+        if attention_mask is not None:
+            valid_input_lengths = attention_mask.to(torch.long).sum(dim=-1)
+            conv1_lengths = ((valid_input_lengths - 127) // 64 + 1).clamp(min=0, max=hidden_states.shape[-1])
+            hidden_states = self._apply_masked_groupnorm(hidden_states, conv1_lengths)
+        else:
+            hidden_states = self.groupnorm(hidden_states)
         hidden_states = nn.functional.gelu(self.conv2(hidden_states))
         hidden_states = nn.functional.gelu(self.conv3(hidden_states))
         hidden_states = hidden_states.permute(0, 2, 1)
@@ -571,9 +600,12 @@ class MoonshineEncoder(MoonshinePreTrainedModel):
         # attention mask downsampling
         output_attention_mask = None
         if attention_mask is not None:
-            mask_len = self._get_feat_extract_output_lengths(attention_mask.shape[-1])
-            downsample_stride = 64 * 3 * 2  # conv strides
-            attention_mask = attention_mask[..., ::downsample_stride][..., :mask_len]
+            output_lengths = self._get_feat_extract_output_lengths(valid_input_lengths).clamp(
+                min=0, max=hidden_states.shape[1]
+            )
+            attention_mask = (
+                torch.arange(hidden_states.shape[1], device=hidden_states.device)[None, :] < output_lengths[:, None]
+            ).to(attention_mask.dtype)
             output_attention_mask = attention_mask
 
         attention_mask = create_bidirectional_mask(
