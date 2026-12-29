@@ -30,7 +30,7 @@ import time
 from collections.abc import Callable, Sized
 from functools import partial
 from pathlib import Path
-from typing import Any, NamedTuple, TypeGuard, Union
+from typing import Any, NamedTuple, TypeGuard
 
 import numpy as np
 
@@ -207,9 +207,6 @@ def set_seed(seed: int, deterministic: bool = False):
         torch.xpu.manual_seed_all(seed)
 
 
-_EvalPredictionValue = Union[np.ndarray, "torch.Tensor", tuple[np.ndarray, ...], tuple["torch.Tensor", ...]]
-
-
 class EvalPrediction:
     """
     Evaluation output (always contains labels), to be used to compute metrics.
@@ -226,10 +223,10 @@ class EvalPrediction:
 
     def __init__(
         self,
-        predictions: _EvalPredictionValue,
-        label_ids: _EvalPredictionValue,
+        predictions: "np.ndarray | torch.Tensor | tuple[np.ndarray, ...] | tuple[torch.Tensor, ...]",
+        label_ids: "np.ndarray | torch.Tensor | tuple[np.ndarray, ...] | tuple[torch.Tensor, ...]",
         inputs: np.ndarray | tuple[np.ndarray] | None = None,
-        losses: _EvalPredictionValue | None = None,
+        losses: "np.ndarray | torch.Tensor | tuple[np.ndarray, ...] | tuple[torch.Tensor, ...] | None" = None,
     ):
         self.predictions = predictions
         self.label_ids = label_ids
