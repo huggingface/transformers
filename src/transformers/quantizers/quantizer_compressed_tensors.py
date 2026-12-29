@@ -29,6 +29,27 @@ if is_torch_available():
 logger = logging.get_logger(__name__)
 
 
+def _rename_to_model_modules(model, names: list[str] | None) -> list[str] | None:
+    """Apply the model's weight renamings to the module names in `ignore`, which are saved in the
+    checkpoint's layout (e.g. `vision_tower.*` for a llava model saved before the v5 renames).
+    Compressed-tensors matches plain names exactly, so an unrenamed entry would never match."""
+    if not names:
+        return names
+    from ..conversion_mapping import get_model_conversion_mapping
+
+    renamings = get_model_conversion_mapping(model)
+    renamed = []
+    for name in names:
+        if not name.startswith("re:"):
+            # Renamings are written for weight names (`^vision_tower\.` for `vision_tower.x.weight`)
+            name += "."
+            for rename in renamings:
+                name, _ = rename.rename_source_key(name)
+            name = name.removesuffix(".")
+        renamed.append(name)
+    return renamed
+
+
 def _is_fp8_scheme(scheme) -> bool:
     """Whether a compressed-tensors quantization scheme quantizes weights to FP8."""
     weights = scheme.weights
@@ -95,6 +116,7 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
         from compressed_tensors.quantization import apply_quantization_config
 
         ct_config = deepcopy(self.compressor.quantization_config)
+        ct_config.ignore = _rename_to_model_modules(model, ct_config.ignore)
         if self.use_fp8_kernel:
             from ..integrations.compressed_tensors import replace_with_compressed_tensors_fp8_linear
 
