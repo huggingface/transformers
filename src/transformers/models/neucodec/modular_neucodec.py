@@ -32,17 +32,20 @@ from ...utils.import_utils import is_torchaudio_available, requires
 from ..xcodec2.configuration_xcodec2 import Xcodec2Config
 from ..xcodec2.feature_extraction_xcodec2 import Xcodec2FeatureExtractor
 from ..xcodec2.modeling_xcodec2 import (
+    Xcodec2Decoder,
     Xcodec2DecoderOutput,
     Xcodec2EncoderOutput,
     Xcodec2Model,
     Xcodec2Output,
     Xcodec2PreTrainedModel,
+    Xcodec2ResNetBlock,
 )
 
 
 if is_torch_available():
     import torch
     import torch.nn.functional as F
+    from torch import nn
 
 if is_torchaudio_available():
     import torchaudio
@@ -116,6 +119,94 @@ class NeuCodecPreTrainedModel(Xcodec2PreTrainedModel):
     pass
 
 
+class NeuCodecResNetBlock(Xcodec2ResNetBlock):
+    def _apply_masked_groupnorm(
+        self, norm: nn.GroupNorm, hidden_states: torch.Tensor, padding_mask: torch.Tensor
+    ) -> torch.Tensor:
+        batch_size, num_channels, seq_len = hidden_states.shape
+        num_groups = norm.num_groups
+        channels_per_group = num_channels // num_groups
+        input_dtype = hidden_states.dtype
+        norm_dtype = torch.float32 if input_dtype in (torch.float16, torch.bfloat16) else input_dtype
+
+        mask = padding_mask.to(device=hidden_states.device, dtype=torch.bool).to(norm_dtype)
+        mask_grouped = mask[:, None, None, :]
+
+        hidden_states = hidden_states.to(norm_dtype).view(batch_size, num_groups, channels_per_group, seq_len)
+        valid_elements = (mask_grouped.sum(dim=-1, keepdim=True) * channels_per_group).clamp(min=1.0)
+        mean = (hidden_states * mask_grouped).sum(dim=(2, 3), keepdim=True) / valid_elements
+        var = (((hidden_states - mean) * mask_grouped) ** 2).sum(dim=(2, 3), keepdim=True) / valid_elements
+        hidden_states = (hidden_states - mean) * torch.rsqrt(var + norm.eps)
+        hidden_states = hidden_states.view(batch_size, num_channels, seq_len)
+
+        if norm.weight is not None:
+            hidden_states = hidden_states * norm.weight.to(norm_dtype).view(1, -1, 1)
+        if norm.bias is not None:
+            hidden_states = hidden_states + norm.bias.to(norm_dtype).view(1, -1, 1)
+
+        return (hidden_states * mask[:, None, :]).to(input_dtype)
+
+    def forward(self, hidden_states: torch.Tensor, padding_mask: torch.Tensor | None = None) -> torch.Tensor:
+        hidden_states = hidden_states.transpose(1, 2)
+        residual = hidden_states
+        if padding_mask is not None:
+            hidden_states = self._apply_masked_groupnorm(self.norm1, hidden_states, padding_mask)
+        else:
+            hidden_states = self.norm1(hidden_states)
+        hidden_states = self.activation1(hidden_states)
+        hidden_states = self.conv1(hidden_states)
+        if padding_mask is not None:
+            hidden_states = self._apply_masked_groupnorm(self.norm2, hidden_states, padding_mask)
+        else:
+            hidden_states = self.norm2(hidden_states)
+        hidden_states = self.activation2(hidden_states)
+        hidden_states = nn.functional.dropout(hidden_states, p=self.activation_dropout, training=self.training)
+        hidden_states = self.conv2(hidden_states)
+        hidden_states = hidden_states + residual
+        if padding_mask is not None:
+            mask = padding_mask.to(device=hidden_states.device, dtype=torch.bool).to(hidden_states.dtype)
+            hidden_states = hidden_states * mask[:, None, :]
+        return hidden_states.transpose(1, 2)
+
+
+class NeuCodecDecoder(Xcodec2Decoder):
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        padding_mask: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        hidden_states = self.fc(hidden_states)
+        hidden_states = hidden_states.transpose(1, 2)
+        if padding_mask is not None:
+            mask = padding_mask.to(device=hidden_states.device, dtype=torch.bool).to(hidden_states.dtype)[:, None, :]
+            hidden_states = hidden_states * mask
+        hidden_states = self.embed(hidden_states)
+        if padding_mask is not None:
+            hidden_states = hidden_states * mask
+        hidden_states = hidden_states.transpose(1, 2)
+
+        # Conv ResNet
+        for layer in self.prior_net:
+            hidden_states = layer(hidden_states, padding_mask=padding_mask)
+
+        # Transformer: (batch, time, hidden)
+        # position_ids uses num_attention_heads so that RoPE produces cos/sin of shape (batch, num_heads, head_dim),
+        # which broadcasts correctly against q/k of shape (batch, num_heads, seq_len, head_dim) via unsqueeze_dim=2
+        # in `apply_rotary_pos_emb`. NOTE: this is non-standard and could be unsafe under tensor parallelism
+        # (TP shards see only a subset of heads), but TP is not used for this model in practice.
+        position_ids = torch.arange(self.num_attention_heads, device=hidden_states.device).unsqueeze(0)
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        for layer in self.layers:
+            hidden_states = layer(hidden_states, position_embeddings=position_embeddings, **kwargs)
+
+        # Conv ResNet
+        for layer in self.post_net:
+            hidden_states = layer(hidden_states, padding_mask=padding_mask)
+
+        return self.head(self.norm(hidden_states))
+
+
 @auto_docstring(custom_intro="NeuCodec neural audio codec model.")
 class NeuCodecModel(Xcodec2Model):
     def __init__(self, config: NeuCodecConfig):
@@ -177,7 +268,6 @@ class NeuCodecModel(Xcodec2Model):
         audio_codes_mask = None
         if padding_mask is not None:
             audio_length = padding_mask.sum(dim=-1, keepdim=True)
-            audio_length = audio_length * self.sample_rate_conversion_factor
             token_length = audio_length // self.hop_length
             idx = torch.arange(audio_codes.shape[-1], device=padding_mask.device).view(1, -1)
             audio_codes_mask = (idx < token_length).to(padding_mask.dtype)
@@ -221,7 +311,12 @@ class NeuCodecModel(Xcodec2Model):
             attention_mask=audio_codes_mask,
         )
 
-        recon_audio = self.acoustic_decoder(latents, attention_mask=attention_mask, **kwargs)
+        recon_audio = self.acoustic_decoder(
+            latents,
+            attention_mask=attention_mask,
+            padding_mask=audio_codes_mask,
+            **kwargs,
+        )
         return NeuCodecDecoderOutput(audio_values=recon_audio)
 
     @auto_docstring

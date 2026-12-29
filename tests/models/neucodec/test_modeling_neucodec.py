@@ -229,6 +229,80 @@ class NeuCodecModelTest(ModelTesterMixin, UnittestCompatMixin):
         config.quantization_dim = config.hidden_size + config.semantic_model_config.hidden_size
         return config
 
+    def test_encode_audio_codes_mask_length(self):
+        torch.manual_seed(0)
+        config = self.model_tester.get_config()
+        config.semantic_model_config.num_hidden_layers = 2
+        model = NeuCodecModel(config).to(torch_device).eval()
+
+        hop = config.encoder_hop_length  # 16
+        short_tokens, long_tokens = 20, 60
+        short_samples, long_samples = short_tokens * hop, long_tokens * hop
+
+        input_values = torch.randn(2, 1, long_samples, device=torch_device)
+        input_values[0, :, short_samples:] = 0.0
+        padding_mask = torch.zeros(2, long_samples, dtype=torch.long, device=torch_device)
+        padding_mask[0, :short_samples] = 1
+        padding_mask[1, :long_samples] = 1
+
+        feat_dim = self.model_tester.num_mel_bins * self.model_tester.stride
+        input_features = torch.randn(2, long_tokens, feat_dim, device=torch_device)
+        input_features_mask = torch.zeros(2, long_tokens, dtype=torch.long, device=torch_device)
+        input_features_mask[0, :short_tokens] = 1
+        input_features_mask[1, :long_tokens] = 1
+
+        with torch.no_grad():
+            enc = model.encode(
+                input_values,
+                input_features,
+                padding_mask=padding_mask,
+                input_features_mask=input_features_mask,
+                return_dict=True,
+            )
+
+        self.assertEqual(enc.audio_codes_mask.shape, (2, enc.audio_codes.shape[-1]))
+        self.assertEqual(int(enc.audio_codes_mask[0].sum().item()), short_tokens)
+        self.assertEqual(int(enc.audio_codes_mask[1].sum().item()), long_tokens)
+        self.assertTrue(torch.all(enc.audio_codes_mask[0, :short_tokens] == 1))
+        self.assertTrue(torch.all(enc.audio_codes_mask[0, short_tokens:] == 0))
+
+    def test_batched_padded_decode_matches_unbatched(self):
+        torch.manual_seed(0)
+        config = self.model_tester.get_config()
+        config.semantic_model_config.num_hidden_layers = 2
+        model = NeuCodecModel(config).to(torch_device).eval()
+
+        codebook_size = int(np.prod(config.quantization_levels))
+        short_tokens, long_tokens = 20, 80
+        short_codes = torch.randint(0, codebook_size, (1, 1, short_tokens), device=torch_device)
+        long_codes = torch.randint(0, codebook_size, (1, 1, long_tokens), device=torch_device)
+
+        padded_short_codes = torch.full((1, 1, long_tokens), 5, dtype=short_codes.dtype, device=torch_device)
+        padded_short_codes[:, :, :short_tokens] = short_codes
+        batch_codes = torch.cat([padded_short_codes, long_codes], dim=0)
+
+        short_mask = torch.ones(1, short_tokens, dtype=torch.long, device=torch_device)
+        batch_mask = torch.zeros(2, long_tokens, dtype=torch.long, device=torch_device)
+        batch_mask[0, :short_tokens] = 1
+        batch_mask[1, :long_tokens] = 1
+
+        with torch.no_grad():
+            ref_no_mask = model.decode(audio_codes=short_codes).audio_values
+            ref_with_mask = model.decode(audio_codes=short_codes, audio_codes_mask=short_mask).audio_values
+            batched = model.decode(audio_codes=batch_codes, audio_codes_mask=batch_mask).audio_values
+
+        self.assertFalse(torch.isnan(batched).any().item())
+        torch.testing.assert_close(ref_with_mask, ref_no_mask, atol=1e-5, rtol=1e-5)
+
+        short_wav_len = short_tokens * config.hop_length
+        trim = config.n_fft
+        torch.testing.assert_close(
+            batched[0, 0, trim : short_wav_len - trim],
+            ref_no_mask[0, 0, trim : short_wav_len - trim],
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
 
 @require_torch
 class NeuCodecIntegrationTest(unittest.TestCase):

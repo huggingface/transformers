@@ -23,7 +23,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
-import torch.nn as nn
 from torch.nn import Parameter
 
 from ... import initialization as init
@@ -45,6 +44,7 @@ from .configuration_neucodec import NeuCodecConfig
 if is_torch_available():
     import torch
     import torch.nn.functional as F
+    from torch import nn
 
 
 @auto_docstring
@@ -649,6 +649,66 @@ class NeuCodecPreTrainedModel(PreTrainedModel):
             init.copy_(module.filter, filter_tensor)
 
 
+class NeuCodecResNetBlock(nn.Module):
+    def __init__(self, config: NeuCodecConfig):
+        super().__init__()
+        self.norm1 = nn.GroupNorm(num_groups=32, num_channels=config.hidden_size, eps=1e-6, affine=True)
+        self.activation1 = nn.SiLU()
+        self.conv1 = nn.Conv1d(config.hidden_size, config.hidden_size, kernel_size=3, stride=1, padding=1)
+        self.norm2 = nn.GroupNorm(num_groups=32, num_channels=config.hidden_size, eps=1e-6, affine=True)
+        self.activation2 = nn.SiLU()
+        self.activation_dropout = config.activation_dropout
+        self.conv2 = nn.Conv1d(config.hidden_size, config.hidden_size, kernel_size=3, stride=1, padding=1)
+
+    def forward(self, hidden_states: torch.Tensor, padding_mask: torch.Tensor | None = None) -> torch.Tensor:
+        hidden_states = hidden_states.transpose(1, 2)
+        residual = hidden_states
+        if padding_mask is not None:
+            hidden_states = self._apply_masked_groupnorm(self.norm1, hidden_states, padding_mask)
+        else:
+            hidden_states = self.norm1(hidden_states)
+        hidden_states = self.activation1(hidden_states)
+        hidden_states = self.conv1(hidden_states)
+        if padding_mask is not None:
+            hidden_states = self._apply_masked_groupnorm(self.norm2, hidden_states, padding_mask)
+        else:
+            hidden_states = self.norm2(hidden_states)
+        hidden_states = self.activation2(hidden_states)
+        hidden_states = nn.functional.dropout(hidden_states, p=self.activation_dropout, training=self.training)
+        hidden_states = self.conv2(hidden_states)
+        hidden_states = hidden_states + residual
+        if padding_mask is not None:
+            mask = padding_mask.to(device=hidden_states.device, dtype=torch.bool).to(hidden_states.dtype)
+            hidden_states = hidden_states * mask[:, None, :]
+        return hidden_states.transpose(1, 2)
+
+    def _apply_masked_groupnorm(
+        self, norm: nn.GroupNorm, hidden_states: torch.Tensor, padding_mask: torch.Tensor
+    ) -> torch.Tensor:
+        batch_size, num_channels, seq_len = hidden_states.shape
+        num_groups = norm.num_groups
+        channels_per_group = num_channels // num_groups
+        input_dtype = hidden_states.dtype
+        norm_dtype = torch.float32 if input_dtype in (torch.float16, torch.bfloat16) else input_dtype
+
+        mask = padding_mask.to(device=hidden_states.device, dtype=torch.bool).to(norm_dtype)
+        mask_grouped = mask[:, None, None, :]
+
+        hidden_states = hidden_states.to(norm_dtype).view(batch_size, num_groups, channels_per_group, seq_len)
+        valid_elements = (mask_grouped.sum(dim=-1, keepdim=True) * channels_per_group).clamp(min=1.0)
+        mean = (hidden_states * mask_grouped).sum(dim=(2, 3), keepdim=True) / valid_elements
+        var = (((hidden_states - mean) * mask_grouped) ** 2).sum(dim=(2, 3), keepdim=True) / valid_elements
+        hidden_states = (hidden_states - mean) * torch.rsqrt(var + norm.eps)
+        hidden_states = hidden_states.view(batch_size, num_channels, seq_len)
+
+        if norm.weight is not None:
+            hidden_states = hidden_states * norm.weight.to(norm_dtype).view(1, -1, 1)
+        if norm.bias is not None:
+            hidden_states = hidden_states + norm.bias.to(norm_dtype).view(1, -1, 1)
+
+        return (hidden_states * mask[:, None, :]).to(input_dtype)
+
+
 class NeuCodecRotaryEmbedding(nn.Module):
     def __init__(self, config: NeuCodecConfig):
         super().__init__()
@@ -693,6 +753,60 @@ class NeuCodecRotaryEmbedding(nn.Module):
         sin = emb.sin() * self.attention_scaling
 
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
+
+
+class NeuCodecDecoder(nn.Module):
+    """Vocos-based decoder with ResNet, Transformer, and ISTFT head for audio reconstruction."""
+
+    def __init__(self, config: NeuCodecConfig):
+        super().__init__()
+        self.fc = nn.Linear(config.hidden_size + config.semantic_model_config.hidden_size, config.hidden_size)
+        self.embed = nn.Conv1d(config.hidden_size, config.hidden_size, kernel_size=7, padding=3)
+        self.prior_net = nn.ModuleList([NeuCodecResNetBlock(config), NeuCodecResNetBlock(config)])
+        self.num_attention_heads = config.num_attention_heads
+        self.rotary_emb = NeuCodecRotaryEmbedding(config=config)
+        self.layers = nn.ModuleList(
+            [NeuCodecDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
+        )
+        self.post_net = nn.ModuleList([NeuCodecResNetBlock(config), NeuCodecResNetBlock(config)])
+        self.norm = nn.LayerNorm(config.hidden_size, eps=1e-6)
+        self.head = NeuCodecISTFTHead(config)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        padding_mask: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        hidden_states = self.fc(hidden_states)
+        hidden_states = hidden_states.transpose(1, 2)
+        if padding_mask is not None:
+            mask = padding_mask.to(device=hidden_states.device, dtype=torch.bool).to(hidden_states.dtype)[:, None, :]
+            hidden_states = hidden_states * mask
+        hidden_states = self.embed(hidden_states)
+        if padding_mask is not None:
+            hidden_states = hidden_states * mask
+        hidden_states = hidden_states.transpose(1, 2)
+
+        # Conv ResNet
+        for layer in self.prior_net:
+            hidden_states = layer(hidden_states, padding_mask=padding_mask)
+
+        # Transformer: (batch, time, hidden)
+        # position_ids uses num_attention_heads so that RoPE produces cos/sin of shape (batch, num_heads, head_dim),
+        # which broadcasts correctly against q/k of shape (batch, num_heads, seq_len, head_dim) via unsqueeze_dim=2
+        # in `apply_rotary_pos_emb`. NOTE: this is non-standard and could be unsafe under tensor parallelism
+        # (TP shards see only a subset of heads), but TP is not used for this model in practice.
+        position_ids = torch.arange(self.num_attention_heads, device=hidden_states.device).unsqueeze(0)
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        for layer in self.layers:
+            hidden_states = layer(hidden_states, position_embeddings=position_embeddings, **kwargs)
+
+        # Conv ResNet
+        for layer in self.post_net:
+            hidden_states = layer(hidden_states, padding_mask=padding_mask)
+
+        return self.head(self.norm(hidden_states))
 
 
 class NeuCodecAntiAliasedActivation1d(nn.Module):
@@ -810,30 +924,6 @@ class NeuCodecEncoder(nn.Module):
         return hidden_state
 
 
-class NeuCodecResNetBlock(nn.Module):
-    def __init__(self, config: NeuCodecConfig):
-        super().__init__()
-        self.norm1 = nn.GroupNorm(num_groups=32, num_channels=config.hidden_size, eps=1e-6, affine=True)
-        self.activation1 = nn.SiLU()
-        self.conv1 = nn.Conv1d(config.hidden_size, config.hidden_size, kernel_size=3, stride=1, padding=1)
-        self.norm2 = nn.GroupNorm(num_groups=32, num_channels=config.hidden_size, eps=1e-6, affine=True)
-        self.activation2 = nn.SiLU()
-        self.activation_dropout = config.activation_dropout
-        self.conv2 = nn.Conv1d(config.hidden_size, config.hidden_size, kernel_size=3, stride=1, padding=1)
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        hidden_states = hidden_states.transpose(1, 2)
-        residual = hidden_states
-        hidden_states = self.norm1(hidden_states)
-        hidden_states = self.activation1(hidden_states)
-        hidden_states = self.conv1(hidden_states)
-        hidden_states = self.norm2(hidden_states)
-        hidden_states = self.activation2(hidden_states)
-        hidden_states = nn.functional.dropout(hidden_states, p=self.activation_dropout, training=self.training)
-        hidden_states = self.conv2(hidden_states)
-        return (hidden_states + residual).transpose(1, 2)
-
-
 class NeuCodecQuantizer(nn.Module):
     def __init__(self, config: NeuCodecConfig):
         super().__init__()
@@ -854,50 +944,6 @@ class NeuCodecQuantizer(nn.Module):
         quantized_out = self.project_out(quantized_out.to(original_dtype))
         indices = indices.unsqueeze(-1)  # Add channel dimension for single codebook
         return quantized_out, indices
-
-
-class NeuCodecDecoder(nn.Module):
-    """Vocos-based decoder with ResNet, Transformer, and ISTFT head for audio reconstruction."""
-
-    def __init__(self, config: NeuCodecConfig):
-        super().__init__()
-        self.fc = nn.Linear(config.hidden_size + config.semantic_model_config.hidden_size, config.hidden_size)
-        self.embed = nn.Conv1d(config.hidden_size, config.hidden_size, kernel_size=7, padding=3)
-        self.prior_net = nn.ModuleList([NeuCodecResNetBlock(config), NeuCodecResNetBlock(config)])
-        self.num_attention_heads = config.num_attention_heads
-        self.rotary_emb = NeuCodecRotaryEmbedding(config=config)
-        self.layers = nn.ModuleList(
-            [NeuCodecDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
-        )
-        self.post_net = nn.ModuleList([NeuCodecResNetBlock(config), NeuCodecResNetBlock(config)])
-        self.norm = nn.LayerNorm(config.hidden_size, eps=1e-6)
-        self.head = NeuCodecISTFTHead(config)
-
-    def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
-        hidden_states = self.fc(hidden_states)
-        hidden_states = hidden_states.transpose(1, 2)
-        hidden_states = self.embed(hidden_states)
-        hidden_states = hidden_states.transpose(1, 2)
-
-        # Conv ResNet
-        for layer in self.prior_net:
-            hidden_states = layer(hidden_states)
-
-        # Transformer: (batch, time, hidden)
-        # position_ids uses num_attention_heads so that RoPE produces cos/sin of shape (batch, num_heads, head_dim),
-        # which broadcasts correctly against q/k of shape (batch, num_heads, seq_len, head_dim) via unsqueeze_dim=2
-        # in `apply_rotary_pos_emb`. NOTE: this is non-standard and could be unsafe under tensor parallelism
-        # (TP shards see only a subset of heads), but TP is not used for this model in practice.
-        position_ids = torch.arange(self.num_attention_heads, device=hidden_states.device).unsqueeze(0)
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
-        for layer in self.layers:
-            hidden_states = layer(hidden_states, position_embeddings=position_embeddings, **kwargs)
-
-        # Conv ResNet
-        for layer in self.post_net:
-            hidden_states = layer(hidden_states)
-
-        return self.head(self.norm(hidden_states))
 
 
 class NeuCodecSemanticAdapter(nn.Module):
@@ -1020,7 +1066,6 @@ class NeuCodecModel(NeuCodecPreTrainedModel):
         audio_codes_mask = None
         if padding_mask is not None:
             audio_length = padding_mask.sum(dim=-1, keepdim=True)
-            audio_length = audio_length * self.sample_rate_conversion_factor
             token_length = audio_length // self.hop_length
             idx = torch.arange(audio_codes.shape[-1], device=padding_mask.device).view(1, -1)
             audio_codes_mask = (idx < token_length).to(padding_mask.dtype)
@@ -1064,7 +1109,12 @@ class NeuCodecModel(NeuCodecPreTrainedModel):
             attention_mask=audio_codes_mask,
         )
 
-        recon_audio = self.acoustic_decoder(latents, attention_mask=attention_mask, **kwargs)
+        recon_audio = self.acoustic_decoder(
+            latents,
+            attention_mask=attention_mask,
+            padding_mask=audio_codes_mask,
+            **kwargs,
+        )
         return NeuCodecDecoderOutput(audio_values=recon_audio)
 
     @auto_docstring
