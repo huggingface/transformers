@@ -24,13 +24,7 @@ from ...configuration_utils import PreTrainedConfig
 from ...utils import auto_docstring
 
 
-_GLM_5_4_CHECKPOINT_DOC = "[zai-org/GLM-5.4](https://huggingface.co/zai-org/GLM-5.4)"
-
-
-@auto_docstring(
-    custom_intro=f"Configuration for the GLM-5.4 text backbone in {_GLM_5_4_CHECKPOINT_DOC}.",
-    checkpoint="zai-org/GLM-5.4",
-)
+@auto_docstring(checkpoint="zai-org/GLM-5.4")
 @strict
 class GlmLoopTextConfig(PreTrainedConfig):
     r"""
@@ -59,22 +53,6 @@ class GlmLoopTextConfig(PreTrainedConfig):
         Number of physical decoder layers following the shared region.
     loop_swa_window (`int`, *optional*, defaults to 128):
         Causal window width for subsequent loop cycles.
-    num_nextn_predict_layers (`int`, *optional*, defaults to 1):
-        Number of MTP layers following the physical decoder layers.
-    index_share_for_mtp_iteration (`bool`, *optional*, defaults to `True`):
-        Whether the checkpoint shares indices across multi-token prediction iterations. The base decoder does not run MTP.
-    position_embedding_type (`str`, *optional*, defaults to `"mrope-interleave"`):
-        Position embedding layout used by the GLM-5.4 text backbone.
-    rope_interleave (`bool`, *optional*, defaults to `True`):
-        Whether attention rotary embeddings use adjacent pairs.
-    indexer_rope_interleave (`bool`, *optional*, defaults to `True`):
-        Whether indexer rotary embeddings use adjacent pairs.
-    moe_router_dtype (`str`, *optional*, defaults to `"float32"`):
-        Router projection precision. `"float32"` preserves FP32 logits; other values use the model dtype.
-    scoring_func (`str`, *optional*, defaults to `"sigmoid"`):
-        Scoring function for the expert router. GLM-5.4 uses sigmoid scores.
-    topk_method (`str`, *optional*, defaults to `"noaux_tc"`):
-        Expert selection method. GLM-5.4 adds a learned correction bias before selecting experts.
     """
 
     model_type = "glm_loop_text"
@@ -151,19 +129,10 @@ class GlmLoopTextConfig(PreTrainedConfig):
     loop_cycles: int = 2
     loop_coda_layers: int = 24
     loop_swa_window: int = 128
-    num_nextn_predict_layers: int = 1
-    index_share_for_mtp_iteration: bool = True
-    position_embedding_type: str = "mrope-interleave"
-    rope_interleave: bool = True
-    indexer_rope_interleave: bool = True
-    moe_router_dtype: str | None = "float32"
     router_aux_loss_coef: float = 0.001
-    scoring_func: str = "sigmoid"
-    topk_method: str = "noaux_tc"
     ignore_keys_at_rope_validation = {"mrope_section"}
 
     def __post_init__(self, **kwargs):
-        kwargs.pop("swiglu_limit", None)
         if isinstance(self.eos_token_id, tuple):
             self.eos_token_id = list(self.eos_token_id)
         if self.indexer_types is None and {
@@ -172,7 +141,6 @@ class GlmLoopTextConfig(PreTrainedConfig):
             "index_skip_topk_offset",
         }.isdisjoint(kwargs):
             self.indexer_types = ["full" if i < 3 or i % 4 == 2 else "shared" for i in range(self.num_hidden_layers)]
-        self.layer_types = ["indexed_attention"] * self.num_hidden_layers
         # Per-layer indexer mode: a pattern (e.g. `"FSSF..."`) overrides the freq/offset schedule.
         if self.indexer_types is None:
             pattern = kwargs.get("index_topk_pattern")
@@ -217,14 +185,10 @@ class GlmLoopTextConfig(PreTrainedConfig):
         return self.loop_prelude_layers + self.loop_cycles * self.loop_layers + self.loop_coda_layers
 
     def validate_architecture(self):
-        if self.index_head_dim < self.qk_rope_head_dim or self.index_head_dim & (self.index_head_dim - 1):
-            raise ValueError("GLM-5.4 index_head_dim must be a power of two covering qk_rope_head_dim.")
+        if self.index_head_dim < self.qk_rope_head_dim:
+            raise ValueError("index_head_dim must be at least qk_rope_head_dim.")
         if self.loop_prelude_layers + self.loop_layers + self.loop_coda_layers != self.num_hidden_layers:
             raise ValueError("The loop regions must add up to num_hidden_layers (physical layers).")
-        if self.position_embedding_type != "mrope-interleave" or not (
-            self.rope_interleave and self.indexer_rope_interleave
-        ):
-            raise ValueError("GLM-5.4 requires interleaved MRoPE for attention and indexers.")
         if (
             self.rope_parameters["rope_type"] != "default"
             or self.rope_parameters.get("partial_rotary_factor", 1.0) != 1.0
@@ -240,10 +204,7 @@ class GlmLoopTextConfig(PreTrainedConfig):
             raise ValueError("mrope_section must contain three positive sections totaling qk_rope_head_dim / 2.")
 
 
-@auto_docstring(
-    custom_intro=f"Configuration for the GLM-5.4 vision encoder in {_GLM_5_4_CHECKPOINT_DOC}.",
-    checkpoint="zai-org/GLM-5.4",
-)
+@auto_docstring(checkpoint="zai-org/GLM-5.4")
 @strict
 class GlmLoopVisionConfig(PreTrainedConfig):
     r"""
@@ -279,15 +240,8 @@ class GlmLoopVisionConfig(PreTrainedConfig):
     projection_intermediate_size: int = 10240
     swiglu_limit: float | None = None
 
-    def __post_init__(self, **kwargs):
-        kwargs.pop("model_type", None)
-        super().__post_init__(**kwargs)
 
-
-@auto_docstring(
-    custom_intro=f"Configuration for the GLM-5.4 multimodal checkpoint {_GLM_5_4_CHECKPOINT_DOC}.",
-    checkpoint="zai-org/GLM-5.4",
-)
+@auto_docstring(checkpoint="zai-org/GLM-5.4")
 @strict
 class GlmLoopConfig(PreTrainedConfig):
     r"""
@@ -326,22 +280,6 @@ class GlmLoopConfig(PreTrainedConfig):
     video_start_token_id: int = 154832
     video_end_token_id: int = 154833
     tie_word_embeddings: bool = False
-    eos_token_id: int | list[int] | None = None
-
-    def __post_init__(self, **kwargs):
-        if isinstance(self.vision_config, PreTrainedConfig):
-            self.vision_config = self.vision_config.to_dict()
-        super().__post_init__(**kwargs)
-        if self.eos_token_id is None:
-            self.eos_token_id = self.text_config.eos_token_id
-        if self.dtype is None:
-            self.dtype = self.text_config.dtype
-
-    def to_dict(self):
-        output = super().to_dict()
-        if output.get("dtype") == output["text_config"].get("dtype"):
-            output.pop("dtype", None)
-        return output
 
 
 __all__ = ["GlmLoopConfig", "GlmLoopTextConfig", "GlmLoopVisionConfig"]

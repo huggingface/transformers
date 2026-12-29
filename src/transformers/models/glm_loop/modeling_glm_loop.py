@@ -18,23 +18,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import itertools
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from itertools import accumulate
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn import LayerNorm
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...cache_utils import Cache, DynamicCache, DynamicCompressedLayer, StaticCache, StaticCompressedLayer
+from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...integrations.latent_attention import conditional_kv_expansion
-from ...masking_utils import create_causal_mask, create_compression_mask, create_sliding_window_causal_mask
+from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_sliding_window_causal_mask
+from ...modeling_flash_attention_utils import prepare_fa_kwargs_from_position_ids
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
@@ -77,7 +78,6 @@ class GlmLoopRotaryEmbedding(nn.Module):
         self.inv_freq = nn.Buffer(inv_freq, persistent=False)
         self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
         self.mrope_section = config.rope_parameters.get("mrope_section", [24, 20, 20])
-        self.mrope_axes = nn.Buffer(self.compute_mrope_axes(self.mrope_section), persistent=False)
 
     @staticmethod
     def compute_default_rope_parameters(config: GlmLoopTextConfig, **kwargs) -> tuple[torch.Tensor, float]:
@@ -98,11 +98,10 @@ class GlmLoopRotaryEmbedding(nn.Module):
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
         return inv_freq, attention_factor
 
-    @torch.no_grad()
     @dynamic_rope_update
     def forward(self, x, position_ids):
-        # GLM-5.4 uses separate temporal, height, and width positions for vision grids.
-        # Broadcast position_ids to (3, batch_size, sequence_length) before computing frequencies.
+        # In contrast to other models, GlmLoop has different position ids for the grids
+        # So position_ids is broadcast to (3, bs, positions) and freqs has shape (3, bs, positions, dim // 2)
         position_ids = position_ids.expand(3, -1, -1)
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
         cos = freqs.cos() * self.attention_scaling
@@ -116,35 +115,161 @@ class GlmLoopRotaryEmbedding(nn.Module):
         """
         Recompose the frequencies into the final spatial layout used per each grid.
         """
-        axes = self.mrope_axes.view(1, 1, 1, -1).expand(1, *freq.shape[1:])
-        freqs_thw = freq.gather(0, axes).squeeze(0)
-        return torch.cat((freqs_thw, freqs_thw), dim=-1)
-
-    @staticmethod
-    def compute_mrope_axes(mrope_section):
-        remaining = list(mrope_section)
-        axes = []
-        for pair in range(sum(remaining)):
-            axis = pair % 3
+        # Interleave T/H/W, advancing to the next available axis when one section runs out.
+        remaining = list(self.mrope_section)
+        freqs_thw = freq[0].clone()
+        for i in range(sum(remaining)):
+            axis = i % 3
             while remaining[axis] == 0:
                 axis = (axis + 1) % 3
-            axes.append(axis)
             remaining[axis] -= 1
-        return torch.tensor(axes)
-
-
-class GlmLoopIndexerWeightsProjection(nn.Linear):
-    def forward(self, hidden_states):
-        return F.linear(hidden_states.float(), self.weight.float())
+            freqs_thw[..., i] = freq[axis, ..., i]
+        return torch.cat((freqs_thw, freqs_thw), dim=-1)
 
 
 class GlmLoopIndexerLayerNorm(nn.LayerNorm):
     def forward(self, hidden_states):
-        # GLM-5.4 computes this norm in FP32, then restores the projection dtype.
+        # Explicit casts also cover model.to(dtype), which bypasses the FP32 loading policy.
         hidden_states_fp32 = F.layer_norm(
             hidden_states.float(), self.normalized_shape, self.weight.float(), self.bias.float(), self.eps
         )
         return hidden_states_fp32.to(hidden_states.dtype)
+
+
+def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
+    """Select the highest-scoring entries, returning -1 for masked selections."""
+    k = min(budget, scores.shape[-1])
+    if deterministic:
+        top_scores, indices = scores.sort(dim=-1, descending=True, stable=True)
+        top_scores, indices = top_scores[..., :k], indices[..., :k]
+    else:
+        top_scores, indices = scores.topk(k, dim=-1)
+
+    return indices.masked_fill(top_scores == float("-inf"), -1)
+
+
+def select_indexer_tokens(
+    scores: torch.Tensor,
+    attention_mask: torch.Tensor,
+    budget: int,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    """
+    Select causal tokens, accounting for padding and packed sequence boundaries.
+
+    The budget counts tokens, and selected valid-token ranks are converted into physical KV indices.
+
+    Example with budget=2:
+        Tokens:                     [PAD, A, B, PAD, C, D, E]
+        Cumulative mask:            [0, 0, 1, 2, 2, 3, 4, 5]
+        Selected tokens:            [C, D]
+        Valid-token ranks in mask:  [2, 3]
+        Physical indices:           [4, 5]
+
+    Finally, we pad unavailable token selections with -1 to keep uniform shapes.
+    """
+    attention_mask = torch.atleast_2d(attention_mask)
+    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+
+    # A jump in the counts marks a new packed sequence
+    first_token = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
+
+    # Only causal tokens belonging to the current sequence are visible
+    candidates = torch.arange(scores.shape[-1], device=scores.device)
+    invalid = (candidates < first_token) | (candidates >= query_counts)
+    scores = scores.masked_fill(invalid, float("-inf"))
+
+    indices = select_topk_indices(scores, budget)
+
+    if indices.shape[-1] < budget:
+        indices = F.pad(indices, (0, budget - indices.shape[-1]), value=-1)
+
+    # Convert ranks into KV indices
+    return (
+        torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
+        - 1  # boundary
+        + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
+    )
+
+
+class GlmLoopIndexerSelector(nn.Module):
+    """
+    Scores the indexer keys against each query and selects the top-k tokens.
+
+    The scoring logic computes:
+        index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,t,:])))
+    """
+
+    def __init__(self, config: GlmLoopTextConfig):
+        super().__init__()
+        self.n_heads: int = config.index_n_heads
+        self.index_topk: int = config.index_topk
+        self.softmax_scale = config.index_head_dim**-0.5
+        self.weights_proj = nn.Linear(config.hidden_size, self.n_heads, bias=False, dtype=torch.float32)
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
+        scores = F.relu(scores * self.softmax_scale)
+
+        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
+        weights = weights * self.n_heads**-0.5
+        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
+
+        # Convert selection back to its token indices
+        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
+
+
+def prepare_indexer_keys(
+    keys: torch.Tensor,
+    attention_mask: torch.Tensor,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    """
+    Compact incoming valid tokens. The attention mask contains cumulative valid-token counts,
+    allowing us to store indexer keys independently of padding.
+
+    Example:
+        Tokens:          [PAD, A, B, PAD, C]
+        Cumulative mask: [0, 0, 1, 2, 2, 3]
+        Indexer keys:    [A, B, C, 0, 0]
+
+    Output shape:
+        - Keys `(batch_size, seq_length, dim)`
+
+    NOTE:
+        - Unused slots are retained to keep uniform shapes across the batch.
+          They will be filtered out later on in `select_indexer_tokens`.
+        - Packed sequences may introduce additional slots at sequence boundaries.
+    """
+    batch_size, seq_length, dim = keys.shape
+
+    # Packed masks reserve additional capacity in their negative prefix
+    capacity = attention_mask.shape[-1] - 1 if attention_mask.ndim == 1 else seq_length
+
+    counts = torch.atleast_2d(attention_mask[..., -(seq_length + 1) :])
+
+    # Store valid tokens relative to the previously seen valid-token count
+    slots = (counts[:, 1:] - counts[:, :1] - 1).clamp_min(0)
+    valid = counts.diff(dim=1) > 0
+
+    compacted = keys.new_zeros(batch_size, capacity, dim)
+    compacted.scatter_add_(
+        1,
+        slots[..., None].expand_as(keys),
+        keys.masked_fill(~valid[..., None], 0),
+    )
+
+    return compacted
 
 
 def apply_rotary_pos_emb_interleave(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
@@ -186,19 +311,6 @@ def apply_rotary_pos_emb_interleave(q, k, cos, sin, position_ids=None, unsqueeze
     return q_embed, k_embed
 
 
-def normalized_hadamard(hidden_states: torch.Tensor) -> torch.Tensor:
-    """Apply an orthonormal Hadamard with FP32 butterflies before restoring the input dtype."""
-    width = hidden_states.shape[-1]
-    values = hidden_states.float()
-    stride = 1
-    while stride < width:
-        pairs = values.reshape(*hidden_states.shape[:-1], -1, 2, stride)
-        left, right = pairs.unbind(-2)
-        values = torch.stack((left + right, left - right), dim=-2).reshape_as(hidden_states)
-        stride *= 2
-    return (values * width**-0.5).to(hidden_states.dtype)
-
-
 class GlmLoopIndexer(nn.Module):
     """
     DeepSeek Sparse Attention (DSA) indexer for selecting top-k tokens.
@@ -227,8 +339,7 @@ class GlmLoopIndexer(nn.Module):
         self.wq_b = nn.Linear(self.q_lora_rank, self.n_heads * self.head_dim, bias=False)
         self.wk = nn.Linear(self.hidden_size, self.head_dim, bias=False)
         self.k_norm = GlmLoopIndexerLayerNorm(self.head_dim, eps=1e-6, dtype=torch.float32)
-        self.softmax_scale = self.head_dim**-0.5
-        self.weights_proj = GlmLoopIndexerWeightsProjection(self.hidden_size, self.n_heads, bias=False)
+        self.selector = GlmLoopIndexerSelector(config)
 
     @torch.no_grad()
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -238,26 +349,53 @@ class GlmLoopIndexer(nn.Module):
         q_resid: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor,
-        compression_mask: torch.Tensor | None = None,
         cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
-        """Select physical KV positions using Hadamard-rotated keys and queries and FP32 head weights."""
+        """
+        Selects the top-k tokens per query for DeepSeek Sparse Attention (DSA).
+
+        This is the bf16 equivalent of the reference Indexer which uses `rotate_activation` (Hadamard transform)
+        and `fp8_index` (FP8 quantized scoring kernel). Since the Hadamard transform is orthogonal (dot products
+        are preserved: Hq·Hk = q·k), and FP8 quantization is a precision optimization, we skip both and compute
+        scores directly in bf16/fp32.
+
+        The scoring logic computes:
+            index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,t,:])))
+
+        Args:
+            hidden_states: Input hidden states `[B, S, hidden_size]`.
+            q_resid: Query residual from `q_a_layernorm(q_a_proj(x))`, shape `[B, S, q_lora_rank]`.
+            position_embeddings: `(cos, sin)` from RotaryEmbedding.
+            attention_mask: Right-aligned cumulative valid-token counts.
+            cache: Cache object containing the indexer key states for this layer.
+
+        Returns:
+            `torch.Tensor`: the `int32` top-k physical KV indices of shape `[B, S, topk]`, with -1 for
+                unavailable selections. The eager / SDPA paths turn these into additive / boolean masks,
+                respectively, while compatible sparse Flash Attention kernels consume them directly.
+        """
         batch_size, seq_len, _ = hidden_states.shape
         cos, sin = position_embeddings
+
         q = self.wq_b(q_resid).view(batch_size, seq_len, self.n_heads, self.head_dim)
         q_rot, q_pass = torch.split(q, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1)
+
         k = self.k_norm(self.wk(hidden_states)).unsqueeze(2)
         k_rot, k_pass = torch.split(k, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1)
+
+        # GLM-MoE-DSA uses interleaved RoPE in the indexer
         q_rot, k_rot = apply_rotary_pos_emb_interleave(q_rot, k_rot, cos, sin, unsqueeze_dim=2)
-        q = normalized_hadamard(torch.cat([q_rot, q_pass], dim=-1))
-        k = normalized_hadamard(torch.cat([k_rot, k_pass], dim=-1).squeeze(2))
+        q = torch.cat([q_rot, q_pass], dim=-1)
+        k = torch.cat([k_rot, k_pass], dim=-1).squeeze(2)
+
+        # Get the raw tokens
+        k = prepare_indexer_keys(k, attention_mask, **kwargs)
+
         if cache is not None:
-            k = cache.update_compressed_states(k, self.layer_idx, compression_mask, seq_len)
-        scores = F.relu(torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1)) * self.softmax_scale)
-        weights = self.weights_proj(hidden_states) * (self.n_heads**-0.5)
-        index_scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
-        index_scores = index_scores + attention_mask
-        return index_scores.topk(min(self.index_topk, index_scores.shape[-1]), dim=-1).indices.to(torch.int32)
+            k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
+
+        return self.selector(q, k, hidden_states, attention_mask, **kwargs)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -350,8 +488,6 @@ class GlmLoopAttention(nn.Module):
         # Refer: https://arxiv.org/abs/2603.12201 for more details.
         self.skip_topk = config.indexer_types[layer_idx] == "shared"
         self.indexer = None if self.skip_topk else GlmLoopIndexer(config, layer_idx)
-        if self.indexer is not None and layer_idx >= config.loop_prelude_layers + config.loop_layers:
-            self.indexer.layer_idx += (config.loop_cycles - 1) * config.loop_layers
 
     @conditional_kv_expansion
     def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
@@ -381,54 +517,58 @@ class GlmLoopAttention(nn.Module):
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
         prev_topk_indices: torch.Tensor | None = None,
-        compression_mask: torch.Tensor | None = None,
-        loop_cache_idx: int | None = None,
+        cache_offset: int = 0,
         loop_prefix_key_values: tuple[torch.Tensor, torch.Tensor] | None = None,
         loop_window_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         batch_size, seq_length = hidden_states.shape[:-1]
+        query_shape = (batch_size, seq_length, -1, self.qk_head_dim)
+
         q_resid = self.q_a_layernorm(self.q_a_proj(hidden_states))
-        q_states = self.q_b_proj(q_resid).view(batch_size, seq_length, -1, self.qk_head_dim).transpose(1, 2)
+        q_states = self.q_b_proj(q_resid).view(query_shape).transpose(1, 2)
         q_pass, q_rot = torch.split(q_states, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-        kv_pass, k_rot = torch.split(
-            self.kv_a_proj_with_mqa(hidden_states), [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
-        )
+
+        compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
+        kv_pass, k_rot = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         k_pass = self.kv_a_layernorm(kv_pass).view(batch_size, 1, seq_length, self.kv_lora_rank)
         k_rot = k_rot.view(batch_size, 1, seq_length, self.qk_rope_head_dim)
         q_rot, k_rot = apply_rotary_pos_emb_interleave(q_rot, k_rot, *position_embeddings)
-        if cache is not None:
-            cache_idx = self.layer_idx if loop_cache_idx is None else loop_cache_idx
-            k_pass, k_rot = cache.update(k_pass, k_rot, cache_idx, kwargs=kwargs)
-        key_values = (k_pass, k_rot)
-        query_states = torch.cat((q_pass, q_rot), dim=-1)
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
 
-        # Later cycles read cycle 0's Top-K and KV, even for physical anchor layers.
-        if loop_prefix_key_values is None and self.indexer is not None:
+        if cache is not None:
+            k_pass, k_rot = cache.update(k_pass, k_rot, self.layer_idx + cache_offset, kwargs=kwargs)
+
+        query_states = torch.cat((q_pass, q_rot), dim=-1)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
+
+        # Later passes reuse the first pass's selection, including on full indexer layers.
+        if self.indexer is not None and loop_prefix_key_values is None:
             topk_indices = self.indexer(
-                hidden_states,
-                q_resid,
-                position_embeddings,
-                attention_mask[:, 0],
-                compression_mask=compression_mask,
+                hidden_states=hidden_states,
+                q_resid=q_resid,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
                 cache=cache,
+                **kwargs,
             )
         else:
             if prev_topk_indices is None:
-                raise ValueError("Shared DSA attention requires Top-K indices from the first cycle.")
+                raise ValueError("Shared DSA layers require top-k indices from a previous full indexer layer.")
             topk_indices = prev_topk_indices
-        index_mask = torch.ones(
-            batch_size, 1, seq_length, key_states.shape[-2], dtype=torch.bool, device=hidden_states.device
-        ).scatter(-1, topk_indices.long().unsqueeze(1), False)
-        min_value = torch.finfo(hidden_states.dtype).min
-        prefix_mask = attention_mask.masked_fill(index_mask, min_value)
+
+        attention_mask = build_attention_mask_from_topk(
+            self.config,
+            topk_indices=topk_indices,
+            query_states=query_states,
+            kv_length=key_states.shape[2],
+        )
         if loop_prefix_key_values is not None:
+            # Use one softmax over the first pass's indexed keys and this pass's sliding window.
             prefix_keys, prefix_values = self.expand_kv(*loop_prefix_key_values)
-            # Concatenation gives a single softmax over both banks. Overlapping tokens occur twice.
             key_states = torch.cat((prefix_keys, key_states), dim=-2)
             value_states = torch.cat((prefix_values, value_states), dim=-2)
-            prefix_mask = torch.cat((prefix_mask, loop_window_mask), dim=-1)
+            attention_mask = torch.cat((attention_mask, loop_window_mask), dim=-1)
+
         attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
@@ -437,13 +577,13 @@ class GlmLoopAttention(nn.Module):
             query_states,
             key_states,
             value_states,
-            prefix_mask,
+            attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
             **kwargs,
         )
         attn_output = self.o_proj(attn_output.reshape(batch_size, seq_length, -1).contiguous())
-        return attn_output, attn_weights, topk_indices, key_values
+        return attn_output, attn_weights, topk_indices, (k_pass, k_rot)
 
 
 class GlmLoopMLP(nn.Module):
@@ -503,32 +643,44 @@ class GlmLoopExperts(nn.Module):
 
 
 class GlmLoopTopkRouter(nn.Module):
-    def __init__(self, config: GlmLoopTextConfig):
+    def __init__(self, config: GlmLoopConfig):
         super().__init__()
-        if config.scoring_func != "sigmoid" or config.topk_method != "noaux_tc":
-            raise ValueError("GLM-5.4 routing requires scoring_func='sigmoid' and topk_method='noaux_tc'.")
         self.top_k = config.num_experts_per_tok
         self.num_experts = config.num_local_experts
         self.hidden_dim = config.hidden_size
-        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim))
+        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim, dtype=torch.float32))
         self.routed_scaling_factor = config.routed_scaling_factor
         self.num_group = config.n_group
         self.topk_group = config.topk_group
         self.norm_topk_prob = config.norm_topk_prob
         self.e_score_correction_bias = nn.Buffer(torch.zeros((self.num_experts), dtype=torch.float32))
-        self.router_dtype = config.moe_router_dtype
 
     def forward(self, hidden_states):
-        hidden_states = hidden_states.reshape(-1, self.hidden_dim)
-        if self.router_dtype == "float32":
-            router_logits = F.linear(hidden_states.float(), self.weight.float())
-        else:
-            router_logits = F.linear(hidden_states, self.weight)
-        scores = router_logits.float().sigmoid()
-        topk_indices = (scores + self.e_score_correction_bias).topk(self.top_k, dim=-1, sorted=False).indices
+        hidden_states = hidden_states.view(-1, self.hidden_dim)
+        router_logits = F.linear(hidden_states.type(torch.float32), self.weight.type(torch.float32))
+        scores = router_logits.sigmoid()
+        scores_for_choice = scores + self.e_score_correction_bias
+        group_scores = (
+            scores_for_choice.view(-1, self.num_group, self.num_experts // self.num_group)
+            .topk(2, dim=-1)[0]
+            .sum(dim=-1)
+        )
+        group_idx = torch.topk(group_scores, k=self.topk_group, dim=-1, sorted=False)[1]
+        group_mask = torch.zeros_like(group_scores)
+        group_mask.scatter_(1, group_idx, 1)
+        score_mask = (
+            group_mask.unsqueeze(-1)
+            .expand(-1, self.num_group, self.num_experts // self.num_group)
+            .reshape(-1, self.num_experts)
+        )
+        scores_for_choice = scores_for_choice.masked_fill(~score_mask.bool(), float("-inf"))
+        topk_indices = torch.topk(scores_for_choice, k=self.top_k, dim=-1, sorted=False)[1]
         topk_weights = scores.gather(1, topk_indices)
-        topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
-        return router_logits, (topk_weights * self.routed_scaling_factor).float(), topk_indices
+        if self.norm_topk_prob:
+            denominator = topk_weights.sum(dim=-1, keepdim=True) + 1e-20
+            topk_weights /= denominator
+        topk_weights = topk_weights * self.routed_scaling_factor
+        return router_logits, topk_weights, topk_indices
 
 
 class GlmLoopMoE(nn.Module):
@@ -615,28 +767,30 @@ class GlmLoopPreTrainedModel(PreTrainedModel):
         "attentions": GlmLoopAttention,
         "router_logits": OutputRecorder(GlmLoopTopkRouter, index=0),
     }
-    _keep_in_fp32_modules_strict = ["e_score_correction_bias", "indexer.k_norm"]
+    _keep_in_fp32_modules_strict = [
+        "e_score_correction_bias",
+        "gate.weight",
+        "indexer.k_norm",
+        "indexer.selector.weights_proj",
+    ]
     _keys_to_ignore_on_load_unexpected = [r"layers\.78\."]
-    _keep_in_fp32_modules = []
 
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, GlmLoopTopkRouter):
             init.normal_(module.weight, mean=0.0, std=self.config.get_text_config().initializer_range)
             init.zeros_(module.e_score_correction_bias)
-        if isinstance(module, GlmLoopDampGate):
+        elif isinstance(module, GlmLoopDampGate):
             init.zeros_(module.weight)
             init.constant_(module.bias, -math.log(module.loop_cycles - 1))
         elif isinstance(module, GlmLoopExperts):
             init.normal_(module.gate_up_proj, mean=0.0, std=self.config.get_text_config().initializer_range)
             init.normal_(module.down_proj, mean=0.0, std=self.config.get_text_config().initializer_range)
-        elif isinstance(module, GlmLoopRotaryEmbedding):
-            init.copy_(module.mrope_axes, module.compute_mrope_axes(module.mrope_section))
 
     @staticmethod
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def create_masks_for_generate(config, inputs_embeds, attention_mask, cache, **kwargs):
-        # The GLM-5.4 text model builds the causal mask with continuous token positions.
+        # The text model also builds a sliding mask for repeated passes over the indexed layers.
         return attention_mask
 
 
@@ -677,119 +831,124 @@ class GlmLoopTextModel(GlmLoopPreTrainedModel):
     ) -> MoeModelOutputWithPast:
         if (input_ids is None) == (inputs_embeds is None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
-        if use_cache or cache is not None:
-            cache = self._prepare_loop_cache(cache)
-            # Indexer keys use the same physical positions as the KV cache, including padding.
-            # The additive causal mask excludes padded tokens when selecting the top-k.
-            kwargs["compression_mask"] = create_compression_mask(
-                self.config, inputs_embeds, attention_mask=None, cache=cache
-            )
-        past_seen_tokens = cache.get_seq_length() if cache is not None else 0
-        sequence_positions = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
+
+        if use_cache and cache is None:
+            cache = DynamicCache(config=self.config)
+
+        loop_start = self.config.loop_prelude_layers
+        loop_end = loop_start + self.config.loop_layers
+        num_loop_layers = loop_end - loop_start
+        if cache is not None and len(cache.layers) == self.config.num_hidden_layers:
+            # Keep physical layer indices for the first pass and append independent caches for later passes.
+            loop_cache_layers = cache.layers[loop_start:loop_end]
+            cache.layers += [copy.deepcopy(layer) for layer in loop_cache_layers * (self.config.loop_cycles - 1)]
+
         if position_ids is None:
-            position_ids = sequence_positions.unsqueeze(0)
-        # Multimodal generation passes [text, T, H, W]; only T/H/W rotate Q/K.
-        mask_positions = position_ids
-        if position_ids.ndim == 3:
-            mask_positions = position_ids[0] if position_ids.shape[0] == 4 else sequence_positions.unsqueeze(0)
-            position_ids = position_ids[-3:]
-        if not isinstance(attention_mask, dict):
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
+            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
+            position_ids = position_ids.view(1, 1, -1).expand(4, inputs_embeds.shape[0], -1)
+        elif position_ids.ndim == 2:
+            position_ids = position_ids[None, ...].expand(4, -1, -1)
+
+        # Only the text row in [text, T, H, W] describes packed sequence boundaries.
+        if position_ids.shape[0] == 4:
+            text_position_ids = position_ids[0]
+            position_ids = position_ids[1:]
+        else:
+            text_position_ids = None
+
+        if not isinstance(causal_mask_mapping := attention_mask, dict):
             mask_kwargs = {
                 "config": self.config,
                 "inputs_embeds": inputs_embeds,
                 "attention_mask": attention_mask,
                 "cache": cache,
-                "position_ids": mask_positions,
-                "allow_is_causal_skip": False,
             }
-            attention_mask = {
-                "indexed_attention": create_causal_mask(**mask_kwargs),
-                "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
+            cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
+            if (
+                cu_seq_lens_q is None
+                and cache is None
+                and attention_mask is None
+                and text_position_ids is not None
+                and inputs_embeds.shape[0] == 1
+            ):
+                # The indexer encodes packed boundaries as jumps in cumulative token counts.
+                cu_seq_lens_q = prepare_fa_kwargs_from_position_ids(text_position_ids)[0][0]
+
+            causal_mask_mapping = {
+                "indexed_attention": create_compression_mask(**mask_kwargs, cu_seq_lens_q=cu_seq_lens_q),
+                "sliding_attention": create_sliding_window_causal_mask(
+                    **mask_kwargs, position_ids=text_position_ids, allow_is_causal_skip=False
+                ),
             }
-        min_value = torch.finfo(inputs_embeds.dtype).min
-        causal_mask_mapping = {
-            name: torch.zeros_like(mask, dtype=inputs_embeds.dtype).masked_fill_(~mask, min_value)
-            if mask.dtype == torch.bool
-            else mask
-            for name, mask in attention_mask.items()
-        }
-        attention_mask = causal_mask_mapping["indexed_attention"]
-        window_mask = causal_mask_mapping["sliding_attention"]
+
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
-        prelude_end = self.config.loop_prelude_layers
-        loop_end = prelude_end + self.config.loop_layers
+
         topk_indices = None
-        for layer_idx in range(prelude_end):
-            hidden_states, topk_indices, _ = self.layers[layer_idx](
+        for decoder_layer in self.layers[:loop_start]:
+            hidden_states, topk_indices, _ = decoder_layer(
                 hidden_states,
-                attention_mask=attention_mask,
+                attention_mask=causal_mask_mapping["indexed_attention"],
                 position_embeddings=position_embeddings,
-                position_ids=position_ids,
+                position_ids=text_position_ids,
                 cache=cache,
                 prev_topk_indices=topk_indices,
-                loop_cache_idx=layer_idx,
                 **kwargs,
             )
-        first_cycle_topk = []
-        first_cycle_kv = []
-        for cycle in range(self.config.loop_cycles):
-            cycle_input = hidden_states
-            gate_input = F.rms_norm(cycle_input, (cycle_input.shape[-1],))
-            beta = torch.sigmoid(self.loop_damp_gates[cycle](gate_input))
-            for offset, layer_idx in enumerate(range(prelude_end, loop_end)):
-                hidden_states, current_topk, key_values = self.layers[layer_idx](
+
+        # Keep the first pass's indices and compressed KV even when training without a cache.
+        first_loop_topk = []
+        first_loop_kv = []
+        for loop_idx in range(self.config.loop_cycles):
+            previous_hidden_states = hidden_states
+            gate_input = F.rms_norm(previous_hidden_states, (previous_hidden_states.shape[-1],))
+            beta = torch.sigmoid(self.loop_damp_gates[loop_idx](gate_input))
+
+            cache_offset = 0
+            if loop_idx > 0:
+                cache_offset = self.config.num_hidden_layers + (loop_idx - 1) * num_loop_layers - loop_start
+
+            for loop_layer_idx, decoder_layer in enumerate(self.layers[loop_start:loop_end]):
+                hidden_states, current_topk, key_values = decoder_layer(
                     hidden_states,
-                    attention_mask=attention_mask,
+                    attention_mask=causal_mask_mapping["indexed_attention"],
                     position_embeddings=position_embeddings,
-                    position_ids=position_ids,
+                    position_ids=text_position_ids,
                     cache=cache,
-                    prev_topk_indices=topk_indices if cycle == 0 else first_cycle_topk[offset],
-                    loop_cache_idx=layer_idx + cycle * self.config.loop_layers,
-                    loop_prefix_key_values=None if cycle == 0 else first_cycle_kv[offset],
-                    loop_window_mask=window_mask,
+                    prev_topk_indices=topk_indices if loop_idx == 0 else first_loop_topk[loop_layer_idx],
+                    cache_offset=cache_offset,
+                    loop_prefix_key_values=None if loop_idx == 0 else first_loop_kv[loop_layer_idx],
+                    loop_window_mask=causal_mask_mapping["sliding_attention"],
                     **kwargs,
                 )
-                if cycle == 0:
+                if loop_idx == 0:
                     topk_indices = current_topk
-                    first_cycle_topk.append(current_topk)
-                    first_cycle_kv.append(key_values)
-            cycle_input = cycle_input.to(hidden_states.device)
-            hidden_states = cycle_input + beta.to(hidden_states.device) * (hidden_states - cycle_input)
-        # The coda resumes the first cycle's index-share chain.
-        for layer_idx in range(loop_end, self.config.num_hidden_layers):
-            hidden_states, topk_indices, _ = self.layers[layer_idx](
+                    first_loop_topk.append(current_topk)
+                    first_loop_kv.append(key_values)
+
+            previous_hidden_states = previous_hidden_states.to(hidden_states.device)
+            hidden_states = previous_hidden_states + beta.to(hidden_states.device) * (
+                hidden_states - previous_hidden_states
+            )
+
+        # The coda resumes the first pass's index-sharing chain.
+        for decoder_layer in self.layers[loop_end:]:
+            hidden_states, topk_indices, _ = decoder_layer(
                 hidden_states,
-                attention_mask=attention_mask,
+                attention_mask=causal_mask_mapping["indexed_attention"],
                 position_embeddings=position_embeddings,
-                position_ids=position_ids,
+                position_ids=text_position_ids,
                 cache=cache,
                 prev_topk_indices=topk_indices,
-                loop_cache_idx=layer_idx + (self.config.loop_cycles - 1) * self.config.loop_layers,
                 **kwargs,
             )
-        return MoeModelOutputWithPast(last_hidden_state=self.norm(hidden_states), cache=cache)
 
-    def _prepare_loop_cache(self, cache):
-        if cache is None:
-            cache = DynamicCache(config=self.config)
-        # Generation and user-created caches are sized from the physical config. Expand
-        # their empty layer table before the first write, retaining the cache object.
-        if len(cache.layers) != self.effective_num_hidden_layers:
-            if any(layer.is_initialized for layer in cache.layers):
-                raise ValueError("A populated GLM-5.4 cache must have one KV bank per effective layer.")
-            if isinstance(cache, StaticCache):
-                max_cache_len = cache.layers[0].max_cache_len
-                cache.layers = [
-                    StaticCompressedLayer(max_cache_len=max_cache_len) for _ in range(self.effective_num_hidden_layers)
-                ]
-            elif isinstance(cache, DynamicCache):
-                cache.layers = [DynamicCompressedLayer() for _ in range(self.effective_num_hidden_layers)]
-            else:
-                raise ValueError("GLM-5.4 requires a DynamicCache or StaticCache with indexed attention layers.")
-        return cache
+        hidden_states = self.norm(hidden_states)
+        return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
 
 @auto_docstring(custom_intro="The GLM-5.4 text decoder with a language modeling head.")
@@ -805,6 +964,8 @@ class GlmLoopForCausalLM(GlmLoopPreTrainedModel, GenerationMixin):
         self.model = GlmLoopTextModel(config)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+
+        # Initialize weights and apply final processing
         self.post_init()
 
     @can_return_tuple
@@ -888,7 +1049,7 @@ class GlmLoopRMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
-class GlmLoopVisionMLP(nn.Module):
+class GlmLoopVisionMlp(nn.Module):
     def __init__(self, config: GlmLoopVisionConfig, bias: bool = True):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -902,6 +1063,7 @@ class GlmLoopVisionMLP(nn.Module):
     def forward(self, hidden_state):
         gate = self.gate_proj(hidden_state)
         up = self.up_proj(hidden_state)
+        # The GLM-5.4 vision checkpoint omits swiglu_limit and leaves these projections unclipped.
         if self.swiglu_limit is not None and self.swiglu_limit > 0:
             gate = gate.clamp(max=self.swiglu_limit)
             up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
@@ -1018,12 +1180,12 @@ class GlmLoopVisionAttention(nn.Module):
 
 
 class GlmLoopVisionBlock(GradientCheckpointingLayer):
-    def __init__(self, config: GlmLoopVisionConfig) -> None:
+    def __init__(self, config) -> None:
         super().__init__()
         self.norm1 = GlmLoopRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.norm2 = GlmLoopRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.attn = GlmLoopVisionAttention(config)
-        self.mlp = GlmLoopVisionMLP(config, bias=config.attention_bias)
+        self.mlp = GlmLoopVisionMlp(config, bias=config.attention_bias)
 
     @auto_docstring
     def forward(
@@ -1059,14 +1221,13 @@ class GlmLoopVisionPatchMerger(nn.Module):
     ) -> None:
         super().__init__()
         self.proj = nn.Linear(dim, dim, bias=bias)
-        self.post_projection_norm = LayerNorm(dim)
+        self.post_projection_norm = nn.LayerNorm(dim, eps=norm_eps)
         self.gate_proj = nn.Linear(dim, context_dim, bias=bias)
         self.up_proj = nn.Linear(dim, context_dim, bias=bias)
         self.down_proj = nn.Linear(context_dim, dim, bias=bias)
         self.act1 = nn.GELU()
         self.act_fn = ACT2FN[hidden_act]
         self.swiglu_limit = swiglu_limit
-        self.post_projection_norm.eps = norm_eps
 
     def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
         hidden_state = self.act1(self.post_projection_norm(self.proj(hidden_state)))
@@ -1082,9 +1243,18 @@ class GlmLoopVisionPatchMerger(nn.Module):
 class GlmLoopVisionPreTrainedModel(PreTrainedModel):
     config: GlmLoopVisionConfig
     base_model_prefix = "visual"
+    input_modalities = ("image", "video")
     supports_gradient_checkpointing = True
+    _no_split_modules = ["GlmLoopVisionBlock", "GlmLoopVisionPatchMerger"]
+    _supports_flash_attn = True
     _supports_sdpa = True
+
+    _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _can_record_outputs = {
+        "hidden_states": GlmLoopVisionBlock,
+        "attentions": GlmLoopVisionAttention,
+    }
 
 
 class GlmLoopVisionPatchEmbed(nn.Module):
@@ -1167,12 +1337,6 @@ class GlmLoopVisionRotaryEmbedding(nn.Module):
 @auto_docstring(custom_intro="The GLM-5.4 vision encoder extracts features from images and videos.")
 class GlmLoopVisionModel(GlmLoopVisionPreTrainedModel):
     config: GlmLoopVisionConfig
-    input_modalities = ("image", "video")
-    _no_split_modules = ["GlmLoopVisionBlock"]
-    _can_record_outputs = {
-        "hidden_states": GlmLoopVisionBlock,
-        "attentions": GlmLoopVisionAttention,
-    }
 
     def __init__(self, config: GlmLoopVisionConfig) -> None:
         super().__init__(config)
@@ -1248,31 +1412,20 @@ class GlmLoopVisionModel(GlmLoopVisionPreTrainedModel):
         )
 
 
-@auto_docstring
-@dataclass
-class GlmLoopModelOutputWithPast(MoeModelOutputWithPast):
-    r"""
-    rope_deltas (`torch.LongTensor` of shape `(batch_size, )`, *optional*):
-        The difference between sequence length and multimodal rotary positions.
-    """
-
-    rope_deltas: torch.LongTensor | None = None
-
-
 @auto_docstring(custom_intro="The GLM-5.4 multimodal backbone returns hidden states without a language modeling head.")
 class GlmLoopModel(GlmLoopPreTrainedModel):
     base_model_prefix = "model"
     # Reference: fix gemma3 grad acc #37208
     accepts_loss_kwargs = False
-    _no_split_modules = ["GlmLoopDecoderLayer", "GlmLoopVisionBlock", "GlmLoopVisionPatchMerger"]
-    config: GlmLoopConfig
     input_modalities = ("image", "video", "text")
 
     def __init__(self, config: GlmLoopConfig):
         super().__init__(config)
         self.visual = GlmLoopVisionModel._from_config(config.vision_config)
         self.language_model = GlmLoopTextModel._from_config(config.text_config)
-        self.rope_deltas = None
+        self.rope_deltas = None  # cache rope_deltas here
+
+        # Initialize weights and apply final processing
         self.post_init()
 
     def get_vision_position_ids(
@@ -1337,24 +1490,28 @@ class GlmLoopModel(GlmLoopPreTrainedModel):
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
-        Compute multimodal RoPE positions. GLM-5.4 separates video frames with timestamps, so each
-        frame is treated as a separate grid.
+        Difference from Qwen2VL/Qwen2.5VL's get_rope_index:
+        - GLM_LOOP uses timestamps to separate each video frame, so the video_grid_thw should also be split too.
 
         Args:
             input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
-                Input token IDs. Padding is ignored when an attention mask is provided.
+                Indices of input sequence tokens in the vocabulary. Padding will be ignored by default should you provide
+                it.
             mm_token_type_ids (`torch.IntTensor` of shape `(batch_size, sequence_length)`):
-                Modality of each token: text (0), image (1), or video (2).
+                Token type ids matching each modality to a different value in the input sequence, i.e. text (0), image (1), video (2).
             image_grid_thw (`torch.LongTensor` of shape `(num_images, 3)`, *optional*):
-                Temporal, height, and width dimensions of each image's feature grid.
+                The temporal, height and width of feature shape of each image in LLM.
             video_grid_thw (`torch.LongTensor` of shape `(num_videos, 3)`, *optional*):
-                Temporal, height, and width dimensions of each video's feature grid.
+                The temporal, height and width of feature shape of each video in LLM.
             attention_mask (`torch.Tensor` of shape `(batch_size, sequence_length)`, *optional*):
-                Mask with 1 for valid tokens and 0 for padding.
+                Mask to avoid performing attention on padding token indices. Mask values selected in `[0, 1]`:
+
+                - 1 for tokens that are **not masked**,
+                - 0 for tokens that are **masked**.
 
         Returns:
             position_ids (`torch.LongTensor` of shape `(3, batch_size, sequence_length)`)
-            mrope_position_deltas (`torch.Tensor` of shape `(batch_size,)`)
+            mrope_position_deltas (`torch.Tensor` of shape `(batch_size)`)
         """
 
         # Separate video grid thw into multiple grids because timestamps are used to separate videos.
@@ -1636,17 +1793,6 @@ class GlmLoopModel(GlmLoopPreTrainedModel):
         )
 
 
-@auto_docstring
-@dataclass
-class GlmLoopCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
-    r"""
-    rope_deltas (`torch.LongTensor` of shape `(batch_size, )`, *optional*):
-        The difference between sequence length and multimodal rotary positions.
-    """
-
-    rope_deltas: torch.LongTensor | None = None
-
-
 def load_balancing_loss_func(
     gate_logits: torch.Tensor | tuple[torch.Tensor] | None,
     num_experts: int | None = None,
@@ -1725,18 +1871,15 @@ class GlmLoopForConditionalGeneration(GlmLoopPreTrainedModel, GenerationMixin):
     _tp_plan = {"lm_head": "colwise_gather_output"}
     # Reference: fix gemma3 grad acc #37208
     accepts_loss_kwargs = False
-    config: GlmLoopConfig
     input_modalities = ("image", "video", "text")
-    _no_split_modules = ["GlmLoopDecoderLayer", "GlmLoopVisionBlock", "GlmLoopVisionPatchMerger"]
 
     def __init__(self, config: GlmLoopConfig):
         super().__init__(config)
         self.model = GlmLoopModel(config)
-        text_config = config.text_config
-        self.lm_head = nn.Linear(text_config.hidden_size, text_config.vocab_size, bias=False)
-        self.router_aux_loss_coef = text_config.router_aux_loss_coef
-        self.num_experts = text_config.n_routed_experts
-        self.num_experts_per_tok = text_config.num_experts_per_tok
+        self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
+        self.num_experts = config.text_config.n_routed_experts
+        self.num_experts_per_tok = config.text_config.num_experts_per_tok
+
         self.post_init()
 
     @auto_docstring
@@ -1765,8 +1908,8 @@ class GlmLoopForConditionalGeneration(GlmLoopPreTrainedModel, GenerationMixin):
         """
         return self.model.get_image_features(pixel_values, image_grid_thw, **kwargs)
 
-    @can_return_tuple
     @auto_docstring
+    @can_return_tuple
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
@@ -1781,11 +1924,10 @@ class GlmLoopForConditionalGeneration(GlmLoopPreTrainedModel, GenerationMixin):
         image_grid_thw: torch.LongTensor | None = None,
         video_grid_thw: torch.LongTensor | None = None,
         mm_token_type_ids: torch.IntTensor | None = None,
-        output_router_logits: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> GlmLoopCausalLMOutputWithPast:
+    ) -> tuple | MultimodalMoeCausalLMOutputWithPast:
         r"""
         Example:
 
@@ -1800,49 +1942,54 @@ class GlmLoopForConditionalGeneration(GlmLoopPreTrainedModel, GenerationMixin):
         >>> tokenizer.batch_decode(generated_ids, skip_special_tokens=True)
         ```
         """
-        output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.text_config.output_router_logits
-        )
         outputs = self.model(
             input_ids=input_ids,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            cache=cache,
-            inputs_embeds=inputs_embeds,
             pixel_values=pixel_values,
             pixel_values_videos=pixel_values_videos,
             image_grid_thw=image_grid_thw,
             video_grid_thw=video_grid_thw,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
             mm_token_type_ids=mm_token_type_ids,
-            output_router_logits=output_router_logits,
             mm_encoder_outputs=mm_encoder_outputs,
             **kwargs,
         )
-        hidden_states = slice_logits_to_keep(outputs.last_hidden_state, logits_to_keep)
+
+        hidden_states = outputs[0]
+        hidden_states = slice_logits_to_keep(hidden_states, logits_to_keep)
         logits = self.lm_head(hidden_states)
+
         loss = None
         if labels is not None:
             loss = self.loss_function(
                 logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
             )
+
         aux_loss = None
-        if output_router_logits:
+        if outputs.router_logits is not None:
             aux_loss = load_balancing_loss_func(
-                outputs.router_logits, self.num_experts, self.num_experts_per_tok, attention_mask
+                outputs.router_logits,
+                self.num_experts,
+                self.num_experts_per_tok,
+                attention_mask,
             )
             if labels is not None:
-                loss += self.router_aux_loss_coef * aux_loss.to(loss.device)
-        return GlmLoopCausalLMOutputWithPast(
+                loss += self.config.text_config.router_aux_loss_coef * aux_loss.to(
+                    loss.device
+                )  # make sure to reside in the same device
+
+        return MultimodalMoeCausalLMOutputWithPast(
             loss=loss,
             aux_loss=aux_loss,
             logits=logits,
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            router_logits=outputs.router_logits,
             image_outputs=outputs.image_outputs,
             video_outputs=outputs.video_outputs,
-            rope_deltas=self.model.rope_deltas,
+            router_logits=outputs.router_logits,
         )
 
     def _prepare_position_ids_for_generation(self, inputs_tensor, model_kwargs):
@@ -1887,32 +2034,57 @@ class GlmLoopForConditionalGeneration(GlmLoopPreTrainedModel, GenerationMixin):
         return position_ids
 
     def _expand_multimodal_outputs(
-        self, input_ids, mm_encoder_output, expand_size=1, inputs_embeds=None
+        self,
+        input_ids: torch.LongTensor,
+        mm_encoder_output: dict,
+        expand_size: int = 1,
+        inputs_embeds: torch.LongTensor | None = None,
     ) -> dict[str, dict]:
-        if input_ids is not None and input_ids.numel() == 0:
-            input_ids = None
-        if inputs_embeds is None:
-            inputs_embeds = self.get_input_embeddings()(input_ids)
-        image_mask, video_mask = self.model.get_placeholder_mask(input_ids, inputs_embeds)
-        for modality, mask in (("image", image_mask), ("video", video_mask)):
-            outputs = mm_encoder_output.get(modality)
-            if outputs is None or outputs.pooler_output is None:
+        # override -> model uses the same config key for image and video placeholders
+        def repeat_tensor_or_list(inputs: list | torch.Tensor, repeat_times: int):
+            # Tensor of size [bs, seqlen, dim] where `bs` is number of images in this text sample
+            # Each text can have 1+ images associated with it
+            # Each expanded text sample needs the whole image group: [A, B] -> [A, B, A, B].
+            # Interleaving individual images would give [A, A, B, B] and break the placeholder order.
+            if isinstance(inputs, torch.Tensor):
+                return inputs.repeat((repeat_times,) + (1,) * (inputs.ndim - 1))
+            else:
+                # List of `bs` length where each entry is a tensor (seqlen, dim) is also repeat interleaved
+                return list(inputs) * repeat_times
+
+        for modality in ["image", "video"]:
+            modalily_outputs = mm_encoder_output.get(modality)
+            if modalily_outputs is None or getattr(modalily_outputs, "pooler_output", None) is None:
                 continue
-            features = outputs.pooler_output
-            expanded = []
-            offset = 0
-            for count in mask.squeeze(-1).sum(-1).tolist():
-                start = offset
-                feature_count = 0
-                while feature_count < count and offset < len(features):
-                    feature_count += len(features[offset])
-                    offset += 1
-                if feature_count != count:
-                    raise ValueError(f"{modality} features and placeholder tokens do not match.")
-                expanded.extend(list(features[start:offset]) * expand_size)
-            if offset != len(features):
-                raise ValueError(f"{modality} features and placeholder tokens do not match.")
-            outputs.pooler_output = torch.stack(expanded) if isinstance(features, torch.Tensor) else expanded
+
+            # 1. compute cumulative number of placehlder tokens per sample and per each encoded mm-data
+            if input_ids is not None and input_ids.numel() == 0:
+                input_ids = None
+            special_image_mask, special_video_mask = self.model.get_placeholder_mask(input_ids, inputs_embeds)
+            num_image_tokens_in_text = (
+                (special_image_mask if modality == "image" else special_video_mask).squeeze(-1).sum(-1)
+            )
+
+            num_image_tokens_in_vision = [len(out) for out in modalily_outputs.pooler_output]
+            num_image_tokens_in_text = list(accumulate(num_image_tokens_in_text))
+            num_image_tokens_in_vision = list(accumulate(num_image_tokens_in_vision))
+
+            # 2. Find offsets to split encoder output into separate groups per text. In a single batch
+            # we might get a text with single image and another with two images, so the most reliable
+            # way to split dynamic-sized images is by checking number of placeholders and encoder output lengths!
+            offsets = [0] + [
+                i + 1 for i, num in enumerate(num_image_tokens_in_vision) if num in num_image_tokens_in_text
+            ]
+            is_split_images = not isinstance(modalily_outputs.pooler_output, torch.Tensor)
+            modalily_outputs.pooler_output = [
+                out
+                for start, end in zip(offsets[:-1], offsets[1:])
+                for out in repeat_tensor_or_list(modalily_outputs.pooler_output[start:end], expand_size)
+            ]
+
+            # 3. if `pooler_output` was a tensor, cat it back to follow model expectations
+            if not is_split_images:
+                modalily_outputs.pooler_output = torch.stack(modalily_outputs.pooler_output, dim=0)
         return mm_encoder_output
 
 

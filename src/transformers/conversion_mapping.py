@@ -54,6 +54,7 @@ _MODEL_TO_CONVERSION_PATTERN = {
     # Qwen2-style MoE with a DeepSeek-V3.2 indexer
     "Dots3NoteTextModel": "deepseek_v32",
     "glm_moe_dsa": "deepseek_v32",
+    "glm_loop_text": "deepseek_v32",
     # Qwen2-style MoE
     "afmoe": "qwen2_moe",
     "deepseek_v2": "qwen2_moe",
@@ -860,28 +861,6 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(
                 source_patterns=r"^loop_region_gate_1_(\d+)\.",
                 target_patterns=r"model.language_model.loop_damp_gates.\1.",
-            ),
-            WeightConverter(
-                source_patterns=["mlp.experts.*.gate_proj.weight", "mlp.experts.*.up_proj.weight"],
-                target_patterns="mlp.experts.gate_up_proj",
-                operations=[MergeModulelist(dim=0), Concatenate(dim=1)],
-            ),
-            WeightConverter(
-                source_patterns="mlp.experts.*.down_proj.weight",
-                target_patterns="mlp.experts.down_proj",
-                operations=[MergeModulelist(dim=0)],
-            ),
-        ],
-        "glm_loop_text": [
-            WeightConverter(
-                source_patterns=["mlp.experts.*.gate_proj.weight", "mlp.experts.*.up_proj.weight"],
-                target_patterns="mlp.experts.gate_up_proj",
-                operations=[MergeModulelist(dim=0), Concatenate(dim=1)],
-            ),
-            WeightConverter(
-                source_patterns="mlp.experts.*.down_proj.weight",
-                target_patterns="mlp.experts.down_proj",
-                operations=[MergeModulelist(dim=0)],
             ),
         ],
         "glm5_next": [
