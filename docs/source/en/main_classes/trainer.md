@@ -39,6 +39,37 @@ when used with other models. When using it with your own model, make sure:
 
 ## Seq2SeqTrainer
 
+To evaluate a decoder-only model with generated text, set `predict_with_generate=True`.
+Give the trainer the full example to compute loss, and the prompt alone to generate an answer.
+
+In this example, `[11, 12]` is the prompt and `[21, 22]` is the expected answer.
+The `-100` values in `labels` tell the loss calculation to ignore the prompt tokens.
+
+```python
+import torch
+
+batch = {
+    # Full example, used to compute loss.
+    "input_ids": torch.tensor([[11, 12, 21, 22]]),
+    "attention_mask": torch.tensor([[1, 1, 1, 1]]),
+    "labels": torch.tensor([[-100, -100, 21, 22]]),
+    # Prompt, used to generate an answer.
+    "generation_input_ids": torch.tensor([[11, 12]]),
+    "generation_attention_mask": torch.tensor([[1, 1]]),
+}
+```
+
+Generation starts from `[11, 12]`. The returned predictions contain only the newly generated tokens,
+followed by padding. Use `max_new_tokens` to limit the answer length. The returned labels still include
+the `-100` values, so your metric function should ignore them.
+
+When batching prompts of different lengths, your data collator should pad them on the left,
+separately from the full examples. Set `generation_attention_mask` to `1` for prompt tokens and `0`
+for padding. Both generation fields are kept even when `remove_unused_columns=True`.
+
+If you omit `generation_input_ids`, the trainer generates from the full `input_ids` and returns
+the input tokens together with the generated answer. It does not use `labels` to find the prompt.
+
 [[autodoc]] Seq2SeqTrainer
     - evaluate
     - predict
