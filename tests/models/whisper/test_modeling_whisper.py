@@ -28,6 +28,7 @@ from parameterized import parameterized
 
 from transformers import WhisperConfig
 from transformers.testing_utils import (
+    CaptureLogger,
     Expectations,
     is_flaky,
     require_torch,
@@ -38,7 +39,7 @@ from transformers.testing_utils import (
     slow,
     torch_device,
 )
-from transformers.utils import is_torch_available, is_torch_xpu_available, is_torchaudio_available
+from transformers.utils import is_torch_available, is_torch_xpu_available, is_torchaudio_available, logging
 from transformers.utils.import_utils import is_datasets_available
 
 from ..._helpers import floats_tensor, ids_tensor
@@ -886,6 +887,22 @@ class WhisperModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
         self.assertFalse(
             torch.isin(output_ids[:, 1:], torch.tensor(config.suppress_tokens, device=torch_device)).any()
         )
+
+    def test_generate_no_spurious_warnings(self):
+        config, input_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = WhisperForConditionalGeneration(config).eval().to(torch_device)
+        model.generation_config.suppress_tokens = [1, 2]
+        model.generation_config.begin_suppress_tokens = [3]
+
+        logger = logging.get_logger("transformers.generation")
+        logger.warning_once.cache_clear()
+        with CaptureLogger(logger) as cl:
+            output = model.generate(
+                input_dict["input_features"], max_new_tokens=4, return_dict_in_generate=True, output_scores=True
+            )
+        self.assertEqual(len(output.scores), 4)
+        self.assertNotIn("Passing `generation_config` together with", cl.out)
+        self.assertNotIn("may be ignored", cl.out)
 
     def test_generate_with_prompt_ids_max_length(self):
         config, input_dict = self.model_tester.prepare_config_and_inputs_for_common()
