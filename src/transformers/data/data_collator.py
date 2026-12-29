@@ -979,9 +979,18 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
 
     def _starts_with_space(self, input_ids: np.ndarray[np.ndarray[int]]) -> np.ndarray[np.ndarray[bool]]:
         # Byte-level BPE marks a token that follows a space with "Ġ", and SentencePiece-style tokenizers use "▁".
+        prefixes = ("Ġ", "▁")
+        backend = getattr(self.tokenizer, "backend_tokenizer", None)
+        if backend is not None:
+            from tokenizers.decoders import ByteLevel
+
+            if isinstance(backend.decoder, ByteLevel):
+                # Byte-level encodings of tab, newline, and carriage return.
+                prefixes += ("ĉ", "Ċ", "č")
+
         # A few vocabularies (e.g. ModernBERT's runs of spaces) also have tokens with literal whitespace in them.
         tokens = self.tokenizer.convert_ids_to_tokens(input_ids.flatten().tolist())
-        starts_with_space = [token.startswith(("Ġ", "▁")) or token[:1].isspace() for token in tokens]
+        starts_with_space = [token.startswith(prefixes) or token[:1].isspace() for token in tokens]
         return np.array(starts_with_space).reshape(input_ids.shape)
 
     @staticmethod
