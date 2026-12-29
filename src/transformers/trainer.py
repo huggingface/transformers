@@ -64,6 +64,7 @@ from .image_processing_utils import BaseImageProcessor
 from .integrations.deepspeed import (
     deepspeed_init,
     deepspeed_load_checkpoint,
+    deepspeed_prepare_inference,
     deepspeed_sp_compute_loss,
     is_deepspeed_available,
     propagate_args_to_deepspeed,
@@ -1660,6 +1661,10 @@ class Trainer:
         """Run the actual training loop: forward, backward, optimizer step, logging, and checkpointing."""
         # reset everything
         self.accelerator.free_memory()
+        if self.is_deepspeed_enabled:
+            # free_memory() releases the engine, so prepare the original model for training.
+            self.deepspeed = None
+            self.model_wrapped = self.model
         if args.auto_find_batch_size:
             self._update_auto_batch_size(batch_size)
         # Data loader and number of training steps
@@ -2472,10 +2477,12 @@ class Trainer:
         elif isinstance(data, torch.Tensor):
             kwargs = {"device": self.args.device}
             if self.is_deepspeed_enabled and (torch.is_floating_point(data) or torch.is_complex(data)):
-                # NLP models inputs are int/uint and those get adjusted to the right dtype of the
-                # embedding. Other models such as wav2vec2's inputs are already float and thus
-                # may need special handling to match the dtypes of the model
-                kwargs.update({"dtype": self.accelerator.state.deepspeed_plugin.hf_ds_config.dtype()})
+                if self.deepspeed is not None:
+                    kwargs["dtype"] = self.accelerator.state.deepspeed_plugin.hf_ds_config.dtype()
+                elif self.model is not None:
+                    # Before ZeRO-1/2 training, the weights still have their original dtype.
+                    weights = (p for p in self.model.parameters() if p.is_floating_point())
+                    kwargs["dtype"] = next(weights, data).dtype
             return data.to(**kwargs)
         return data
 
@@ -3019,19 +3026,16 @@ class Trainer:
         # The loop can also be called directly.
         self._validate_cp_predictions(prediction_loss_only)
 
-        # if eval is called w/o train, handle model prep here
-        if self.is_deepspeed_enabled and self.deepspeed is None:
-            _, _ = deepspeed_init(self, num_training_steps=0, inference=True)
-
         model = self._wrap_model(self.model, training=False)
 
         if len(self.accelerator._models) == 0 and model is self.model:
             start_time = time.time()
-            model = (
-                self.accelerator.prepare(model)
-                if self.is_deepspeed_enabled or (self.is_fsdp_enabled and not self.args.torch_compile)
-                else self.accelerator.prepare_model(model, evaluation_mode=True)
-            )
+            if self.is_deepspeed_enabled:
+                model = deepspeed_prepare_inference(self)
+            elif self.is_fsdp_enabled and not self.args.torch_compile:
+                model = self.accelerator.prepare(model)
+            else:
+                model = self.accelerator.prepare_model(model, evaluation_mode=True)
             self.model_preparation_time = round(time.time() - start_time, 4)
 
             if self.is_fsdp_enabled:
@@ -3040,10 +3044,6 @@ class Trainer:
             # for the rest of this function `model` is the outside model, whether it was wrapped or not
             if model is not self.model:
                 self.model_wrapped = model
-
-            # backward compatibility
-            if self.is_deepspeed_enabled:
-                self.deepspeed = self.model_wrapped
 
         # if full fp16 or bf16 eval is wanted and this ``evaluation`` or ``predict`` isn't called
         # while ``train`` is running, cast it to the right dtype first and then put on device
