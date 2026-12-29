@@ -549,9 +549,8 @@ def _patch_masked_scatter(original):
     def patch(self, mask, source):
         mask = mask.expand_as(self)
         flat_mask = mask.reshape(-1)
-        # Reserve index zero so an all-false mask can gather safely even when source is empty.
-        positions = flat_mask.to(torch.int64).cumsum(0)
-        gathered = torch.cat((source.new_zeros(1), source.reshape(-1)))[positions]
+        positions = (flat_mask.to(torch.int64).cumsum(0) - 1).clamp(min=0)
+        gathered = source.reshape(-1)[positions]
         return torch.where(flat_mask, gathered, self.reshape(-1)).reshape(self.shape)
 
     return patch
