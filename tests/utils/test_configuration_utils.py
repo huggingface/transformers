@@ -24,7 +24,20 @@ from pathlib import Path
 
 from huggingface_hub.utils import httpx
 
-from transformers import AutoConfig, BertConfig, Florence2Config, GPT2Config, Sam3TrackerConfig, WhisperConfig
+from transformers import (
+    AutoConfig,
+    BartConfig,
+    BertConfig,
+    Florence2Config,
+    GPT2Config,
+    OpenAIPrivacyFilterConfig,
+    PPOCRV5MobileDetConfig,
+    PPOCRV5ServerDetConfig,
+    PPOCRV6MediumDetConfig,
+    PPOCRV6SmallDetConfig,
+    Sam3TrackerConfig,
+    WhisperConfig,
+)
 from transformers.configuration_utils import PreTrainedConfig
 from transformers.testing_utils import TOKEN, TemporaryHubRepo, is_staging_test, require_torch
 
@@ -576,3 +589,23 @@ class ConfigSubclassKwOnlyTest(unittest.TestCase):
         cfg = BertWithPooling(pooling="mean", hidden_size=256)
         self.assertEqual(cfg.pooling, "mean")
         self.assertEqual(cfg.hidden_size, 256)
+
+
+class ConfigCustomDefaultLabelsRoundtripTest(unittest.TestCase):
+    """Ensure configs whose `__post_init__` sets non-binary default labels preserve 2-label overrides on save/load."""
+
+    def test_num_labels_two_roundtrip_for_non_default_configs(self):
+        for config in (
+            BartConfig(num_labels=2),
+            OpenAIPrivacyFilterConfig(num_labels=2),
+            PPOCRV5MobileDetConfig(id2label={0: "LABEL_0", 1: "LABEL_1"}, label2id={"LABEL_0": 0, "LABEL_1": 1}),
+            PPOCRV5ServerDetConfig(id2label={0: "LABEL_0", 1: "LABEL_1"}, label2id={"LABEL_0": 0, "LABEL_1": 1}),
+            PPOCRV6SmallDetConfig(id2label={0: "LABEL_0", 1: "LABEL_1"}, label2id={"LABEL_0": 0, "LABEL_1": 1}),
+            PPOCRV6MediumDetConfig(id2label={0: "LABEL_0", 1: "LABEL_1"}, label2id={"LABEL_0": 0, "LABEL_1": 1}),
+        ):
+            with self.subTest(config_class=type(config).__name__), tempfile.TemporaryDirectory() as tmp_dir:
+                config.save_pretrained(tmp_dir)
+                reloaded = type(config).from_pretrained(tmp_dir)
+                self.assertEqual(reloaded.num_labels, 2)
+                self.assertEqual(reloaded.id2label, {0: "LABEL_0", 1: "LABEL_1"})
+                self.assertEqual(reloaded.label2id, {"LABEL_0": 0, "LABEL_1": 1})

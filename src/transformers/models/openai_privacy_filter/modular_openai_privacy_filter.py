@@ -111,6 +111,14 @@ class OpenAIPrivacyFilterConfig(GptOssConfig):
 
         PreTrainedConfig.__post_init__(self, **kwargs)
 
+    @classmethod
+    def default_config_fields(cls):
+        default_fields = super().default_config_fields()
+        id2label = dict(enumerate(OPENAI_PRIVACY_FILTER_NER_LABELS))
+        default_fields["id2label"] = id2label
+        default_fields["label2id"] = {label: idx for idx, label in id2label.items()}
+        return default_fields
+
 
 class OpenAIPrivacyFilterRMSNorm(Olmo2RMSNorm):
     pass

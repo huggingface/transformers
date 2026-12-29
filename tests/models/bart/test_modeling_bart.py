@@ -284,6 +284,20 @@ class BartHeadTests(unittest.TestCase):
         self.assertEqual(outputs["logits"].shape, expected_shape)
         self.assertIsInstance(outputs["loss"].item(), float)
 
+    def test_sequence_classification_binary_save_load(self):
+        config, input_ids, batch_size = self._get_config_and_data()
+        config.num_labels = 2
+        model = BartForSequenceClassification(config)
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            model.save_pretrained(tmpdirname)
+            reloaded_model = BartForSequenceClassification.from_pretrained(tmpdirname)
+
+        self.assertEqual(reloaded_model.config.num_labels, 2)
+        self.assertEqual(reloaded_model.config.id2label, {0: "LABEL_0", 1: "LABEL_1"})
+        reloaded_model.to(torch_device)
+        outputs = reloaded_model(input_ids=input_ids, decoder_input_ids=input_ids)
+        self.assertEqual(outputs["logits"].shape, torch.Size((batch_size, 2)))
+
     def test_question_answering_forward(self):
         config, input_ids, batch_size = self._get_config_and_data()
         sequence_labels = ids_tensor([batch_size], 2).to(torch_device)

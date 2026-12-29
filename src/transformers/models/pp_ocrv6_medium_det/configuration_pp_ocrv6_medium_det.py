@@ -87,5 +87,12 @@ class PPOCRV6MediumDetConfig(PreTrainedConfig):
         self.id2label = {0: "text"} if self.id2label is None else self.id2label
         super().__post_init__(**kwargs)
 
+    @classmethod
+    def default_config_fields(cls):
+        default_fields = super().default_config_fields()
+        default_fields["id2label"] = {0: "text"}
+        default_fields["label2id"] = None
+        return default_fields
+
 
 __all__ = ["PPOCRV6MediumDetConfig"]

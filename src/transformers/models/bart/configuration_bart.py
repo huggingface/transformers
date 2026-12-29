@@ -81,5 +81,12 @@ class BartConfig(PreTrainedConfig):
 
         super().__post_init__(**kwargs)
 
+    @classmethod
+    def default_config_fields(cls):
+        default_fields = super().default_config_fields()
+        default_fields["id2label"] = {0: "LABEL_0", 1: "LABEL_1", 2: "LABEL_2"}
+        default_fields["label2id"] = {"LABEL_0": 0, "LABEL_1": 1, "LABEL_2": 2}
+        return default_fields
+
 
 __all__ = ["BartConfig"]
