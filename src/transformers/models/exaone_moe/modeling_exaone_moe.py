@@ -31,7 +31,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...masking_utils import create_masks_per_layer
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -340,7 +340,7 @@ class ExaoneMoeSparseMoEBlock(nn.Module):
         return hidden_states
 
 
-class ExaoneMoeDecoderLayer(GradientCheckpointingLayer):
+class ExaoneMoeDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: ExaoneMoeConfig, layer_idx: int):
         super().__init__()
         # K-EXAONE 2.0 sets `sliding_window` and `swiglu_limit` per layer
@@ -393,7 +393,7 @@ class ExaoneMoeDecoderLayer(GradientCheckpointingLayer):
 class ExaoneMoePreTrainedModel(PreTrainedModel):
     config: ExaoneMoeConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["ExaoneMoeDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True

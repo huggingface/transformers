@@ -31,7 +31,7 @@ from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPastAndCrossAttentions,
@@ -57,7 +57,7 @@ class NemotronParsePreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     main_input_name = "pixel_values"
     input_modalities = ("image", "text")
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_sdpa = True
     _no_split_modules = ["NemotronParseVisionModel", "NemotronParseDecoderLayer"]
 
@@ -283,7 +283,7 @@ class NemotronParseVisionDropPath(nn.Module):
         return f"p={self.drop_prob}"
 
 
-class NemotronParseVisionLayer(GradientCheckpointingLayer):
+class NemotronParseVisionLayer(ActivationCheckpointingLayer):
     """This corresponds to the Block class in the original implementation."""
 
     def __init__(self, config: NemotronParseVisionConfig) -> None:
@@ -325,7 +325,7 @@ class NemotronParseVisionPreTrainedModel(PreTrainedModel):
     config: NemotronParseVisionConfig
     base_model_prefix = "model"
     main_input_name = "pixel_values"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["NemotronParseVisionLayer"]
     _keys_to_ignore_on_load_missing = [r"layer_scale\d+\.lambda1"]
     _supports_sdpa = True
@@ -515,7 +515,7 @@ class NemotronParseAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class NemotronParseDecoderLayer(GradientCheckpointingLayer):
+class NemotronParseDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: NemotronParseTextConfig, layer_idx: int | None = None):
         super().__init__()
         self.embed_dim = config.hidden_size

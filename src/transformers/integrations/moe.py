@@ -20,6 +20,7 @@ from typing import Literal
 from ..utils import logging
 from ..utils.generic import GeneralInterface
 from ..utils.import_utils import (
+    _make_compile_constant,
     get_device_type,
     is_cuda_stream_capturing,
     is_exporting,
@@ -634,6 +635,7 @@ ALL_EXPERTS_FUNCTIONS = ExpertsInterface()
 
 
 @lru_cache
+@_make_compile_constant
 def _cuda_strategy(device: torch.device) -> tuple[float, bool]:
     """
     NVIDIA GPUs: memory bandwidth (bytes/s) from the memory clock (kHz) at double data rate, and a native grouped
@@ -645,6 +647,7 @@ def _cuda_strategy(device: torch.device) -> tuple[float, bool]:
 
 
 @lru_cache
+@_make_compile_constant
 def _rocm_strategy(device: torch.device) -> tuple[float, bool]:
     """
     AMD GPUs: memory bandwidth (bytes/s) from the memory clock (kHz), which ROCm reports at half the data rate, at a
@@ -666,6 +669,7 @@ def _rocm_strategy(device: torch.device) -> tuple[float, bool]:
 
 
 @lru_cache
+@_make_compile_constant
 def _xpu_strategy(device: torch.device) -> tuple[float, bool]:
     """
     Intel GPUs: memory bandwidth (bytes/s) from the memory clock (MHz), 0 on torch < 2.11 which doesn't report it.

@@ -121,6 +121,9 @@ class PixtralImageProcessorPil(PilBackend):
     model_input_names = ["pixel_values", "image_sizes"]
 
     def __init__(self, **kwargs: Unpack[PixtralImageProcessorKwargs]):
+        # Published checkpoints store `do_pad: null`, saved when the option had no default (#52469)
+        if kwargs.get("do_pad") is None:
+            kwargs["do_pad"] = self.do_pad
         super().__init__(**kwargs)
 
     @auto_docstring
