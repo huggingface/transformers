@@ -78,7 +78,7 @@ trainer = Trainer(model=model, args=args, train_dataset=train_dataset)
 trainer.train()
 ```
 
-Don't set `fsdp` or `fsdp_config` in [`TrainingArguments`]. Transformers already sharded the model and handles its gradient reduction, so [`Trainer`] skips the Accelerate FSDP wrap. Each rank saves its optimizer state to `rank{i}-of-{n}-optimizer.pt`, so a run can resume from a checkpoint like any other [`Trainer`] run. Resuming into a different number of ranks isn't supported, and the optimizer starts from scratch.
+Don't set `fsdp` or `fsdp_config` in [`TrainingArguments`]. Transformers already sharded the model and handles its gradient reduction, so [`Trainer`] skips the Accelerate FSDP wrap. Each rank saves its optimizer state to `rank{i}-of-{n}-optimizer.pt`, so a run can resume from a checkpoint like any other [`Trainer`] run. Resuming into a different number of ranks or a different [`DistributedConfig`] layout reloads the weights, but the optimizer starts from scratch.
 
 Launch the script with `torchrun`, one process per GPU.
 

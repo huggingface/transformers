@@ -91,6 +91,14 @@ class TestTrainerDistributedConfig(TestCasePlus):
             self.get_torchrun_cmd("resume_distributed_config.py", script_args), env=self.get_env()
         )
 
+    def test_resume_with_another_layout(self):
+        """A checkpoint saved with FSDP resumes with tensor parallelism: same weights, fresh optimizer state."""
+        script_args = ["--output_dir", self.get_auto_remove_tmp_dir(), "--parallelism", "fsdp"]
+        script_args += ["--resume_parallelism", "tp"]
+        execute_subprocess_async(
+            self.get_torchrun_cmd("resume_distributed_config.py", script_args), env=self.get_env()
+        )
+
     def test_train_after_evaluate(self):
         """Training after an evaluation updates every parameter of a model sharded at load time."""
         script_args = ["--output_dir", self.get_auto_remove_tmp_dir()]

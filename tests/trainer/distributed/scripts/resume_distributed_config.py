@@ -53,6 +53,7 @@ class ResumeChecker(TrainerCallback):
 
     def on_train_begin(self, args, state, control, **kwargs):
         optimizer_state = self.trainer.optimizer.state_dict()["state"]
+        # A checkpoint saved with another layout gives its weights, and the optimizer starts from scratch.
         assert len(optimizer_state) == len(self.saved_moments)
         for param_id, moments in self.saved_moments.items():
             for key, saved in moments.items():
@@ -68,6 +69,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output_dir", required=True)
     parser.add_argument("--parallelism", choices=["fsdp", "tp"], required=True)
+    parser.add_argument("--resume_parallelism", choices=["fsdp", "tp"], default=None)
     script_args = parser.parse_args()
     rank = int(os.environ["RANK"])
     world_size = int(os.environ["WORLD_SIZE"])
@@ -107,6 +109,10 @@ def resume_and_check(script_args, rank, world_size):
     assert trainer.state.global_step == 1
 
     saved_moments = trainer.optimizer.state_dict()["state"]
+    resume_parallelism = script_args.resume_parallelism or script_args.parallelism
+    if resume_parallelism != script_args.parallelism:
+        saved_moments = {}
+        distributed_config = DistributedConfig(**{f"{resume_parallelism}_size": world_size})
     saved_params = {name: to_full(param.data).clone() for name, param in trainer.model.named_parameters()}
     dist.barrier()
     if rank == 0:

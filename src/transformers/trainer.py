@@ -57,7 +57,7 @@ from .configuration_utils import PreTrainedConfig
 from .data.data_collator import DataCollator, DataCollatorWithPadding, default_data_collator
 from .debug_utils import DebugOption, DebugUnderflowOverflow
 from .distributed.fsdp import get_fsdp_ckpt_kwargs, is_fsdp_managed_module, update_fsdp_plugin_peft
-from .distributed.sharding_utils import shard_state_dict_for_load
+from .distributed.sharding_utils import optimizer_state_matches_layout, shard_state_dict_for_load
 from .feature_extraction_sequence_utils import SequenceFeatureExtractor
 from .feature_extraction_utils import FeatureExtractionMixin
 from .hyperparameter_search import ALL_HYPERPARAMETER_SEARCH_BACKENDS, default_hp_search_backend
@@ -4133,11 +4133,18 @@ class Trainer:
                     else:
                         check_torch_load_is_safe()
                         with safe_globals():
-                            self.optimizer.load_state_dict(
-                                torch.load(
-                                    self._get_optimizer_file(checkpoint), map_location=map_location, weights_only=True
-                                )
+                            optimizer_state = torch.load(
+                                self._get_optimizer_file(checkpoint), map_location=map_location, weights_only=True
                             )
+                        if self.is_distributed_loading_by_transformers and not optimizer_state_matches_layout(
+                            self.optimizer, optimizer_state
+                        ):
+                            logger.warning(
+                                f"The optimizer state at {checkpoint} was saved with a different `DistributedConfig` "
+                                "layout. The optimizer starts from scratch."
+                            )
+                        else:
+                            self.optimizer.load_state_dict(optimizer_state)
                 with warnings.catch_warnings(record=True) as caught_warnings:
                     check_torch_load_is_safe()
                     self.lr_scheduler.load_state_dict(
