@@ -24,7 +24,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
@@ -202,7 +202,7 @@ class Pix2StructVisionMlp(nn.Module):
         return hidden_states
 
 
-class Pix2StructVisionLayer(GradientCheckpointingLayer):
+class Pix2StructVisionLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Pix2StructConfig) -> None:
         super().__init__()
         self.chunk_size_feed_forward = config.chunk_size_feed_forward
@@ -280,7 +280,7 @@ class Pix2StructVisionEncoder(nn.Module):
 class Pix2StructPreTrainedModel(PreTrainedModel):
     config: Pix2StructConfig
     input_modalities = ("image", "text")
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
 
     _can_compile_fullgraph = False
     # Using position bias API for attention; not yet supported for FA
@@ -841,7 +841,7 @@ class Pix2StructTextLayerCrossAttention(nn.Module):
         return layer_output, position_bias, attn_weights
 
 
-class Pix2StructTextBlock(GradientCheckpointingLayer):
+class Pix2StructTextBlock(ActivationCheckpointingLayer):
     def __init__(self, config, has_relative_attention_bias=False, layer_idx: int | None = None):
         super().__init__()
 
