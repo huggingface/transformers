@@ -136,6 +136,12 @@ class Sam3TrackerVideoProcessor(ProcessorMixin):
             # Get padding requirements for all inputs
             if processed_points is not None:
                 points_max_dims = self._get_nested_dimensions(processed_points)[:3]
+                # Without labels the model treats every point as a positive click, including padding.
+                if processed_labels is None and any(
+                    len(image) != points_max_dims[1] or any(len(obj) != points_max_dims[2] for obj in image)
+                    for image in processed_points
+                ):
+                    processed_labels = [[[1] * len(obj) for obj in image] for image in processed_points]
             if processed_labels is not None:
                 labels_max_dims = self._get_nested_dimensions(processed_labels)[:3]
             if processed_boxes is not None:
