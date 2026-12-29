@@ -72,3 +72,8 @@ class FlaubertTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
 
         assert encoded_sentence == [0] + text + [1]
         assert encoded_pair == [0] + text + [1] + text_2 + [1]
+
+    def test_pair_returns_token_type_ids(self):
+        tokenizer = self.get_tokenizer()
+        encoding = tokenizer("Test this method.", "With these inputs.")
+        self.assertEqual(encoding["token_type_ids"], [0] * 7 + [1] * 7)
