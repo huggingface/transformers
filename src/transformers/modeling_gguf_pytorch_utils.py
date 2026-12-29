@@ -704,6 +704,20 @@ def load_gguf_checkpoint(gguf_checkpoint_path, return_tensors=False, model_to_lo
         if isinstance(_scoring, int):
             parsed_parameters["config"]["scoring_func"] = _gating_func_map.get(_scoring, "softmax")
 
+    # llama.cpp stores Llama 3.2's scaling as per-frequency divisors. The low-frequency band uses the full factor.
+    if updated_architecture == "llama" and any(
+        re.search(r"llama[ -]?3\.2\b", name, re.IGNORECASE) for name in model_name
+    ):
+        rope_freqs = next((t for t in tensors if t.name == "rope_freqs.weight"), None)
+        if rope_freqs is not None:
+            parsed_parameters["config"]["rope_parameters"] = {
+                "rope_type": "llama3",
+                "factor": float(dequantize(rope_freqs.data, rope_freqs.tensor_type).max()),
+                "low_freq_factor": 1.0,
+                "high_freq_factor": 4.0,
+                "original_max_position_embeddings": 8192,
+            }
+
     if updated_architecture == "gpt_oss":
         # Helper to read keys with the correct prefix
         def read_gpt_key(reader, suffix, default=None):
