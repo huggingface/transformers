@@ -1050,8 +1050,13 @@ class Trainer:
         """Create a [`~torch.utils.data.DataLoader`] from the given dataset."""
 
         data_collator = self.data_collator
+        sampler_dataset = dataset
         if is_datasets_available() and isinstance(dataset, datasets.Dataset):
             dataset = self._remove_unused_columns(dataset, description=description)
+            # The sampler keeps the original dataset only to read the precomputed lengths column, which is
+            # removed above. Otherwise it gets the pruned one, so inferring lengths doesn't decode unused columns.
+            if self.args.length_column_name not in sampler_dataset.column_names:
+                sampler_dataset = dataset
         else:
             data_collator = self._get_collator_with_removed_columns(self.data_collator, description=description)
 
@@ -1068,7 +1073,7 @@ class Trainer:
 
         sampler = None
         if not isinstance(dataset, torch.utils.data.IterableDataset):
-            sampler = sampler_fn(dataset) if sampler_fn is not None else None
+            sampler = sampler_fn(sampler_dataset) if sampler_fn is not None else None
             if isinstance(sampler, BatchRebalanceSampler):
                 # Pass as `batch_sampler`; it is mutually exclusive with `batch_size`/`sampler`/`drop_last`.
                 dataloader_params.pop("batch_size", None)
