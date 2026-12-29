@@ -22,12 +22,13 @@ from torch import nn
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...backbone_utils import BackboneMixin, filter_output_hidden_states
+from ...backbone_utils import BackboneMixin
 from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BackboneOutput
 from ...modeling_utils import PreTrainedModel
 from ...utils import ModelOutput, auto_docstring, logging
 from ...utils.generic import can_return_tuple
+from ...utils.output_capturing import select_hidden_states
 from .configuration_focalnet import FocalNetConfig
 
 
@@ -849,7 +850,9 @@ class FocalNetBackbone(BackboneMixin, FocalNetPreTrainedModel):
         self.post_init()
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(
+        lambda self: [idx for idx, stage in enumerate(self.stage_names) if stage in self.out_features]
+    )
     @auto_docstring
     def forward(
         self,
@@ -878,13 +881,7 @@ class FocalNetBackbone(BackboneMixin, FocalNetPreTrainedModel):
         >>> inputs = processor(image, return_tensors="pt")
         >>> outputs = model(**inputs)
         ```"""
-        return_dict = return_dict if return_dict is not None else self.config.return_dict
-        output_hidden_states = (
-            output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
-        )
-
-        outputs = self.focalnet(pixel_values, output_hidden_states=True, return_dict=True)
-
+        outputs = self.focalnet(pixel_values, return_dict=True)
         hidden_states = outputs.reshaped_hidden_states
 
         feature_maps = ()
@@ -892,15 +889,9 @@ class FocalNetBackbone(BackboneMixin, FocalNetPreTrainedModel):
             if stage in self.out_features:
                 feature_maps += (hidden_states[idx],)
 
-        if not return_dict:
-            output = (feature_maps,)
-            if output_hidden_states:
-                output += (outputs.hidden_states,)
-            return output
-
         return BackboneOutput(
             feature_maps=feature_maps,
-            hidden_states=outputs.hidden_states if output_hidden_states else None,
+            hidden_states=outputs.hidden_states,
             attentions=None,
         )
 

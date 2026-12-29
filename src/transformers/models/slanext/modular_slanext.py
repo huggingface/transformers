@@ -24,7 +24,6 @@ from huggingface_hub.dataclasses import strict
 
 from ... import initialization as init
 from ...activations import ACT2CLS
-from ...backbone_utils import filter_output_hidden_states
 from ...configuration_utils import PreTrainedConfig
 from ...image_processing_backends import TorchvisionBackend
 from ...image_processing_utils import BatchFeature
@@ -229,7 +228,6 @@ class SLANeXtSLAHead(SLANeXtPreTrainedModel):
 
     @merge_with_config_defaults
     @capture_outputs
-    @filter_output_hidden_states
     def forward(
         self,
         hidden_states: torch.Tensor,

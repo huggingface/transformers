@@ -169,6 +169,11 @@ def filter_output_hidden_states(forward_function):
           object to remove the hidden states.
     """
 
+    logger.warning_once(
+        "`Function transformers.backbone_utils.filter_output_hidden_states` is deprecated, "
+        "use `transformers.utils.select_hidden_states` instead."
+    )
+
     @functools.wraps(forward_function)
     def wrapper(self, *args, **kwargs):
         output_hidden_states = kwargs.get("output_hidden_states", getattr(self.config, "output_hidden_states", False))

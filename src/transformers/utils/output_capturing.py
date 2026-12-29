@@ -297,7 +297,7 @@ def select_hidden_states(selection: str | Callable[[PreTrainedModel], int | list
 
         @wraps(func)
         def wrapper(self, *args, **kwargs):
-            requested = kwargs.get("output_hidden_states")
+            requested = kwargs.get("output_hidden_states", self.config.output_hidden_states)
             if requested is not True:
                 if isinstance(selection, str):
                     arguments = signature.bind(self, *args, **kwargs)
@@ -307,9 +307,20 @@ def select_hidden_states(selection: str | Callable[[PreTrainedModel], int | list
                     used = selection(self)
                 # Indices the caller selects are captured too, but the ones the method uses must not be dropped
                 if selected := selected_hidden_states(requested):
-                    used = selected + selected_hidden_states(used)
+                    used = selected + (selected_hidden_states(used) or [])
                 kwargs["output_hidden_states"] = used
-            return func(self, *args, **kwargs)
+
+            output = func(self, *args, **kwargs)
+
+            if not requested:
+                filtered_output_data = {k: v for k, v in output.items() if k != "hidden_states"}
+                output = type(output)(**filtered_output_data)
+            elif (selected := selected_hidden_states(requested)) is not None:
+                # Only return the selected hidden states, as `capture_outputs` would. Unlike there, all of them already exist
+                selected = resolve_hidden_states_indices(self, selected)
+                output["hidden_states"] = [h if i in selected else None for i, h in enumerate(output["hidden_states"])]
+
+            return output
 
         return wrapper
 

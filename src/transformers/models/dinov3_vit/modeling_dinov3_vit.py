@@ -28,7 +28,7 @@ from torch import nn
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...backbone_utils import BackboneMixin, filter_output_hidden_states
+from ...backbone_utils import BackboneMixin
 from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BackboneOutput, BaseModelOutput, BaseModelOutputWithPooling
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -36,7 +36,7 @@ from ...processing_utils import Unpack
 from ...pytorch_utils import compile_compatible_method_lru_cache
 from ...utils import TransformersKwargs, auto_docstring
 from ...utils.generic import can_return_tuple, merge_with_config_defaults
-from ...utils.output_capturing import capture_outputs
+from ...utils.output_capturing import capture_outputs, select_hidden_states
 from .configuration_dinov3_vit import DINOv3ViTConfig
 
 
@@ -567,7 +567,9 @@ class DINOv3ViTBackbone(BackboneMixin, DINOv3ViTPreTrainedModel):
         return self.embeddings.patch_embeddings
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(
+        lambda self: [idx for idx, stage in enumerate(self.stage_names) if stage in self.out_features]
+    )
     @auto_docstring
     def forward(
         self,
@@ -578,7 +580,6 @@ class DINOv3ViTBackbone(BackboneMixin, DINOv3ViTPreTrainedModel):
         hidden_state = self.embeddings(pixel_values)
         position_embeddings = self.rotary_emb(pixel_values)
 
-        kwargs["output_hidden_states"] = True  # required to extract per-stage feature maps from hidden_states
         output: BaseModelOutput = self.model(hidden_state, position_embeddings, **kwargs)
         stage_hidden_states = output.hidden_states
 
@@ -598,13 +599,13 @@ class DINOv3ViTBackbone(BackboneMixin, DINOv3ViTPreTrainedModel):
         sequence_output = None
         last_stage_idx = len(self.stage_names) - 1
         for idx, (stage_name, hidden_state) in enumerate(zip(self.stage_names, stage_hidden_states)):
-            if idx == last_stage_idx:
-                hidden_state = self.norm(hidden_state)
-                sequence_output = hidden_state
-            elif self.config.apply_layernorm:
-                hidden_state = self.norm(hidden_state)
-
             if stage_name in self.out_features:
+                if idx == last_stage_idx:
+                    hidden_state = self.norm(hidden_state)
+                    sequence_output = hidden_state
+                elif self.config.apply_layernorm:
+                    hidden_state = self.norm(hidden_state)
+
                 if return_class_token:
                     cls_tokens.append(hidden_state[:, 0, :])
                 patch_tokens = hidden_state[:, num_prefix:, :]

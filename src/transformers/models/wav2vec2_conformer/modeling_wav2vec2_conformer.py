@@ -16,7 +16,6 @@ from torch.nn import CrossEntropyLoss
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...backbone_utils import filter_output_hidden_states
 from ...integrations.accelerate import force_accelerate_hooks
 from ...integrations.deepspeed import is_deepspeed_zero3_enabled
 from ...integrations.fsdp import is_fsdp_managed_module
@@ -34,7 +33,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import ModelOutput, TransformersKwargs, auto_docstring, is_peft_available
 from ...utils.generic import can_return_tuple, merge_with_config_defaults
-from ...utils.output_capturing import OutputRecorder, capture_outputs
+from ...utils.output_capturing import OutputRecorder, capture_outputs, select_hidden_states
 from .configuration_wav2vec2_conformer import Wav2Vec2ConformerConfig
 
 
@@ -1530,7 +1529,7 @@ class Wav2Vec2ConformerForSequenceClassification(Wav2Vec2ConformerPreTrainedMode
             param.requires_grad = False
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(lambda self: True if self.config.use_weighted_layer_sum else None)
     @auto_docstring
     def forward(
         self,
@@ -1547,9 +1546,6 @@ class Wav2Vec2ConformerForSequenceClassification(Wav2Vec2ConformerPreTrainedMode
             To prepare the array into `input_values`, the [`AutoProcessor`] should be used for padding and conversion
             into a tensor of type `torch.Tensor`. See [`Wav2Vec2ConformerProcessor.__call__`] for details.
         """
-        if self.config.use_weighted_layer_sum:
-            kwargs["output_hidden_states"] = True
-
         outputs = self.wav2vec2_conformer(
             input_values,
             attention_mask=attention_mask,
@@ -1622,7 +1618,7 @@ class Wav2Vec2ConformerForAudioFrameClassification(Wav2Vec2ConformerPreTrainedMo
             param.requires_grad = False
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(lambda self: True if self.config.use_weighted_layer_sum else None)
     @auto_docstring
     def forward(
         self,
@@ -1643,9 +1639,6 @@ class Wav2Vec2ConformerForAudioFrameClassification(Wav2Vec2ConformerPreTrainedMo
             config.num_labels - 1]`. If `config.num_labels == 1` a regression loss is computed (Mean-Square loss), If
             `config.num_labels > 1` a classification loss is computed (Cross-Entropy).
         """
-        if self.config.use_weighted_layer_sum:
-            kwargs["output_hidden_states"] = True
-
         outputs = self.wav2vec2_conformer(
             input_values,
             attention_mask=attention_mask,
@@ -1788,7 +1781,7 @@ class Wav2Vec2ConformerForXVector(Wav2Vec2ConformerPreTrainedModel):
         return input_lengths
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(lambda self: True if self.config.use_weighted_layer_sum else None)
     @auto_docstring
     def forward(
         self,
@@ -1809,9 +1802,6 @@ class Wav2Vec2ConformerForXVector(Wav2Vec2ConformerPreTrainedModel):
             config.num_labels - 1]`. If `config.num_labels == 1` a regression loss is computed (Mean-Square loss), If
             `config.num_labels > 1` a classification loss is computed (Cross-Entropy).
         """
-        if self.config.use_weighted_layer_sum:
-            kwargs["output_hidden_states"] = True
-
         outputs = self.wav2vec2_conformer(
             input_values,
             attention_mask=attention_mask,

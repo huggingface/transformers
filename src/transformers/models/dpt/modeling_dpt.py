@@ -28,14 +28,14 @@ from torch.nn import CrossEntropyLoss
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...backbone_utils import filter_output_hidden_states, load_backbone
+from ...backbone_utils import load_backbone
 from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, DepthEstimatorOutput, SemanticSegmenterOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import ModelOutput, TransformersKwargs, auto_docstring, logging, torch_int
 from ...utils.generic import can_return_tuple, merge_with_config_defaults
-from ...utils.output_capturing import capture_outputs
+from ...utils.output_capturing import capture_outputs, select_hidden_states
 from .configuration_dpt import DPTConfig
 
 
@@ -940,7 +940,9 @@ class DPTForDepthEstimation(DPTPreTrainedModel):
 
     @can_return_tuple
     @auto_docstring
-    @filter_output_hidden_states
+    @select_hidden_states(
+        lambda self: [idx + 1 for idx in self.config.backbone_out_indices] if self.backbone is None else None
+    )
     def forward(
         self,
         pixel_values: torch.Tensor,
@@ -1084,7 +1086,7 @@ class DPTForSemanticSegmentation(DPTPreTrainedModel):
 
     @can_return_tuple
     @auto_docstring
-    @filter_output_hidden_states
+    @select_hidden_states(lambda self: [idx + 1 for idx in self.config.backbone_out_indices])
     def forward(
         self,
         pixel_values: torch.Tensor | None = None,

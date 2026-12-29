@@ -20,7 +20,7 @@ import torch.nn as nn
 from torch import Tensor
 
 from ...activations import ACT2CLS
-from ...backbone_utils import BackboneMixin, filter_output_hidden_states
+from ...backbone_utils import BackboneMixin
 from ...modeling_outputs import (
     BackboneOutput,
     BaseModelOutputWithNoAttention,
@@ -30,6 +30,7 @@ from ...modeling_outputs import (
 from ...modeling_utils import PreTrainedModel
 from ...utils import auto_docstring, logging
 from ...utils.generic import can_return_tuple
+from ...utils.output_capturing import select_hidden_states
 from .configuration_textnet import TextNetConfig
 
 
@@ -351,15 +352,11 @@ class TextNetBackbone(BackboneMixin, TextNetPreTrainedModel):
         self.post_init()
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(
+        lambda self: [idx for idx, stage in enumerate(self.stage_names) if stage in self.out_features]
+    )
     @auto_docstring
-    def forward(
-        self,
-        pixel_values: Tensor,
-        output_hidden_states: bool | None = None,
-        return_dict: bool | None = None,
-        **kwargs,
-    ) -> tuple[tuple] | BackboneOutput:
+    def forward(self, pixel_values: Tensor, **kwargs) -> tuple[tuple] | BackboneOutput:
         r"""
         Examples:
 
@@ -381,30 +378,17 @@ class TextNetBackbone(BackboneMixin, TextNetPreTrainedModel):
         >>> with torch.no_grad():
         >>>     outputs = model(**inputs)
         ```"""
-        return_dict = return_dict if return_dict is not None else self.config.return_dict
-        output_hidden_states = (
-            output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
-        )
-
-        outputs = self.textnet(pixel_values, output_hidden_states=True, return_dict=return_dict)
-
-        hidden_states = outputs.hidden_states if return_dict else outputs[2]
+        outputs = self.textnet(pixel_values, return_dict=True, **kwargs)
+        hidden_states = outputs.hidden_states
 
         feature_maps = ()
         for idx, stage in enumerate(self.stage_names):
             if stage in self.out_features:
                 feature_maps += (hidden_states[idx],)
 
-        if not return_dict:
-            output = (feature_maps,)
-            if output_hidden_states:
-                hidden_states = outputs.hidden_states if return_dict else outputs[2]
-                output += (hidden_states,)
-            return output
-
         return BackboneOutput(
             feature_maps=feature_maps,
-            hidden_states=outputs.hidden_states if output_hidden_states else None,
+            hidden_states=outputs.hidden_states,
             attentions=None,
         )
 

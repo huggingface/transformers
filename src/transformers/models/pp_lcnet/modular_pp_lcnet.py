@@ -20,7 +20,7 @@ import torchvision.transforms.v2.functional as tvF
 from huggingface_hub.dataclasses import strict
 
 from ...activations import ACT2FN
-from ...backbone_utils import BackboneConfigMixin, BackboneMixin, filter_output_hidden_states
+from ...backbone_utils import BackboneConfigMixin, BackboneMixin
 from ...configuration_utils import PreTrainedConfig
 from ...feature_extraction_utils import BatchFeature
 from ...image_processing_backends import TorchvisionBackend
@@ -32,13 +32,9 @@ from ...modeling_outputs import (
     BaseModelOutputWithNoAttention,
 )
 from ...processing_utils import ImagesKwargs, Unpack
-from ...utils import (
-    TransformersKwargs,
-    auto_docstring,
-    can_return_tuple,
-)
+from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
 from ...utils.generic import TensorType, merge_with_config_defaults
-from ...utils.output_capturing import capture_outputs
+from ...utils.output_capturing import capture_outputs, select_hidden_states
 from ..mobilenet_v2.modeling_mobilenet_v2 import make_divisible
 from ..pp_ocrv5_mobile_det.modeling_pp_ocrv5_mobile_det import PPOCRV5MobileDetPreTrainedModel
 from ..resnet.modeling_resnet import ResNetConvLayer
@@ -420,7 +416,9 @@ class PPLCNetBackbone(BackboneMixin, PPLCNetPreTrainedModel):
         self.post_init()
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(
+        lambda self: [idx for idx, stage in enumerate(self.stage_names) if stage in self.out_features]
+    )
     @auto_docstring
     def forward(
         self,

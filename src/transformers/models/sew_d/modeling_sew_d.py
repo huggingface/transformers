@@ -23,7 +23,6 @@ from torch.nn import CrossEntropyLoss, LayerNorm
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...backbone_utils import filter_output_hidden_states
 from ...integrations.deepspeed import is_deepspeed_zero3_enabled
 from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, CausalLMOutput, SequenceClassifierOutput
@@ -31,7 +30,7 @@ from ...modeling_utils import PreTrainedModel, get_torch_context_manager_or_glob
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.generic import can_return_tuple, merge_with_config_defaults
-from ...utils.output_capturing import OutputRecorder, capture_outputs
+from ...utils.output_capturing import OutputRecorder, capture_outputs, select_hidden_states
 from .configuration_sew_d import SEWDConfig
 
 
@@ -1458,7 +1457,7 @@ class SEWDForSequenceClassification(SEWDPreTrainedModel):
             param.requires_grad = False
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(lambda self: True if self.config.use_weighted_layer_sum else None)
     @auto_docstring
     def forward(
         self,
@@ -1475,9 +1474,6 @@ class SEWDForSequenceClassification(SEWDPreTrainedModel):
             To prepare the array into `input_values`, the [`AutoProcessor`] should be used for padding and conversion
             into a tensor of type `torch.Tensor`. See [`SEWDProcessor.__call__`] for details.
         """
-        if self.config.use_weighted_layer_sum:
-            kwargs["output_hidden_states"] = True
-
         outputs = self.sew_d(
             input_values,
             attention_mask=attention_mask,

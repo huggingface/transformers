@@ -28,7 +28,7 @@ import torch.nn.functional as F
 
 from ... import initialization as init
 from ...activations import ACT2CLS, ACT2FN
-from ...backbone_utils import filter_output_hidden_states, load_backbone
+from ...backbone_utils import load_backbone
 from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithNoAttention
 from ...modeling_utils import PreTrainedModel
@@ -155,7 +155,6 @@ class SLANetSLAHead(SLANetPreTrainedModel):
 
     @merge_with_config_defaults
     @capture_outputs
-    @filter_output_hidden_states
     def forward(
         self,
         hidden_states: torch.Tensor,

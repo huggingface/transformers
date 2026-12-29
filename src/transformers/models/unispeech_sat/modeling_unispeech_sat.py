@@ -30,7 +30,6 @@ from torch.nn import CrossEntropyLoss
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...backbone_utils import filter_output_hidden_states
 from ...integrations.accelerate import force_accelerate_hooks
 from ...integrations.deepspeed import is_deepspeed_zero3_enabled
 from ...integrations.fsdp import is_fsdp_managed_module
@@ -50,7 +49,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, get_torc
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, is_peft_available, logging
 from ...utils.generic import can_return_tuple, merge_with_config_defaults
-from ...utils.output_capturing import OutputRecorder, capture_outputs
+from ...utils.output_capturing import OutputRecorder, capture_outputs, select_hidden_states
 from .configuration_unispeech_sat import UniSpeechSatConfig
 
 
@@ -1253,7 +1252,7 @@ class UniSpeechSatForSequenceClassification(UniSpeechSatPreTrainedModel):
             param.requires_grad = False
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(lambda self: True if self.config.use_weighted_layer_sum else None)
     @auto_docstring
     def forward(
         self,
@@ -1270,9 +1269,6 @@ class UniSpeechSatForSequenceClassification(UniSpeechSatPreTrainedModel):
             To prepare the array into `input_values`, the [`AutoProcessor`] should be used for padding and conversion
             into a tensor of type `torch.Tensor`. See [`UniSpeechSatProcessor.__call__`] for details.
         """
-        if self.config.use_weighted_layer_sum:
-            kwargs["output_hidden_states"] = True
-
         outputs = self.unispeech_sat(
             input_values,
             attention_mask=attention_mask,
@@ -1345,7 +1341,7 @@ class UniSpeechSatForAudioFrameClassification(UniSpeechSatPreTrainedModel):
             param.requires_grad = False
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(lambda self: True if self.config.use_weighted_layer_sum else None)
     @auto_docstring
     def forward(
         self,
@@ -1366,9 +1362,6 @@ class UniSpeechSatForAudioFrameClassification(UniSpeechSatPreTrainedModel):
             config.num_labels - 1]`. If `config.num_labels == 1` a regression loss is computed (Mean-Square loss), If
             `config.num_labels > 1` a classification loss is computed (Cross-Entropy).
         """
-        if self.config.use_weighted_layer_sum:
-            kwargs["output_hidden_states"] = True
-
         outputs = self.unispeech_sat(
             input_values,
             attention_mask=attention_mask,
@@ -1511,7 +1504,7 @@ class UniSpeechSatForXVector(UniSpeechSatPreTrainedModel):
         return input_lengths
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(lambda self: True if self.config.use_weighted_layer_sum else None)
     @auto_docstring
     def forward(
         self,
@@ -1532,9 +1525,6 @@ class UniSpeechSatForXVector(UniSpeechSatPreTrainedModel):
             config.num_labels - 1]`. If `config.num_labels == 1` a regression loss is computed (Mean-Square loss), If
             `config.num_labels > 1` a classification loss is computed (Cross-Entropy).
         """
-        if self.config.use_weighted_layer_sum:
-            kwargs["output_hidden_states"] = True
-
         outputs = self.unispeech_sat(
             input_values,
             attention_mask=attention_mask,

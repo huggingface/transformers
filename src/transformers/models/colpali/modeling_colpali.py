@@ -20,7 +20,6 @@ from torch import nn
 
 from transformers import AutoModel
 
-from ...backbone_utils import filter_output_hidden_states
 from ...cache_utils import Cache
 from ...modeling_outputs import BaseModelOutputWithPooling, MultimodalModelOutput
 from ...modeling_utils import PreTrainedModel
@@ -106,7 +105,6 @@ class ColPaliForRetrieval(ColPaliPreTrainedModel):
 
     @can_return_tuple
     @auto_docstring
-    @filter_output_hidden_states
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,

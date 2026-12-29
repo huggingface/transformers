@@ -178,7 +178,7 @@ class BackboneTesterMixin:
             self.assertTrue(len(outputs.feature_maps) == len(backbone.channels))
             for feature_map, n_channels in zip(outputs.feature_maps, backbone.channels):
                 self.assertTrue(feature_map.shape[:2], (batch_size, n_channels))
-            self.assertIsNone(outputs.hidden_states)
+            self.assertIsNotNone(outputs.hidden_states)
             self.assertIsNone(outputs.attentions)
 
             # Test output_hidden_states=True
