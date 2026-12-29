@@ -468,6 +468,45 @@ class EmbeddingGemma2ModelTest(ModelTesterMixin, UnittestCompatMixin):
             else:
                 self.assertIsInstance(outputs, tuple, "get_image_features() must return a tuple if return_dict=False")
 
+    def test_audio_int64_mask_matches_bool_mask(self):
+        config, audio_inputs = self._audio_features_prepare_config_and_inputs()
+        model = EmbeddingGemma2Model(config).to(torch_device).eval()
+        input_features = audio_inputs["input_features"]
+        bool_mask = audio_inputs["input_features_mask"].clone()
+        batch_size = input_features.shape[0]
+        # 16 frames subsampled twice by stride 2 yields 4 audio soft tokens per sample; mask the last 4 frames -> 3 valid.
+        bool_mask[:, 12:] = False
+        int_mask = bool_mask.to(torch.long)
+
+        # Place 3 audio placeholder tokens per row so masked_scatter consumes all valid frames.
+        input_ids = torch.full((batch_size, 6), 1, dtype=torch.long, device=torch_device)
+        input_ids[:, 1:4] = config.audio_token_id
+        attention_mask = torch.ones_like(input_ids)
+
+        with torch.no_grad():
+            audio_out = model.get_audio_features(
+                input_features=input_features,
+                input_features_mask=int_mask,
+                return_dict=True,
+            )
+            bool_out = model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                input_features=input_features,
+                input_features_mask=bool_mask,
+                return_dict=True,
+            )
+            int_out = model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                input_features=input_features,
+                input_features_mask=int_mask,
+                return_dict=True,
+            )
+
+        self.assertEqual(audio_out.attention_mask.dtype, torch.bool)
+        torch.testing.assert_close(int_out.last_hidden_state, bool_out.last_hidden_state)
+
 
 @slow
 @require_torch_accelerator
