@@ -112,35 +112,28 @@ class TorchAoHfQuantizer(HfQuantizer):
             return False
 
         module, tensor_name = get_module_from_name(model, param_name)
-        _QUANTIZABLE = [torch.nn.Linear]
-        if self.quantization_config.include_input_output_embeddings:
-            _QUANTIZABLE.append(torch.nn.Embedding)
-
-        from torchao.quantization import FqnToConfig, fqn_matches_fqn_config
-
-        if isinstance(self.quantization_config.quant_type, FqnToConfig):
-            module_fqn, _ = param_name.rsplit(".", 1)
-            if (
-                fqn_matches_fqn_config(module_fqn, self.quantization_config.quant_type)
-                or fqn_matches_fqn_config(param_name, self.quantization_config.quant_type)
-                or (
-                    "_default" in self.quantization_config.quant_type.fqn_to_config
-                    and isinstance(module, tuple(_QUANTIZABLE))
-                )
-            ):
-                return True
-        elif isinstance(module, tuple(_QUANTIZABLE)) and tensor_name == "weight":
+        is_embedding = isinstance(module, torch.nn.Embedding)
+        quantizable = isinstance(module, torch.nn.Linear) or (
+            is_embedding and self.quantization_config.include_input_output_embeddings
+        )
+        if quantizable and tensor_name == "weight":
             return True
-        elif not isinstance(module, torch.nn.Embedding):
-            import torchao.quantization as torchao_quantization
 
-            # Older torchao versions only support automatic selection of Linear weights.
-            config_targets_parameter = getattr(torchao_quantization, "config_targets_parameter", None)
-            if config_targets_parameter is not None:
-                module_fqn, _, _ = param_name.rpartition(".")
-                return config_targets_parameter(module, module_fqn, tensor_name, self.quantization_config.quant_type)
+        import torchao.quantization as torchao_quantization
 
-        return isinstance(module, tuple(_QUANTIZABLE)) and tensor_name == "weight"
+        config = self.quantization_config.quant_type
+        module_fqn, _, _ = param_name.rpartition(".")
+        if isinstance(config, torchao_quantization.FqnToConfig):
+            return (
+                torchao_quantization.fqn_matches_fqn_config(module_fqn, config)
+                or torchao_quantization.fqn_matches_fqn_config(param_name, config)
+                or ("_default" in config.fqn_to_config and quantizable)
+            )
+
+        config_targets_parameter = getattr(torchao_quantization, "config_targets_parameter", None)
+        if is_embedding or config_targets_parameter is None:
+            return False
+        return config_targets_parameter(module, module_fqn, tensor_name, config)
 
     def is_serializable(self) -> bool:
         return True

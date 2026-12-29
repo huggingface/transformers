@@ -539,13 +539,12 @@ assert(correct_output_text == output_text)
 
 #### 4. MoE expert parameters
 
-With a torchao backend that supports automatic expert-parameter selection, a regular `TorchAoConfig`
-also quantizes supported MoE expert weights, such as `gate_up_proj` and `down_proj`, without manual targeting.
-Support depends on the torchao version, quantization configuration, and device; backends without this
-selection support retain the existing Linear and optional embedding selection.
+When the torchao backend provides `config_targets_parameter`, `TorchAoConfig` automatically quantizes
+the MoE expert weights it supports, such as `gate_up_proj` and `down_proj`. Otherwise, automatic
+selection covers only linear layers and optionally embeddings.
 
-Use `FqnToConfig` for per-layer overrides, as in the examples above, or `modules_to_not_convert` to exclude
-modules from quantization.
+Use `modules_to_not_convert` to exclude modules while keeping automatic selection. If you use
+`FqnToConfig`, its rules replace automatic expert selection.
 
 ## Serialization
 
