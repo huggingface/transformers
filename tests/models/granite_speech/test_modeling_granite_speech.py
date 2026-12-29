@@ -146,6 +146,172 @@ class GraniteSpeechForConditionalGenerationModelTest(ALMModelTest, UnittestCompa
     def test_sdpa_can_dispatch_on_flash(self):
         pass
 
+    def test_batched_padded_audio_matches_unbatched(self):
+        torch.manual_seed(0)
+        config = GraniteSpeechConfig(
+            encoder_config={
+                "input_dim": 16,
+                "hidden_dim": 32,
+                "num_layers": 4,
+                "num_heads": 4,
+                "context_size": 24,
+                "max_pos_emb": 64,
+                "conv_kernel_size": 5,
+                "output_dim": 8,
+                "dropout": 0.0,
+            },
+            projector_config={
+                "hidden_size": 32,
+                "encoder_hidden_size": 32,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "intermediate_size": 64,
+                "hidden_dropout_prob": 0.0,
+                "attention_probs_dropout_prob": 0.0,
+            },
+            text_config={
+                "hidden_size": 32,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "intermediate_size": 64,
+                "vocab_size": 100,
+                "pad_token_id": 0,
+            },
+            window_size=6,
+            downsample_rate=2,
+            audio_token_index=99,
+            has_lora_adapter=False,
+        )
+        model = GraniteSpeechForConditionalGeneration(config).to(torch_device).eval()
+
+        short_len, long_len = 12, 36
+        short_proj_len = short_len // config.downsample_rate
+        long_proj_len = long_len // config.downsample_rate
+
+        short_feats = torch.randn(1, short_len, 16, device=torch_device)
+        long_feats = torch.randn(1, long_len, 16, device=torch_device)
+        # Non-zero padding floor mimics GraniteSpeechFeatureExtractor._extract_mel_spectrograms
+        padded_short = torch.full((1, long_len, 16), -0.75, device=torch_device)
+        padded_short[:, :short_len, :] = short_feats
+        batch_feats = torch.cat([padded_short, long_feats], dim=0)
+
+        short_mask = torch.ones(1, short_proj_len, dtype=torch.bool, device=torch_device)
+        batch_mask = torch.zeros(2, long_proj_len, dtype=torch.bool, device=torch_device)
+        batch_mask[0, :short_proj_len] = True
+        batch_mask[1, :long_proj_len] = True
+
+        # Build left-padded text+audio prompts matching batched ASR inference
+        audio_id = config.audio_token_index
+        short_ids = torch.tensor([[1] + [audio_id] * short_proj_len + [2, 3]], dtype=torch.long, device=torch_device)
+        long_ids = torch.tensor([[1] + [audio_id] * long_proj_len + [2, 3]], dtype=torch.long, device=torch_device)
+        pad_len = long_ids.shape[1] - short_ids.shape[1]
+        short_ids_padded = torch.cat(
+            [torch.zeros((1, pad_len), dtype=torch.long, device=torch_device), short_ids], dim=1
+        )
+        batch_ids = torch.cat([short_ids_padded, long_ids], dim=0)
+
+        short_attn = torch.ones_like(short_ids)
+        batch_attn = torch.ones_like(batch_ids)
+        batch_attn[0, :pad_len] = 0
+
+        with torch.no_grad():
+            unbatched_out = model(
+                input_ids=short_ids,
+                attention_mask=short_attn,
+                input_features=short_feats,
+                input_features_mask=short_mask,
+                return_dict=True,
+            )
+            batched_out = model(
+                input_ids=batch_ids,
+                attention_mask=batch_attn,
+                input_features=batch_feats,
+                input_features_mask=batch_mask,
+                return_dict=True,
+            )
+
+        self.assertFalse(torch.isnan(batched_out.audio_outputs.last_hidden_state).any().item())
+        self.assertFalse(torch.isnan(batched_out.audio_outputs.pooler_output).any().item())
+        torch.testing.assert_close(
+            batched_out.audio_outputs.last_hidden_state[0, :short_len],
+            unbatched_out.audio_outputs.last_hidden_state[0],
+            atol=1e-5,
+            rtol=1e-5,
+        )
+        torch.testing.assert_close(
+            batched_out.audio_outputs.pooler_output[0, :short_proj_len],
+            unbatched_out.audio_outputs.pooler_output[0],
+            atol=1e-5,
+            rtol=1e-5,
+        )
+        torch.testing.assert_close(
+            batched_out.logits[0, pad_len:],
+            unbatched_out.logits[0],
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
+    def test_encoder_and_projector_partial_window_mask_matches_unbatched(self):
+        torch.manual_seed(1)
+        config = GraniteSpeechConfig(
+            encoder_config={
+                "input_dim": 16,
+                "hidden_dim": 32,
+                "num_layers": 2,
+                "num_heads": 4,
+                "context_size": 20,
+                "max_pos_emb": 64,
+                "conv_kernel_size": 5,
+                "output_dim": 8,
+                "dropout": 0.0,
+            },
+            projector_config={
+                "hidden_size": 32,
+                "encoder_hidden_size": 32,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "intermediate_size": 64,
+                "hidden_dropout_prob": 0.0,
+                "attention_probs_dropout_prob": 0.0,
+            },
+            text_config={
+                "hidden_size": 32,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "intermediate_size": 64,
+                "vocab_size": 100,
+            },
+            window_size=6,
+            downsample_rate=2,
+            audio_token_index=99,
+            has_lora_adapter=False,
+        )
+        model = GraniteSpeechModel(config).to(torch_device).eval()
+
+        # Non-multiple of window_size=6 (14 = 2*6 + 2) padded to 32
+        short_len, long_len = 14, 32
+        short_feats = torch.randn(1, short_len, 16, device=torch_device)
+        long_feats = torch.randn(1, long_len, 16, device=torch_device)
+        padded_short = torch.full((1, long_len, 16), -0.5, device=torch_device)
+        padded_short[:, :short_len, :] = short_feats
+        batch_feats = torch.cat([padded_short, long_feats], dim=0)
+
+        frame_mask = torch.zeros(2, long_len, dtype=torch.bool, device=torch_device)
+        frame_mask[0, :short_len] = True
+        frame_mask[1, :long_len] = True
+
+        with torch.no_grad():
+            enc_unbatched = model.encoder(short_feats, return_dict=True).last_hidden_state
+            proj_unbatched = model.projector(enc_unbatched)
+
+            enc_batched = model.encoder(batch_feats, attention_mask=frame_mask, return_dict=True).last_hidden_state
+            proj_batched = model.projector(enc_batched, attention_mask=frame_mask)
+
+        torch.testing.assert_close(enc_batched[0, :short_len], enc_unbatched[0], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(proj_batched[0, : proj_unbatched.shape[1]], proj_unbatched[0], atol=1e-5, rtol=1e-5)
+
 
 class GraniteSpeechForConditionalGenerationIntegrationTest(unittest.TestCase):
     def setUp(self):

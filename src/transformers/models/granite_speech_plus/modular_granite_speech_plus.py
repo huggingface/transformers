@@ -133,6 +133,7 @@ class GraniteSpeechPlusCTCEncoder(GraniteSpeechCTCEncoder):
     def forward(
         self,
         hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPooling:
         hidden_states = self.input_linear(hidden_states)
@@ -143,7 +144,7 @@ class GraniteSpeechPlusCTCEncoder(GraniteSpeechCTCEncoder):
             exported_hidden_states.append(hidden_states)
 
         for idx, layer in enumerate(self.layers, start=1):
-            hidden_states = layer(hidden_states, attention_dists=self.attention_dists)
+            hidden_states = layer(hidden_states, attention_dists=self.attention_dists, attention_mask=attention_mask)
 
             if idx in cat_layers:
                 exported_hidden_states.append(hidden_states)

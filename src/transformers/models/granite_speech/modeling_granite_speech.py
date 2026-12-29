@@ -87,8 +87,12 @@ class GraniteSpeechEncoderProjector(nn.Module):
         self.qformer = AutoModel.from_config(config.projector_config)
         self.linear = nn.Linear(config.projector_config.hidden_size, config.text_config.hidden_size)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
         batch_size, seq_len, dim = hidden_states.size()
+        if attention_mask is not None:
+            hidden_states = hidden_states * attention_mask.to(
+                device=hidden_states.device, dtype=hidden_states.dtype
+            ).unsqueeze(-1)
         nblocks = math.ceil(seq_len / self.window_size)
         pad = nblocks * self.window_size - seq_len
         hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad), "constant", 0)
@@ -151,7 +155,12 @@ class GraniteSpeechConformerAttention(nn.Module):
         if self.context_size <= 0 or self.context_size > self.max_pos_emb:
             raise ValueError("Context size is either less than 0 or exceeds the max_pos_emb")
 
-    def forward(self, hidden_states: torch.Tensor, attention_dists: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_dists: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         hidden_states = self.pre_norm(hidden_states)
         bsz, num_features, _ = hidden_states.shape
 
@@ -178,7 +187,16 @@ class GraniteSpeechConformerAttention(nn.Module):
         # TODO (@avihu111) find a fast alternative to einsum
         pos_attn = torch.einsum("b h c d, c r d -> b h c r", query_states, rel_pos_emb) * self.scale
 
-        if remainder > 0:
+        if attention_mask is not None:
+            block_mask = attention_mask.to(device=hidden_states.device, dtype=torch.bool)
+            if remainder > 0:
+                block_mask = F.pad(block_mask, (0, self.context_size - remainder), value=False)
+            block_mask = block_mask.reshape(flat_bsz, self.context_size)
+            # Only mask padded keys in blocks with at least one valid frame so all-padded blocks stay finite
+            key_mask = (~block_mask) & block_mask.any(dim=-1, keepdim=True)
+            mask_value = -torch.finfo(pos_attn.dtype).max
+            pos_attn = pos_attn.masked_fill(key_mask[:, None, None, :], mask_value)
+        elif remainder > 0:
             # masked attention in the extended block
             mask = torch.ones(self.context_size, self.context_size, dtype=bool, device=hidden_states.device)
             mask[:remainder, :remainder] = 0
@@ -206,7 +224,11 @@ class GraniteSpeechConformerDepthWiseConv1d(nn.Module):
 
         self.conv = nn.Conv1d(chan_in, chan_out, kernel_size, groups=chan_in, bias=False)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+        if attention_mask is not None:
+            hidden_states = hidden_states * attention_mask.to(
+                device=hidden_states.device, dtype=hidden_states.dtype
+            ).unsqueeze(1)
         hidden_states = F.pad(hidden_states, self.padding)
         return self.conv(hidden_states)
 
@@ -231,11 +253,11 @@ class GraniteSpeechConformerConvModule(nn.Module):
         self.down_conv = nn.Conv1d(inner_dim, config.hidden_dim, 1)
         self.dropout = nn.Dropout(config.dropout)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
         hidden_states = self.norm(hidden_states)
         hidden_states = self.up_conv(hidden_states.permute(0, 2, 1))
         hidden_states = self.glu(hidden_states)
-        hidden_states = self.depth_conv(hidden_states)
+        hidden_states = self.depth_conv(hidden_states, attention_mask=attention_mask)
         hidden_states = self.silu(self.batch_norm(hidden_states))
         hidden_states = self.down_conv(hidden_states).permute(0, 2, 1)
         hidden_states = self.dropout(hidden_states)
@@ -253,10 +275,17 @@ class GraniteSpeechConformerBlock(nn.Module):
         self.ff2 = GraniteSpeechConformerFeedForward(config)
         self.post_norm = nn.LayerNorm(config.hidden_dim)
 
-    def forward(self, hidden_states: torch.Tensor, attention_dists: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_dists: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         hidden_states = 0.5 * self.ff1(hidden_states) + hidden_states
-        hidden_states = self.attn(hidden_states, attention_dists=attention_dists) + hidden_states
-        hidden_states = self.conv(hidden_states) + hidden_states
+        hidden_states = (
+            self.attn(hidden_states, attention_dists=attention_dists, attention_mask=attention_mask) + hidden_states
+        )
+        hidden_states = self.conv(hidden_states, attention_mask=attention_mask) + hidden_states
         hidden_states = 0.5 * self.ff2(hidden_states) + hidden_states
         hidden_states = self.post_norm(hidden_states)
         return hidden_states
@@ -312,11 +341,14 @@ class GraniteSpeechCTCEncoder(GraniteSpeechPreTrainedModel):
     @merge_with_config_defaults
     @capture_outputs
     def forward(
-        self, hidden_states: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
         hidden_states = self.input_linear(hidden_states)
         for idx, layer in enumerate(self.layers, start=1):
-            hidden_states = layer(hidden_states, attention_dists=self.attention_dists)
+            hidden_states = layer(hidden_states, attention_dists=self.attention_dists, attention_mask=attention_mask)
 
             if idx == self.num_layers // 2:
                 hidden_states_mid = hidden_states.clone()
@@ -340,13 +372,51 @@ class GraniteSpeechModel(GraniteSpeechPreTrainedModel):
         self.language_model = AutoModel.from_config(config.text_config)
         self.post_init()
 
+    def _get_encoder_attention_mask(
+        self, input_features: torch.Tensor, input_features_mask: torch.Tensor
+    ) -> torch.Tensor:
+        seq_len = input_features.shape[1]
+        mask = input_features_mask.to(device=input_features.device, dtype=torch.bool)
+        if self.config.window_size % self.config.downsample_rate == 0:
+            encoder_attention_mask = mask.repeat_interleave(self.config.downsample_rate, dim=1)
+        else:
+            num_queries = self.config.window_size // self.config.downsample_rate
+            block_mask = mask.view(input_features.shape[0], -1, num_queries).any(dim=-1)
+            encoder_attention_mask = block_mask.repeat_interleave(self.config.window_size, dim=1)
+        if encoder_attention_mask.shape[1] < seq_len:
+            encoder_attention_mask = F.pad(
+                encoder_attention_mask, (0, seq_len - encoder_attention_mask.shape[1]), value=False
+            )
+        return encoder_attention_mask[:, :seq_len]
+
     @can_return_tuple
     @auto_docstring
     def get_audio_features(
-        self, input_features: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
+        self,
+        input_features: torch.Tensor,
+        input_features_mask: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
-        audio_outputs = self.encoder(input_features, return_dict=True, **kwargs)
-        projected_embeds = self.projector(audio_outputs.last_hidden_state)
+        r"""
+        input_features_mask (`torch.Tensor`, *optional*):
+            Mask indicating valid projected audio features of shape `(batch_size, projected_seq_len)`.
+            When provided, it is upsampled to encoder frame resolution and propagated to both the
+            Conformer encoder and the Q-Former projector so padded frames do not leak into valid frames.
+        """
+        encoder_attention_mask = None
+        if input_features_mask is not None:
+            encoder_attention_mask = self._get_encoder_attention_mask(input_features, input_features_mask)
+
+        audio_outputs = self.encoder(
+            input_features,
+            attention_mask=encoder_attention_mask,
+            return_dict=True,
+            **kwargs,
+        )
+        projected_embeds = self.projector(
+            audio_outputs.last_hidden_state,
+            attention_mask=encoder_attention_mask,
+        )
         audio_outputs.pooler_output = projected_embeds
 
         return audio_outputs
@@ -446,7 +516,11 @@ class GraniteSpeechModel(GraniteSpeechPreTrainedModel):
             if input_features.dtype != self.dtype:
                 input_features = input_features.to(self.dtype)
             # Get the audio features from the encoder / projector
-            audio_outputs = self.get_audio_features(input_features, return_dict=True)
+            audio_outputs = self.get_audio_features(
+                input_features,
+                input_features_mask=input_features_mask,
+                return_dict=True,
+            )
 
             # Merge the audio features into the LLM embeddings
             inputs_embeds = self.get_merged_audio_embeddings(
