@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from huggingface_hub.utils import httpx
 
 from transformers.utils.network_logging import (
+    NetworkDebugPlugin,
     _clear_network_debug_report,
     _disable_network_debug_report,
     _enable_network_debug_report,
@@ -80,3 +81,15 @@ class NetworkLoggingTester(unittest.TestCase):
         self.assertIn("Network debug report", summary)
         self.assertIn("Slowest requests:", summary)
         self.assertIn("/slow", summary)
+
+
+class NetworkDebugPluginRegistrationTester(unittest.TestCase):
+    def test_plugin_registers_without_pytest_xdist(self):
+        # `pytest_configure_node` is an xdist-only hook. A plugin manager that knows only pytest's own
+        # hookspecs (what you get when xdist is not installed, or with `-p no:xdist`) rejects the plugin
+        # unless the hook is marked optional, and pytest then dies with PluginValidationError.
+        from _pytest.config import PytestPluginManager
+
+        plugin_manager = PytestPluginManager()
+        plugin_manager.register(NetworkDebugPlugin(), "network-debug-plugin")
+        plugin_manager.check_pending()
