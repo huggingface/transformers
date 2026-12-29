@@ -100,9 +100,10 @@ There are a few preprocessing steps particular to question answering tasks you s
 
 1. Some examples in a dataset may have a very long `context` that exceeds the maximum input length of the model. To deal with longer sequences, truncate only the `context` by setting `truncation="only_second"`.
 2. Next, map the start and end positions of the answer to the original `context` by setting
-   `return_offset_mapping=True`.
+   `return_offsets_mapping=True`.
 3. With the mapping in hand, now you can find the start and end tokens of the answer. Use the [`~tokenizers.Encoding.sequence_ids`] method to
    find which part of the offset corresponds to the `question` and which corresponds to the `context`.
+   If truncation removes any part of the answer, set both positions to 0 (the `[CLS]` token).
 
 Here is how you can create a function to truncate and map the start and end tokens of the `answer` to the `context`:
 
@@ -139,7 +140,7 @@ Here is how you can create a function to truncate and map the start and end toke
 ...         context_end = idx - 1
 
 ...         # If the answer is not fully inside the context, label it (0, 0)
-...         if offset[context_start][0] > end_char or offset[context_end][1] < start_char:
+...         if offset[context_start][0] > start_char or offset[context_end][1] < end_char:
 ...             start_positions.append(0)
 ...             end_positions.append(0)
 ...         else:
