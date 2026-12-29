@@ -386,6 +386,7 @@ class RepetitionPenaltyLogitsProcessor(LogitsProcessor):
             input_ids = input_ids.masked_fill(positions[None, :] < self.prompt_ignore_length[:, None], vocab_size)
 
         if scores.dim() == 3:
+            input_ids = input_ids.clamp(max=vocab_size)
             if self.logits_indices is not None and self.cu_seq_lens_q is not None:
                 last_positions = self.logits_indices
                 last_scores = scores[0, last_positions, :]

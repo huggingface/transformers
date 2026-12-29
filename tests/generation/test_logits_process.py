@@ -273,6 +273,41 @@ class LogitsProcessorTest(unittest.TestCase):
         # processor should not change logits in-place
         self.assertFalse(torch.all(scores == processed_scores))
 
+    def test_repetition_penalty_3d_out_of_vocab(self):
+        vocab_size = 8
+        rep_penalty_proc = RepetitionPenaltyLogitsProcessor(penalty=2.0)
+
+        # Standard 3D path with 2D input_ids containing token IDs >= vocab_size
+        scores = torch.ones((2, 2, vocab_size), device=torch_device, dtype=torch.float)
+        scores[0, -1, 1] = -2.0
+        scores[1, -1, 3] = 4.0
+        input_ids = torch.tensor([[1, vocab_size + 5], [3, vocab_size]], device=torch_device, dtype=torch.long)
+        processed = rep_penalty_proc(input_ids, scores)
+        self.assertAlmostEqual(processed[0, -1, 1].item(), -4.0)
+        self.assertAlmostEqual(processed[1, -1, 3].item(), 2.0)
+        self.assertAlmostEqual(processed[0, -1, 0].item(), 1.0)
+
+        # Standard 3D path with 1D input_ids containing out-of-vocab token ID
+        scores_1d = torch.ones((1, 2, vocab_size), device=torch_device, dtype=torch.float)
+        scores_1d[0, -1, 2] = 4.0
+        input_ids_1d = torch.tensor([2, vocab_size + 3], device=torch_device, dtype=torch.long)
+        processed_1d = rep_penalty_proc(input_ids_1d, scores_1d)
+        self.assertAlmostEqual(processed_1d[0, -1, 2].item(), 2.0)
+        self.assertAlmostEqual(processed_1d[0, -1, 0].item(), 1.0)
+
+        # Continuous-batching 3D path with out-of-vocab token IDs
+        cb_proc = RepetitionPenaltyLogitsProcessor(penalty=2.0)
+        cb_proc.logits_indices = torch.tensor([1, 3], device=torch_device, dtype=torch.long)
+        cb_proc.cu_seq_lens_q = torch.tensor([0, 2, 4], device=torch_device, dtype=torch.long)
+        cb_scores = torch.ones((1, 4, vocab_size), device=torch_device, dtype=torch.float)
+        cb_scores[0, 1, 1] = -2.0
+        cb_scores[0, 3, 4] = 4.0
+        cb_input_ids = torch.tensor([1, vocab_size + 5, 4, vocab_size], device=torch_device, dtype=torch.long)
+        cb_processed = cb_proc(cb_input_ids, cb_scores)
+        self.assertAlmostEqual(cb_processed[0, 1, 1].item(), -4.0)
+        self.assertAlmostEqual(cb_processed[0, 3, 4].item(), 2.0)
+        self.assertAlmostEqual(cb_processed[0, 1, 0].item(), 1.0)
+
     def test_encoder_repetition_penalty_dist_process(self):
         input_ids = torch.tensor([[0, 1], [5, 0]], device=torch_device, dtype=torch.long)
         vocab_size = 10
