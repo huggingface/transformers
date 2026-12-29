@@ -107,30 +107,30 @@ class TorchAoHfQuantizer(HfQuantizer):
             self.set_metadata(checkpoint_files)
 
     def param_needs_quantization(self, model: "PreTrainedModel", param_name: str, **kwargs) -> bool:
-        # check if the param_name is not in self.modules_to_not_convert
+        from torchao import quantization
+
         if not should_convert_module(param_name, self.modules_to_not_convert):
             return False
 
         module, tensor_name = get_module_from_name(model, param_name)
         is_embedding = isinstance(module, torch.nn.Embedding)
-        quantizable = isinstance(module, torch.nn.Linear) or (
+        is_default_target = isinstance(module, torch.nn.Linear) or (
             is_embedding and self.quantization_config.include_input_output_embeddings
         )
-        if quantizable and tensor_name == "weight":
+        if is_default_target and tensor_name == "weight":
             return True
-
-        import torchao.quantization as torchao_quantization
 
         config = self.quantization_config.quant_type
         module_fqn, _, _ = param_name.rpartition(".")
-        if isinstance(config, torchao_quantization.FqnToConfig):
+        if isinstance(config, quantization.FqnToConfig):
             return (
-                torchao_quantization.fqn_matches_fqn_config(module_fqn, config)
-                or torchao_quantization.fqn_matches_fqn_config(param_name, config)
-                or ("_default" in config.fqn_to_config and quantizable)
+                quantization.fqn_matches_fqn_config(module_fqn, config)
+                or quantization.fqn_matches_fqn_config(param_name, config)
+                or ("_default" in config.fqn_to_config and is_default_target)
             )
 
-        config_targets_parameter = getattr(torchao_quantization, "config_targets_parameter", None)
+        # Backends can opt in additional parameters, such as fused MoE projections.
+        config_targets_parameter = getattr(quantization, "config_targets_parameter", None)
         if is_embedding or config_targets_parameter is None:
             return False
         return config_targets_parameter(module, module_fqn, tensor_name, config)

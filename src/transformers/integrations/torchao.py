@@ -65,29 +65,32 @@ class TorchAoQuantize(ConversionOps):
                     return value
         return rules.get("_default")
 
-    def _quantize(self, module, config, *, parameter_name: str | None = None, filter_fn=None):
-        """Temporarily move CPU-offloaded weights to the accelerator for packing."""
-        from torchao.quantization import quantize_
+    @staticmethod
+    def _move_to_device(module: torch.nn.Module, device, parameter_name: str | None):
+        if parameter_name is None:
+            module.to(device)
+            return
 
-        def move_to(device):
-            if parameter_name is None:
-                module.to(device)
-            else:
-                # Siblings may still be on meta or already quantized and offloaded.
-                param = module._parameters[parameter_name]
-                module._parameters[parameter_name] = torch.nn.Parameter(
-                    param.to(device), requires_grad=param.requires_grad
-                )
+        # Other expert projections may still be on meta or already quantized and offloaded.
+        param = module.get_parameter(parameter_name)
+        module._parameters[parameter_name] = torch.nn.Parameter(param.to(device), requires_grad=param.requires_grad)
 
-        param = module._parameters[parameter_name] if parameter_name is not None else next(module.parameters())
+    def _quantize(self, module: torch.nn.Module, config, *, parameter_name: str | None = None, filter_fn=None):
+        """Pack a module or one named parameter, using the accelerator for CPU-offloaded weights."""
+        from torchao.quantization import FqnToConfig, quantize_
+
+        if parameter_name is None:
+            param = module.weight
+        else:
+            param = module.get_parameter(parameter_name)
+            config = FqnToConfig({parameter_name: config})
+
         offload = self.hf_quantizer.offload_to_cpu and param.device.type == "cpu"
         if offload:
-            move_to(get_current_accelerator() or "cuda")
+            self._move_to_device(module, get_current_accelerator() or "cuda", parameter_name)
         quantize_(module, config, filter_fn=filter_fn)
         if offload:
-            move_to("cpu")
-        # TP must use local tensors because this quantization path does not support DTensor inputs or weights.
-        module._hf_quantized_needs_local_tp = True
+            self._move_to_device(module, "cpu", parameter_name)
 
     def convert(
         self,
@@ -97,6 +100,7 @@ class TorchAoQuantize(ConversionOps):
         missing_keys=None,
         **kwargs,
     ) -> dict[str, torch.Tensor]:
+        """Torchao replaces weights in place, so install the checkpoint tensor before quantizing it."""
         from torchao.quantization import FqnToConfig
 
         value = next(iter(input_dict.values()))
@@ -117,28 +121,28 @@ class TorchAoQuantize(ConversionOps):
             if config is None:
                 return {full_layer_name: value}
 
-        # Backend-selected parameters can be named "weight" even on a non-Linear module.
-        use_module_config = explicit_fqn or isinstance(module, (torch.nn.Linear, torch.nn.Embedding))
-        if tensor_name != "weight" or not use_module_config:
-            self._quantize(module, FqnToConfig({tensor_name: config}), parameter_name=tensor_name)
-            # Missing siblings still need initialization after checkpoint loading.
-            module._parameters[tensor_name]._is_hf_initialized = True
-            missing_keys.discard(full_layer_name)
-            return {}
-
         result = {}
-        if untie_embeddings:
-            result["lm_head.weight"] = module.weight.clone()
-
-        if explicit_fqn:
-            self._quantize(module, config, filter_fn=lambda x, fqn: True)
+        # A backend-selected router parameter can also be called "weight".
+        is_module_weight = tensor_name == "weight" and (
+            explicit_fqn or isinstance(module, (torch.nn.Linear, torch.nn.Embedding))
+        )
+        if is_module_weight:
+            if untie_embeddings:
+                result["lm_head.weight"] = module.weight.clone()
+            # An explicit match overrides torchao's default Linear filter.
+            filter_fn = (lambda module, fqn: True) if explicit_fqn else None
+            self._quantize(module, config, filter_fn=filter_fn)
+            module._is_hf_initialized = True
+            for param in module.parameters(recurse=False):
+                param._is_hf_initialized = True
         else:
-            self._quantize(module, config)
+            self._quantize(module, config, parameter_name=tensor_name)
+            # Missing siblings still need initialization after checkpoint loading.
+            module.get_parameter(tensor_name)._is_hf_initialized = True
+
+        # Torchao quantization requires local tensors for tensor parallelism.
+        module._hf_quantized_needs_local_tp = True
         missing_keys.discard(full_layer_name)
-        module._is_hf_initialized = True
-        # Some models initialize weights directly (e.g. module.o_proj.weight).
-        for param in module.parameters(recurse=False):
-            param._is_hf_initialized = True
         return result
 
 

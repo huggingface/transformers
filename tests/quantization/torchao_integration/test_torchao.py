@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 from parameterized import parameterized
 
-from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen3MoeConfig, TorchAoConfig
+from transformers import AutoModelForCausalLM, AutoTokenizer, TorchAoConfig
 from transformers.testing_utils import (
     Expectations,
     backend_empty_cache,
@@ -36,10 +36,7 @@ from transformers.utils import is_torch_available, is_torchao_available
 if is_torch_available():
     import torch
 
-    from transformers.quantizers.quantizer_torchao import TorchAoHfQuantizer
-
 if is_torchao_available():
-    import torchao.quantization as torchao_quantization
     from torchao.prototype.mx_formats import NVFP4DynamicActivationNVFP4WeightConfig
     from torchao.quantization import (
         Float8DynamicActivationFloat8WeightConfig,
@@ -92,164 +89,14 @@ class TorchAoConfigTest(unittest.TestCase):
 
 
 @require_torchao
-class TorchAoParameterTargetingTest(unittest.TestCase):
-    def setUp(self):
-        self.model = torch.nn.Module()
-        self.model.linear = torch.nn.Linear(32, 64, device="meta")
-        self.model.embed_tokens = torch.nn.Embedding(64, 32, device="meta")
-        self.model.experts = torch.nn.Module()
-        self.model.experts.gate_up_proj = torch.nn.Parameter(torch.empty(2, 64, 32, device="meta"))
-        self.model.experts.down_proj = torch.nn.Parameter(torch.empty(2, 32, 64, device="meta"))
-        self.config = Int8WeightOnlyConfig(set_inductor_config=False)
-        self.quantizer = TorchAoHfQuantizer(TorchAoConfig(self.config), pre_quantized=False)
-        self.quantizer.modules_to_not_convert = []
-        self.quantizer.validate_environment()
-
-    @parameterized.expand([(False,), (True,)])
-    def test_parameter_selection(self, include_embeddings):
-        self.quantizer.quantization_config.include_input_output_embeddings = include_embeddings
-        select = self.quantizer.param_needs_quantization
-        with patch.object(torchao_quantization, "config_targets_parameter", None, create=True):
-            self.assertTrue(select(self.model, "linear.weight"))
-            self.assertFalse(select(self.model, "linear.bias"))
-            self.assertEqual(select(self.model, "embed_tokens.weight"), include_embeddings)
-            self.assertFalse(select(self.model, "experts.gate_up_proj"))
-
-        with patch.object(torchao_quantization, "config_targets_parameter", create=True) as backend:
-            self.quantizer.modules_to_not_convert = ["experts.down_proj"]
-            self.assertFalse(select(self.model, "experts.down_proj"))
-            self.assertTrue(select(self.model, "linear.weight"))
-            self.assertEqual(select(self.model, "embed_tokens.weight"), include_embeddings)
-            backend.assert_not_called()
-
-            backend.return_value = True
-            self.assertTrue(select(self.model, "experts.gate_up_proj"))
-            backend.assert_called_once_with(self.model.experts, "experts", "gate_up_proj", self.config)
-            backend.return_value = False
-            self.assertFalse(select(self.model, "experts.gate_up_proj"))
-            backend.side_effect = ValueError("invalid config")
-            with self.assertRaisesRegex(ValueError, "invalid config"):
-                select(self.model, "experts.gate_up_proj")
-
-    def test_explicit_fqn_skips_backend_selection(self):
-        self.quantizer.quantization_config.quant_type = FqnToConfig({r"re:experts\.gate_up_proj": self.config})
-        with patch.object(torchao_quantization, "config_targets_parameter", create=True) as backend:
-            self.assertTrue(self.quantizer.param_needs_quantization(self.model, "experts.gate_up_proj"))
-            self.assertFalse(self.quantizer.param_needs_quantization(self.model, "experts.down_proj"))
-            backend.assert_not_called()
-
-    @parameterized.expand([("gate_up_proj",), ("weight",)])
-    def test_only_selected_parameter_is_initialized(self, name):
-        experts = self.model.experts
-        if name == "weight":
-            experts.weight = torch.nn.Parameter(torch.empty_like(experts.gate_up_proj))
-        key = f"experts.{name}"
-        missing_keys = {key, "experts.down_proj"}
-        with patch.object(torchao_quantization, "config_targets_parameter", return_value=True, create=True):
-            self.assertTrue(self.quantizer.param_needs_quantization(self.model, key))
-            result = self.quantizer.get_quantize_ops().convert(
-                {name: [torch.randn(2, 64, 32)]}, model=self.model, full_layer_name=key, missing_keys=missing_keys
-            )
-        self.assertEqual(result, {})
-        self.assertEqual(missing_keys, {"experts.down_proj"})
-        self.assertIsInstance(getattr(experts, name), TorchAOBaseTensor)
-        self.assertTrue(getattr(experts, name)._is_hf_initialized)
-        self.assertTrue(experts._hf_quantized_needs_local_tp)
-        self.assertTrue(experts.down_proj.is_meta)
-        self.assertFalse(getattr(experts.down_proj, "_is_hf_initialized", False))
-        self.assertFalse(getattr(experts, "_is_hf_initialized", False))
-
-    @parameterized.expand([(False, False), (False, True), (True, False), (True, True)])
-    @require_torch_accelerator
-    def test_cpu_offload_preserves_siblings(self, explicit_fqn, reverse_order):
-        if explicit_fqn:
-            self.quantizer.quantization_config.quant_type = FqnToConfig({r"re:experts\..*": self.config})
-        self.quantizer.offload_to_cpu = True
-        experts = self.model.experts
-        names = ["gate_up_proj", "down_proj"]
-        if reverse_order:
-            names.reverse()
-        missing_keys = {f"experts.{name}" for name in names}
-        quantize = torchao_quantization.quantize_
-
-        for name, other in zip(names, reversed(names)):
-            sibling = getattr(experts, other)
-
-            def check_device(module, config, **kwargs):
-                self.assertEqual(getattr(module, name).device.type, torch_device)
-                self.assertIs(getattr(module, other), sibling)
-                return quantize(module, config, **kwargs)
-
-            with patch.object(torchao_quantization, "quantize_", side_effect=check_device):
-                self.quantizer.get_quantize_ops().convert(
-                    {name: torch.randn(getattr(experts, name).shape)},
-                    model=self.model,
-                    full_layer_name=f"experts.{name}",
-                    missing_keys=missing_keys,
-                )
-            self.assertIsInstance(getattr(experts, name), TorchAOBaseTensor)
-            self.assertEqual(getattr(experts, name).device.type, "cpu")
-            self.assertIs(getattr(experts, other), sibling)
-        self.assertFalse(missing_keys)
-
-    @parameterized.expand([("stock",), ("automatic",)])
-    def test_moe_from_pretrained(self, backend):
-        config = Qwen3MoeConfig(
-            vocab_size=128,
-            hidden_size=128,
-            intermediate_size=256,
-            moe_intermediate_size=128,
-            num_hidden_layers=1,
-            num_attention_heads=4,
-            num_key_value_heads=4,
-            num_experts=2,
-            num_experts_per_tok=1,
-        )
-        model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
-        device = torch_device if torch_device in ("cuda", "xpu") else "cpu"
-
-        def select_experts(module, fqn, name, config):
-            return fqn.endswith(".experts") and name in ("gate_up_proj", "down_proj")
-
-        quant_type = self.config
-        selector = select_experts
-        if backend == "stock":
-            selector = getattr(torchao_quantization, "config_targets_parameter", None)
-            if device == "xpu":
-                quant_type = Int4WeightOnlyConfig(
-                    int4_packing_format="plain_int32", group_size=32, set_inductor_config=False
-                )
-
-        experts = model.model.layers[0].mlp.experts
-        with tempfile.TemporaryDirectory() as checkpoint:
-            model.save_pretrained(checkpoint)
-            with patch.object(torchao_quantization, "config_targets_parameter", selector, create=True):
-                model = AutoModelForCausalLM.from_pretrained(
-                    checkpoint,
-                    quantization_config=TorchAoConfig(quant_type),
-                    dtype=torch.bfloat16,
-                    device_map=device,
-                    attn_implementation="eager",
-                    experts_implementation="eager",
-                )
-        layer = model.model.layers[0]
-        self.assertIsInstance(layer.self_attn.q_proj.weight, TorchAOBaseTensor)
-        for name in ("gate_up_proj", "down_proj"):
-            expected = selector is not None and selector(experts, "model.layers.0.mlp.experts", name, quant_type)
-            self.assertEqual(isinstance(getattr(layer.mlp.experts, name), TorchAOBaseTensor), expected)
-        with torch.no_grad():
-            logits = model(torch.tensor([[1, 2, 3]], device=device)).logits
-        self.assertEqual(logits.shape, (1, 3, 128))
-        self.assertTrue(torch.isfinite(logits).all())
-
-
-@require_torchao
 @slow
 class TorchAoTestBase:
     """Base mixin with all torchao test methods. Not a TestCase — subclass with unittest.TestCase to run."""
 
     input_text = "What are we having for dinner?"
     model_name = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+    moe_model_name = "hf-internal-testing/tiny-random-MixtralForCausalLM"
+    moe_expected_output = "What are we having for dinner?刷 he"
     device = None  # must be set by subclass
 
     def tearDown(self):
@@ -579,6 +426,77 @@ class TorchAoTestBase:
         )
         self.assertTrue(isinstance(quantized_model.model.layers[1].self_attn.q_proj.weight, TorchAOBaseTensor))
 
+    def test_int8wo_moe_quant(self):
+        """Quantize expert projections and router weights selected by torchao."""
+        config = Int8WeightOnlyConfig(set_inductor_config=False)
+        quant_config = TorchAoConfig(config, modules_to_not_convert=["model.layers.1.mlp.experts", "lm_head"])
+
+        def select_moe_parameters(module, fqn, name, config):
+            return fqn.endswith((".mlp.experts", ".mlp.gate"))
+
+        with patch("torchao.quantization.config_targets_parameter", select_moe_parameters, create=True):
+            quantized_model = AutoModelForCausalLM.from_pretrained(
+                self.moe_model_name,
+                device_map=self.device,
+                dtype=torch.bfloat16,
+                quantization_config=quant_config,
+                experts_implementation="eager",
+            )
+
+        layer = quantized_model.model.layers[0]
+        self.assertIsInstance(layer.self_attn.q_proj.weight, TorchAOBaseTensor)
+        self.assertIsInstance(layer.mlp.gate.weight, TorchAOBaseTensor)
+        self.assertIsInstance(layer.mlp.experts.gate_up_proj, TorchAOBaseTensor)
+        self.assertIsInstance(layer.mlp.experts.down_proj, TorchAOBaseTensor)
+        self.assertNotIsInstance(quantized_model.model.layers[1].mlp.experts.down_proj, TorchAOBaseTensor)
+
+        tokenizer = AutoTokenizer.from_pretrained(self.moe_model_name)
+        input_ids = tokenizer(self.input_text, return_tensors="pt").to(self.device)
+        output = quantized_model.generate(**input_ids, max_new_tokens=2)
+        self.assertEqual(tokenizer.decode(output[0], skip_special_tokens=True), self.moe_expected_output)
+
+    def test_int8wo_moe_without_backend_support(self):
+        """Older torchao versions only select linear weights by default."""
+        config = Int8WeightOnlyConfig(set_inductor_config=False)
+        quant_config = TorchAoConfig(config)
+        with patch("torchao.quantization.config_targets_parameter", None, create=True):
+            quantized_model = AutoModelForCausalLM.from_pretrained(
+                self.moe_model_name,
+                device_map=self.device,
+                dtype=torch.bfloat16,
+                quantization_config=quant_config,
+            )
+
+        layer = quantized_model.model.layers[0]
+        self.assertIsInstance(layer.self_attn.q_proj.weight, TorchAOBaseTensor)
+        self.assertNotIsInstance(layer.mlp.experts.gate_up_proj, TorchAOBaseTensor)
+        self.assertNotIsInstance(layer.mlp.experts.down_proj, TorchAOBaseTensor)
+        self.assertNotIsInstance(quantized_model.model.embed_tokens.weight, TorchAOBaseTensor)
+
+    def test_fqn_to_config_missing_expert_weight(self):
+        """Quantizing one projection must not skip initialization of a missing projection."""
+        model = AutoModelForCausalLM.from_pretrained(self.moe_model_name, dtype=torch.bfloat16)
+        # Use a distinct initialization scale so the checkpoint values cannot pass the check.
+        model.config.initializer_range = 0.1
+        state_dict = model.state_dict()
+        del state_dict["model.layers.0.mlp.experts.down_proj"]
+
+        config = FqnToConfig({r"re:.*\.experts\.gate_up_proj": Int8WeightOnlyConfig(set_inductor_config=False)})
+        quant_config = TorchAoConfig(config)
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            model.save_pretrained(tmpdirname, state_dict=state_dict)
+            quantized_model = AutoModelForCausalLM.from_pretrained(
+                tmpdirname,
+                device_map=self.device,
+                dtype=torch.bfloat16,
+                quantization_config=quant_config,
+            )
+
+        experts = quantized_model.model.layers[0].mlp.experts
+        self.assertIsInstance(experts.gate_up_proj, TorchAOBaseTensor)
+        self.assertNotIsInstance(quantized_model.model.layers[1].mlp.experts.down_proj, TorchAOBaseTensor)
+        self.assertAlmostEqual(experts.down_proj.float().std().item(), model.config.initializer_range, delta=0.01)
+
     def test_compute_module_sizes(self):
         r"""
         Test if we compute the right module sizes needed to generate the device map.
@@ -642,6 +560,36 @@ class TorchAoCPUTest(TorchAoTestBase, unittest.TestCase):
 @require_torch_accelerator
 class TorchAoAcceleratorTest(TorchAoTestBase, unittest.TestCase):
     device = torch_device
+
+    def test_int8wo_moe_offload(self):
+        """Load both expert projections of the second layer with CPU offload."""
+        device_map_offload = {
+            "model.embed_tokens": self.device,
+            "model.layers.0": self.device,
+            "model.layers.1": "cpu",
+            "model.norm": self.device,
+            "model.rotary_emb": self.device,
+            "lm_head": self.device,
+        }
+        expert_config = Int8WeightOnlyConfig(set_inductor_config=False)
+        config = FqnToConfig({r"re:.*\.experts\.(gate_up_proj|down_proj)": expert_config})
+        quant_config = TorchAoConfig(config)
+        quantized_model = AutoModelForCausalLM.from_pretrained(
+            self.moe_model_name,
+            dtype=torch.bfloat16,
+            device_map=device_map_offload,
+            quantization_config=quant_config,
+            experts_implementation="eager",
+        )
+
+        experts = quantized_model.model.layers[1].mlp.experts
+        self.assertIsInstance(experts.gate_up_proj, TorchAOBaseTensor)
+        self.assertIsInstance(experts.down_proj, TorchAOBaseTensor)
+
+        tokenizer = AutoTokenizer.from_pretrained(self.moe_model_name)
+        input_ids = tokenizer(self.input_text, return_tensors="pt").to(self.device)
+        output = quantized_model.generate(**input_ids, max_new_tokens=2)
+        self.assertEqual(tokenizer.decode(output[0], skip_special_tokens=True), self.moe_expected_output)
 
     def test_int4wo_offload(self):
         """
