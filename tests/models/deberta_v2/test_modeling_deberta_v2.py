@@ -25,6 +25,7 @@ from ...unittest_compat import UnittestCompatMixin
 
 if is_torch_available():
     import torch
+    from torch import nn
 
     from transformers import (
         DebertaV2ForMaskedLM,
@@ -34,6 +35,7 @@ if is_torch_available():
         DebertaV2ForTokenClassification,
         DebertaV2Model,
     )
+    from transformers.models.deberta_v2.modeling_deberta_v2 import eager_attention_forward
 
 
 class DebertaV2ModelTester:
@@ -47,7 +49,7 @@ class DebertaV2ModelTester:
         use_token_type_ids=True,
         use_labels=True,
         vocab_size=99,
-        hidden_size=32,
+        hidden_size=64,
         num_hidden_layers=2,
         num_attention_heads=4,
         intermediate_size=37,
@@ -58,9 +60,9 @@ class DebertaV2ModelTester:
         type_vocab_size=16,
         type_sequence_label_size=2,
         initializer_range=0.02,
-        relative_attention=False,
+        relative_attention=True,
         position_biased_input=True,
-        pos_att_type="None",
+        pos_att_type=["c2p", "p2c"],
         num_labels=3,
         num_choices=4,
         scope=None,
@@ -284,6 +286,30 @@ class DebertaV2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMi
     def test_for_multiple_choice(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_deberta_for_multiple_choice(*config_and_inputs)
+
+    @unittest.skip(
+        reason="The disentangled relative position bias is added as a float attention mask, so SDPA can't dispatch to the flash-attention backend."
+    )
+    def test_sdpa_can_dispatch_on_flash(self):
+        pass
+
+    def test_4d_attention_mask(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = DebertaV2Model(config).to(torch_device).eval()
+        mask = inputs_dict["attention_mask"]
+        # A prepared 4D mask is additive, as for other models
+        mask_4d = (1.0 - mask[:, None, None, :].float()) * torch.finfo(torch.float32).min
+        with torch.no_grad():
+            out_2d = model(inputs_dict["input_ids"], attention_mask=mask).last_hidden_state
+            out_4d = model(inputs_dict["input_ids"], attention_mask=mask_4d).last_hidden_state
+        torch.testing.assert_close(out_4d[mask.bool()], out_2d[mask.bool()])
+
+    def test_eager_attention_scores_do_not_overflow_in_fp16(self):
+        # Scores stay below the fp16 max after scaling, but `query @ key` alone does not
+        query = torch.full((1, 1, 2, 16), 80.0, dtype=torch.float16)
+        value = torch.ones((1, 1, 2, 16), dtype=torch.float16)
+        output, _ = eager_attention_forward(nn.Identity().eval(), query, query, value, None, scaling=(16 * 3) ** -0.5)
+        self.assertTrue(torch.isfinite(output).all())
 
     @slow
     def test_model_from_pretrained(self):
