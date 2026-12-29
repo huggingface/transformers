@@ -570,6 +570,7 @@ class DeepGemmForwardTest(unittest.TestCase):
             num_experts=num_experts,
             hidden_dim=hidden_dim,
             intermediate_dim=inter,
+            has_post_expert_norm=False,
             gate_up_proj=torch.nn.Parameter(gate_up, requires_grad=False),
             down_proj=torch.nn.Parameter(down, requires_grad=False),
             gate_up_proj_scale_inv=torch.nn.Parameter(

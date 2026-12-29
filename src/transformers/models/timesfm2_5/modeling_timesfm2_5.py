@@ -30,7 +30,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -173,7 +173,6 @@ class TimesFm2_5RotaryEmbedding(nn.Module):
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
         return inv_freq, attention_factor
 
-    @torch.no_grad()
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids):
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
@@ -332,7 +331,7 @@ class TimesFm2_5Attention(nn.Module):
         return attn_output, attn_weights
 
 
-class TimesFm2_5DecoderLayer(GradientCheckpointingLayer):
+class TimesFm2_5DecoderLayer(ActivationCheckpointingLayer):
     """TimesFM 2.5 Transformer decoder layer with pre/post RMS normalization and no KV cache."""
 
     def __init__(self, config: TimesFm2_5Config, layer_idx: int):
@@ -435,7 +434,6 @@ class TimesFm2_5PreTrainedModel(PreTrainedModel):
     _supports_flash_attn = True
     _supports_flex_attn = True
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, TimesFm2_5Attention):

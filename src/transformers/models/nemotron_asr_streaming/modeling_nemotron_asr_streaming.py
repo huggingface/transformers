@@ -32,7 +32,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMode
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -356,7 +356,6 @@ class NemotronAsrStreamingEncoderRelPositionalEncoding(nn.Module):
         inv_freq = 1.0 / (base ** (torch.arange(0, config.hidden_size, 2, dtype=torch.float) / config.hidden_size))
         return inv_freq
 
-    @torch.no_grad()
     def forward(self, hidden_states: torch.Tensor, cached_frames: int | None = None):
         # `cached_frames` is the number of cached left-context frames (0 offline). This Transformer-XL
         # style relative encoding spans the full key length `L = current chunk + cached_frames`, with
@@ -694,7 +693,7 @@ class NemotronAsrStreamingEncoderSubsamplingConv2D(nn.Module):
         self.layers = nn.ModuleList(
             NemotronAsrStreamingEncoderSubsamplingLayer(config, layer_idx=i) for i in range(1, num_layers)
         )
-        self.act_fn = nn.ReLU()
+        self.act_fn = ACT2FN[config.subsampler_hidden_act]
         self.linear = nn.Linear(config.subsampling_out_hidden_size, config.hidden_size, bias=True)
 
     def forward(
@@ -737,7 +736,7 @@ class NemotronAsrStreamingEncoderFeedForward(nn.Module):
         return hidden_states
 
 
-class NemotronAsrStreamingEncoderBlock(GradientCheckpointingLayer):
+class NemotronAsrStreamingEncoderBlock(ActivationCheckpointingLayer):
     def __init__(self, config: NemotronAsrStreamingEncoderConfig, layer_idx: int | None = None):
         super().__init__()
         self.gradient_checkpointing = False
@@ -797,7 +796,7 @@ class NemotronAsrStreamingPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     main_input_name = "input_features"
     input_modalities = "audio"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["NemotronAsrStreamingEncoderBlock"]
     _supports_flat_attention_mask = True
     _supports_sdpa = True
@@ -814,7 +813,6 @@ class NemotronAsrStreamingPreTrainedModel(PreTrainedModel):
         "attentions": NemotronAsrStreamingEncoderAttention,
     }
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         std = getattr(self.config, "initializer_range", 0.02)

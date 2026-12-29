@@ -13,7 +13,7 @@
 # limitations under the License.
 import torch
 
-from ...utils import is_kernels_available, logging
+from ...utils import get_device_type, logging
 from .dequant import dequantize
 
 
@@ -142,32 +142,15 @@ def get_ggml_layer_mapping() -> dict:
 
 def kernelize_ggml_layers(model) -> None:
     """Graft ggml's layer kernels onto a GGUF model, and nothing else."""
-    if not is_kernels_available():
-        return
+    from kernels import KernelizeFallback, Mode, kernelize, register_kernel_mapping, use_kernel_mapping
 
-    from kernels import Mode, kernelize, register_kernel_mapping, use_kernel_mapping
-
-    # Resolve first and keep what answers: `kernelize` stops at the first entry it cannot fetch.
-    mapping = {}
-    for layer_name, devices in get_ggml_layer_mapping().items():
-        try:
-            for modes in devices.values():
-                for repo in modes.values():
-                    repo.load()
-        except Exception as error:  # noqa: BLE001
-            logger.info(f"no ggml kernel for {layer_name} ({error}); it keeps the model's own layer.")
-            continue
-        mapping[layer_name] = devices
-    if not mapping:
-        return
-
+    mapping = get_ggml_layer_mapping()
     register_kernel_mapping(mapping)
     try:
-        # `inherit_mapping=False` narrows what `kernelize` can see to ggml's own layers. Inheriting would
-        # add everything else registered for the device -- by another library, a user, a later transformers
-        # release -- so this would fetch and run kernels nobody asked it for, and a failure in any of them
-        # would take ggml's own down with it.
+        # Exclude kernels registered by other integrations from GGUF's layer replacements.
         with use_kernel_mapping(mapping, inherit_mapping=False):
-            kernelize(model, mode=Mode.INFERENCE, device=model.device.type)
+            kernelize(
+                model, mode=Mode.INFERENCE, device=get_device_type(model.device), use_fallback=KernelizeFallback.ALL
+            )
     except Exception as error:  # noqa: BLE001
         logger.info(f"ggml layer kernels not fully grafted ({error}); the rest keeps the model's own layers.")

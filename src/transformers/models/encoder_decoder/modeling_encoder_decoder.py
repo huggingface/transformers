@@ -74,7 +74,7 @@ class EncoderDecoderModel(PreTrainedModel, GenerationMixin):
     config: EncoderDecoderConfig
     base_model_prefix = "encoder_decoder"
     main_input_name = "input_ids"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_flash_attn = True
     _supports_sdpa = True
 
@@ -163,7 +163,6 @@ class EncoderDecoderModel(PreTrainedModel, GenerationMixin):
 
         self.post_init()
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         if module in self.encoder.modules():

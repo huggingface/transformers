@@ -28,7 +28,9 @@ Current coverage — the generation `decode` component:
   via `CudaSession` buffer sharing. That contract belongs to the exported graph rather than to a
   device, so the ONNX check runs in host memory everywhere and upgrades itself to device-resident
   buffers on CUDA (the max-performance path: in-place input updates, no per-step allocations or host
-  round-trips) — a provider that copies instead of aliasing device memory only shows up there.
+  round-trips) — a provider that copies instead of aliasing device memory only shows up there;
+- **sliding windows past their size** — a sliding-window model exported against a `StaticCache` of ring-buffer
+  sliding layers keeps generating like eager once its window is full.
 
 Saving and loading exports is tested in `test_save_load.py`.
 """
@@ -40,8 +42,9 @@ import unittest
 
 import pytest
 
-from transformers import GenerationConfig, LlamaConfig, LlamaForCausalLM
+from transformers import Gemma2Config, Gemma2ForCausalLM, GenerationConfig, LlamaConfig, LlamaForCausalLM, StaticCache
 from transformers.exporters.utils import decompose_for_generation
+from transformers.masking_utils import create_masks_for_generate
 from transformers.testing_utils import (
     require_executorch,
     require_onnxruntime,
@@ -150,6 +153,74 @@ class ExportedDecodeRuntimeTest(unittest.TestCase):
         self.assertEqual(int(cache.get_seq_length()), 4)
         run(torch.randint(0, 64, (1, 1)), torch.tensor([4]))  # one decode step
         self.assertEqual(int(cache.get_seq_length()), 5)
+
+    @pytest.mark.torch_export_test
+    def test_static_sliding_cache_generates_past_the_window_dynamo(self):
+        """A sliding-window model exported against a `StaticCache` of ring-buffer sliding layers keeps generating like
+        eager past its window: the decode graph writes the window the same way at every step."""
+        from transformers.exporters import DynamoConfig, DynamoExporter
+
+        config = Gemma2Config(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            sliding_window=4,
+        )
+        torch.manual_seed(0)
+        model = Gemma2ForCausalLM(config).eval()
+        prompt = torch.randint(0, 64, (1, 3))
+        generation_config = GenerationConfig(
+            cache_implementation="static",
+            max_cache_len=MAX_CACHE_LEN,
+            do_sample=False,
+        )
+        decode_model, decode_inputs = decompose_for_generation(
+            model,
+            {"input_ids": prompt, "attention_mask": torch.ones_like(prompt)},
+            generation_config=generation_config,
+        )["decode"]
+        decode = (
+            DynamoExporter().export(decode_model, copy.deepcopy(decode_inputs), config=DynamoConfig()).program.module()
+        )
+
+        # 12 new tokens after a 3-token prompt: well past the window of 4
+        new_tokens = 12
+        expected = model.generate(
+            prompt,
+            generation_config=generation_config,
+            max_new_tokens=new_tokens,
+            min_new_tokens=new_tokens,
+            eos_token_id=-1,
+            disable_compile=True,
+        )[0, prompt.shape[1] :].tolist()
+
+        # Prefill in eager, then decode with the exported graph, building the masks the way `generate` does
+        cache = StaticCache(config=config, max_cache_len=MAX_CACHE_LEN)
+        with torch.no_grad():
+            token = model(prompt, cache=cache).logits[:, -1:].argmax(-1)
+            generated = [int(token)]
+            for position in range(prompt.shape[1], prompt.shape[1] + new_tokens - 1):
+                position_ids = torch.tensor([[position]])
+                attention_mask = create_masks_for_generate(
+                    config=config,
+                    inputs_embeds=torch.empty((1, 1, 0)),
+                    attention_mask=None,
+                    cache=cache,
+                    position_ids=position_ids,
+                )
+                out = decode(
+                    input_ids=token,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    cache=cache,
+                )
+                token = out.logits[:, -1:].argmax(-1)
+                generated.append(int(token))
+        self.assertEqual(generated, expected)
 
     # ──────────────────────── ONNX Runtime ────────────────────────
 
@@ -282,7 +353,12 @@ class ExportedModelTest(unittest.TestCase):
             exported.save_pretrained(directory)
             for name, runtime in (
                 ("fresh", exported.to(device)),
-                ("from_pretrained", ExportedModel.from_pretrained(directory, device=device)),
+                (
+                    "from_pretrained",
+                    ExportedModel.from_pretrained(
+                        directory, device=device, trust_remote_code=exporter.requires_trust_remote_code
+                    ),
+                ),
             ):
                 with self.subTest(name):
                     # Inputs the trace never saw are dropped, as when passing a processor's whole output.
@@ -350,6 +426,25 @@ class ExportedModelTest(unittest.TestCase):
                 ExportedModel.from_pretrained(directory, revison="main")
             with self.assertRaisesRegex(ValueError, "either `device` or `providers`"):
                 ExportedModel.from_pretrained(directory, device="cpu", providers=providers)
+
+    @require_onnxscript
+    @require_onnxruntime
+    @require_torch_gpu
+    @pytest.mark.onnx_export_test
+    def test_onnx_cuda_follows_torch_float32_matmul_precision(self):
+        """ONNX Runtime's CUDA provider uses TF32 for float32 matmuls only when torch does, so its outputs match."""
+        from transformers.exporters import OnnxConfig, OnnxExporter
+
+        model, inputs = self._model_and_inputs()
+        exported = OnnxExporter().export(model, copy.deepcopy(inputs), OnnxConfig(dynamic=True))
+        precision = torch.get_float32_matmul_precision()
+        try:
+            for torch_precision, use_tf32 in (("highest", "0"), ("high", "1")):
+                torch.set_float32_matmul_precision(torch_precision)
+                session = exported.to("cuda").runners["model"].session
+                self.assertEqual(session.get_provider_options()["CUDAExecutionProvider"]["use_tf32"], use_tf32)
+        finally:
+            torch.set_float32_matmul_precision(precision)
 
     @require_onnxscript
     @require_onnxruntime
@@ -436,7 +531,9 @@ class ExportedModelTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             exported.save_pretrained(directory)
             torch.utils._pytree._deregister_pytree_node(DynamicCache)
-            outputs = ExportedModel.from_pretrained(directory, device="cpu")(**inputs)
+            outputs = ExportedModel.from_pretrained(
+                directory, device="cpu", trust_remote_code=exporter.requires_trust_remote_code
+            )(**inputs)
         self.assertIsInstance(outputs.cache, DynamicCache)
 
     @pytest.mark.torch_export_test
@@ -456,9 +553,9 @@ class ExportedModelTest(unittest.TestCase):
     def _check_runs_non_tensor_outputs(self, exporter, config):
         """Outputs that are no graph outputs come back as the model returned them, also once saved and loaded: the
         `None`s of hidden states asked for by layer index (`output_hidden_states=[2]`), MaskFormer-Swin's spatial
-        sizes."""
+        sizes. A field set after the output is built (Chameleon's `pooler_output`) keeps its tensor."""
         from transformers.exporters import ExportedModel
-        from transformers.modeling_outputs import BaseModelOutput
+        from transformers.modeling_outputs import BaseModelOutputWithPooling
 
         class NonTensorOutputs(torch.nn.Module):
             def __init__(self):
@@ -467,9 +564,11 @@ class ExportedModelTest(unittest.TestCase):
 
             def forward(self, hidden_states):
                 hidden_states = hidden_states * self.scale
-                return BaseModelOutput(
+                outputs = BaseModelOutputWithPooling(
                     last_hidden_state=hidden_states, hidden_states=(None, (4, 5), hidden_states + 1)
                 )
+                outputs.pooler_output = hidden_states.mean(-1)
+                return outputs
 
         model, inputs = NonTensorOutputs().eval(), {"hidden_states": torch.randn(4, 5)}
         with torch.no_grad():
@@ -484,6 +583,7 @@ class ExportedModelTest(unittest.TestCase):
                 self.assertEqual(outputs.hidden_states[:2], (None, (4, 5)))
                 torch.testing.assert_close(outputs.hidden_states[2], expected.hidden_states[2])
                 torch.testing.assert_close(outputs.last_hidden_state, expected.last_hidden_state)
+                torch.testing.assert_close(outputs.pooler_output, expected.pooler_output)
 
     @require_onnxscript
     @require_onnxruntime

@@ -36,6 +36,7 @@ from transformers.testing_utils import (
     mockenv_context,
     require_torch,
     require_torch_accelerator,
+    require_torch_bf16,
     require_torch_multi_accelerator,
     slow,
     torch_device,
@@ -372,7 +373,7 @@ class TestFSDPConfig(TestCasePlus):
 class TestTrainerDistributedFSDP(FSDPCommandsMixin, TestCasePlus):
     def _run_env_check(self, cmd, num_processes):
         """Run the env check script and return per-rank results."""
-        execute_subprocess_async(cmd, env=self.get_env())
+        execute_subprocess_async(cmd, env=self.get_env(), allow_empty_output=True)
         # output_dir is always the last script_arg value
         output_dir = cmd[cmd.index("--output_dir") + 1]
         results = []
@@ -574,6 +575,18 @@ class TestTrainerDistributedFSDPCommon(
     # -------------------------------------------------------------------
     # Context parallel tests
     # -------------------------------------------------------------------
+    @parameterized.expand([1, 2])
+    @require_torch_bf16
+    def test_cp_prediction(self, cp_size):
+        output_dir = self.get_auto_remove_tmp_dir()
+        cmd = self.get_accelerate_cmd(
+            os.path.join(SCRIPTS_DIR, "context_parallel_predict.py"),
+            config_file=FSDP2_CP_CONFIG_FILE if cp_size > 1 else FSDP2_CONFIG_FILE,
+            num_processes=2,
+            script_args=["--output_dir", output_dir, "--expected_cp_size", str(cp_size)],
+        )
+        execute_subprocess_async(cmd, env=self.get_env())
+
     def test_cp_equivalence(self):
         """Test that CP produces the same losses as without CP."""
 

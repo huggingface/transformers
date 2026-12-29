@@ -146,6 +146,7 @@ from .import_utils import (
     is_flash_attn_greater_or_equal,
     is_flash_attn_greater_or_equal_2_10,
     is_flash_linear_attention_available,
+    is_flashoptim_available,
     is_flute_available,
     is_fouroversix_available,
     is_fp_quant_available,
@@ -248,6 +249,7 @@ from .import_utils import (
     is_torch_neuroncore_available,
     is_torch_npu_available,
     is_torch_optimi_available,
+    is_torch_supa_available,
     is_torch_tensorrt_fx_available,
     is_torch_tf32_available,
     is_torch_tpu_available,
@@ -272,6 +274,7 @@ from .import_utils import (
     is_vptq_available,
     is_xlstm_available,
     is_yt_dlp_available,
+    is_zyphra_textnorm_available,
     requires_backends,
     torch_compilable_check,
     torch_only_method,
@@ -354,5 +357,8 @@ def get_available_devices() -> frozenset[str]:
 
     if is_torch_musa_available():
         devices.add("musa")
+
+    if is_torch_supa_available():
+        devices.add("supa")
 
     return frozenset(devices)

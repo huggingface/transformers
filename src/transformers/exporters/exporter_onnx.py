@@ -129,6 +129,8 @@ class OnnxExporter(DynamoExporter):
     export_format = ExportFormat.ONNX
     config_class = OnnxConfig
     program_suffix = ".onnx"
+    # ONNX programs are protobuf, loading them runs no code
+    requires_trust_remote_code = False
 
     required_packages = ["torch", "onnx", "onnxscript"]
     tested_versions = {"torch": "2.12.0", "onnx": "1.21.0", "onnxscript": "0.7.0"}
@@ -320,15 +322,20 @@ def _patch_sdpa(original):
     return patch
 
 
-@register_patch("onnx", "torch.nn.RMSNorm.forward")
-def _patch_rms_norm_forward(original):
-    """Use non-fused RMS normalization when elementwise_affine is False."""
+@register_patch("onnx", "torch.nn.functional.rms_norm")
+def _patch_rms_norm(original):
+    """RMS normalization written out as its kernel computes it, for `F.rms_norm` and `nn.RMSNorm`: on CUDA they trace
+    to `aten._fused_rms_norm`, which has no ONNX translation."""
 
-    def patch(self, x):
-        if not self.elementwise_affine:
-            variance = x.to(torch.float32).pow(2).mean(-1, keepdim=True)
-            return (x * torch.rsqrt(variance + self.eps)).to(x.dtype)
-        return original(self, x)
+    def patch(input, normalized_shape, weight=None, eps=None):
+        upcast = input.to(torch.promote_types(input.dtype, torch.float32))
+        if eps is None:
+            eps = torch.finfo(upcast.dtype).eps
+        dims = tuple(range(-len(normalized_shape), 0))
+        output = upcast * torch.rsqrt(upcast.pow(2).mean(dims, keepdim=True) + eps)
+        if weight is not None:
+            output = output * weight
+        return output.to(input.dtype)
 
     return patch
 
@@ -401,6 +408,27 @@ def _patch_optimize_ir(original):
     def patch(model, *args, **kwargs):
         kwargs.setdefault("should_fold", lambda node: False if node.op_type == "Resize" else None)
         return original(model, *args, **kwargs)
+
+    return patch
+
+
+@register_patch(
+    "onnx",
+    "onnxscript.rewriter.rules.common._min_max_to_clip.FuseSuccessiveMin.compute_constants",
+    "onnxscript.rewriter.rules.common._min_max_to_clip.FuseSuccessiveMax.compute_constants",
+    "onnxscript.rewriter.rules.common._min_max_to_clip.FuseMaxMinToClip.compute_constants",
+    "onnxscript.rewriter.rules.common._min_max_to_clip.FuseMinMaxToClip.compute_constants",
+)
+def _patch_fuse_min_max_constants(original):
+    """Name the bounds of a fused `Min`/`Max`/`Clip` after the output it replaces, not after its input.
+
+    onnxscript names them `{input}_min`/`{input}_max`, so two fusions on the same input (e.g. two clamps of one
+    index tensor) register their bounds under the same name, and the second `Clip` ends up reading an undefined
+    `{input}_min_1`. Drop once onnxscript names them uniquely.
+    """
+
+    def patch(self, first_node, second_node, input_name=""):
+        return original(self, first_node, second_node, second_node.outputs[0].name)
 
     return patch
 

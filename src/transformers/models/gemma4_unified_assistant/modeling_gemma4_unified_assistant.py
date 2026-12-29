@@ -96,14 +96,13 @@ class Gemma4UnifiedAssistantMaskedEmbedder(nn.Module):
 class Gemma4UnifiedAssistantPreTrainedModel(PreTrainedModel):
     config: Gemma4UnifiedAssistantConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_flash_attn = True
     _supports_sdpa = True
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
 

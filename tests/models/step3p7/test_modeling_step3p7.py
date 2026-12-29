@@ -25,11 +25,13 @@ from transformers.models.step3p7.configuration_step3p7 import (
 from transformers.testing_utils import (
     cleanup,
     require_torch,
+    require_torch_bf16,
     slow,
     torch_device,
 )
 
-from ... import test_modeling_common
+from ... import test_inputs_agnostic_mixin
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -37,6 +39,7 @@ if is_torch_available():
     import torch
 
     from transformers import Step3p7ForConditionalGeneration, Step3p7Model
+    from transformers.models.step3p7.modeling_step3p7 import Step3p7TopKRouter
 
 
 _REAL_CHECKPOINT = "stepfun-ai/Step-3.7-Flash"
@@ -51,45 +54,44 @@ class Step3p7VisionText2TextModelTester(VLMModelTester):
     config_class = Step3p7Config
     conditional_generation_class = Step3p7ForConditionalGeneration if is_torch_available() else None
 
-    def __init__(self, parent, **kwargs):
+    small_config_overrides = {
         # Vision downsampler reduces (image_size/patch_size)^2 → (image_size/patch_size/4)^2
         # For image_size=32, patch_size=4: 16 patches → 4 tokens after 2×stride-2 conv
-        kwargs.setdefault("num_image_tokens", 4)
-        kwargs.setdefault("image_token_id", 4)
-        kwargs.setdefault("image_size", 32)
-        kwargs.setdefault("patch_size", 4)
-        kwargs.setdefault("num_hidden_layers", 2)
-        kwargs.setdefault("hidden_size", 16)
-        kwargs.setdefault("intermediate_size", 37)
-        kwargs.setdefault("num_attention_heads", 2)
-        kwargs.setdefault("num_key_value_heads", 1)
-        kwargs.setdefault("head_dim", 8)
-        kwargs.setdefault("max_position_embeddings", 64)
-        kwargs.setdefault("pad_token_id", 1)
-        kwargs.setdefault("bos_token_id", 0)
-        kwargs.setdefault("eos_token_id", 2)
-        kwargs.setdefault("moe_intermediate_size", 8)
-        kwargs.setdefault("n_routed_experts", 4)
-        kwargs.setdefault("num_experts_per_tok", 2)
-        kwargs.setdefault("share_expert_dim", 8)
+        "num_image_tokens": 4,
+        "image_token_id": 4,
+        "image_size": 32,
+        "patch_size": 4,
+        "num_hidden_layers": 2,
+        "hidden_size": 16,
+        "intermediate_size": 37,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 8,
+        "max_position_embeddings": 64,
+        "pad_token_id": 1,
+        "bos_token_id": 0,
+        "eos_token_id": 2,
+        "moe_intermediate_size": 8,
+        "n_routed_experts": 4,
+        "num_experts_per_tok": 2,
+        "share_expert_dim": 8,
         # layer_types is required (Step3p7Attention accesses it by index)
-        kwargs.setdefault("layer_types", ["full_attention", "full_attention"])
+        "layer_types": ["full_attention", "full_attention"],
         # mlp_layer_types default heuristic (MoE from layer index 3 onward) never fires for a
         # 2-layer model; set explicitly so at least one layer builds a real `experts` submodule
         # (needed for `base_model_tp_plan`'s `mlp.experts.*` entries to match a real parameter).
-        kwargs.setdefault("mlp_layer_types", ["dense", "sparse"])
+        "mlp_layer_types": ["dense", "sparse"],
         # sliding_window required by create_sliding_window_causal_mask even when no sliding layers are used
-        kwargs.setdefault("sliding_window", 64)
-
-        kwargs.setdefault("vision_num_hidden_layers", 1)
-        kwargs.setdefault("vision_hidden_size", 8)
-        kwargs.setdefault("vision_num_attention_heads", 2)
-        kwargs.setdefault("mlp_ratio", 1.0)
-        super().__init__(parent, **kwargs)
+        "sliding_window": 64,
+        "vision_num_hidden_layers": 1,
+        "vision_hidden_size": 8,
+        "vision_num_attention_heads": 2,
+        "mlp_ratio": 1.0,
+    }
 
 
 @require_torch
-class Step3p7ModelTest(VLMModelTest, unittest.TestCase):
+class Step3p7ModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Step3p7VisionText2TextModelTester
     # Vision encoder outputs hidden_size*4 channels after the stride-2 conv downsampler,
     # so last_hidden_state.shape[-1] != vision_config.hidden_size
@@ -119,7 +121,7 @@ class Step3p7ModelTest(VLMModelTest, unittest.TestCase):
             ]
 
         with patch.object(
-            test_modeling_common,
+            test_inputs_agnostic_mixin,
             "get_model_conversion_mapping",
             get_model_conversion_mapping_without_fp8_scale,
         ):
@@ -151,6 +153,27 @@ class Step3p7ModelTest(VLMModelTest, unittest.TestCase):
         if model_tester is None:
             model_tester = self.model_tester
         return model_tester.get_config().vision_config.num_hidden_layers
+
+    @require_torch_bf16
+    def test_router_computes_in_float32(self):
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = config.text_config
+        torch.manual_seed(0)
+        router = Step3p7TopKRouter(config)
+        torch.nn.init.normal_(router.weight, std=0.02)
+        router = router.bfloat16().to(torch_device).eval()
+        reference = Step3p7TopKRouter(config).float().to(torch_device).eval()
+        with torch.no_grad():
+            reference.weight.copy_(router.weight)
+            reference.e_score_correction_bias.copy_(router.e_score_correction_bias)
+        hidden_states = torch.randn(1024, config.hidden_size, dtype=torch.bfloat16, device=torch_device)
+
+        with torch.no_grad():
+            actual = router(hidden_states)
+            expected = reference(hidden_states.float())
+        self.assertEqual(actual[0].dtype, torch.float32)
+        for actual_tensor, expected_tensor in zip(actual, expected):
+            torch.testing.assert_close(actual_tensor, expected_tensor, rtol=0, atol=0)
 
 
 @require_torch

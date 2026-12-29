@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import dataclasses
 import inspect
 import json
 import os
@@ -20,6 +21,7 @@ import random
 import shutil
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 from typing import is_typeddict
 from unittest.mock import patch
@@ -27,6 +29,7 @@ from unittest.mock import patch
 import numpy as np
 from parameterized import parameterized
 
+from transformers import AutoImageProcessor
 from transformers.processing_utils import (
     MODALITY_TO_AUTOPROCESSOR_MAPPING,
     AudioKwargs,
@@ -44,8 +47,11 @@ from transformers.testing_utils import (
     require_torchcodec,
     require_vision,
 )
-from transformers.utils import is_torch_available, is_vision_available
+from transformers.utils import is_torch_available
 from transformers.video_utils import get_video_size
+
+from .test_image_processing_common import prepare_image_inputs
+from .test_video_processing_common import prepare_video_inputs
 
 
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -55,8 +61,6 @@ from fetch_hub_objects_for_ci import url_to_local_path  # noqa: E402
 
 global_rng = random.Random()
 
-if is_vision_available():
-    from PIL import Image
 
 if is_torch_available():
     import torch
@@ -115,13 +119,6 @@ MODALITY_TEST_SPECS = {
 }
 
 
-def prepare_images_inputs():
-    """This function prepares a list of PIL images"""
-    image_inputs = [np.random.randint(255, size=(3, 30, 400), dtype=np.uint8)]
-    image_inputs = [Image.fromarray(np.moveaxis(x, 0, -1)) for x in image_inputs]
-    return image_inputs
-
-
 def floats_list(shape, scale=1.0, rng=None, name=None):
     """Creates a random float32 tensor"""
     if rng is None:
@@ -170,6 +167,9 @@ class ProcessorTesterMixin:
 
     # Max-length value used in chat template tests. Override in subclasses if needed.
     chat_template_max_length = 100  # max_length in test_apply_chat_template_*
+
+    # Images kwargs used in the image token count test, e.g. to enable tiling. Override in subclasses if needed.
+    num_image_tokens_images_kwargs = {}
 
     # Role used in chat template tests. Override in subclasses whose template expects another role.
     chat_template_user_role = "user"
@@ -469,7 +469,9 @@ class ProcessorTesterMixin:
             return self.processor_class.from_pretrained(self.full_tmpdirname)
         return self.processor_class.from_pretrained(self.tmpdirname)
 
-    def prepare_text_inputs(self, batch_size: int | None = None, modalities: str | list | None = None):
+    def prepare_text_inputs(
+        self, batch_size: int | None = None, modalities: str | list | None = None, num_mm_per_sample: int = 1
+    ):
         if isinstance(modalities, str):
             modalities = [modalities]
 
@@ -482,6 +484,7 @@ class ProcessorTesterMixin:
                 elif modality == "videos":
                     modality = "video"
                 special_token_to_add += getattr(self, f"{modality}_token", "")
+            special_token_to_add *= num_mm_per_sample
 
         if batch_size is None:
             return f"lower newer {special_token_to_add}"
@@ -496,32 +499,69 @@ class ProcessorTesterMixin:
         ] * (batch_size - 2)
 
     @require_vision
-    def prepare_images_inputs(self, batch_size: int | None = None, nested: bool = False):
+    def prepare_images_inputs(
+        self,
+        batch_size: int = 1,
+        min_resolution: int | None = None,
+        max_resolution: int | None = None,
+        num_channels: int = 3,
+        size_divisor: int | None = None,
+        numpify: bool = False,
+        torchify: bool = False,
+        size: list[int] | None = None,
+        nested: bool = True,
+    ):
         """This function prepares a list of PIL images for testing"""
-        if batch_size is None:
-            return prepare_images_inputs()[0]
-        if batch_size < 1:
-            raise ValueError("batch_size must be greater than 0")
-        if nested:
-            return [prepare_images_inputs()] * batch_size
-        return prepare_images_inputs() * batch_size
+        image_inputs = prepare_image_inputs(
+            batch_size=batch_size,
+            min_resolution=min_resolution,
+            max_resolution=max_resolution,
+            num_channels=num_channels,
+            size_divisor=size_divisor,
+            numpify=numpify,
+            torchify=torchify,
+            size=size or {"height": 400, "width": 30},
+            nested=nested,
+        )
+        return image_inputs
 
     @require_vision
-    def prepare_videos_inputs(self, batch_size: int | None = None):
-        """This function prepares a list of numpy videos."""
-        video_input = [np.random.randint(255, size=(3, 30, 400), dtype=np.uint8)] * 8
-        video_input = np.array(video_input)
-        if batch_size is None:
-            return video_input
-        return [video_input] * batch_size
+    def prepare_videos_inputs(
+        self,
+        batch_size: int = 1,
+        num_frames: int = 8,
+        min_resolution: int = 30,
+        max_resolution: int = 400,
+        num_channels: int = 3,
+        return_tensors: str = "pil",
+        size: dict[str, int] | None = None,
+    ):
+        """This function prepares a list of videos for testing"""
+        return prepare_video_inputs(
+            batch_size=batch_size,
+            num_frames=num_frames,
+            min_resolution=min_resolution,
+            max_resolution=max_resolution,
+            num_channels=num_channels,
+            return_tensors=return_tensors,
+            size=size or {"height": 400, "width": 30},
+        )
 
-    def prepare_audio_inputs(self, batch_size: int | None = None):
+    def prepare_audio_inputs(self, batch_size: int = 1, audio_lengths: list[int] | None = None):
         """This function prepares a list of numpy audio."""
-        raw_speech = floats_list((1, 1000))
-        raw_speech = [np.asarray(audio) for audio in raw_speech]
-        if batch_size is None:
-            return raw_speech
-        return raw_speech * batch_size
+        if audio_lengths is not None:
+            # `batch_size=1` is the default value
+            if batch_size != 1 and batch_size != len(audio_lengths):
+                raise ValueError(
+                    "Audio inputs cannot be prepared because inferred batch size doesn't match explicitly passed batch size!"
+                )
+            batch_size = len(audio_lengths)
+        else:
+            audio_lengths = [1000] * batch_size
+
+        raw_speech = [floats_list(shape=(1, length)) for length in audio_lengths]
+        raw_speech = [np.asarray(audio)[0] for audio in raw_speech]
+        return raw_speech
 
     # Video sampling inputs and expected sampled frame length. Override for models with custom sampling
     # All tests use the same pre-loaded tiny video thus the expectations should be deterministic
@@ -556,27 +596,26 @@ class ProcessorTesterMixin:
 
         with tempfile.TemporaryDirectory() as tmpdirname:
             saved_files = processor_first.save_pretrained(tmpdirname)
-            if len(saved_files) > 0:
-                check_json_file_has_correct_format(saved_files[0])
-                processor_second = self.processor_class.from_pretrained(tmpdirname)
+            check_json_file_has_correct_format(saved_files[0])
+            processor_second = self.processor_class.from_pretrained(tmpdirname)
 
-                self.assertEqual(processor_second.to_dict(), processor_first.to_dict())
+            self.assertEqual(processor_second.to_dict(), processor_first.to_dict())
 
-                for attribute in processor_first.get_attributes():
-                    attribute_first = getattr(processor_first, attribute)
-                    attribute_second = getattr(processor_second, attribute)
+            for attribute in processor_first.get_attributes():
+                attribute_first = getattr(processor_first, attribute)
+                attribute_second = getattr(processor_second, attribute)
 
-                    # tokenizer repr contains model-path from where we loaded
-                    if "tokenizer" not in attribute:
-                        # We don't store/load `_processor_class` for subprocessors.
-                        # The `_processor_class` is saved once per config, at general level
-                        self.assertFalse(hasattr(attribute_second, "_processor_class"))
-                        self.assertFalse(hasattr(attribute_first, "_processor_class"))
+                # tokenizer repr contains model-path from where we loaded
+                if "tokenizer" not in attribute:
+                    # We don't store/load `_processor_class` for subprocessors.
+                    # The `_processor_class` is saved once per config, at general level
+                    self.assertFalse(hasattr(attribute_second, "_processor_class"))
+                    self.assertFalse(hasattr(attribute_first, "_processor_class"))
 
-                        self.assertFalse(hasattr(attribute_second, "processor_class"))
-                        self.assertFalse(hasattr(attribute_first, "processor_class"))
+                    self.assertFalse(hasattr(attribute_second, "processor_class"))
+                    self.assertFalse(hasattr(attribute_first, "processor_class"))
 
-                        self.assertEqual(repr(attribute_first), repr(attribute_second))
+                    self.assertEqual(repr(attribute_first), repr(attribute_second))
 
     def test_processor_from_and_save_pretrained_as_nested_dict(self):
         processor_first = self.get_processor()
@@ -608,12 +647,6 @@ class ProcessorTesterMixin:
         Tests that additional kwargs passed to from_pretrained are correctly applied to components.
         """
         attributes = self.processor_class.get_attributes()
-
-        if not any(
-            attr in ["tokenizer", "image_processor", "feature_extractor", "audio_processor", "video_processor"]
-            for attr in attributes
-        ):
-            self.skipTest("Processor has no tokenizer or image_processor to test additional features")
         additional_kwargs = {}
 
         has_tokenizer = "tokenizer" in attributes
@@ -673,7 +706,6 @@ class ProcessorTesterMixin:
             inputs_dict["do_sample_frames"] = False
 
         inputs = processor(**inputs_dict, return_tensors="pt")
-
         self.assertSetEqual(set(inputs.keys()), set(processor.model_input_names))
 
     @parameterized.expand(
@@ -885,6 +917,32 @@ class ProcessorTesterMixin:
                 processor_kwargs={"padding": True},
             )
             self.assertTrue(self.text_input_name in inputs_chat_template)
+
+    def test_processor_single_text_same_as_batched(self):
+        """
+        Tests that multimodal processors handle a single string as one sample and
+        return the same token ids as for a list with that string, instead of splitting
+        the string into characters.
+        """
+        processor = self.get_processor()
+        call_signature = inspect.signature(processor.__call__)
+        input_args = [param.name for param in call_signature.parameters.values() if param.annotation != param.empty]
+
+        if not ("text" in input_args and hasattr(processor, "tokenizer")):
+            self.skipTest(f"{self.processor_class} doesn't accept text inputs.")
+
+        # Same condition as in `prepare_inputs_layout`, which wraps a string in a list only for
+        # processors with special multimodal tokens
+        if not processor.all_special_multimodal_tokens:
+            self.skipTest(f"{self.processor_class} has no special multimodal tokens.")
+
+        # Extract one string from a batch because some overrides also return a list when `batch_size` is omitted
+        text = self.prepare_text_inputs(batch_size=1)[0]
+        inputs = processor(text=text, return_tensors="pt")
+        inputs_batched = processor(text=[text], return_tensors="pt")
+
+        self.assertEqual(len(inputs[self.text_input_name]), 1)
+        self.assertListEqual(inputs[self.text_input_name].tolist(), inputs_batched[self.text_input_name].tolist())
 
     def test_if_input_has_mismatching_tokens_and_mm_data(self):
         """
@@ -1189,17 +1247,27 @@ class ProcessorTesterMixin:
             else:
                 self.assertIsInstance(v, torch.Tensor, msg=f"{k} should be a torch.Tensor")
 
-    def test_args_overlap_kwargs(self):
-        if "image_processor" not in self.processor_class.get_attributes():
-            self.skipTest(f"image_processor attribute not present in {self.processor_class}")
+    @parameterized.expand(
+        [
+            ("image_processor",),
+            ("tokenizer",),
+            ("feature_extractor",),
+            ("video_processor",),
+        ]
+    )
+    def test_args_overlap_kwargs(self, attribute):
+        # see https://github.com/huggingface/transformers/pull/39125
+        if attribute not in self.processor_class.get_attributes():
+            self.skipTest(f"{attribute} attribute not present in {self.processor_class}")
+
         processor_first = self.get_processor()
-        image_processor = processor_first.image_processor
-        image_processor.is_override = True
+        subprocessor = getattr(processor_first, attribute)
+        subprocessor.is_override = True
 
         with tempfile.TemporaryDirectory() as tmpdirname:
             processor_first.save_pretrained(tmpdirname)
-            processor_second = self.processor_class.from_pretrained(tmpdirname, image_processor=image_processor)
-            self.assertTrue(processor_second.image_processor.is_override)
+            processor_second = self.processor_class.from_pretrained(tmpdirname, **{attribute: subprocessor})
+            self.assertTrue(getattr(processor_second, attribute).is_override)
 
     def test_chat_template_save_loading(self):
         processor = self.processor_class.from_pretrained(self.tmpdirname)
@@ -1378,8 +1446,8 @@ class ProcessorTesterMixin:
         for prompt in continue_prompt:
             self.assertTrue(prompt.endswith("It is the sound of"))  # no `eos` token at the end
 
-    @require_librosa
     @parameterized.expand([(1, "np"), (1, "pt"), (2, "np"), (2, "pt")])
+    @require_librosa
     def test_apply_chat_template_audio(self, batch_size: int, return_tensors: str):
         if "feature_extractor" in self.processor_class.get_attributes():
             self._test_apply_chat_template(
@@ -1450,17 +1518,8 @@ class ProcessorTesterMixin:
             self.assertEqual(passed_sampling_rate, sampling_rate)
             self.assertIn(self.audio_input_name, out_dict)
 
-    @require_torchcodec
-    @parameterized.expand([(1, "pt")])
-    def test_apply_chat_template_decoded_video(self, batch_size: int, return_tensors: str):
-        dummy_preloaded_video = np.array(self.prepare_videos_inputs())
-        input_data = [dummy_preloaded_video]
-        self._test_apply_chat_template(
-            "video", batch_size, return_tensors, "videos_input_name", "video_processor", input_data
-        )
-
-    @require_torchcodec
     @parameterized.expand([(1, "pt"), (2, "pt")])  # video processor supports only torchvision
+    @require_torchcodec
     def test_apply_chat_template_video(self, batch_size: int, return_tensors: str):
         self._test_apply_chat_template(
             "video", batch_size, return_tensors, "videos_input_name", "video_processor", MODALITY_INPUT_DATA["videos"]
@@ -1472,6 +1531,7 @@ class ProcessorTesterMixin:
             "image", batch_size, return_tensors, "images_input_name", "image_processor", MODALITY_INPUT_DATA["images"]
         )
 
+    @require_torchcodec
     def test_apply_chat_template_video_frame_sampling(self):
         processor = self.get_processor()
 
@@ -1676,6 +1736,40 @@ class ProcessorTesterMixin:
         expected_prompt = "You are a helpful assistant.<|special_start|>user\nWhich of these animals is making the sound?<|special_end|>\nYou are a helpful assistant.<|special_start|>assistant\nIt is a cow.<|special_end|>\n"
         self.assertEqual(formatted_prompt, expected_prompt)
 
+    def test_chat_template_message_objects(self):
+        """Regression test for #50773: message objects should be handled like the equivalent dicts."""
+        processor = self.get_processor()
+        if processor.chat_template is None:
+            self.skipTest("Processor has no chat template")
+
+        @dataclasses.dataclass
+        class Message:
+            role: str
+            content: list
+            tool_calls: list | None = None
+
+        @dataclasses.dataclass
+        class ImageURLBlock:
+            image_url: dict
+            type: str = "image_url"
+
+        dummy_template = (
+            "{% for message in messages %}"
+            "{{ message.role }}{% if message.tool_calls is defined %} (tool calls){% endif %}:"
+            "{% for block in message.content %} {{ block.type }}={{ block.url or block.text }}{% endfor %}"
+            "{% endfor %}"
+        )
+        messages = [
+            Message(
+                "user",
+                [ImageURLBlock({"url": "https://example.com/cat.png"}), {"type": "text", "text": "What is this?"}],
+            )
+        ]
+
+        # The message has a `.content`, but it's still a single conversation and not a batch, so we get a single string
+        formatted_prompt = processor.apply_chat_template(messages, tokenize=False, chat_template=dummy_template)
+        self.assertEqual(formatted_prompt, "user: image=https://example.com/cat.png text=What is this?")
+
     def test_apply_chat_template_assistant_mask(self):
         processor = self.get_processor()
 
@@ -1729,7 +1823,9 @@ class ProcessorTesterMixin:
         if image_token and self.does_processor_return_mm_offsets(processor.__class__, "replace_image_token"):
             for turn, num_images in ((0, 2), (2, 1)):
                 for _ in range(num_images):
-                    messages[0][turn]["content"].insert(0, {"type": "image", "image": self.prepare_images_inputs()})
+                    messages[0][turn]["content"].insert(
+                        0, {"type": "image", "image": self.prepare_images_inputs(nested=False)[0]}
+                    )
 
         # A single conversation first, then a batch mixing it with the text-only one. Padding tokens have `(0, 0)`
         # offsets, so the spans must be mapped correctly whichever side the padding is on
@@ -1792,48 +1888,90 @@ class ProcessorTesterMixin:
         result_none = processor.apply_chat_template(messages_with_none, tokenize=True)
         self.assertIsInstance(result_none, list)
 
+    def _count_embed_tokens(self, processor, inputs, modality):
+        """Counts the tokens holding the embeddings in each item's replacement, as vLLM does."""
+        if "text_replacement_offsets" not in inputs:
+            self.skipTest("Processor doesn't support `text_replacement_offsets`")
+        entries = [entry for row in inputs["text_replacement_offsets"] for entry in row if entry["type"] == modality]
+        replacement_ids = [processor.tokenizer.encode(e["replacement"], add_special_tokens=False) for e in entries]
+        # The token repeated the most is the one holding the embeddings
+        return [max(Counter(ids).values(), default=0) for ids in replacement_ids]
+
     def test_get_num_multimodal_tokens_matches_processor_call(self):
-        "Tests that the helper used internally in vLLM works correctly"
+        "Tests that the helper used internally in vLLM works correctly with every image processor backend"
 
-        processor = self.get_processor()
-
-        if not hasattr(processor, "_get_num_multimodal_tokens"):
+        if not hasattr(self.processor_class, "_get_num_multimodal_tokens"):
             self.skipTest("Processor doesn't support `_get_num_multimodal_tokens` yet")
 
+        for backend in ("torchvision", "pil"):
+            with self.subTest(backend=backend):
+                # Only image processors have both backends, so don't apply it to the other components
+                image_processor = AutoImageProcessor.from_pretrained(self.tmpdirname, backend=backend)
+                processor = self.processor_class.from_pretrained(self.tmpdirname, image_processor=image_processor)
+                self._check_num_image_tokens_match_processor_call(processor, **self.num_image_tokens_images_kwargs)
+
+                # The count must follow the kwargs passed at call time: if the image processor has a `size`, load it
+                # with another one and pass the tested `size` flat (another `size` at call time may not fit the
+                # tester, e.g. LLaVA-NeXT's grid pinpoints), then pass the tested kwargs nested
+                kwargs = dict(self.num_image_tokens_images_kwargs)
+                if (size := kwargs.get("size", image_processor.size)) is not None:
+                    kwargs["size"] = dict(size)
+                    image_processor = AutoImageProcessor.from_pretrained(
+                        self.tmpdirname,
+                        backend=backend,
+                        size={key: 2 * value for key, value in kwargs["size"].items()},
+                    )
+                    processor = self.processor_class.from_pretrained(self.tmpdirname, image_processor=image_processor)
+                    self._check_num_image_tokens_match_processor_call(processor, **kwargs)
+                self._check_num_image_tokens_match_processor_call(processor, images_kwargs=kwargs)
+
+    def _check_num_image_tokens_match_processor_call(self, processor, **kwargs):
         if processor.tokenizer.pad_token_id is None:
             processor.tokenizer.pad_token_id = processor.tokenizer.eos_token_id
 
-        image_sizes = [(100, 100), (300, 100), (500, 30), (213, 167)]
-        image_inputs = []
-        for h, w in image_sizes:
-            image_inputs.append(np.random.randint(255, size=(h, w, 3), dtype=np.uint8))
-
-        image_token = getattr(self, "image_token", "")
-        text = [f"This is an image {image_token}"] * len(image_inputs)
-        inputs = processor(
-            text=text, images=image_inputs, padding=True, return_mm_token_type_ids=True, return_tensors="pt"
+        # Generate random sized images in every run so we check different sizes in each CI-run
+        # Flakiness will be our friend in catching edge cases
+        image_inputs = self.prepare_images_inputs(
+            batch_size=4,
+            min_resolution=30,
+            max_resolution=500,
+            numpify=True,
         )
-
-        if "mm_token_type_ids" not in inputs:
-            self.skipTest("Processor doesn't support `mm_token_type_ids`")
-
-        num_image_tokens_from_call = inputs.mm_token_type_ids.sum(-1).tolist()
-        num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes)
-        self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
-
-        # Test with two images per single text
-        text = [f"These are two images {image_token}{image_token}"] * len(image_inputs)
+        image_sizes = [
+            image.shape[:2] if not isinstance(image, list) else image[0].shape[:2] for image in image_inputs
+        ]
+        text = self.prepare_text_inputs(batch_size=len(image_sizes), modalities=["image"])
         inputs = processor(
             text=text,
-            images=image_inputs * 2,
+            images=image_inputs,
+            **kwargs,
             padding=True,
-            return_mm_token_type_ids=True,
+            return_text_replacement_offsets=True,
             return_tensors="pt",
         )
 
-        num_image_tokens_from_call = inputs.mm_token_type_ids.sum(-1).tolist()
-        num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes * 2)
-        self.assertEqual(sum(num_image_tokens_from_call), sum(num_image_tokens_from_helper["num_image_tokens"]))
+        num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
+        num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes, **kwargs)
+        self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
+
+        # Test with two images per single text
+        text = self.prepare_text_inputs(batch_size=len(image_sizes), modalities=["image"], num_mm_per_sample=2)
+        image_inputs = [
+            item for image in image_inputs for item in ([image * 2] if isinstance(image, list) else [image, image])
+        ]
+        image_sizes = [size for size in image_sizes for _ in range(2)]
+        inputs = processor(
+            text=text,
+            images=image_inputs,
+            **kwargs,
+            padding=True,
+            return_text_replacement_offsets=True,
+            return_tensors="pt",
+        )
+
+        num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
+        num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes, **kwargs)
+        self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
 
     def test_get_num_multimodal_tokens_matches_processor_call_video(self):
         "Tests that the helper used internally in vLLM works correctly"
@@ -1843,58 +1981,60 @@ class ProcessorTesterMixin:
         if not hasattr(processor, "_get_num_multimodal_tokens"):
             self.skipTest("Processor doesn't support `_get_num_multimodal_tokens` yet")
 
+        if "video_sizes" not in inspect.signature(processor._get_num_multimodal_tokens).parameters:
+            self.skipTest("Processor doesn't count video tokens")
+
+        # An odd frame count, so that the temporal padding of the models is covered. NOTE: not all models
+        # support diff frame counts per video, so we keep it equal
+        video_inputs = self.prepare_videos_inputs(batch_size=2, num_frames=7, return_tensors="torch")
+        self._check_num_video_tokens_match_processor_call(processor, video_inputs)
+
+        # Load the video processor with another `size` and pass the tested one at call time, flat and nested: the
+        # count must follow the call's `size`
+        if (size := processor.video_processor.size) is not None:
+            size = dict(size)
+            video_processor = self.get_component(
+                "video_processor", size={key: 2 * value for key, value in size.items()}
+            )
+            processor = self.processor_class.from_pretrained(self.tmpdirname, video_processor=video_processor)
+            self._check_num_video_tokens_match_processor_call(processor, video_inputs, size=size)
+            self._check_num_video_tokens_match_processor_call(processor, video_inputs, videos_kwargs={"size": size})
+
+    def _check_num_video_tokens_match_processor_call(self, processor, video_inputs, **kwargs):
         if processor.tokenizer.pad_token_id is None:
             processor.tokenizer.pad_token_id = processor.tokenizer.eos_token_id
 
-        if getattr(processor, "video_processor", None) is None:
-            self.skipTest("Processor has no video processor")
-
-        if "video_sizes" not in inspect.signature(processor._get_num_multimodal_tokens).parameters:
-            self.skipTest("Processor doesn't count video tokens yet")
-
-        video_inputs = self.prepare_videos_inputs(batch_size=2)
-        # An odd frame count, so that the temporal padding of the counters is covered
-        video_inputs = [video_inputs[0][:7], video_inputs[1][:7, :, :, :200]]
         video_sizes = [(len(video), *get_video_size(video)) for video in video_inputs]
-
-        try:
-            num_video_tokens_from_helper = processor._get_num_multimodal_tokens(video_sizes=video_sizes)
-        except AttributeError:
-            self.skipTest("Video processor doesn't support `get_num_of_video_patches` yet")
-        if num_video_tokens_from_helper["num_video_tokens"] is None:
-            self.skipTest("Processor doesn't count video tokens yet")
-
-        video_token = getattr(self, "video_token", "")
-        text = [f"This is a video {video_token}"] * len(video_inputs)
+        text = self.prepare_text_inputs(batch_size=len(video_inputs), modalities=["video"])
         inputs = processor(
             text=text,
             videos=video_inputs,
+            **kwargs,
             padding=True,
             do_sample_frames=False,
-            return_mm_token_type_ids=True,
+            return_text_replacement_offsets=True,
             return_tensors="pt",
         )
 
-        if "mm_token_type_ids" not in inputs:
-            self.skipTest("Processor doesn't support `mm_token_type_ids`")
-
-        num_video_tokens_from_call = (inputs.mm_token_type_ids == 2).sum(-1).tolist()
+        num_video_tokens_from_call = self._count_embed_tokens(processor, inputs, "video")
+        num_video_tokens_from_helper = processor._get_num_multimodal_tokens(video_sizes=video_sizes, **kwargs)
         self.assertListEqual(num_video_tokens_from_call, num_video_tokens_from_helper["num_video_tokens"])
 
         # Test with two videos per single text
-        text = [f"These are two videos {video_token}{video_token}"] * len(video_inputs)
+        text = self.prepare_text_inputs(batch_size=len(video_inputs), modalities=["video"], num_mm_per_sample=2)
         inputs = processor(
             text=text,
             videos=video_inputs * 2,
+            **kwargs,
             padding=True,
             do_sample_frames=False,
-            return_mm_token_type_ids=True,
+            return_text_replacement_offsets=True,
             return_tensors="pt",
         )
 
-        num_video_tokens_from_call = (inputs.mm_token_type_ids == 2).sum(-1).tolist()
-        num_video_tokens_from_helper = processor._get_num_multimodal_tokens(video_sizes=video_sizes * 2)
-        self.assertEqual(sum(num_video_tokens_from_call), sum(num_video_tokens_from_helper["num_video_tokens"]))
+        num_video_tokens_from_call = self._count_embed_tokens(processor, inputs, "video")
+        num_video_tokens_from_helper = processor._get_num_multimodal_tokens(video_sizes=video_sizes * 2, **kwargs)
+        self.assertListEqual(num_video_tokens_from_call, num_video_tokens_from_helper["num_video_tokens"])
 
     def test_get_num_multimodal_tokens_matches_processor_call_audio(self):
         "Tests that the helper used internally in vLLM works correctly"
@@ -1907,40 +2047,32 @@ class ProcessorTesterMixin:
         if processor.tokenizer.pad_token_id is None:
             processor.tokenizer.pad_token_id = processor.tokenizer.eos_token_id
 
-        if processor._audio_processor is None:
-            self.skipTest("Processor has no audio processor")
-
         if "audio_lengths" not in inspect.signature(processor._get_num_multimodal_tokens).parameters:
             self.skipTest("Processor doesn't count audio tokens yet")
 
         sampling_rate = processor._audio_processor.sampling_rate
         # Lengths that aren't a multiple of the hop length, so that the frame rounding of the counters is covered
         audio_lengths = [sampling_rate, 4 * sampling_rate, int(1.7 * sampling_rate) + 50]
-        audio_inputs = [np.zeros(length, dtype=np.float32) for length in audio_lengths]
-
+        audio_inputs = self.prepare_audio_inputs(audio_lengths=audio_lengths)
         num_audio_tokens_from_helper = processor._get_num_multimodal_tokens(audio_lengths=audio_lengths)
 
-        audio_token = getattr(self, "audio_token", "")
-        text = [f"This is an audio {audio_token}"] * len(audio_inputs)
+        text = self.prepare_text_inputs(batch_size=len(audio_inputs), modalities=["audio"])
         inputs = processor(
-            text=text, audio=audio_inputs, padding=True, return_mm_token_type_ids=True, return_tensors="pt"
+            text=text, audio=audio_inputs, padding=True, return_text_replacement_offsets=True, return_tensors="pt"
         )
 
-        if "mm_token_type_ids" not in inputs:
-            self.skipTest("Processor doesn't support `mm_token_type_ids`")
-
-        num_audio_tokens_from_call = (inputs.mm_token_type_ids == 3).sum(-1).tolist()
+        num_audio_tokens_from_call = self._count_embed_tokens(processor, inputs, "audio")
         self.assertListEqual(num_audio_tokens_from_call, num_audio_tokens_from_helper["num_audio_tokens"])
 
         # Test with two audios per single text
-        text = [f"These are two audios {audio_token}{audio_token}"] * len(audio_inputs)
+        text = self.prepare_text_inputs(batch_size=len(audio_inputs), modalities=["audio"], num_mm_per_sample=2)
         inputs = processor(
-            text=text, audio=audio_inputs * 2, padding=True, return_mm_token_type_ids=True, return_tensors="pt"
+            text=text, audio=audio_inputs * 2, padding=True, return_text_replacement_offsets=True, return_tensors="pt"
         )
 
-        num_audio_tokens_from_call = (inputs.mm_token_type_ids == 3).sum(-1).tolist()
+        num_audio_tokens_from_call = self._count_embed_tokens(processor, inputs, "audio")
         num_audio_tokens_from_helper = processor._get_num_multimodal_tokens(audio_lengths=audio_lengths * 2)
-        self.assertEqual(sum(num_audio_tokens_from_call), sum(num_audio_tokens_from_helper["num_audio_tokens"]))
+        self.assertListEqual(num_audio_tokens_from_call, num_audio_tokens_from_helper["num_audio_tokens"])
 
     @staticmethod
     def does_processor_return_mm_offsets(processor_class, method_name: str):
@@ -1987,26 +2119,41 @@ class ProcessorTesterMixin:
                 else:
                     processor_inputs[modality] = prepare_method()
 
+        # The offsets index the text after replacement, so capture the text the processor tokenizes
+        expanded_texts = []
+        get_text_with_replacements = processor.get_text_with_replacements
+
+        def capture_text_with_replacements(*args, **kwargs):
+            text, offsets = get_text_with_replacements(*args, **kwargs)
+            expanded_texts.append(text)
+            return text, offsets
+
         # Test combined processing
-        model_inputs = processor(
-            **processor_inputs,
-            add_special_tokens=False,
-            padding=False,
-            truncation=False,
-            max_length=None,
-            return_text_replacement_offsets=True,
-            **processing_kwargs,
-        )
-        detokenized_text = processor.tokenizer.batch_decode(
-            model_inputs["input_ids"], skip_special_tokens=False, clean_up_tokenization_spaces=True
-        )
+        with patch.object(processor, "get_text_with_replacements", side_effect=capture_text_with_replacements):
+            model_inputs = processor(
+                **processor_inputs,
+                add_special_tokens=False,
+                padding=False,
+                truncation=False,
+                max_length=None,
+                return_text_replacement_offsets=True,
+                **processing_kwargs,
+            )
+        if expanded_texts:
+            expanded_text = expanded_texts[-1]
+            expanded_text = [expanded_text] if isinstance(expanded_text, str) else expanded_text
+        else:
+            # Processors that don't expand the text with `get_text_with_replacements`
+            expanded_text = processor.tokenizer.batch_decode(
+                model_inputs["input_ids"], skip_special_tokens=False, clean_up_tokenization_spaces=True
+            )
         self.assertIn("text_replacement_offsets", model_inputs)
 
         for i, sample_offsets in enumerate(model_inputs["text_replacement_offsets"]):
             for curr_dict in sample_offsets:
                 self.assertIn(curr_dict["type"], modalities)
                 start, end = curr_dict["new_span"]
-                self.assertEqual(detokenized_text[i][start:end], curr_dict["replacement"])
+                self.assertEqual(expanded_text[i][start:end], curr_dict["replacement"])
 
     def test_no_redundant_default_kwargs(self):
         """Tests that a processor doesn't define redundant default kwargs for a modality if the subprocessor
@@ -2027,6 +2174,7 @@ class ProcessorTesterMixin:
             "Kosmos2_5Processor",  # Hub config doesn't match processor defaults
             "LlavaNextProcessor",  # Hub config doesn't match processor defaults
             "Pix2StructProcessor",  # __call__ relies on add_special_tokens default
+            "Qwen3ASRProcessor",  # Original checkpoints use WhisperFeatureExtractor
             "ShieldGemma2Processor",  # Hub config doesn't match processor defaults
             "VideoLlama3Processor",  # Hub config doesn't match processor defaults
         }

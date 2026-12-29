@@ -31,7 +31,7 @@ from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -272,7 +272,7 @@ class Kolibri1TopKRouter(nn.Module):
         self.norm_topk_prob = config.norm_topk_prob
         self.hidden_dim = config.hidden_size
         self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim))
-        self.e_score_correction_bias = nn.Buffer(torch.zeros(self.num_experts))
+        self.e_score_correction_bias = nn.Buffer(torch.zeros(self.num_experts, dtype=torch.float32))
 
     def forward(self, hidden_states):
         hidden_states = hidden_states.reshape(-1, self.hidden_dim)
@@ -316,7 +316,7 @@ class Kolibri1SparseMoeBlock(nn.Module):
         return hidden_states
 
 
-class Kolibri1DecoderLayer(GradientCheckpointingLayer):
+class Kolibri1DecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Kolibri1Config, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -366,9 +366,8 @@ class Kolibri1DecoderLayer(GradientCheckpointingLayer):
 class Kolibri1PreTrainedModel(PreTrainedModel):
     config: Kolibri1Config
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["Kolibri1DecoderLayer"]
-    _skip_keys_device_placement = ["cache"]
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
@@ -382,7 +381,6 @@ class Kolibri1PreTrainedModel(PreTrainedModel):
     }
     _keep_in_fp32_modules_strict = ["e_score_correction_bias"]
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         std = self.config.initializer_range
@@ -431,7 +429,6 @@ class Kolibri1RotaryEmbedding(nn.Module):
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
         return inv_freq, attention_factor
 
-    @torch.no_grad()
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids):
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
@@ -562,8 +559,8 @@ class Kolibri1ForCausalLM(Kolibri1PreTrainedModel, GenerationMixin):
         ```python
         >>> from transformers import AutoTokenizer, Kolibri1ForCausalLM
 
-        >>> model = Kolibri1ForCausalLM.from_pretrained("Aleph-Alpha/Kolibri-1")
-        >>> tokenizer = AutoTokenizer.from_pretrained("Aleph-Alpha/Kolibri-1")
+        >>> model = Kolibri1ForCausalLM.from_pretrained("Aleph-Alpha/Bienenelfe-1")
+        >>> tokenizer = AutoTokenizer.from_pretrained("Aleph-Alpha/Bienenelfe-1")
 
         >>> prompt = "Hey, are you conscious? Can you talk to me?"
         >>> inputs = tokenizer(prompt, return_tensors="pt")

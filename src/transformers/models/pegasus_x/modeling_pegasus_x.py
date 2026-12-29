@@ -27,7 +27,7 @@ from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPastAndCrossAttentions,
@@ -100,16 +100,16 @@ class PegasusXSinusoidalPositionalEmbedding(nn.Module):
         self.embed_dim = embed_dim
         self.max_scale = max_scale
 
-    @torch.no_grad()
     def forward(
         self, inputs_embeds: torch.Tensor, cache_length: int = 0, position_ids: torch.Tensor | None = None
     ) -> torch.Tensor:
         """`input_ids_shape` is expected to be [bsz x seqlen]."""
         batch_size, seq_len = inputs_embeds.shape[:2]
         if position_ids is None:
-            position_ids = torch.arange(
-                cache_length, cache_length + seq_len, dtype=torch.long, device=inputs_embeds.device
-            )[:, None]
+            # Offsetting a fixed-length arange keeps the length static when `cache_length` is data-dependent
+            position_ids = (torch.arange(seq_len, dtype=torch.long, device=inputs_embeds.device) + cache_length)[
+                :, None
+            ]
 
         pe = torch.zeros((seq_len, self.embed_dim), device=inputs_embeds.device, dtype=inputs_embeds.dtype)
         half_d_feature = self.embed_dim // 2
@@ -501,7 +501,7 @@ class PegasusXGlobalLocalAttention(nn.Module):
         return attn_output, attn_probs
 
 
-class PegasusXEncoderLayer(GradientCheckpointingLayer):
+class PegasusXEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, stagger_blocks_this_layer: bool, config: PegasusXConfig):
         super().__init__()
         self.embed_dim = config.d_model
@@ -612,7 +612,7 @@ class PegasusXEncoderLayer(GradientCheckpointingLayer):
         return padded_hidden_states[:, pad_size:-pad_size, :]
 
 
-class PegasusXDecoderLayer(GradientCheckpointingLayer):
+class PegasusXDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: PegasusXConfig, layer_idx: int | None = None):
         super().__init__()
         self.embed_dim = config.d_model
@@ -712,7 +712,7 @@ class PegasusXDecoderLayer(GradientCheckpointingLayer):
 class PegasusXPreTrainedModel(PreTrainedModel):
     config: PegasusXConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = [r"PegasusXEncoderLayer", r"PegasusXDecoderLayer"]
     _supports_flash_attn = True
     # Flaky logits

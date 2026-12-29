@@ -23,7 +23,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPastAndCrossAttentions, CausalLMOutputWithCrossAttentions
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -91,7 +91,6 @@ class XGLMSinusoidalPositionalEmbedding(nn.Module):
 
         return emb.to(torch.get_default_dtype())
 
-    @torch.no_grad()
     def forward(self, position_ids: torch.Tensor | None = None, cache_length: int = 0):
         bsz, seq_len = position_ids.size()
         position_ids = position_ids + self.offset
@@ -250,7 +249,7 @@ class XGLMAttention(nn.Module):
         return attn_output, attn_weights_reshaped
 
 
-class XGLMDecoderLayer(GradientCheckpointingLayer):
+class XGLMDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: XGLMConfig, layer_idx=None):
         super().__init__()
         self.embed_dim = config.d_model
@@ -348,7 +347,7 @@ class XGLMDecoderLayer(GradientCheckpointingLayer):
 class XGLMPreTrainedModel(PreTrainedModel):
     config: XGLMConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["XGLMDecoderLayer"]
     _can_compile_fullgraph = True
 
@@ -443,6 +442,7 @@ class XGLMModel(XGLMPreTrainedModel):
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
             cache=cache,
+            position_ids=position_ids,
         )
 
         if position_ids is None:

@@ -26,7 +26,7 @@ from ...activations import ACT2FN, get_activation
 from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPastAndCrossAttentions,
     CausalLMOutputWithCrossAttentions,
@@ -68,16 +68,14 @@ class RoFormerSinusoidalPositionalEmbedding(nn.Embedding):
         out[:, sentinel:] = torch.FloatTensor(np.cos(position_enc[:, 1::2]))
         return out
 
-    @torch.no_grad()
     def forward(
         self, input_ids_shape: torch.Size, cache_length: int = 0, position_ids: torch.Tensor | None = None
     ) -> torch.Tensor:
         """`input_ids_shape` is expected to be [bsz x seqlen]."""
         if position_ids is None:
             bsz, seq_len = input_ids_shape[:2]
-            position_ids = torch.arange(
-                cache_length, cache_length + seq_len, dtype=torch.long, device=self.weight.device
-            )
+            # Offsetting a fixed-length arange keeps the length static when `cache_length` is data-dependent
+            position_ids = torch.arange(seq_len, dtype=torch.long, device=self.weight.device) + cache_length
         return super().forward(position_ids)
 
 
@@ -323,7 +321,7 @@ class RoFormerOutput(nn.Module):
         return hidden_states
 
 
-class RoFormerLayer(GradientCheckpointingLayer):
+class RoFormerLayer(ActivationCheckpointingLayer):
     def __init__(self, config, layer_idx=None):
         super().__init__()
         self.chunk_size_feed_forward = config.chunk_size_feed_forward
@@ -623,9 +621,8 @@ class RoFormerOnlyMLMHead(nn.Module):
 class RoFormerPreTrainedModel(PreTrainedModel):
     config: RoFormerConfig
     base_model_prefix = "roformer"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, RoFormerSinusoidalPositionalEmbedding):

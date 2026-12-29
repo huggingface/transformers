@@ -30,7 +30,6 @@ from ...utils import (
     logging,
 )
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.output_capturing import capture_outputs
 from ..csm.modeling_csm import CsmBackboneModelEmbeddings
 from ..llama.configuration_llama import LlamaConfig
 from ..llama.modeling_llama import LlamaDecoderLayer, LlamaMLP, LlamaModel, LlamaPreTrainedModel, LlamaRMSNorm
@@ -179,7 +178,6 @@ class HiggsAudioV2Embeddings(CsmBackboneModelEmbeddings):
 
 
 class HiggsAudioV2PreTrainedModel(LlamaPreTrainedModel, PreTrainedModel):
-    @torch.no_grad()
     def _init_weights(self, module):
         PreTrainedModel._init_weights(module)
 
@@ -220,9 +218,6 @@ class HiggsAudioV2Model(LlamaModel):
 
         return special_audio_mask
 
-    @capture_outputs
-    @auto_docstring
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,

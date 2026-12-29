@@ -61,7 +61,7 @@ class YolosImageProcessorKwargs(ImagesKwargs, total=False):
     do_convert_annotations: bool
 
 
-# inspired by https://github.com/facebookresearch/yolos/blob/master/datasets/coco.py#L33
+# inspired by https://github.com/facebookresearch/detr/blob/master/datasets/coco.py#L33
 def convert_coco_poly_to_mask(segmentations, height: int, width: int) -> np.ndarray:
     """
     Convert a COCO polygon annotation to a mask.
@@ -96,7 +96,7 @@ def convert_coco_poly_to_mask(segmentations, height: int, width: int) -> np.ndar
     return masks
 
 
-# inspired by https://github.com/facebookresearch/yolos/blob/master/datasets/coco.py#L50
+# inspired by https://github.com/facebookresearch/detr/blob/master/datasets/coco.py#L50
 def prepare_coco_detection_annotation(
     image,
     target,

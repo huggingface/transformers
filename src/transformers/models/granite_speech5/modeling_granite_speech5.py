@@ -27,7 +27,7 @@ from torch import nn
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...generation import CompileConfig, GenerationMixin
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPooling, CausalLMOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -186,7 +186,7 @@ class GraniteSpeech5EncoderConvolutionModule(nn.Module):
             groups=inner_dim,
             bias=False,
         )
-        self.norm = nn.BatchNorm1d(inner_dim)
+        self.norm = nn.BatchNorm1d(inner_dim, dtype=torch.float32)
         self.pointwise_lin2 = nn.Linear(inner_dim, config.hidden_size)
 
     def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
@@ -217,7 +217,7 @@ class GraniteSpeech5EncoderFeedForward(nn.Module):
         return hidden_states
 
 
-class GraniteSpeech5EncoderBlock(GradientCheckpointingLayer):
+class GraniteSpeech5EncoderBlock(ActivationCheckpointingLayer):
     def __init__(self, config: GraniteSpeech5EncoderConfig, layer_idx: int | None = None):
         super().__init__()
         self.gradient_checkpointing = False
@@ -309,7 +309,7 @@ class GraniteSpeech5PreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     main_input_name = "input_features"
     input_modalities = "audio"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["GraniteSpeech5EncoderBlock", "GraniteSpeech5EncoderSubsamplingBlock"]
     _supports_flat_attention_mask = True
     _supports_sdpa = True
@@ -327,7 +327,6 @@ class GraniteSpeech5PreTrainedModel(PreTrainedModel):
 
     _keep_in_fp32_modules_strict = ["conv.norm"]
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, GraniteSpeech5Encoder):
@@ -461,25 +460,23 @@ class GraniteSpeech5Encoder(GraniteSpeech5PreTrainedModel):
         return torch.clamp(relpos_dist, -context_size, context_size) + self.config.max_position_embeddings
 
 
+@auto_docstring
 @dataclass
 class GraniteSpeech5CTCGenerateOutput(ModelOutput):
-    """
-    Outputs of GraniteSpeech5 CTC model generation.
-
-    Args:
-        sequences (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
-            The generated sequences. The second dimension (sequence_length) is either equal to `max_length` or shorter
-            if all batches finished early due to the `eos_token_id`.
-        logits (`tuple(torch.Tensor)` *optional*, returned when `output_logits=True`):
-            Unprocessed prediction scores of the language modeling head (scores for each vocabulary token before SoftMax)
-            at each generation step. Tuple of `torch.Tensor` with up to `max_new_tokens` elements (one element for
-            each generated token), with each tensor of shape `(batch_size, config.vocab_size)`.
-        attentions (`tuple(tuple(torch.Tensor))`, *optional*, returned when `output_attentions=True`):
-            Tuple (one element for each generated token) of tuples (one element for each layer of the decoder) of
-            `torch.Tensor` of shape `(batch_size, num_heads, generated_length, sequence_length)`.
-        hidden_states (`tuple(tuple(torch.Tensor))`, *optional*, returned when `output_hidden_states=True`):
-            Tuple (one element for each generated token) of tuples (one element for each layer of the decoder) of
-            `torch.Tensor` of shape `(batch_size, generated_length, hidden_size)`.
+    r"""
+    sequences (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
+        The generated sequences. The second dimension (sequence_length) is either equal to `max_length` or shorter
+        if all batches finished early due to the `eos_token_id`.
+    logits (`tuple(torch.Tensor)` *optional*, returned when `output_logits=True`):
+        Unprocessed prediction scores of the language modeling head (scores for each vocabulary token before SoftMax)
+        at each generation step. Tuple of `torch.Tensor` with up to `max_new_tokens` elements (one element for
+        each generated token), with each tensor of shape `(batch_size, config.vocab_size)`.
+    attentions (`tuple(tuple(torch.Tensor))`, *optional*, returned when `output_attentions=True`):
+        Tuple (one element for each generated token) of tuples (one element for each layer of the decoder) of
+        `torch.Tensor` of shape `(batch_size, num_heads, generated_length, sequence_length)`.
+    hidden_states (`tuple(tuple(torch.Tensor))`, *optional*, returned when `output_hidden_states=True`):
+        Tuple (one element for each generated token) of tuples (one element for each layer of the decoder) of
+        `torch.Tensor` of shape `(batch_size, generated_length, hidden_size)`.
     """
 
     sequences: torch.LongTensor

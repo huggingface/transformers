@@ -27,6 +27,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -41,21 +42,15 @@ class Lfm2MoeModelTester(CausalLMModelTester):
         base_model_class = Lfm2MoeModel
         causal_lm_class = Lfm2MoeForCausalLM
 
-    def __init__(
-        self,
-        parent,
-        num_dense_layers=1,
-        num_hidden_layers=2,
-        layer_types=["full_attention", "conv"],
-    ):
-        super().__init__(parent)
-        self.layer_types = layer_types
-        self.num_dense_layers = num_dense_layers
-        self.num_hidden_layers = num_hidden_layers
+    small_config_overrides = {
+        "num_dense_layers": 1,
+        "num_hidden_layers": 2,
+        "layer_types": ["full_attention", "conv"],
+    }
 
 
 @require_torch
-class Lfm2MoeModelTest(CausalLMModelTest, unittest.TestCase):
+class Lfm2MoeModelTest(CausalLMModelTest, UnittestCompatMixin):
     all_model_classes = (Lfm2MoeModel, Lfm2MoeForCausalLM) if is_torch_available() else ()
     pipeline_model_mapping = (
         {
@@ -154,6 +149,7 @@ class Lfm2MoeIntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): torch.tensor([[-1.3860, -0.4783, -1.3262, -1.3255, -1.0911, -1.2327, -1.4554, -0.6795, -0.6239, -1.2616, -1.1753, -0.9708, -1.0130, -0.8823, -1.5871, -1.7426, -1.5803]]),
                 ("xpu", None): torch.tensor([[-1.3879, -0.4730, -1.3193, -1.3139, -1.0826, -1.2129, -1.4744, -0.7485, -0.6004, -1.2353, -1.1602, -1.0432, -1.0180, -0.9099, -1.5949, -1.7487, -1.5991]]),
+                ("tpu", None): torch.tensor([[-1.3913, -0.5664, -1.3245, -1.2096, -1.0739, -1.2033, -1.4628, -0.7485, -0.6080, -1.2336, -1.1553, -1.0189, -0.9866, -0.8775, -1.5853, -1.7345, -1.6106]]),
             }
         )
         # fmt: on
@@ -166,6 +162,7 @@ class Lfm2MoeIntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): torch.tensor([-1.2656, 2.4375, 5.4375, -1.3438, -1.3203, -1.3438, 1.9219, 5.7812, -0.6719, -1.3203]),
                 ("xpu", None): torch.tensor([-1.2734,  2.4531, 5.4688, -1.3438, -1.3281, -1.3516, 1.9297, 5.7812, -0.6719, -1.3125]),
+                ("tpu", None): torch.tensor([-1.2734, 2.4688, 5.5000, -1.3438, -1.3281, -1.3516, 1.9375, 5.8438, -0.6680, -1.2969]),
             }
         )
         # fmt: on
@@ -177,6 +174,12 @@ class Lfm2MoeIntegrationTest(unittest.TestCase):
         EXPECTED_TEXT_COMPLETION = Expectations(
             {
                 ("cuda", 8): [
+                    "In 1st century A.D., the Roman Empire controlled much of Europe, North Africa, and parts of Western Asia. Which"
+                ],
+                ("xpu", 5): [
+                    "In 1st century A.D., the Roman Empire controlled much of Europe, North Africa, and parts of the Middle East."
+                ],
+                ("tpu", None): [
                     "In 1st century A.D., the Roman Empire controlled much of Europe, North Africa, and parts of Western Asia. Which"
                 ],
             }
@@ -209,6 +212,11 @@ class Lfm2MoeIntegrationTest(unittest.TestCase):
                     "Who are you? (AI) designed to assist?  \nI am an AI language model developed",
                     "Complete the text: Lorem ipsum dolor ipsum dolor ipsum dolor ipsum dolor ipsum dolor",
                     "The Meji Restoration in Japan ended, which occurred in 1868, marked the:  \nA) Establish",
+                ],
+                ("tpu", None): [
+                    "Who are you? (as AI) created by?  \nI am an artificial intelligence designed to",
+                    "Complete the text: Lorem ipsum dolor ipsum dolor ipsum dolor ipsum dolor ipsum.",
+                    "The Meji Restoration in Japan ended (1868) marked the:  \nA) Overthrow of the Tok",
                 ],
             }
         )

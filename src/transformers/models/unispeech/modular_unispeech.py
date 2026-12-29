@@ -143,7 +143,7 @@ class UniSpeechPreTrainedModel(PreTrainedModel):
     base_model_prefix = "unispeech"
     main_input_name = "input_values"
     input_modalities = "audio"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
@@ -152,7 +152,6 @@ class UniSpeechPreTrainedModel(PreTrainedModel):
         "attentions": OutputRecorder(UniSpeechAttention, index=1, layer_name="encoder"),  # noqa: F821
     }
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         super()._init_weights(module)

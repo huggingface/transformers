@@ -29,9 +29,9 @@ from ...generation import GenerationMixin
 from ...masking_utils import create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import (
+    ActivationCheckpointingLayer,
     GenericForSequenceClassification,
     GenericForTokenClassification,
-    GradientCheckpointingLayer,
 )
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
@@ -92,7 +92,6 @@ class PersimmonRotaryEmbedding(nn.Module):
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
         return inv_freq, attention_factor
 
-    @torch.no_grad()
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids):
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
@@ -299,7 +298,7 @@ class PersimmonAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class PersimmonDecoderLayer(GradientCheckpointingLayer):
+class PersimmonDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: PersimmonConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -351,9 +350,8 @@ class PersimmonDecoderLayer(GradientCheckpointingLayer):
 class PersimmonPreTrainedModel(PreTrainedModel):
     config: PersimmonConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["PersimmonDecoderLayer"]
-    _skip_keys_device_placement = ["cache"]
     _can_compile_fullgraph = True
     _supports_sdpa = True
     _supports_flash_attn = True

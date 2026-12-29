@@ -30,7 +30,7 @@ from torch import Tensor
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -330,9 +330,6 @@ class Sam2MultiScaleAttention(nn.Module):
         # q, k, v with shape (B, H * W, nheads, C)
         query, key, value = torch.unbind(qkv, 2)
 
-        attn_weights = (query * self.scale) @ key.transpose(-2, -1)
-        attn_weights = torch.nn.functional.softmax(attn_weights, dtype=torch.float32, dim=-1).to(query.dtype)
-
         # Q pooling (for downsample at stage changes)
         if self.query_stride:
             query = do_pool(query.reshape(batch_size, height, width, -1), self.query_stride)
@@ -454,7 +451,7 @@ def window_unpartition(windows, window_size, pad_height_width, height_width):
     return hidden_state[:, :height, :width, :].contiguous()
 
 
-class Sam2MultiScaleBlock(GradientCheckpointingLayer):
+class Sam2MultiScaleBlock(ActivationCheckpointingLayer):
     def __init__(
         self,
         config: Sam2HieraDetConfig,
@@ -585,7 +582,6 @@ class Sam2PreTrainedModel(PreTrainedModel):
         "occlusion_spatial_embedding_parameter",
     ]
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, Sam2HieraDetModel):
@@ -942,7 +938,7 @@ class Sam2Attention(nn.Module):
         return attn_output, attn_weights
 
 
-class Sam2TwoWayAttentionBlock(GradientCheckpointingLayer):
+class Sam2TwoWayAttentionBlock(ActivationCheckpointingLayer):
     def __init__(self, config: Sam2MaskDecoderConfig, skip_first_layer_pe: bool = False):
         """
         A transformer block with four layers:

@@ -29,7 +29,7 @@ from ...activations import ACT2FN, gelu
 from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPastAndCrossAttentions,
     BaseModelOutputWithPoolingAndCrossAttentions,
@@ -397,7 +397,7 @@ class Data2VecTextOutput(nn.Module):
         return hidden_states
 
 
-class Data2VecTextLayer(GradientCheckpointingLayer):
+class Data2VecTextLayer(ActivationCheckpointingLayer):
     def __init__(self, config, layer_idx=None):
         super().__init__()
         self.chunk_size_feed_forward = config.chunk_size_feed_forward
@@ -467,7 +467,7 @@ class Data2VecTextLayer(GradientCheckpointingLayer):
 class Data2VecTextPreTrainedModel(PreTrainedModel):
     config: Data2VecTextConfig
     base_model_prefix = "data2vec_text"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["Data2VecTextEmbeddings", "Data2VecTextLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -609,6 +609,7 @@ class Data2VecTextModel(Data2VecTextPreTrainedModel):
             embedding_output=embedding_output,
             encoder_hidden_states=encoder_hidden_states,
             cache=cache,
+            position_ids=position_ids,
         )
 
         encoder_outputs = self.encoder(
@@ -637,6 +638,7 @@ class Data2VecTextModel(Data2VecTextPreTrainedModel):
         embedding_output,
         encoder_hidden_states,
         cache,
+        position_ids,
     ):
         if self.config.is_decoder:
             attention_mask = create_causal_mask(
@@ -644,12 +646,14 @@ class Data2VecTextModel(Data2VecTextPreTrainedModel):
                 inputs_embeds=embedding_output,
                 attention_mask=attention_mask,
                 cache=cache,
+                position_ids=position_ids,
             )
         else:
             attention_mask = create_bidirectional_mask(
                 config=self.config,
                 inputs_embeds=embedding_output,
                 attention_mask=attention_mask,
+                position_ids=position_ids,
             )
 
         if encoder_attention_mask is not None:

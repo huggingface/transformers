@@ -33,37 +33,35 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
+from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
     import torch
 
 
-class Glm4vVisionText2TextModelTester:
-    def __init__(
-        self,
-        parent,
-        batch_size=3,
-        seq_length=7,
-        num_channels=3,
-        ignore_index=-100,
-        image_size=112,
-        video_start_token_id=3,
-        video_end_token_id=4,
-        image_start_token_id=5,
-        image_end_token_id=6,
-        image_token_id=7,
-        video_token_id=8,
-        is_training=True,
-        text_config={
+class Glm4vVisionText2TextModelTester(ModelTesterConfigMixin):
+    defaults = {}
+    small_config_overrides = {
+        "batch_size": 3,
+        "seq_length": 7,
+        "num_channels": 3,
+        "ignore_index": -100,
+        "image_size": 112,
+        "video_start_token_id": 3,
+        "video_end_token_id": 4,
+        "image_start_token_id": 5,
+        "image_end_token_id": 6,
+        "image_token_id": 7,
+        "video_token_id": 8,
+        "is_training": True,
+        "text_config": {
             "vocab_size": 99,
             "hidden_size": 16,
             "intermediate_size": 22,
@@ -80,7 +78,7 @@ class Glm4vVisionText2TextModelTester:
             "eos_token_id": 0,
             "pad_token_id": 0,
         },
-        vision_config={
+        "vision_config": {
             "depth": 2,
             "hidden_act": "silu",
             "hidden_size": 48,
@@ -90,30 +88,27 @@ class Glm4vVisionText2TextModelTester:
             "spatial_merge_size": 1,
             "temporal_patch_size": 2,
         },
-    ):
+        "num_image_tokens": 64,
+    }
+
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        text_config = values["text_config"]
+        values["bos_token_id"] = text_config["bos_token_id"]
+        values["eos_token_id"] = text_config["eos_token_id"]
+        values["pad_token_id"] = text_config["pad_token_id"]
+        values["hidden_size"] = text_config["hidden_size"]
+        values["num_hidden_layers"] = text_config["num_hidden_layers"]
+        values["num_attention_heads"] = text_config["num_attention_heads"]
+        values["vocab_size"] = text_config["vocab_size"]
+        values["seq_length"] = values["seq_length"] + values["num_image_tokens"]
+        return values
+
+    def __init__(self, parent, **kwargs):
         self.parent = parent
-        self.ignore_index = ignore_index
-        self.bos_token_id = text_config["bos_token_id"]
-        self.eos_token_id = text_config["eos_token_id"]
-        self.pad_token_id = text_config["pad_token_id"]
-        self.video_start_token_id = video_start_token_id
-        self.video_end_token_id = video_end_token_id
-        self.image_start_token_id = image_start_token_id
-        self.image_end_token_id = image_end_token_id
-        self.image_token_id = image_token_id
-        self.video_token_id = video_token_id
-        self.text_config = text_config
-        self.vision_config = vision_config
-        self.batch_size = batch_size
-        self.num_channels = num_channels
-        self.image_size = image_size
-        self.is_training = is_training
-        self.hidden_size = text_config["hidden_size"]
-        self.num_hidden_layers = text_config["num_hidden_layers"]
-        self.num_attention_heads = text_config["num_attention_heads"]
-        self.vocab_size = text_config["vocab_size"]
-        self.num_image_tokens = 64
-        self.seq_length = seq_length + self.num_image_tokens
+        for key, value in self.get_small_config_defaults(**kwargs).items():
+            setattr(self, key, value)
 
     def get_config(self):
         return Glm4vConfig(
@@ -173,13 +168,55 @@ class Glm4vVisionText2TextModelTester:
         }
         return config, inputs_dict
 
+    def prepare_config_and_inputs_for_multimodal_expansion(self):
+        config, pixel_values = self.prepare_config_and_inputs()
+        pixel_values_videos = floats_tensor(list(pixel_values.shape))
+
+        patch_size = config.vision_config.patch_size
+        patches_per_side = self.image_size // patch_size
+
+        image_tokens = (
+            [self.image_start_token_id] + [self.image_token_id] * self.num_image_tokens + [self.image_end_token_id]
+        )
+        video_tokens = [self.video_start_token_id] + image_tokens + [self.video_end_token_id]
+
+        padding = [self.pad_token_id] * (len(image_tokens) + len(video_tokens))
+        input_ids = torch.tensor(
+            [
+                image_tokens * 2 + video_tokens * 2 + [42],
+                padding + image_tokens + video_tokens + [42],
+            ],
+            device=torch_device,
+        )
+        attention_mask = (input_ids != self.pad_token_id).long()
+
+        in_video_span = (input_ids == self.video_start_token_id).cumsum(-1) > (
+            input_ids == self.video_end_token_id
+        ).cumsum(-1)
+
+        mm_token_type_ids = torch.zeros_like(input_ids)
+        mm_token_type_ids[(input_ids == self.image_token_id) & ~in_video_span] = 1
+        mm_token_type_ids[(input_ids == self.image_token_id) & in_video_span] = 2
+
+        inputs_dict = {
+            "pixel_values": pixel_values,
+            "pixel_values_videos": pixel_values_videos,
+            "image_grid_thw": torch.tensor([[1, patches_per_side, patches_per_side]] * 3, device=torch_device),
+            "video_grid_thw": torch.tensor([[1, patches_per_side, patches_per_side]] * 3, device=torch_device),
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "mm_token_type_ids": mm_token_type_ids,
+        }
+        return config, inputs_dict
+
 
 @require_torch
-class Glm4vModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class Glm4vModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     all_model_classes = (Glm4vModel, Glm4vForConditionalGeneration) if is_torch_available() else ()
 
     model_split_percents = [0.7, 0.9]  # model too big to split at 0.5
     _is_composite = True
+    model_tester_class = Glm4vVisionText2TextModelTester
 
     def setUp(self):
         self.model_tester = Glm4vVisionText2TextModelTester(self)
@@ -241,6 +278,32 @@ class Glm4vModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase)
 
         self.assertListEqual(list(position_ids.shape), [3, 1, 27])
         self.assertListEqual(position_ids.tolist(), expected_positions.tolist())
+
+    def test_multimodal_beam_expansion(self):
+        """
+        Regression test for beam search under image and video input (wrong expansion order)
+
+        See: https://github.com/huggingface/transformers/pull/52199
+        """
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_multimodal_expansion()
+        model = Glm4vForConditionalGeneration(config).to(torch_device).eval()
+
+        generation_kwargs = {
+            "max_new_tokens": 1,
+            "do_sample": False,
+            "return_dict_in_generate": True,
+            "output_logits": True,
+        }
+
+        greedy_outputs = model.generate(**inputs_dict, **generation_kwargs)
+        beam_outputs = model.generate(**inputs_dict, num_beams=2, **generation_kwargs)
+
+        torch.testing.assert_close(
+            beam_outputs.logits[0],
+            greedy_outputs.logits[0].repeat_interleave(2, dim=0),
+            atol=1e-5,
+            rtol=1e-4,
+        )
 
 
 @require_torch

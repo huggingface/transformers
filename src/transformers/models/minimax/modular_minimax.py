@@ -25,7 +25,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import MoeModelOutputWithPast
 from ...modeling_rope_utils import RopeParameters
 from ...processing_utils import Unpack
@@ -33,7 +33,7 @@ from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
-from ..gemma2.modeling_gemma2 import Gemma2RotaryEmbedding
+from ..llama.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding
 from ..mamba2.modeling_mamba2 import apply_mask_to_padding_states
 from ..mixtral.modeling_mixtral import (
     MixtralAttention,
@@ -44,7 +44,6 @@ from ..mixtral.modeling_mixtral import (
     MixtralForTokenClassification,
     MixtralModel,
     MixtralPreTrainedModel,
-    MixtralRMSNorm,
     MixtralSparseMoeBlock,
     MixtralTopKRouter,
 )
@@ -87,16 +86,12 @@ class MiniMaxConfig(PreTrainedConfig):
     ```"""
 
     model_type = "minimax"
-    keys_to_ignore_at_inference = ["cache"]
     default_theta = 1000000.0
     base_model_tp_plan = {
         "layers.*.self_attn.q_proj": "colwise",
         "layers.*.self_attn.k_proj": "colwise",
         "layers.*.self_attn.v_proj": "colwise",
         "layers.*.self_attn.o_proj": "rowwise",
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
     }
     base_model_pp_plan = {
         "embed_tokens": (["input_ids"], ["inputs_embeds"]),
@@ -156,7 +151,7 @@ class MiniMaxConfig(PreTrainedConfig):
         super().__post_init__(**kwargs)
 
 
-class MiniMaxRMSNorm(MixtralRMSNorm):
+class MiniMaxRMSNorm(LlamaRMSNorm):
     pass
 
 
@@ -351,7 +346,7 @@ class MiniMaxLightningAttention(nn.Module):
         return attn_output, attn_weights_inter
 
 
-class MiniMaxRotaryEmbedding(Gemma2RotaryEmbedding):
+class MiniMaxRotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 
@@ -367,7 +362,7 @@ class MiniMaxSparseMoeBlock(MixtralSparseMoeBlock):
     pass
 
 
-class MiniMaxDecoderLayer(MixtralDecoderLayer, GradientCheckpointingLayer):
+class MiniMaxDecoderLayer(MixtralDecoderLayer, ActivationCheckpointingLayer):
     def __init__(self, config: MiniMaxConfig, layer_idx: int):
         super().__init__(config, layer_idx)
 

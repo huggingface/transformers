@@ -24,10 +24,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -585,7 +587,7 @@ class ReformerTesterMixin:
 
 
 @require_torch
-class ReformerLocalAttnModelTest(ReformerTesterMixin, GenerationTesterMixin, ModelTesterMixin, unittest.TestCase):
+class ReformerLocalAttnModelTest(ReformerTesterMixin, GenerationTesterMixin, ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (ReformerModel, ReformerModelWithLMHead, ReformerForSequenceClassification, ReformerForQuestionAnswering)
         if is_torch_available()
@@ -719,7 +721,7 @@ class ReformerLocalAttnModelTest(ReformerTesterMixin, GenerationTesterMixin, Mod
 
 @require_torch
 class ReformerLSHAttnModelTest(
-    ReformerTesterMixin, ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase
+    ReformerTesterMixin, ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin
 ):
     all_model_classes = (
         (ReformerModel, ReformerModelWithLMHead, ReformerForSequenceClassification, ReformerForQuestionAnswering)
@@ -1254,7 +1256,7 @@ class ReformerIntegrationTests(unittest.TestCase):
         hidden_states = model(input_ids=input_ids, attention_mask=attn_mask)[0]
         output_slice = hidden_states[1, -1, :5]
         expected_output_slice = torch.tensor(
-            [0.1018, -0.2026, 0.2116, 0.0270, -0.1233],
+            [0.0638, -0.2213, 0.0653, -0.0589, -0.0149],
             dtype=torch.float,
             device=torch_device,
         )
@@ -1316,13 +1318,13 @@ class ReformerIntegrationTests(unittest.TestCase):
         loss = model(input_ids=input_ids, labels=input_ids)[0]
 
         torch.testing.assert_close(
-            loss, torch.tensor(5.7854, dtype=torch.float, device=torch_device), rtol=1e-3, atol=1e-3
+            loss, torch.tensor(5.7777, dtype=torch.float, device=torch_device), rtol=1e-3, atol=1e-3
         )
         loss.backward()
         # check last grads to cover all probable errors
         grad_slice_word = model.reformer.embeddings.word_embeddings.weight.grad[0, :5]
         expected_grad_slice_word = torch.tensor(
-            [0.0004, 0.0003, 0.0006, -0.0004, 0.0002],
+            [0.0010, 0.0003, -0.0002, -0.0004, -0.0002],
             dtype=torch.float,
             device=torch_device,
         )

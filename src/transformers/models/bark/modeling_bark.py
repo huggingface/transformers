@@ -30,7 +30,7 @@ from ...generation.logits_process import (
 )
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_flash_attention_utils import flash_attn_supports_top_left_mask, is_flash_attn_available
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import CausalLMOutputWithPast, MaskedLMOutput
 from ...modeling_utils import PreTrainedModel
 from ...utils import (
@@ -99,7 +99,6 @@ class BarkSelfAttention(nn.Module):
             bias = torch.tril(torch.ones((block_size, block_size), dtype=bool)).view(1, 1, block_size, block_size)
             self.bias = nn.Buffer(bias)
 
-    # Copied from transformers.models.gpt_neo.modeling_gpt_neo.GPTNeoSelfAttention._split_heads
     def _split_heads(self, tensor, num_heads, attn_head_size):
         """
         Splits hidden_size dim into attn_head_size and num_heads
@@ -265,7 +264,7 @@ class BarkMLP(nn.Module):
         return hidden_states
 
 
-class BarkBlock(GradientCheckpointingLayer):
+class BarkBlock(ActivationCheckpointingLayer):
     def __init__(self, config, is_causal=False, layer_idx=None):
         super().__init__()
 
@@ -319,7 +318,7 @@ class BarkBlock(GradientCheckpointingLayer):
 @auto_docstring
 class BarkPreTrainedModel(PreTrainedModel):
     config: BarkConfig
-    supports_gradient_checkpointing = False
+    supports_activation_checkpointing = False
     _supports_flash_attn = True
 
     @property
@@ -463,6 +462,7 @@ class BarkCausalModel(BarkPreTrainedModel, GenerationMixin):
             config=self.config,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
+            cache=cache,
         )
 
         hidden_states = self.drop(inputs_embeds + position_embeds)

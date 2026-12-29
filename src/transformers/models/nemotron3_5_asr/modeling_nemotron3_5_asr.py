@@ -73,7 +73,7 @@ class Nemotron3_5AsrPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     main_input_name = "input_features"
     input_modalities = "audio"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = None
     _supports_flat_attention_mask = True
     _supports_sdpa = True
@@ -87,7 +87,6 @@ class Nemotron3_5AsrPreTrainedModel(PreTrainedModel):
     _supports_attention_backend = True
     _can_record_outputs = {}
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
 

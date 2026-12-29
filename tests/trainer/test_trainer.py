@@ -45,6 +45,7 @@ from transformers import (
     LlamaConfig,
     LlamaForCausalLM,
     Trainer,
+    TrainerCallback,
     TrainingArguments,
     default_data_collator,
     logging,
@@ -80,6 +81,7 @@ from .trainer_test_utils import (
     RegressionDataset,
     RegressionModel,
     RepeatDataset,
+    SampleIterableDataset,
     StoreLossCallback,
     TrainerIntegrationCommon,
     get_dataset,
@@ -936,6 +938,20 @@ class TrainerStepCountingTest(TestCasePlus):
             new_train_loss = log_history[-1]["train_loss"]
             self.assertAlmostEqual(train_loss, new_train_loss, places=4)
 
+    def test_training_loss_not_rescaled_in_place(self):
+        """`sqrt` saves its output for backward, so the trainer must not rescale the loss in place
+
+        regression test for: https://github.com/huggingface/transformers/pull/52001
+        """
+
+        def rmse_loss(outputs, labels, num_items_in_batch=None):
+            return (outputs[0] - labels).pow(2).sum().div(num_items_in_batch).sqrt()
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            trainer = get_regression_trainer(max_steps=1, output_dir=tmp_dir)
+            trainer.compute_loss_func = rmse_loss
+            trainer.train()
+
     def test_number_of_steps_in_training(self):
         # Regular training has n_epochs * len(train_dl) steps
         tmp_dir = self.get_auto_remove_tmp_dir()
@@ -974,6 +990,43 @@ class TrainerStepCountingTest(TestCasePlus):
             )
             train_output = trainer.train()
             self.assertEqual(train_output.global_step, int(self.n_epochs))
+
+    def test_gradient_accumulation_iterable_dataset_incomplete_last_window(self):
+        # A dataset without a length can end in the middle of an accumulation window. Those leftover batches
+        # must get their own optimizer step, as with a sized dataset, and not leak into the next epoch.
+        class StoreGradCallback(TrainerCallback):
+            def __init__(self):
+                self.grads = []
+
+            def on_pre_optimizer_step(self, args, state, control, model=None, **kwargs):
+                self.grads.append(model.a.grad.item())
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # 10 batches per epoch and windows of 4: each epoch ends with a window of 2 batches.
+            args = TrainingArguments(
+                tmp_dir,
+                gradient_accumulation_steps=4,
+                max_steps=6,
+                learning_rate=0.0,
+                max_grad_norm=0.0,
+                report_to="none",
+            )
+            callback = StoreGradCallback()
+            train_dataset = SampleIterableDataset(length=10 * self.batch_size)
+            trainer = Trainer(RegressionModel(), args, train_dataset=train_dataset, callbacks=[callback])
+            trainer.train()
+
+            # The learning rate is 0, so every batch is seen with the same weights in both epochs.
+            model = trainer.model
+            batch_grads = [
+                torch.autograd.grad(model(**batch)[0], model.a)[0].item() for batch in trainer.get_train_dataloader()
+            ]
+            # `RegressionModel` accepts loss kwargs, so the Trainer sums the losses of a window without averaging.
+            expected_grads = [sum(batch_grads[0:4]), sum(batch_grads[4:8]), sum(batch_grads[8:10])] * 2
+
+        self.assertEqual(len(callback.grads), len(expected_grads))
+        for grad, expected_grad in zip(callback.grads, expected_grads):
+            self.assertAlmostEqual(grad, expected_grad, places=5)
 
 
 # ---------------------------------------------------------------------------
@@ -1477,6 +1530,37 @@ class TrainerIntegrationTest(TestCasePlus):
                 train_dataset=train_dataset,
             )
             trainer.train()
+
+    def test_context_parallel_rejects_non_2d_attention_mask(self):
+        """
+        Tests that a mask that isn't 2D is rejected on every batch under context parallelism. Accelerate replaces the
+        mask with `is_causal=True`, so a packed (block-causal) mask would silently be trained as plain causal.
+        """
+        config = LlamaConfig(
+            vocab_size=64, hidden_size=16, intermediate_size=32, num_hidden_layers=2, num_attention_heads=2
+        )
+        trainer = Trainer(
+            model=LlamaForCausalLM(config), args=TrainingArguments(output_dir=self.get_auto_remove_tmp_dir())
+        )
+        input_ids = torch.tensor([[1, 2, 3, 4]])
+        padding_mask = torch.ones_like(input_ids)
+        # Two packed sequences of length 2
+        block_causal_mask = torch.block_diag(torch.ones(2, 2), torch.ones(2, 2)).tril().bool()[None, None]
+
+        with patch.object(trainer, "accelerator") as accelerator:
+            accelerator.parallelism_config.cp_enabled = True
+            accelerator.parallelism_config.cp_backend = "torch"
+
+            # A valid first batch must not disable the check for the following ones
+            cp_context, _ = trainer._prepare_context_parallel_inputs(
+                trainer.model, {"input_ids": input_ids, "labels": input_ids, "attention_mask": padding_mask}
+            )
+            self.assertTrue(any(buffer is padding_mask for buffer in cp_context.keywords["buffers"]))
+
+            with self.assertRaisesRegex(ValueError, "only supports 2D attention masks"):
+                trainer._prepare_context_parallel_inputs(
+                    trainer.model, {"input_ids": input_ids, "labels": input_ids, "attention_mask": block_causal_mask}
+                )
 
     def test_training_arguments_are_left_untouched(self):
         tmp_dir = self.get_auto_remove_tmp_dir()

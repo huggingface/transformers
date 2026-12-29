@@ -29,12 +29,12 @@ from torch import nn
 from ... import initialization as init
 from ...activations import ACT2FN, gelu_pytorch_tanh
 from ...generation import GenerationMixin
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
-    BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
-    CausalLMOutputWithPast,
+    MultimodalBaseModelOutputWithPast,
+    MultimodalCausalLMOutputWithPast,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -235,7 +235,7 @@ class MiniCPMV4_6VisionAttention(nn.Module):
         return attn_output, None
 
 
-class MiniCPMV4_6VisionEncoderLayer(GradientCheckpointingLayer):
+class MiniCPMV4_6VisionEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: MiniCPMV4_6VisionConfig):
         super().__init__()
         self.embed_dim = config.hidden_size
@@ -398,7 +398,7 @@ class MiniCPMV4_6VisionPreTrainedModel(PreTrainedModel):
     config: MiniCPMV4_6VisionConfig
     main_input_name = "pixel_values"
     _input_embed_layer = "patch_embedding"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_sdpa = True
     _supports_flash_attn = True
 
@@ -575,7 +575,7 @@ class MiniCPMV4_6PreTrainedModel(PreTrainedModel):
     config: MiniCPMV4_6Config
     base_model_prefix = "model"
     input_modalities = ("image", "video", "text")
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_flash_attn = True
     _supports_sdpa = True
     _no_split_modules = [
@@ -583,7 +583,6 @@ class MiniCPMV4_6PreTrainedModel(PreTrainedModel):
         "MiniCPMV4_6VisionEncoderLayer",
         "MiniCPMV4_6ViTWindowAttentionMerger",
     ]
-    _is_stateful = True
 
 
 @auto_docstring(
@@ -678,7 +677,7 @@ class MiniCPMV4_6Model(MiniCPMV4_6PreTrainedModel):
         downsample_mode: str | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPast:
+    ) -> tuple | MultimodalBaseModelOutputWithPast:
         r"""
         pixel_values (`torch.Tensor`, *optional*):
             Pixel value patches for images, NaViT-packed.
@@ -740,7 +739,9 @@ class MiniCPMV4_6Model(MiniCPMV4_6PreTrainedModel):
             use_cache=use_cache,
             **kwargs,
         )
-        return output
+        return MultimodalBaseModelOutputWithPast(
+            **output, image_outputs=mm_encoder_outputs.get("image"), video_outputs=mm_encoder_outputs.get("video")
+        )
 
     @can_return_tuple
     @auto_docstring(
@@ -808,7 +809,7 @@ class MiniCPMV4_6ForConditionalGeneration(MiniCPMV4_6PreTrainedModel, Generation
         downsample_mode: str | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | CausalLMOutputWithPast:
+    ) -> tuple | MultimodalCausalLMOutputWithPast:
         r"""
         pixel_values (`torch.Tensor`, *optional*):
             Pixel value patches for images, NaViT-packed.
@@ -846,12 +847,14 @@ class MiniCPMV4_6ForConditionalGeneration(MiniCPMV4_6PreTrainedModel, Generation
                 logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
             )
 
-        return CausalLMOutputWithPast(
+        return MultimodalCausalLMOutputWithPast(
             loss=loss,
             logits=logits,
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            image_outputs=outputs.image_outputs,
+            video_outputs=outputs.video_outputs,
         )
 
     @auto_docstring(custom_intro="Extract image features: vision encoder, insert merger, then MLP merger.")

@@ -23,6 +23,7 @@ REPO_ROOT = Path().cwd()
 
 COMMON_TEST_FILES: list[tuple[Path, str]] = [
     (REPO_ROOT / "tests/test_modeling_common.py", "common"),
+    (REPO_ROOT / "tests/test_inputs_agnostic_mixin.py", "common"),
     (REPO_ROOT / "tests/generation/test_utils.py", "GenerationMixin"),
 ]
 

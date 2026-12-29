@@ -21,8 +21,10 @@ from transformers.models.lightglue.configuration_lightglue import LightGlueConfi
 from transformers.testing_utils import get_device_properties, require_torch, require_vision, slow, torch_device
 from transformers.utils import is_torch_available, is_vision_available
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -123,7 +125,7 @@ class LightGlueModelTester:
 
 
 @require_torch
-class LightGlueModelTest(ModelTesterMixin, unittest.TestCase):
+class LightGlueModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (LightGlueForKeypointMatching,) if is_torch_available() else ()
     all_generative_model_classes = () if is_torch_available() else ()
 

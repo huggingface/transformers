@@ -43,6 +43,7 @@ if is_torch_available():
 
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class MinistralModelTester(CausalLMModelTester):
@@ -51,7 +52,7 @@ class MinistralModelTester(CausalLMModelTester):
 
 
 @require_torch
-class MinistralModelTest(CausalLMModelTest, unittest.TestCase):
+class MinistralModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = MinistralModelTester
 
     # TODO (ydshieh): Check this. See https://app.circleci.com/pipelines/github/huggingface/transformers/79245/workflows/9490ef58-79c2-410d-8f51-e3495156cf9c/jobs/1012146
@@ -217,9 +218,9 @@ class MinistralIntegrationTest(unittest.TestCase):
             device_map="auto",
             quantization_config=BitsAndBytesConfig(load_in_4bit=True),
         )
-        tokenizer = AutoTokenizer.from_pretrained("mistralai/Ministral-8B-Instruct-2410", legacy=False)
+        tokenizer = AutoTokenizer.from_pretrained("mistralai/Ministral-8B-Instruct-2410")
 
-        wiki = load_dataset("wikitext", "wikitext-103-raw-v1", split="validation")
+        wiki = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="validation")
         chunks = [x["text"] for x in wiki.select(range(550)) if x["text"].strip()]
         real_corpus = "\n".join(chunks)
         prompt = f"<s>[INST]{real_corpus} Question: Based on the text, at which depth of the continental shelf does H. Gammarus live?[/INST]"

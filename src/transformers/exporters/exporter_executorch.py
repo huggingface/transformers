@@ -90,6 +90,7 @@ if is_executorch_available():
     from executorch.exir.program import EdgeProgramManager, ExecutorchProgramManager, to_edge_transform_and_lower
     from executorch.exir.sym_util import eval_expr
     from executorch.exir.tensor import determine_tensor_dynanism
+    from executorch.exir.tracer import _default_decomposition_table
     from executorch.runtime import Runtime
 
     # The ExecuTorch CUDA backend pulls in `triton`, which CPU-only torch builds don't ship. Guard the
@@ -122,6 +123,8 @@ class ExecutorchExporter(DynamoExporter):
     export_format = ExportFormat.EXECUTORCH
     config_class = ExecutorchConfig
     program_suffix = ".pte"
+    # `.pte` programs are flatbuffers, loading them runs no code
+    requires_trust_remote_code = False
 
     required_packages = ["torch", "executorch"]
     tested_versions = {"torch": "2.13.0", "executorch": "1.4.1"}
@@ -511,7 +514,7 @@ def _patch_cummin(_original):
 
 
 @register_patch("executorch", "torch.bernoulli", "torch.Tensor.bernoulli")
-def _patch_bernoulli(_original):
+def _patch_bernoulli(original):
     """Rewrite ``bernoulli`` as ``rand_like`` + comparison (no portable ``bernoulli`` out-variant).
 
     ExecuTorch ships no out-variant kernel for ``aten::bernoulli`` (SpeechT5's speech-decoder prenet
@@ -520,7 +523,11 @@ def _patch_bernoulli(_original):
     ``(rand_like(input) < probs)`` is a faithful Bernoulli sample — the real randomness is preserved.
     ``generator`` is ignored (``rand_like`` seeds from the default generator; export doesn't carry a
     per-call generator anyway).
+
+    ExecuTorch 1.7 decomposes ``bernoulli`` itself (pytorch/executorch#26103).
     """
+    if torch.ops.aten.bernoulli.p in _default_decomposition_table():
+        return original
 
     def patch(input, *args, p=None, generator=None, out=None):
         # Two API shapes: bernoulli(input) (elementwise probabilities) and
@@ -1306,12 +1313,15 @@ def _fix_clone_memory_format(gm: torch.fx.GraphModule, node: torch.fx.Node) -> b
 def _fix_sym_pow_as_mul(gm: torch.fx.GraphModule, node: torch.fx.Node) -> bool:
     """Replace ``operator.pow(sym_int, n)`` with a chain of ``executorch_prim.mul.Scalar``.
 
-    The emitter has no entry for ``operator.pow`` (no ``executorch_prim.pow``), so a
-    ``sym_size ** 2`` in model code (e.g. seamless_m4t's relative positional bias)
-    raises ``invalid target for call_function <built-in function pow>`` at to_executorch.
-    Rewrite small-integer exponents (n >= 1) as a multiplication chain — the
-    ``executorch_prim.mul.Scalar`` op accepts SymInt operands.
+    ExecuTorch < 1.7 had no emitter entry for ``operator.pow`` (no ``executorch_prim.pow``),
+    so a ``sym_size ** 2`` in model code (e.g. seamless_m4t's relative positional bias)
+    raised ``invalid target for call_function <built-in function pow>`` at to_executorch.
+    ExecuTorch >= 1.7 (pytorch/executorch#26266) maps ``operator.pow`` natively in
+    ``_PYTHON_SYM_OPS_TO_EXECUTORCH_SYM_OPS``, so skip the workaround when present and
+    otherwise rewrite small-integer exponents (n >= 1) as a multiplication chain.
     """
+    if operator.pow in _PYTHON_SYM_OPS_TO_EXECUTORCH_SYM_OPS:
+        return False
     if node.target is not operator.pow:
         return False
     base, exp = node.args
