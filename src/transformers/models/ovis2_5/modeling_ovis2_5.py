@@ -582,7 +582,7 @@ class Ovis2_5Model(Ovis2_5PreTrainedModel):
 
     @accepts_precomputed_kwargs(modality="image")
     @can_return_tuple
-    @select_hidden_states(lambda self: -1)
+    @select_hidden_states(lambda self: -1, subconfig="vision_config")
     @auto_docstring(custom_intro="Encodes images into Ovis2.5 visual embeddings.")
     def get_image_features(
         self,

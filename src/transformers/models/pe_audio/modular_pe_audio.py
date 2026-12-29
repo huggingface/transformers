@@ -240,7 +240,7 @@ class PeAudioModel(PeAudioPreTrainedModel):
         return self.audio_head(audio_embeds)
 
     @can_return_tuple
-    @select_hidden_states(lambda self: -1)
+    @select_hidden_states(lambda self: -1, subconfig="audio_config")
     @auto_docstring
     def forward(
         self,
@@ -307,7 +307,7 @@ class PeAudioFrameLevelModel(PeAudioModel):
         return audio_embeds
 
     @can_return_tuple
-    @select_hidden_states(lambda self: -1)
+    @select_hidden_states(lambda self: -1, subconfig="text_config")
     @auto_docstring
     def forward(
         self,

@@ -1443,7 +1443,8 @@ class Molmo3Model(Molmo3PreTrainedModel):
 
     @can_return_tuple
     @select_hidden_states(
-        lambda self: [layer + 1 if layer >= 0 else layer for layer in self.config.adapter_config.vision_feature_layer]
+        lambda self: [layer + 1 if layer >= 0 else layer for layer in self.config.adapter_config.vision_feature_layer],
+        subconfig="vision_config",
     )
     @auto_docstring(
         custom_intro="Obtains pooled image features from the vision tower and the adapter: the `pooler_output` is a "

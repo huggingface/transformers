@@ -995,7 +995,7 @@ class MistralLarge4Model(MistralLarge4PreTrainedModel):
 
     @merge_with_config_defaults
     @can_return_tuple
-    @select_hidden_states("vision_feature_layer")
+    @select_hidden_states("vision_feature_layer", subconfig="vision_config")
     @auto_docstring(
         custom_intro="Obtains image last hidden states from the vision tower and apply multimodal projection."
     )

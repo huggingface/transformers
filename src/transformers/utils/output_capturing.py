@@ -280,7 +280,7 @@ def resolve_hidden_states_indices(
     return {i % num_hidden_states for i in selected if -num_hidden_states <= i < num_hidden_states}
 
 
-def select_hidden_states(selection: str | Callable[[PreTrainedModel], int | list[int]]):
+def select_hidden_states(selection: str | Callable[[PreTrainedModel], int | list[int]], subconfig: str | None = None):
     """
     Decorator for methods which only use some hidden states, so that only those are captured by the `capture_outputs`
     of the submodels they forward their kwargs to. If the caller requests all hidden states, all are captured;
@@ -297,7 +297,8 @@ def select_hidden_states(selection: str | Callable[[PreTrainedModel], int | list
 
         @wraps(func)
         def wrapper(self, *args, **kwargs):
-            requested = kwargs.get("output_hidden_states", self.config.output_hidden_states)
+            config = getattr(self.config, subconfig) if subconfig is not None else self.config
+            requested = kwargs.get("output_hidden_states", config.output_hidden_states)
             if requested is not True:
                 if isinstance(selection, str):
                     arguments = signature.bind(self, *args, **kwargs)
