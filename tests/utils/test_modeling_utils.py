@@ -1002,6 +1002,55 @@ class ModelUtilsTest(TestCasePlus):
                 for p1, p2 in zip(model.parameters(), new_model.parameters()):
                     torch.testing.assert_close(p1, p2)
 
+    def test_checkpoint_sharding_overwrite_same_dir(self):
+        config = BertConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+        )
+        model = BertModel(config)
+
+        # 1. Sharded -> unsharded in the same directory must remove the stale index file.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model.save_pretrained(tmp_dir, max_shard_size="1KB")
+            index_file = os.path.join(tmp_dir, SAFE_WEIGHTS_INDEX_NAME)
+            self.assertTrue(os.path.isfile(index_file))
+
+            model.save_pretrained(tmp_dir)
+            self.assertTrue(os.path.isfile(os.path.join(tmp_dir, SAFE_WEIGHTS_NAME)))
+            self.assertFalse(os.path.isfile(index_file))
+
+            # Variant-scoped cleanup should not touch other variants.
+            model.save_pretrained(tmp_dir, variant="fp16", max_shard_size="1KB")
+            fp16_index = os.path.join(tmp_dir, "model.safetensors.index.fp16.json")
+            self.assertTrue(os.path.isfile(fp16_index))
+            model.save_pretrained(tmp_dir, variant="fp16")
+            self.assertFalse(os.path.isfile(fp16_index))
+            self.assertTrue(os.path.isfile(os.path.join(tmp_dir, "model.fp16.safetensors")))
+            self.assertTrue(os.path.isfile(os.path.join(tmp_dir, SAFE_WEIGHTS_NAME)))
+
+        # 2. Unsharded -> sharded in the same directory must remove the stale single-file weights
+        # so from_pretrained() loads the newly saved shards instead of the old weights.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model.save_pretrained(tmp_dir)
+            weights_file = os.path.join(tmp_dir, SAFE_WEIGHTS_NAME)
+            self.assertTrue(os.path.isfile(weights_file))
+
+            with torch.no_grad():
+                model.embeddings.word_embeddings.weight.fill_(42.0)
+            model.save_pretrained(tmp_dir, max_shard_size="1KB")
+
+            self.assertFalse(os.path.isfile(weights_file))
+            self.assertTrue(os.path.isfile(os.path.join(tmp_dir, SAFE_WEIGHTS_INDEX_NAME)))
+
+            reloaded = BertModel.from_pretrained(tmp_dir)
+            torch.testing.assert_close(
+                reloaded.embeddings.word_embeddings.weight,
+                torch.full_like(reloaded.embeddings.word_embeddings.weight, 42.0),
+            )
+
     def test_checkpoint_sharding_rejects_path_traversal(self):
         config = BertConfig(
             vocab_size=16,
