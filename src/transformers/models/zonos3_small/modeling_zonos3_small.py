@@ -38,7 +38,7 @@ from ...integrations import (
 )
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import create_bidirectional_mask, create_causal_mask, create_recurrent_attention_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
@@ -1042,7 +1042,7 @@ class Zonos3SmallAudioEncoderMLP(nn.Module):
         return down_proj
 
 
-class Zonos3SmallAudioEncoderLayer(GradientCheckpointingLayer):
+class Zonos3SmallAudioEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Zonos3SmallAudioEncoderConfig):
         super().__init__()
         self.attention_norm = Zonos3SmallRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1219,7 +1219,7 @@ class Zonos3SmallWaveMLP(nn.Module):
         return hidden_states
 
 
-class Zonos3SmallWaveTransformerLayer(GradientCheckpointingLayer):
+class Zonos3SmallWaveTransformerLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Zonos3SmallWaveEncoderConfig, layer_idx: int):
         super().__init__()
         model_config = config
@@ -1382,7 +1382,7 @@ class Zonos3SmallEmbeddings(nn.Module):
         return inputs_embeds
 
 
-class Zonos3SmallDecoderLayer(GradientCheckpointingLayer):
+class Zonos3SmallDecoderLayer(ActivationCheckpointingLayer):
     """
     [`Zonos3MiniDecoderLayer`] with block attention residuals: the layer carries the closed blocks and the partial sum
     of the current one, as [`Inkling2SlidingDecoderLayer`]; a new block starts every `attention_residual_block_size // 2`
@@ -1456,7 +1456,7 @@ class Zonos3SmallDecoderLayer(GradientCheckpointingLayer):
 class Zonos3SmallPreTrainedModel(PreTrainedModel):
     config: Zonos3SmallConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["Zonos3SmallDecoderLayer", "Zonos3SmallAudioEncoderLayer", "Zonos3SmallWaveTransformerLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -1571,7 +1571,7 @@ class Zonos3SmallAudioEncoderPreTrainedModel(PreTrainedModel):
     base_model_prefix = "audio_tower"
     main_input_name = "audio_latents"
     input_modalities = ("audio",)
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True

@@ -19,6 +19,7 @@ GaLore, Apollo, Stable AdamW, Liger kernel, optimizer choice resolution, factory
 and model parameter inspection.
 """
 
+import os
 import tempfile
 
 import numpy as np
@@ -37,12 +38,15 @@ from transformers.testing_utils import (
     TestCasePlus,
     require_apollo_torch,
     require_bitsandbytes,
+    require_flashoptim,
     require_galore_torch,
     require_grokadamw,
     require_lomo,
     require_schedulefree,
     require_torch,
     require_torch_accelerator,
+    require_torch_bf16,
+    require_torch_gpu,
     require_torch_optimi,
     require_torchao,
 )
@@ -250,6 +254,55 @@ class TrainerOptimizerIntegrationTest(TestCasePlus, TrainerIntegrationCommon):
     @require_torch_accelerator
     def test_grokadamw(self):
         self._train_with_llama("grokadamw", learning_rate=2e-5, max_steps=20)
+
+    # ---------------------------------------------------------------------------
+    # FlashOptim tests
+    # ---------------------------------------------------------------------------
+
+    @parameterized.expand([("flash_adamw",), ("flash_adam",), ("flash_sgd",), ("flash_sgdw",), ("flash_lion",)])
+    @require_flashoptim
+    @require_torch_gpu
+    @require_torch_bf16
+    def test_flashoptim(self, optim):
+        model, train_dataset = self._get_llama_and_dataset()
+        args = TrainingArguments(self.get_auto_remove_tmp_dir(), optim=optim, max_steps=2, bf16=True)
+        trainer = Trainer(model.bfloat16(), args, train_dataset=train_dataset)
+        result = trainer.train()
+        self.assertTrue(np.isfinite(result.training_loss))
+
+    @require_flashoptim
+    @require_torch_gpu
+    @require_torch_bf16
+    def test_flashoptim_extra_args(self):
+        model, train_dataset = self._get_llama_and_dataset()
+        args = TrainingArguments(
+            self.get_auto_remove_tmp_dir(),
+            optim="flash_adamw",
+            learning_rate=1e-5,
+            max_steps=2,
+            bf16=True,
+            save_steps=1,
+            optim_args="master_weight_bits=32, compress_state_dict=False, decouple_lr=True",
+        )
+        Trainer(model.bfloat16(), args, train_dataset=train_dataset).train()
+        model, _ = self._get_llama_and_dataset()
+        trainer = Trainer(model.bfloat16(), args, train_dataset=train_dataset)
+        trainer.train(resume_from_checkpoint=os.path.join(args.output_dir, "checkpoint-1"))
+        self.assertEqual(trainer.state.global_step, 2)
+
+    @require_flashoptim
+    def test_flashoptim_frozen_weights(self):
+        model = nn.Linear(8, 8)
+        model.weight = nn.Parameter(model.weight.bfloat16(), requires_grad=False)
+        args = TrainingArguments(optim="flash_lion", optim_args="compress_state_dict=False, decouple_lr=True")
+        _, kwargs = Trainer.get_optimizer_cls_and_kwargs(args, model)
+        self.assertIsNone(kwargs["master_weight_bits"])
+        self.assertFalse(kwargs["compress_state_dict"])
+        self.assertTrue(kwargs["decouple_lr"])
+
+        model.weight.requires_grad_(True)
+        _, kwargs = Trainer.get_optimizer_cls_and_kwargs(args, model)
+        self.assertEqual(kwargs["master_weight_bits"], 24)
 
     # ---------------------------------------------------------------------------
     # Schedule-free tests
