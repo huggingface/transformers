@@ -17,7 +17,7 @@ import torch
 from torch import nn
 
 from .requests import EncodedMedia, RequestState
-from .utils import stream_context
+from .utils import logger, stream_context
 
 
 class _DecoderInputs(Exception):
@@ -230,6 +230,20 @@ class MultimodalEncoder:
                 f"{self.model.__class__.__name__} gives {unsupported_inputs} to its text decoder for a multimodal prompt, "
                 "which continuous batching does not support."
             )
+        # Continuous batching attention is causal. Some models let the tokens of an image attend to each other in both
+        # directions: their masks, which may be one per layer type, allow a token to attend to a later one
+        attention_masks = decoder_inputs.get("attention_mask")
+        if not isinstance(attention_masks, dict):
+            attention_masks = {"": attention_masks}
+        for attention_mask in attention_masks.values():
+            if not isinstance(attention_mask, torch.Tensor) or attention_mask.ndim != 4:
+                continue
+            is_attended = attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0
+            if is_attended.triu(diagonal=1).any():
+                logger.warning_once(
+                    f"{self.model.__class__.__name__} lets the tokens of an image attend to each other in both "
+                    "directions. Continuous batching uses causal attention, so its outputs can differ from `generate`."
+                )
 
         embeds = decoder_inputs["inputs_embeds"].to(self.model.dtype)  # ty:ignore[unresolved-attribute]
         # The media tokens of each prompt are the ones whose embedding is not the one of their token id

@@ -196,7 +196,7 @@ manager.add_request(
 )
 ```
 
-Only text is generated.
+Only text is generated. Attention is causal: a model that lets the tokens of an image attend to each other in both directions, like Gemma 3, logs a warning and its outputs can differ slightly from [`~GenerationMixin.generate`].
 
 ### Retrieving results
 

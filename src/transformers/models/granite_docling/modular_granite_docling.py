@@ -771,10 +771,13 @@ class GraniteDoclingTextPreTrainedModel(GranitePreTrainedModel):
 
 class GraniteDoclingTextModel(GraniteModel):
     def _deepstack_process(
-        self, hidden_states: torch.Tensor, visual_pos_masks: torch.Tensor, visual_embeds: torch.Tensor
+        self, hidden_states: torch.Tensor, visual_pos_masks: torch.Tensor | None, visual_embeds: torch.Tensor
     ):
-        visual_pos_masks = visual_pos_masks.to(hidden_states.device)
         visual_embeds = visual_embeds.to(hidden_states.device, hidden_states.dtype)
+        if visual_pos_masks is None:
+            # The embeddings have a row for every position
+            return hidden_states + visual_embeds
+        visual_pos_masks = visual_pos_masks.to(hidden_states.device)
         hidden_states = hidden_states.clone()
         local_this = hidden_states[visual_pos_masks, :] + visual_embeds
         hidden_states[visual_pos_masks, :] = local_this
@@ -1266,9 +1269,17 @@ class GraniteDoclingModel(Idefics3Model):
         pixel_attention_mask: torch.BoolTensor | None = None,
         fine_route: bool | str = False,
         mm_encoder_outputs: dict | None = None,
+        visual_pos_masks: torch.BoolTensor | None = None,
+        deepstack_visual_embeds: list[torch.Tensor] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | GraniteDoclingBaseModelOutputWithPast:
         r"""
+        visual_pos_masks (`torch.BoolTensor` of shape `(batch_size, sequence_length)`, *optional*):
+            The mask of the visual positions, for `deepstack_visual_embeds` that are already computed. If `None`,
+            they have a row for every position. Ignored when images are given.
+        deepstack_visual_embeds (`list[torch.Tensor]`, *optional*):
+            Deepstack visual embeddings that are already computed, which the text decoder adds to the outputs of its
+            first layers. Ignored when images are given: they are computed from them.
         pixel_attention_mask (`torch.BoolTensor` of shape `(batch_size, num_tiles)`, *optional*):
             Real tiles, as returned by the processor. Padding tiles are false. Required with `pixel_values`.
         fine_route (`bool` or `"auto"`, *optional*, defaults to `False`):
@@ -1297,8 +1308,6 @@ class GraniteDoclingModel(Idefics3Model):
             inputs_embeds = self.text_model.get_input_embeddings()(input_ids).to(self.device)
 
         image_hidden_states = None
-        deepstack_visual_embeds = None
-        visual_pos_masks = None
         mm_encoder_outputs = {} if mm_encoder_outputs is None else mm_encoder_outputs
         if mm_encoder_outputs.get("image") is not None or pixel_values is not None:
             if mm_encoder_outputs.get("image") is None:

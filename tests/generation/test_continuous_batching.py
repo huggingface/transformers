@@ -40,7 +40,9 @@ from transformers import (
     DeepseekV3ForCausalLM,
     GenerationConfig,
     GenerationMixin,
+    GraniteDoclingForConditionalGeneration,
     LlavaForConditionalGeneration,
+    Phi4MultimodalForCausalLM,
     Qwen2_5_VLForConditionalGeneration,
     Qwen2AudioForConditionalGeneration,
     Qwen3OmniMoeThinkerForConditionalGeneration,
@@ -101,7 +103,9 @@ from transformers.utils.generic import is_flash_attention_requested
 
 from ..distributed_testing_utils import run_distributed
 from ..models.deepseek_v3.test_modeling_deepseek_v3 import DeepseekV3ModelTester
+from ..models.granite_docling.test_modeling_granite_docling import GraniteDoclingModelTester
 from ..models.llava.test_modeling_llava import LlavaVisionText2TextModelTester
+from ..models.phi4_multimodal.test_modeling_phi4_multimodal import Phi4MultimodalModelTester
 from ..models.qwen2_5_vl.test_modeling_qwen2_5_vl import Qwen2_5_VLVisionText2TextModelTester
 from ..models.qwen2_audio.test_modeling_qwen2_audio import Qwen2AudioModelTester
 from ..models.qwen3_omni_moe.test_modeling_qwen3_omni_moe import Qwen3OmniMoeThinkerForConditionalGenerationTester
@@ -1099,6 +1103,8 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
             ("qwen2_5_vl", Qwen2_5_VLVisionText2TextModelTester, Qwen2_5_VLForConditionalGeneration),
             # Adds visual features to the outputs of its first layers
             ("qwen3_vl", Qwen3VLVisionText2TextModelTester, Qwen3VLForConditionalGeneration),
+            ("granite_docling", GraniteDoclingModelTester, GraniteDoclingForConditionalGeneration),
+            ("phi4_multimodal", Phi4MultimodalModelTester, Phi4MultimodalForCausalLM),
             ("qwen2_audio", Qwen2AudioModelTester, Qwen2AudioForConditionalGeneration),
             # Images and audios in one prompt
             (
