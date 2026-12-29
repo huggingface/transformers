@@ -33,6 +33,7 @@ from ...test_backbone_common import BackboneTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -204,7 +205,7 @@ class Dinov2WithRegistersModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Dinov2WithRegistersModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Dinov2WithRegistersModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as Dinov2WithRegisters does not use input_ids, inputs_embeds,
     attention_mask and seq_length.

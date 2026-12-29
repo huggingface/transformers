@@ -23,6 +23,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -191,7 +192,7 @@ class SqueezeBertModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class SqueezeBertModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class SqueezeBertModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = SqueezeBertModelTester
 
     all_model_classes = (

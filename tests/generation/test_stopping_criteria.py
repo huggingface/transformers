@@ -12,11 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from transformers import AutoTokenizer, is_torch_available
+from transformers import AutoTokenizer, ClvpTokenizer, is_torch_available
 from transformers.testing_utils import require_torch, torch_device
 
 from .._helpers import ids_tensor
@@ -202,6 +205,22 @@ class StoppingCriteriaTestCase(unittest.TestCase):
             input_ids = tokenizer(text, return_tensors="pt", add_special_tokens=False)["input_ids"]
             criteria = StopStringCriteria(tokenizer=tokenizer, stop_strings=[stop_string])
             self.assertEqual(bool(criteria(input_ids, scores=None)[0]), expected)
+
+    def test_stop_string_criteria_python_byte_decoder(self):
+        # Python byte-level tokenizers can expose the GPT-2 byte map without a backend decoder.
+        with tempfile.TemporaryDirectory() as directory:
+            vocab = Path(directory) / "vocab.json"
+            merges = Path(directory) / "merges.txt"
+            vocab.write_text(json.dumps(StopStringCriteria._byte_level_decoder()), encoding="utf-8")
+            merges.write_text("#version: 0.2\n", encoding="utf-8")
+            tokenizer = ClvpTokenizer(vocab_file=str(vocab), merges_file=str(merges))
+
+        criteria = StopStringCriteria(tokenizer, ["💡"])
+        # Each generated ID represents one byte, even when it is only part of a character.
+        ids = torch.tensor([list("💡".encode())])
+        self.assertEqual(tokenizer.decode(ids[0]), "💡")
+        self.assertFalse(criteria(ids[:, :-1], scores=None).item())
+        self.assertTrue(criteria(ids, scores=None).item())
 
     def test_stop_string_criteria_byte_fallback_fragments(self):
         STOP_STRING_EMBEDDING_CACHE.clear()

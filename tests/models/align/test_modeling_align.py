@@ -32,6 +32,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -118,7 +119,7 @@ class AlignVisionModelTester:
 
 
 @require_torch
-class AlignVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class AlignVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as ALIGN does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -325,7 +326,7 @@ class AlignTextModelTester:
 
 
 @require_torch
-class AlignTextModelTest(ModelTesterMixin, unittest.TestCase):
+class AlignTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (AlignTextModel,) if is_torch_available() else ()
 
     def setUp(self):
@@ -423,7 +424,7 @@ class AlignModelTester:
 
 
 @require_torch
-class AlignModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class AlignModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (AlignModel,) if is_torch_available() else ()
     pipeline_model_mapping = {"feature-extraction": AlignModel} if is_torch_available() else {}
 

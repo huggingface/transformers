@@ -30,7 +30,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...masking_utils import create_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -280,10 +280,7 @@ class Ernie4_5_MoeStatics(nn.Module):
         num_experts_groups = 1
         num_experts = config.num_experts
 
-        self.e_score_correction_bias = nn.Parameter(
-            torch.zeros(num_experts_groups, num_experts, dtype=torch.float32),
-            requires_grad=False,
-        )
+        self.e_score_correction_bias = nn.Buffer(torch.zeros(num_experts_groups, num_experts, dtype=torch.float32))
 
     def forward(self, hidden_states):
         # NOTE: This is a workaround to enable TP with a module that only has parameters
@@ -388,7 +385,7 @@ class Ernie4_5_MoeSparseMoeBlock(nn.Module):
         return final_hidden_states.to(hidden_states.dtype)
 
 
-class Ernie4_5_MoeDecoderLayer(GradientCheckpointingLayer):
+class Ernie4_5_MoeDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config, layer_idx):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -444,7 +441,7 @@ class Ernie4_5_MoeDecoderLayer(GradientCheckpointingLayer):
 class Ernie4_5_MoePreTrainedModel(PreTrainedModel):
     config: Ernie4_5_MoeConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["Ernie4_5_MoeDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True

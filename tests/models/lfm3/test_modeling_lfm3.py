@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -52,7 +53,7 @@ class Lfm3ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Lfm3ModelTest(CausalLMModelTest, unittest.TestCase):
+class Lfm3ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Lfm3ModelTester
 
     _half_precision_tests = {

@@ -82,16 +82,20 @@ def get_test_classes(test_file):
     """Get all [test] classes in a model test file with attribute `all_model_classes` that are non-empty.
 
     These are usually the (model) test classes containing the (non-slow) tests to run and are subclasses of
-    `ModelTesterMixin`, as well as a subclass of `unittest.TestCase`. Exceptions include `RagTestMixin` (and its subclasses).
+    `ModelTesterMixin`, as well as a subclass of `unittest.TestCase` (or of `UnittestCompatMixin` for the classes migrated
+    to plain pytest). Exceptions include `RagTestMixin` (and its subclasses).
     """
     test_classes = []
     test_module = get_test_module(test_file)
     for attr in dir(test_module):
         attr_value = getattr(test_module, attr)
 
-        # Look for the test classes (subclass of `unittest.TestCase`) with `all_model_classes` attribute.
+        # Look for the test classes (subclass of `unittest.TestCase`, or collected by pytest via `__test__ = True` for the
+        # classes migrated to plain pytest) with `all_model_classes` attribute.
         # This also excludes `ModelTesterMixin` and `CausalLMModelTest`.
-        if isinstance(attr_value, type) and issubclass(attr_value, unittest.TestCase):
+        if isinstance(attr_value, type) and (
+            issubclass(attr_value, unittest.TestCase) or getattr(attr_value, "__test__", False) is True
+        ):
             model_classes = getattr(attr_value, "all_model_classes", [])
             # `CausalLMModelTest` (subclass of `ModelTesterMixin`) has `all_model_classes` as a class attribute with
             # the value being `None`. For a real test class of `CausalLMModelTest`, the value is only set during `setUp`.

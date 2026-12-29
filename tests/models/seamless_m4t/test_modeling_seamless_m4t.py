@@ -35,6 +35,7 @@ from ...test_modeling_common import (
     _test_eager_matches_sdpa_inference,
 )
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -307,7 +308,7 @@ class SeamlessM4TTextInputModelTester(SeamlessM4TModelTester):
 
 
 @require_torch
-class SeamlessM4TModelWithSpeechInputTest(ModelTesterMixin, unittest.TestCase):
+class SeamlessM4TModelWithSpeechInputTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = SeamlessM4TModelTester
 
     is_encoder_decoder = True
@@ -518,7 +519,7 @@ class SeamlessM4TModelWithSpeechInputTest(ModelTesterMixin, unittest.TestCase):
 
 
 @require_torch
-class SeamlessM4TModelWithTextInputTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class SeamlessM4TModelWithTextInputTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = SeamlessM4TTextInputModelTester
 
     is_encoder_decoder = True

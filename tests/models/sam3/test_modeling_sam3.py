@@ -33,6 +33,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -138,7 +139,7 @@ class Sam3VisionModelTester:
 
 
 @require_torch
-class Sam3VisionModelTest(ModelTesterMixin, unittest.TestCase):
+class Sam3VisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Tests for SAM3 Vision Model (ViT backbone + FPN neck).
     """
@@ -393,7 +394,7 @@ class Sam3ModelTester:
 
 
 @require_torch
-class Sam3ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Sam3ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     Tests for SAM3 full model.
     """

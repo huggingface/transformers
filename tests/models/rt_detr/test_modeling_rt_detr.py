@@ -45,6 +45,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -124,7 +125,6 @@ class RTDetrModelTester(ModelTesterConfigMixin):
 
     def prepare_config_and_inputs(self):
         pixel_values = floats_tensor([self.batch_size, self.num_channels, self.image_size, self.image_size])
-
         pixel_mask = torch.ones([self.batch_size, self.image_size, self.image_size], device=torch_device)
 
         labels = None
@@ -140,7 +140,6 @@ class RTDetrModelTester(ModelTesterConfigMixin):
                 labels.append(target)
 
         config = self.get_config()
-        config.num_labels = self.num_labels
         return config, pixel_values, pixel_mask, labels
 
     def get_config(self):
@@ -186,6 +185,7 @@ class RTDetrModelTester(ModelTesterConfigMixin):
             image_size=self.image_size,
             disable_custom_kernels=self.disable_custom_kernels,
             with_box_refine=self.with_box_refine,
+            num_labels=self.num_labels,
         )
 
     def prepare_config_and_inputs_for_common(self):
@@ -222,7 +222,7 @@ class RTDetrModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class RTDetrModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class RTDetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = RTDetrModelTester
 
     all_model_classes = (RTDetrModel, RTDetrForObjectDetection) if is_torch_available() else ()

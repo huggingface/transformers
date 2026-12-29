@@ -35,6 +35,7 @@ from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_video_processing_common import (
     prepare_video_inputs,
 )
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -137,7 +138,7 @@ class VJEPA2ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class VJEPA2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class VJEPA2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as VJEPA2 does not use input_ids, inputs_embeds,
     attention_mask and seq_length.

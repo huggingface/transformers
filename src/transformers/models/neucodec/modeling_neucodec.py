@@ -31,7 +31,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -279,7 +279,7 @@ class NeuCodecRMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
-class NeuCodecDecoderLayer(GradientCheckpointingLayer):
+class NeuCodecDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: NeuCodecConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -476,7 +476,7 @@ class NeuCodecFiniteScalarQuantization(nn.Module):
     Finite Scalar Quantization (FSQ) module that quantizes continuous latent representations into discrete codes.
     Original code: https://github.com/lucidrains/vector-quantize-pytorch/blob/353d46027888dfb140c3c65a67a7356f1492d71d/vector_quantize_pytorch/finite_scalar_quantization.py#L64
 
-    Original modeling uses `ResidualFSQ` with a single quantizer: https://huggingface.co/HKUSTAudio/neucodec/blob/main/vq/codec_decoder_vocos.py#L389
+    Original modeling uses `ResidualFSQ` with a single quantizer: https://huggingface.co/HKUSTAudio/xcodec2/blob/main/vq/codec_decoder_vocos.py#L389
     But we can directly use FSQ since a main feature of NeuCodec is that it uses a single codebook.
     """
 
@@ -582,7 +582,7 @@ class NeuCodecISTFTHead(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # float32: polar/irfft don't support ComplexHalf. Clamp like original:
-        # https://huggingface.co/HKUSTAudio/neucodec/blob/main/vq/codec_decoder_vocos.py#L138
+        # https://huggingface.co/HKUSTAudio/xcodec2/blob/main/vq/codec_decoder_vocos.py#L138
         magnitude, phase = self.linear(hidden_states).float().chunk(2, dim=-1)
         spectrogram = torch.polar(magnitude.exp().clamp(max=1e2), phase)
 
@@ -614,7 +614,7 @@ class NeuCodecPreTrainedModel(PreTrainedModel):
     config: NeuCodecConfig
     base_model_prefix = "neucodec"
     input_modalities = ("audio",)
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = None
     _supports_flash_attn = True
     _supports_sdpa = True

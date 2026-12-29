@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import tempfile
 import unittest
 
 from transformers import BertConfig, is_torch_available
@@ -27,6 +28,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -34,6 +36,7 @@ if is_torch_available():
 
     from transformers import (
         MODEL_FOR_PRETRAINING_MAPPING,
+        AutoModel,
         BertForMaskedLM,
         BertForMultipleChoice,
         BertForNextSentencePrediction,
@@ -412,7 +415,7 @@ class BertModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class BertModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class BertModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = BertModelTester
 
     all_model_classes = (
@@ -551,6 +554,21 @@ class BertModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin
         model_name = "google-bert/bert-base-uncased"
         model = BertModel.from_pretrained(model_name)
         self.assertIsNotNone(model)
+
+    def test_can_load_classifier_without_head(self):
+        """
+        Tests that model with a classifier head can be loaded with `AutoModel` by dropping the head.
+        """
+        config = self.model_tester.get_config()
+        config.num_labels = 3
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model = BertForSequenceClassification(config)
+            model.save_pretrained(tmp_dir)
+
+            base_model, loading_info = AutoModel.from_pretrained(tmp_dir, output_loading_info=True)
+            if base_model.__class__.__name__ != BertForSequenceClassification.__name__:
+                self.assertEqual(len(loading_info["missing_keys"]), 0)
 
 
 @require_torch

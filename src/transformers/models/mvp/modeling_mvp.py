@@ -24,7 +24,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPastAndCrossAttentions,
@@ -77,9 +77,10 @@ class MvpLearnedPositionalEmbedding(nn.Embedding):
 
         if position_ids is None:
             bsz, seq_len = input_ids.shape[:2]
-            position_ids = torch.arange(
-                cache_length, cache_length + seq_len, dtype=torch.long, device=self.weight.device
-            ).expand(bsz, -1)
+            # Offsetting a fixed-length arange keeps the length static when `cache_length` is data-dependent
+            position_ids = (torch.arange(seq_len, dtype=torch.long, device=self.weight.device) + cache_length).expand(
+                bsz, -1
+            )
         else:
             position_ids = position_ids.unsqueeze(0)
 
@@ -234,7 +235,7 @@ class MvpAttention(nn.Module):
         return attn_output, attn_weights_reshaped
 
 
-class MvpEncoderLayer(GradientCheckpointingLayer):
+class MvpEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: MvpConfig):
         super().__init__()
         self.embed_dim = config.d_model
@@ -295,7 +296,7 @@ class MvpEncoderLayer(GradientCheckpointingLayer):
         return hidden_states, attn_weights
 
 
-class MvpDecoderLayer(GradientCheckpointingLayer):
+class MvpDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: MvpConfig, layer_idx=None):
         super().__init__()
         self.embed_dim = config.d_model
@@ -458,7 +459,7 @@ class MvpPrompt(nn.Module):
 class MvpPreTrainedModel(PreTrainedModel):
     config: MvpConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
 
     def _init_weights(self, module):
         super()._init_weights(module)

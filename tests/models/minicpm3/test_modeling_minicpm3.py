@@ -19,6 +19,7 @@ from transformers import is_torch_available
 from transformers.testing_utils import Expectations, require_torch, require_torch_accelerator, slow, torch_device
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -41,7 +42,7 @@ class MiniCPM3ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class MiniCPM3ModelTest(CausalLMModelTest, unittest.TestCase):
+class MiniCPM3ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = MiniCPM3ModelTester
     model_split_percents = [0.5, 0.7, 0.8]
 
@@ -83,6 +84,7 @@ class MiniCPM3IntegrationTest(unittest.TestCase):
                 ("cuda", 8): [0.765625, 3.640625, -0.189453125, -0.8359375, -0.8359375],
                 ("cuda", (8, 6)): [0.7344, 3.6562, -0.1060, -0.8633, -0.8633],
                 ("xpu", 5): [0.9453, 3.7188, -0.2832, -0.6367, -0.6367],
+                ("tpu", None): [0.7188, 3.6562, -0.1514, -1.0234, -1.0234],
             }
         )  # fmt: skip
         expected = expected_slices.get_expectation()
@@ -99,6 +101,7 @@ class MiniCPM3IntegrationTest(unittest.TestCase):
             {
                 ("cuda", 8): "My favourite condiment is \n[A]. ketchup \n[B]. mustard \n[C]. mayonnaise \n[D]. must",
                 ("xpu", 5): "My favourite condiment is \n[A]. ketchup \n[B]. mustard \n[C]. mayonnaise \n[D]. must",
+                ("tpu", None): "My favourite condiment is \n[A]. ketchup \n[B]. mustard \n[C]. mayonnaise \n[D]. must",
             }
         )  # fmt: skip
         expected_text = expected_texts.get_expectation()

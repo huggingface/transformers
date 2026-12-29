@@ -286,6 +286,12 @@ class OpenVINOFusionTest(MemoryCleanupMixin, unittest.TestCase):
         model = _model("llama", torch.bfloat16)
         self.assert_decode_fused(model, _decode(model, multi_token_decode=False), OPENVINO_FUSIONS)
 
+    def test_grouped_query_attention_decode_fuses(self):
+        # `repeat_kv`'s expand of the cache sits between it and the attention: the plugin only fuses its bidirectional
+        # broadcast
+        model = _model("llama", torch.bfloat16, num_attention_heads=4, num_key_value_heads=2)
+        self.assert_decode_fused(model, _decode(model), OPENVINO_FUSIONS)
+
     def test_16bit_model_exports_float32_graph_with_16bit_weights(self):
         import openvino
 
@@ -321,10 +327,12 @@ class OpenVINOFusionTest(MemoryCleanupMixin, unittest.TestCase):
 
     def test_dynamic_repeated_keys_broadcast_in_numpy_mode(self):
         # The plugin runs a bidirectional broadcast to a computed shape in float32 reference code, outside the graph's
-        # 16-bit precision; `repeat_kv`'s expand, for grouped-query attention, is one per key and value.
+        # 16-bit precision; `repeat_kv`'s expand, for grouped-query attention, is one per key and value. Without
+        # state, no fused attention takes them in.
         model = _model("llama", torch.bfloat16, num_attention_heads=4, num_key_value_heads=2)
         inputs = {"input_ids": torch.tensor([[1, 5, 7, 9, 11]]), "attention_mask": torch.ones(1, 5, dtype=torch.long)}
-        program = OpenVINOExporter().export(model, inputs, OpenVINOConfig(dynamic=True)).components["model"].program
+        config = OpenVINOConfig(dynamic=True, stateful=False)
+        program = OpenVINOExporter().export(model, inputs, config).components["model"].program
         modes = collections.Counter(
             op.get_attributes()["mode"] for op in program.get_ordered_ops() if op.get_type_name() == "Broadcast"
         )

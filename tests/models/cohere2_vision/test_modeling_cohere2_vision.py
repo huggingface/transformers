@@ -22,12 +22,15 @@ from transformers import (
 )
 from transformers.testing_utils import (
     Expectations,
+    backend_device_count,
     cleanup,
+    get_cpu_ram_total_gib,
     get_device_properties,
     require_deterministic_for_xpu,
     require_torch,
     require_torch_accelerator,
     require_torch_large_accelerator,
+    skip_tpu,
     slow,
     torch_device,
 )
@@ -40,6 +43,7 @@ from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -142,7 +146,7 @@ class Cohere2VisionText2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Cohere2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Cohere2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = Cohere2VisionText2TextModelTester
 
     all_model_classes = (
@@ -189,16 +193,29 @@ class Cohere2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             config.text_config.num_hidden_layers = 4
             config.text_config.layer_types = config.text_config.layer_types[:4]
 
+        # device_map="auto" budgets each visible device to full capacity, leaving no
+        # room for the final ~288 MiB weight copy, which OOMs multi-GPU runners.
+        n = backend_device_count(torch_device)
+        if n > 0 and torch_device != "cpu":
+            torch_accel = getattr(torch, torch_device)
+            per_device = int(min(torch_accel.get_device_properties(i).total_memory for i in range(n)) * 0.70 / 1024**3)
+            max_memory = dict.fromkeys(range(n), f"{per_device}GiB")
+            max_memory["cpu"] = f"{int(get_cpu_ram_total_gib())}GiB"
+        else:
+            max_memory = None
+
         model = Cohere2VisionForConditionalGeneration.from_pretrained(
             self.model_checkpoint,
             config=config,
             dtype=dtype,
             device_map="auto",
+            max_memory=max_memory,
         )
         return model
 
     @slow
     @require_torch_accelerator
+    @skip_tpu("checkpoint is too big for the runner")
     def test_model_integration_forward(self):
         processor = AutoProcessor.from_pretrained(self.model_checkpoint)
         model = self.get_model(dummy=False)
@@ -245,6 +262,7 @@ class Cohere2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     @slow
     @require_torch_accelerator
+    @skip_tpu("checkpoint is too big for the runner")
     @require_deterministic_for_xpu
     def test_model_integration_generate_text_only(self):
         processor = AutoProcessor.from_pretrained(self.model_checkpoint)
@@ -279,6 +297,7 @@ class Cohere2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     @slow
     @require_torch_accelerator
+    @skip_tpu("checkpoint is too big for the runner")
     @require_deterministic_for_xpu
     def test_model_integration_generate_chat_template(self):
         processor = AutoProcessor.from_pretrained(self.model_checkpoint)
@@ -319,6 +338,7 @@ class Cohere2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     @slow
     @require_torch_accelerator
+    @skip_tpu("checkpoint is too big for the runner")
     def test_model_integration_batched_generate(self):
         processor = AutoProcessor.from_pretrained(self.model_checkpoint)
         model = self.get_model(dummy=False)

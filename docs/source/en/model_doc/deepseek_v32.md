@@ -63,7 +63,7 @@ import torch
 
 model_name = "deepseek-ai/DeepSeek-V3.2-Exp"
 quantization_config = FineGrainedFP8Config(
-    modules_to_not_convert=["model.layers.*.mlp.gate.*", "*.self_attn.indexer.weights_proj.*"],
+    modules_to_not_convert=["model.layers.*.mlp.gate.*", "*.self_attn.indexer.selector.weights_proj.*"],
     weight_block_size=(128, 128),
 )
 model = AutoModelForCausalLM.from_pretrained(

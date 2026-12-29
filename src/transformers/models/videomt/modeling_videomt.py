@@ -30,7 +30,7 @@ from torch import Tensor, nn
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...file_utils import ModelOutput, is_scipy_available, requires_backends
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, is_accelerate_available
@@ -280,7 +280,7 @@ class VideomtDropPath(nn.Module):
         return f"p={self.drop_prob}"
 
 
-class VideomtLayer(GradientCheckpointingLayer):
+class VideomtLayer(ActivationCheckpointingLayer):
     """This corresponds to the Block class in the original implementation."""
 
     def __init__(self, config: VideomtConfig) -> None:
@@ -445,7 +445,7 @@ def pair_wise_sigmoid_cross_entropy_loss(inputs: torch.Tensor, labels: torch.Ten
     return loss
 
 
-# Adapted from https://github.com/facebookresearch/Videomt/blob/main/videomt/modeling/matcher.py
+# Adapted from https://github.com/facebookresearch/Mask2Former/blob/main/mask2former/modeling/matcher.py
 class VideomtHungarianMatcher(nn.Module):
     """This class computes an assignment between the labels and the predictions of the network.
 
@@ -607,7 +607,7 @@ def sigmoid_cross_entropy_loss(inputs: torch.Tensor, labels: torch.Tensor, num_m
     return loss
 
 
-# Adapted from https://github.com/facebookresearch/Videomt/blob/main/videomt/modeling/criterion.py
+# Adapted from https://github.com/facebookresearch/Mask2Former/blob/main/mask2former/modeling/criterion.py
 class VideomtLoss(nn.Module):
     def __init__(self, config: VideomtConfig, weight_dict: dict[str, float]):
         """
@@ -931,7 +931,7 @@ class VideomtPreTrainedModel(PreTrainedModel):
     base_model_prefix = "videomt"
     main_input_name = "pixel_values_videos"
     input_modalities = ("video",)
-    supports_gradient_checkpointing = False
+    supports_activation_checkpointing = False
     _no_split_modules = ["VideomtLayer"]
     _supports_sdpa = True
     _can_record_outputs = {

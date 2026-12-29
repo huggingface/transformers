@@ -108,6 +108,28 @@ class WatermarkDetectorTest(unittest.TestCase):
         expected = [0.5 * math.erfc(z / math.sqrt(2)) for z in z_scores]
         np.testing.assert_allclose(detector._compute_pval(z_scores), expected, rtol=1e-12)
 
+    def test_bos_token_id_none(self):
+        model_config = GPT2Config(vocab_size=128, bos_token_id=None, eos_token_id=127)
+        detector = WatermarkDetector(model_config, torch_device, WatermarkingConfig())
+        input_ids = torch.tensor([list(range(1, 11))], dtype=torch.long, device=torch_device)
+        result = detector(input_ids, return_dict=True)
+        self.assertEqual(result.num_tokens_scored[0], 9)
+
+    def test_leading_bos_is_stripped(self):
+        model_config = GPT2Config(vocab_size=128, bos_token_id=127, eos_token_id=127)
+        detector = WatermarkDetector(model_config, torch_device, WatermarkingConfig())
+        input_ids = torch.tensor([[127] + list(range(1, 11))], dtype=torch.long, device=torch_device)
+        result = detector(input_ids, return_dict=True)
+        self.assertEqual(result.num_tokens_scored[0], 9)
+
+    def test_mixed_leading_bos_raises(self):
+        model_config = GPT2Config(vocab_size=128, bos_token_id=127, eos_token_id=127)
+        detector = WatermarkDetector(model_config, torch_device, WatermarkingConfig())
+        rows = [[127] + list(range(1, 10)), list(range(1, 11))]
+        input_ids = torch.tensor(rows, dtype=torch.long, device=torch_device)
+        with self.assertRaises(ValueError):
+            detector(input_ids, return_dict=True)
+
     def _check_identical_tokens(self, seeding_scheme, context_width, ignore_repeated_ngrams, expected_count):
         result = self._check_num_tokens_scored(
             seeding_scheme, context_width, [3] * 10, ignore_repeated_ngrams, expected_count

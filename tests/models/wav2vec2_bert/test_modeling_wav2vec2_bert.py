@@ -32,6 +32,7 @@ from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -389,7 +390,7 @@ class Wav2Vec2BertModelTester:
 
 
 @require_torch
-class Wav2Vec2BertModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Wav2Vec2BertModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     # Ignore copy
     all_model_classes = (
         (

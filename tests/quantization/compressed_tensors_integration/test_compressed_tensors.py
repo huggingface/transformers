@@ -2,6 +2,7 @@ import gc
 import os
 import tempfile
 import unittest
+from concurrent.futures import Future
 
 from transformers import AutoModelForCausalLM, AutoTokenizer, CompressedTensorsConfig
 from transformers.testing_utils import (
@@ -67,6 +68,74 @@ class CompressedTensorsTest(unittest.TestCase):
                 config = CompressedTensorsConfig(config_groups={preset: ["Linear"]}, use_optimized_inference=True)
                 config.post_init()
                 self.assertEqual(config.use_optimized_inference, preset in ("FP8", "FP8_DYNAMIC"))
+
+    def test_moe_expert_decompression(self):
+        from compressed_tensors.compressors.pack_quantized import pack_to_int32
+
+        from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+        from transformers.quantizers.quantizer_compressed_tensors import CompressedTensorsHfQuantizer
+
+        for model_type in ("qwen2_moe", "lfm2_moe"):
+            for symmetric in (True, False):
+                for async_loading in (True, False):
+                    with self.subTest(model_type=model_type, symmetric=symmetric, async_loading=async_loading):
+                        scheme = "W4A16" if symmetric else "W4A16_ASYM"
+                        config = CompressedTensorsConfig(
+                            config_groups={scheme: ["Linear"]},
+                            format="pack-quantized",
+                            quantization_status="compressed",
+                        )
+                        quantizer = CompressedTensorsHfQuantizer(config)
+                        quantizer.validate_environment()
+                        model = torch.nn.Module()
+                        block = torch.nn.Module()
+                        block.experts = torch.nn.Module()
+                        block.experts.gate_up_proj = torch.nn.Parameter(torch.empty(2, 16, 256, dtype=torch.bfloat16))
+                        block.experts.down_proj = torch.nn.Parameter(torch.empty(2, 8, 256, dtype=torch.bfloat16))
+                        model.add_module("mlp" if model_type == "qwen2_moe" else "feed_forward", block)
+                        conversions = get_checkpoint_conversion_mapping(model_type)
+                        updated = quantizer.update_weight_conversions(conversions, model)
+                        for original, converter in zip(conversions, updated):
+                            projections = []
+                            for projection_index, source in enumerate(original.source_patterns):
+                                experts = []
+                                for expert_index in range(2):
+                                    quantized = (torch.arange(8 * 256).reshape(8, 256) % 16 - 8).to(torch.int8)
+                                    scale = torch.full((8, 2), 0.5, dtype=torch.bfloat16)
+                                    # Distinct zero points catch reuse across experts, projections, and groups.
+                                    zero_point = torch.zeros((8, 2), dtype=torch.int8)
+                                    if not symmetric:
+                                        zero_point[:, 0] = expert_index + projection_index + 1
+                                        zero_point[:, 1] = -expert_index - projection_index - 1
+                                    experts.append(
+                                        (quantized.to(scale.dtype) - zero_point.repeat_interleave(128, dim=1))
+                                        * scale.repeat_interleave(128, dim=1)
+                                    )
+                                    tensors = {
+                                        "packed": pack_to_int32(quantized, 4),
+                                        "scale": scale,
+                                        "shape": torch.tensor(quantized.shape),
+                                    }
+                                    if not symmetric:
+                                        tensors["zero_point"] = pack_to_int32(zero_point, 4, packed_dim=0)
+                                    for suffix, tensor in tensors.items():
+                                        key = source.replace("*", str(expert_index)) + "_" + suffix
+                                        target, pattern = converter.rename_source_key(key)
+                                        self.assertIsNotNone(pattern, key)
+                                        if async_loading:
+                                            value = Future()
+                                            value.set_result(tensor)
+                                        else:
+
+                                            def value(tensor=tensor):
+                                                return tensor
+
+                                        converter.add_tensor(target, key, pattern, value)
+                                projections.append(torch.stack(experts))
+                            target = original.target_patterns[0]
+                            actual = converter.convert(target, model=model)[target]
+                            expected = torch.cat(projections, dim=1)
+                            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     def test_tinyllama_w4a16(self):
         # Non-FP8 schemes have no kernels and are dequantized at load time.

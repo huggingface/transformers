@@ -322,15 +322,20 @@ def _patch_sdpa(original):
     return patch
 
 
-@register_patch("onnx", "torch.nn.RMSNorm.forward")
-def _patch_rms_norm_forward(original):
-    """Use non-fused RMS normalization when elementwise_affine is False."""
+@register_patch("onnx", "torch.nn.functional.rms_norm")
+def _patch_rms_norm(original):
+    """RMS normalization written out as its kernel computes it, for `F.rms_norm` and `nn.RMSNorm`: on CUDA they trace
+    to `aten._fused_rms_norm`, which has no ONNX translation."""
 
-    def patch(self, x):
-        if not self.elementwise_affine:
-            variance = x.to(torch.float32).pow(2).mean(-1, keepdim=True)
-            return (x * torch.rsqrt(variance + self.eps)).to(x.dtype)
-        return original(self, x)
+    def patch(input, normalized_shape, weight=None, eps=None):
+        upcast = input.to(torch.promote_types(input.dtype, torch.float32))
+        if eps is None:
+            eps = torch.finfo(upcast.dtype).eps
+        dims = tuple(range(-len(normalized_shape), 0))
+        output = upcast * torch.rsqrt(upcast.pow(2).mean(dims, keepdim=True) + eps)
+        if weight is not None:
+            output = output * weight
+        return output.to(input.dtype)
 
     return patch
 

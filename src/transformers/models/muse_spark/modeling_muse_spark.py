@@ -31,7 +31,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
@@ -92,16 +92,15 @@ class MuseSparkRMSNorm(nn.Module):
         if self.with_scale:
             self.weight = nn.Parameter(torch.ones(hidden_size), requires_grad=True)
 
-    def _norm(self, hidden_states: torch.Tensor):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
         mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.variance_epsilon
         # Use torch.pow() (over torch.sqrt() or torch.rsqrt()) to address compiler differences between Torch and JAX
-        return hidden_states * torch.pow(mean_squared, -0.5)
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        normed_output = self._norm(hidden_states.float())
+        hidden_states = hidden_states * torch.pow(mean_squared, -0.5)
         if self.with_scale:
-            normed_output = normed_output * self.weight.float()
-        return normed_output.type_as(hidden_states)
+            hidden_states = hidden_states * self.weight.float()
+        return hidden_states.to(input_dtype)
 
 
 class MuseSparkTextCenteredRMSNorm(nn.Module):
@@ -110,15 +109,15 @@ class MuseSparkTextCenteredRMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.zeros(hidden_size))
 
-    def _norm(self, x):
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-
-    def forward(self, x):
-        output = self._norm(x.float())
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
         # (x * w).to(bfloat16) instead of x.to(bfloat16) * w
         # See https://github.com/huggingface/transformers/pull/29402
-        output = output * (1.0 + self.weight).float()
-        return output.type_as(x)
+        hidden_states = hidden_states * (1.0 + self.weight).float()
+        return hidden_states.to(input_dtype)
 
     def extra_repr(self):
         return f"{tuple(self.weight.shape)}, eps={self.eps}"
@@ -130,14 +129,14 @@ class MuseSparkTextInputScaledRMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.zeros(hidden_size))
 
-    def _norm(self, x):
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-
-    def forward(self, x):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
         # Different order from MuseSparkTextCenteredRMSNorm: first scale, then normalize.
-        output = x.float() * (1.0 + self.weight).float()
-        output = self._norm(output.type_as(x).float())  # round with fp32->bf16->f32 before norm
-        return output.type_as(x)
+        hidden_states = hidden_states.to(torch.float32) * (1.0 + self.weight).float()
+        hidden_states = hidden_states.to(input_dtype).to(torch.float32)  # round with fp32->bf16->f32 before norm
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
+        return hidden_states.to(input_dtype)
 
     def extra_repr(self):
         return f"{tuple(self.weight.shape)}, eps={self.eps}"
@@ -174,7 +173,7 @@ class MuseSparkTopkRouter(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         hidden_states = hidden_states.view(-1, self.hidden_dim)
-        # Different from MiniMaxM2: convert to float32 before linear projection and scale by output multiplier.
+        # Different from MiniMaxM2: scale by output multiplier.
         router_logits = F.linear(hidden_states.type(torch.float32), self.weight.type(torch.float32))
         router_logits = router_logits * self.output_multiplier
         routing_weights = self.scoring_function(router_logits)
@@ -428,7 +427,7 @@ class MuseSparkResidualGate(nn.Module):
         return (alpha * residual + beta * hidden_states).to(residual.dtype)
 
 
-class MuseSparkTextDecoderLayer(GradientCheckpointingLayer):
+class MuseSparkTextDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: MuseSparkTextConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -480,7 +479,7 @@ class MuseSparkTextDecoderLayer(GradientCheckpointingLayer):
 class MuseSparkPreTrainedModel(PreTrainedModel):
     config: MuseSparkConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["MuseSparkTextDecoderLayer", "MuseSparkVisionEncoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -771,7 +770,7 @@ class MuseSparkVisionMLP(nn.Module):
         return self.fc2(self.act(self.fc1(x)))
 
 
-class MuseSparkVisionEncoderLayer(GradientCheckpointingLayer):
+class MuseSparkVisionEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config) -> None:
         super().__init__()
         self.norm1 = nn.LayerNorm(config.hidden_size, eps=1e-5)

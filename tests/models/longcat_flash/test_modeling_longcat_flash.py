@@ -38,6 +38,7 @@ from ...test_modeling_common import (
     TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
     _test_eager_matches_sdpa_inference,
 )
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -186,7 +187,7 @@ class LongcatFlashModelTester(CausalLMModelTester):
 
 
 @require_torch
-class LongcatFlashModelTest(CausalLMModelTest, unittest.TestCase):
+class LongcatFlashModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_split_percents = [0.5, 0.8]
 
     model_tester_class = LongcatFlashModelTester
