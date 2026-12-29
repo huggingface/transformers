@@ -632,6 +632,28 @@ def deepspeed_init(trainer, num_training_steps, inference=False):
     return optimizer, lr_scheduler
 
 
+def deepspeed_prepare_inference(trainer):
+    """Prepare evaluation without changing the DeepSpeed configuration used for training."""
+    accelerator = trainer.accelerator
+    plugin = accelerator.state.deepspeed_plugin
+    # Only ZeRO-3 needs an engine to gather partitioned weights for evaluation.
+    if plugin.zero_stage != 3:
+        return accelerator.prepare_model(trainer.model, evaluation_mode=True)
+
+    training_config = plugin.hf_ds_config
+    # Transformers and Accelerate must both use the temporary inference config.
+    plugin.hf_ds_config = copy.deepcopy(training_config)
+    plugin.deepspeed_config = plugin.hf_ds_config.config
+    try:
+        deepspeed_init(trainer, num_training_steps=0, inference=True)
+        model = accelerator.prepare(trainer.model)
+    finally:
+        plugin.hf_ds_config = training_config
+        plugin.deepspeed_config = training_config.config
+    trainer.deepspeed = model
+    return model
+
+
 def deepspeed_load_checkpoint(deepspeed_engine, checkpoint_path, load_module_strict=True):
     # it's possible that the user is trying to resume from model_path, which doesn't necessarily
     # contain a deepspeed checkpoint. e.g. examples just check if the dir exists and assume it's

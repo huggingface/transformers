@@ -16,7 +16,6 @@ The Trainer class, to easily train a 🤗 Transformers from scratch or finetune 
 """
 
 import contextlib
-import copy
 import functools
 import glob
 import inspect
@@ -63,6 +62,7 @@ from .image_processing_utils import BaseImageProcessor
 from .integrations.deepspeed import (
     deepspeed_init,
     deepspeed_load_checkpoint,
+    deepspeed_prepare_inference,
     deepspeed_sp_compute_loss,
     is_deepspeed_available,
     propagate_args_to_deepspeed,
@@ -2633,20 +2633,8 @@ class Trainer:
 
         if len(self.accelerator._models) == 0 and model is self.model:
             start_time = time.time()
-            plugin = self.accelerator.state.deepspeed_plugin
-            # Only ZeRO-3 needs an engine to gather partitioned weights for evaluation.
-            if plugin is not None and plugin.zero_stage == 3:
-                # Both deepspeed_init and Accelerate must see the same copy of the config.
-                training_config = plugin.hf_ds_config
-                plugin.hf_ds_config = copy.deepcopy(training_config)
-                plugin.deepspeed_config = plugin.hf_ds_config.config
-                try:
-                    deepspeed_init(self, num_training_steps=0, inference=True)
-                    model = self.accelerator.prepare(model)
-                finally:
-                    plugin.hf_ds_config = training_config
-                    plugin.deepspeed_config = training_config.config
-                self.deepspeed = model
+            if self.is_deepspeed_enabled:
+                model = deepspeed_prepare_inference(self)
             elif self.is_fsdp_enabled and not self.args.torch_compile:
                 model = self.accelerator.prepare(model)
             else:
