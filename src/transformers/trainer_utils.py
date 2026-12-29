@@ -30,7 +30,7 @@ import time
 from collections.abc import Callable, Sized
 from functools import partial
 from pathlib import Path
-from typing import Any, NamedTuple, TypeGuard
+from typing import Any, NamedTuple, TypeGuard, Union
 
 import numpy as np
 
@@ -207,9 +207,15 @@ def set_seed(seed: int, deterministic: bool = False):
         torch.xpu.manual_seed_all(seed)
 
 
+_EvalPredictionValue = Union[np.ndarray, "torch.Tensor", tuple[np.ndarray, ...], tuple["torch.Tensor", ...]]
+
+
 class EvalPrediction:
     """
     Evaluation output (always contains labels), to be used to compute metrics.
+
+    With `batch_eval_metrics=True`, `Trainer` passes tensors to `compute_metrics` for each batch. Predictions and
+    labels can be tuples when the model has multiple outputs or targets.
 
     Parameters:
         predictions (`np.ndarray` or `torch.Tensor`): Predictions of the model.
@@ -220,10 +226,10 @@ class EvalPrediction:
 
     def __init__(
         self,
-        predictions: np.ndarray | torch.Tensor | tuple[np.ndarray] | tuple[torch.Tensor],
-        label_ids: np.ndarray | torch.Tensor | tuple[np.ndarray] | tuple[torch.Tensor],
+        predictions: _EvalPredictionValue,
+        label_ids: _EvalPredictionValue,
         inputs: np.ndarray | tuple[np.ndarray] | None = None,
-        losses: np.ndarray | torch.Tensor | tuple[np.ndarray] | tuple[torch.Tensor] | None = None,
+        losses: _EvalPredictionValue | None = None,
     ):
         self.predictions = predictions
         self.label_ids = label_ids
