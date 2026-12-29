@@ -20,6 +20,7 @@
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig
+from ...modeling_rope_utils import RopeParameters
 from ...utils import auto_docstring
 
 
@@ -37,21 +38,16 @@ class TimeH2OConfig(PreTrainedConfig):
         The quantile levels predicted for every future time step.
     lookahead_patches (`int`, *optional*, defaults to 6):
         How many future patches of a known future covariate each token can see.
-    flip_equivariant (`bool`, *optional*, defaults to `True`):
-        Whether the network is equivariant to flipping the sign of the input series. Hidden channels are split into
-        an even and an odd half that are processed by parity-preserving layers.
     variate_attention (`bool`, *optional*, defaults to `True`):
         Whether decoder layers attend across the series (targets and covariates) that share a group id.
-    variate_attention_every (`int`, *optional*, defaults to 4):
+    variate_attention_every (`int`, *optional*, defaults to 1):
         Only every `variate_attention_every`-th decoder layer carries a cross-variate attention block.
     future_covariate_embed (`bool`, *optional*, defaults to `True`):
         Whether to add a learned role embedding marking rows that are known future covariates.
-    variable_patch_sizes (`bool`, *optional*, defaults to `True`):
+    variable_patch_sizes (`bool`, *optional*, defaults to `False`):
         Whether the model was trained to also read and emit patches of `patch_length / 2`, `patch_length / 4`, ...
-        down to 2 steps, by resampling the patch embedding and head weights. When set, the forecast defaults to the
-        average over every patch size whose context window holds the history (`patch_ensemble=True`).
-    rope_theta (`float`, *optional*, defaults to 10000.0):
-        The base period of the rotary position embeddings.
+        down to 2 steps. When set, the forecast defaults to the average over every patch size whose context window
+        holds the history (`patch_ensemble=True`).
     min_scale (`float`, *optional*, defaults to 1e-06):
         Lower bound of the per-patch scale used to standardize the inputs.
     clamp_scales (`float`, *optional*, defaults to 10000.0):
@@ -71,7 +67,6 @@ class TimeH2OConfig(PreTrainedConfig):
     """
 
     model_type = "timeh2o"
-    keys_to_ignore_at_inference = []
     # Names used by the original `h2ofm` checkpoints, so that they load as-is.
     attribute_map = {
         "d_model": "hidden_size",
@@ -81,7 +76,6 @@ class TimeH2OConfig(PreTrainedConfig):
         "patch_size": "patch_length",
         "max_horizon": "horizon_length",
     }
-    is_encoder_decoder = False
 
     patch_length: int = 16
     context_length: int = 16384
@@ -92,40 +86,33 @@ class TimeH2OConfig(PreTrainedConfig):
     num_attention_heads: int = 12
     quantiles: list[float] | tuple[float, ...] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
     lookahead_patches: int = 6
-    flip_equivariant: bool = True
     variate_attention: bool = True
-    variate_attention_every: int = 4
+    variate_attention_every: int = 1
     future_covariate_embed: bool = True
-    variable_patch_sizes: bool = True
+    variable_patch_sizes: bool = False
     rms_norm_eps: float = 1e-6
-    rope_theta: float = 10000.0
+    max_position_embeddings: int = 16384
+    rope_parameters: RopeParameters | dict | None = None
     min_scale: float = 1e-6
     clamp_scales: float = 1e4
     scaler_min_observations: int = 8
-    hidden_act: str = "silu"
-    mlp_bias: bool = False
     attention_dropout: float | int = 0.0
     initializer_range: float = 0.02
 
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Validates the architecture of the config."""
-        if self.hidden_size % self.num_attention_heads != 0:
-            raise ValueError("`hidden_size` must be divisible by `num_attention_heads`.")
+        if self.hidden_size % (4 * self.num_attention_heads) != 0 or self.intermediate_size % 2 != 0:
+            raise ValueError(
+                "`hidden_size` must be divisible by `4 * num_attention_heads` and `intermediate_size` must be even."
+            )
         if self.horizon_length % self.patch_length != 0 or self.horizon_length < self.patch_length:
             raise ValueError("`horizon_length` must be a positive multiple of `patch_length`.")
-        if self.flip_equivariant and (
-            self.hidden_size % (4 * self.num_attention_heads) != 0 or self.intermediate_size % 2 != 0
-        ):
-            raise ValueError(
-                "`flip_equivariant` needs `hidden_size` divisible by 4 * `num_attention_heads` and an even "
-                "`intermediate_size`."
-            )
         if not self.variate_attention and (self.lookahead_patches or self.future_covariate_embed):
             raise ValueError("`lookahead_patches` and `future_covariate_embed` require `variate_attention=True`.")
         if not 1 <= self.variate_attention_every <= self.num_hidden_layers:
             raise ValueError("`variate_attention_every` must be between 1 and `num_hidden_layers`.")
-        if 0.5 not in self.quantiles:
-            raise ValueError("`quantiles` must contain the median (0.5), which drives the horizon refinement.")
+        if len(self.quantiles) % 2 == 0 or self.quantiles[len(self.quantiles) // 2] != 0.5:
+            raise ValueError("`quantiles` must have the median (0.5) in the middle.")
         if self.variable_patch_sizes and (self.patch_length < 4 or self.patch_length & (self.patch_length - 1)):
             raise ValueError("`variable_patch_sizes` needs a power-of-two `patch_length` of at least 4.")
 

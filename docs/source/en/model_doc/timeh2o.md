@@ -13,21 +13,16 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was released on 2026-10-22 and added to Hugging Face Transformers on 2026-11-29.*
-
-<div style="float: right;">
-    <div class="flex flex-wrap space-x-1">
-        <img alt="SDPA" src="https://img.shields.io/badge/SDPA-DE3412?style=flat&logo=pytorch&logoColor=white">
-    </div>
-</div>
+*This model was published in HF papers on 2026-12-08 and contributed to Hugging Face Transformers on 2026-12-29.*
 
 # TimeH2O
 
 ## Overview
 
-TimeH2O is a time-series foundation model from [H2O.ai](https://h2o.ai) for zero-shot probabilistic forecasting. It is a
-decoder-only patch transformer that predicts nine quantiles (0.1 to 0.9) for every future step, and handles
-univariate, multivariate and covariate-informed forecasting with one set of weights.
+TimeH2O was proposed in [TimeH2O: A Foundation Model for Time Series Forecasting](https://huggingface.co/papers/2612.13597)
+by [H2O.ai](https://h2o.ai). It is a foundation model for zero-shot probabilistic forecasting: a decoder-only patch
+transformer that predicts nine quantiles (0.1 to 0.9) for every future step, for univariate, multivariate and
+covariate-informed forecasting.
 
 The main architectural pieces are:
 
@@ -37,30 +32,32 @@ The main architectural pieces are:
 - cross-variate (group) attention between a target and its covariates, with an optional lookahead on known future
   covariates,
 - U-Net style skip connections between the first and second half of the decoder,
-- an optional flip-equivariant parametrization: negating the input series negates the forecast and mirrors the
-  quantiles.
+- flip-equivariant layers: negating the input series negates the forecast and mirrors the quantiles.
 
 The original code can be found in the [`h2ofm`](https://github.com/h2oai/h2ofm) package (Apache-2.0). The original
 checkpoints load directly with `from_pretrained`, and the forecasts match `h2ofm`'s `TimeH2O.forecast`.
 
-By default the forecast averages one pass per trained patch size (16, 8, 4 and 2 steps) whose context window holds
-the history, as `h2ofm` does. Pass `patch_ensemble=False` for a single, faster pass at the default patch size, or
-`patch_length=...` for a single pass at another trained size.
+Two checkpoints are available:
+
+- [`h2oai/timeh2o-v1`](https://huggingface.co/h2oai/timeh2o-v1) (109M parameters) supports covariates. By default it
+  averages one pass per trained patch size (16, 8, 4 and 2 steps) whose context window holds the history, as `h2ofm`
+  does. Pass `patch_ensemble=False` for a single, faster pass.
+- [`h2oai/timeh2o-v1-tiny`](https://huggingface.co/h2oai/timeh2o-v1-tiny) (5.8M parameters) is univariate and always
+  does a single pass.
 
 > [!NOTE]
-> The code is released under the Apache-2.0 license, but the [`h2oai/timeh2o-v1`](https://huggingface.co/h2oai/timeh2o-v1)
-> weights are released under the H2O.ai model non-commercial license. Accept the license on the model page before
-> downloading them.
+> The code is released under the Apache-2.0 license, but the weights are released under the H2O.ai model
+> non-commercial license. Accept the license on the model page before downloading them.
 
 ## Usage example
 
 ```python
 import torch
 
-from transformers import TimeH2OModelForPrediction
+from transformers import AutoModelForTimeSeriesPrediction
 
 
-model = TimeH2OModelForPrediction.from_pretrained("h2oai/timeh2o-v1")
+model = AutoModelForTimeSeriesPrediction.from_pretrained("h2oai/timeh2o-v1")
 
 past_values = torch.sin(torch.arange(200) / 10)[None]  # (batch_size, sequence_length), NaN marks missing values
 
