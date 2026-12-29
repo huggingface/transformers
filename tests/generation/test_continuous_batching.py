@@ -43,6 +43,7 @@ from transformers import (
     LlavaForConditionalGeneration,
     Qwen2_5_VLForConditionalGeneration,
     Qwen2AudioForConditionalGeneration,
+    Qwen3OmniMoeThinkerForConditionalGeneration,
     Qwen3VLForConditionalGeneration,
     StaticCache,
 )
@@ -103,6 +104,7 @@ from ..models.deepseek_v3.test_modeling_deepseek_v3 import DeepseekV3ModelTester
 from ..models.llava.test_modeling_llava import LlavaVisionText2TextModelTester
 from ..models.qwen2_5_vl.test_modeling_qwen2_5_vl import Qwen2_5_VLVisionText2TextModelTester
 from ..models.qwen2_audio.test_modeling_qwen2_audio import Qwen2AudioModelTester
+from ..models.qwen3_omni_moe.test_modeling_qwen3_omni_moe import Qwen3OmniMoeThinkerForConditionalGenerationTester
 from ..models.qwen3_vl.test_modeling_qwen3_vl import Qwen3VLVisionText2TextModelTester
 
 
@@ -1098,6 +1100,12 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
             # Adds visual features to the outputs of its first layers
             ("qwen3_vl", Qwen3VLVisionText2TextModelTester, Qwen3VLForConditionalGeneration),
             ("qwen2_audio", Qwen2AudioModelTester, Qwen2AudioForConditionalGeneration),
+            # Images and audios in one prompt
+            (
+                "qwen3_omni_moe",
+                Qwen3OmniMoeThinkerForConditionalGenerationTester,
+                Qwen3OmniMoeThinkerForConditionalGeneration,
+            ),
         ]
     )
     def test_continuous_batching_multimodal(self, _, tester_class: type, model_class: type) -> None:
