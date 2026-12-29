@@ -925,6 +925,13 @@ def is_grokadamw_available() -> bool:
 
 @lru_cache
 @_make_compile_constant
+def is_flashoptim_available() -> bool:
+    is_available, flashoptim_version = _is_package_available("flashoptim", return_version=True)
+    return is_available and version.parse(flashoptim_version) >= version.parse("0.1.4")
+
+
+@lru_cache
+@_make_compile_constant
 def is_schedulefree_available(min_version: str = SCHEDULEFREE_MIN_VERSION) -> bool:
     is_available, schedulefree_version = _is_package_available("schedulefree", return_version=True)
     return is_available and version.parse(schedulefree_version) >= version.parse(min_version)
