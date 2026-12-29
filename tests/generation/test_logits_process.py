@@ -513,14 +513,19 @@ class LogitsProcessorTest(unittest.TestCase):
         self.assertListEqual((filtered_dist != 0.0).to(torch.long).sum(dim=-1).tolist(), [2, 2])
 
     def test_min_p_keeps_finite_logits_after_softmax_underflow(self):
-        # Both rows have probabilities [1, 0, 0] but different valid tokens.
+        # Both rows have probabilities [1, 0, 0, 0] with finite and masked tokens swapped.
         scores = torch.tensor(
-            [[0.0, -120.0, -float("inf")], [0.0, -float("inf"), -120.0]],
+            [[0.0, -120.0, -150.0, -float("inf")], [0.0, -float("inf"), -150.0, -120.0]],
+            dtype=torch.float32,
+            device=torch_device,
+        )
+        expected = torch.tensor(
+            [[0.0, -120.0, -float("inf"), -float("inf")], [0.0, -float("inf"), -float("inf"), -120.0]],
             dtype=torch.float32,
             device=torch_device,
         )
         warper = MinPLogitsWarper(min_p=0.1, min_tokens_to_keep=2)
-        torch.testing.assert_close(warper(None, scores), scores)
+        torch.testing.assert_close(warper(None, scores), expected)
 
     def test_typical_dist_warper(self):
         input_ids = None
