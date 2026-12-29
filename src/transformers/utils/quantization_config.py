@@ -1172,23 +1172,6 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
 
         self.quant_method = QuantizationMethod.COMPRESSED_TENSORS
 
-    def post_init(self):
-        if self.use_optimized_inference:
-            # Whether the optimized path is reachable at all is decided here; whether the hardware
-            # can run its kernels is left to `HfQuantizer.validate_environment`.
-            if self.dequantize:
-                logger.warning(
-                    "`dequantize=True` dequantizes the weights at load time, which leaves nothing for the quantized "
-                    "kernels to run on. Setting `use_optimized_inference=False`."
-                )
-                self.use_optimized_inference = False
-            elif not self.has_supported_fp8_modules:
-                logger.info(
-                    "Optimized inference requires FP8 weights with per-tensor or per-channel scales. "
-                    "Setting `use_optimized_inference=False`."
-                )
-                self.use_optimized_inference = False
-
     @classmethod
     def from_dict(cls, config_dict, return_unused_kwargs=False, **kwargs):
         """
@@ -1252,25 +1235,6 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
 
     def get_loading_attributes(self):
         return {"dequantize": self.dequantize, "use_optimized_inference": self.use_optimized_inference}
-
-    @staticmethod
-    def _supports_fp8_kernel(scheme) -> bool:
-        """Whether the row-wise FP8 kernel supports this scheme's weight scales."""
-        weights = scheme.weights
-        return (
-            weights is not None
-            and weights.type == "float"
-            and weights.num_bits == 8
-            and weights.strategy in ("channel", "tensor")
-        )
-
-    @property
-    def has_supported_fp8_modules(self) -> bool:
-        """Whether at least one config group can use the row-wise FP8 kernel."""
-        ct_qconfig = self.quantization_config
-        if ct_qconfig is None:
-            return False
-        return any(self._supports_fp8_kernel(group) for group in ct_qconfig.config_groups.values())
 
     @property
     def is_quantized(self):
