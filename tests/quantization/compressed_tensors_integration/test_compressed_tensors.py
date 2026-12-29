@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 from concurrent.futures import Future
+from unittest.mock import patch
 
 from transformers import AutoModelForCausalLM, AutoTokenizer, CompressedTensorsConfig
 from transformers.testing_utils import (
@@ -61,6 +62,17 @@ class CompressedTensorsTest(unittest.TestCase):
         from compressed_tensors import QuantizationConfig
 
         self.assertIsInstance(config_from_dict.quantization_config, QuantizationConfig)
+
+    def test_fp8_optimized_inference_schemes(self):
+        from transformers.quantizers.quantizer_compressed_tensors import CompressedTensorsHfQuantizer
+
+        for preset in ("FP8", "FP8_DYNAMIC", "FP8_BLOCK", "MXFP8", "MXFP8A16"):
+            with self.subTest(preset=preset):
+                config = CompressedTensorsConfig(config_groups={preset: ["Linear"]}, use_optimized_inference=True)
+                quantizer = CompressedTensorsHfQuantizer(config)
+                with patch("torch.xpu.is_available", return_value=True):
+                    quantizer.validate_environment()
+                self.assertEqual(quantizer.use_fp8_kernel, preset in ("FP8", "FP8_DYNAMIC"))
 
     def test_moe_expert_decompression(self):
         from compressed_tensors.compressors.pack_quantized import pack_to_int32
