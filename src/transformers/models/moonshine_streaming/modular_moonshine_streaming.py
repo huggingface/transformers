@@ -115,14 +115,9 @@ class MoonshineStreamingCausalConv1d(nn.Conv1d):
         x = super().forward(x)
 
         if mask is not None:
-            mask = nn.functional.pad(mask, (self.left_pad, 0))[:, None, :]
-            weight = torch.ones(1, 1, self.kernel_size[0], device=mask.device)
-            mask = nn.functional.conv1d(mask.float(), weight, stride=self.stride)
-            mask = mask > 0
-            x *= mask
+            mask = mask[:, :: self.stride[0]].bool()
+            x = x * mask[:, None, :]
 
-        if mask is not None:
-            mask = mask.squeeze(1)
         return x, mask
 
 

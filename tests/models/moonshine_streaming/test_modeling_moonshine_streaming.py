@@ -218,6 +218,81 @@ class MoonshineStreamingModelTest(ModelTesterMixin, PipelineTesterMixin, Unittes
             self.assertTrue(torch.allclose(out.loss, aligned_ce(out.logits, lbl)))
             self.assertFalse(torch.allclose(out.loss, double_shift_ce(out.logits, lbl)))
 
+    def test_causal_conv1d_mask_downsampling(self):
+        from transformers.models.moonshine_streaming.modeling_moonshine_streaming import MoonshineStreamingCausalConv1d
+
+        torch.manual_seed(0)
+        for dilation in (1, 2):
+            conv = MoonshineStreamingCausalConv1d(4, 6, kernel_size=5, stride=2, dilation=dilation).to(torch_device)
+            conv.eval()
+
+            total_len = 25
+            for valid_len in (0, 1, 7, 10):
+                x = torch.randn(1, 4, total_len, device=torch_device)
+                mask = torch.arange(total_len, device=torch_device)[None, :] < valid_len
+                x = x * mask[:, None, :]
+
+                with torch.no_grad():
+                    out_padded, out_mask = conv(x, mask)
+
+                expected_valid = (valid_len - 1) // 2 + 1 if valid_len > 0 else 0
+                self.assertEqual(out_mask.dtype, torch.bool)
+                self.assertEqual(out_mask.shape, (1, (total_len - 1) // 2 + 1))
+                self.assertEqual(int(out_mask.sum().item()), expected_valid)
+                self.assertTrue(torch.all(out_padded[:, :, expected_valid:] == 0))
+
+                if valid_len > 0:
+                    with torch.no_grad():
+                        out_unbatched, out_mask_unbatched = conv(x[:, :, :valid_len], mask[:, :valid_len])
+                    self.assertEqual(out_unbatched.shape[-1], expected_valid)
+                    self.assertTrue(torch.all(out_mask_unbatched))
+                    torch.testing.assert_close(out_padded[:, :, :expected_valid], out_unbatched, atol=1e-5, rtol=1e-5)
+
+    def test_batched_padded_audio_matches_unbatched(self):
+        torch.manual_seed(0)
+        config = self.model_tester.get_config()
+        config.encoder_config.sliding_windows = [[16, 4], [16, 0]]
+        config.max_position_embeddings = 1024
+        model = MoonshineStreamingForConditionalGeneration(config).to(torch_device).eval()
+
+        short_len = 32000  # 2.0s at 16 kHz -> 400 frames -> 100 encoder frames
+        long_len = 176000  # 11.0s at 16 kHz -> 2200 frames -> 550 encoder frames
+        short_audio = torch.randn(1, short_len, device=torch_device)
+        long_audio = torch.randn(1, long_len, device=torch_device)
+
+        batched_audio = torch.zeros(2, long_len, device=torch_device)
+        batched_audio[0, :short_len] = short_audio[0]
+        batched_audio[1] = long_audio[0]
+
+        short_mask = torch.ones(1, short_len, dtype=torch.long, device=torch_device)
+        batched_mask = torch.zeros(2, long_len, dtype=torch.long, device=torch_device)
+        batched_mask[0, :short_len] = 1
+        batched_mask[1, :] = 1
+
+        dec_single = torch.full((1, 1), config.decoder_start_token_id, dtype=torch.long, device=torch_device)
+        dec_batched = torch.full((2, 1), config.decoder_start_token_id, dtype=torch.long, device=torch_device)
+
+        with torch.no_grad():
+            enc_single = model.model.encoder(input_values=short_audio, attention_mask=short_mask)
+            enc_batched = model.model.encoder(input_values=batched_audio, attention_mask=batched_mask)
+            logits_single = model(
+                input_values=short_audio, attention_mask=short_mask, decoder_input_ids=dec_single
+            ).logits
+            logits_batched = model(
+                input_values=batched_audio, attention_mask=batched_mask, decoder_input_ids=dec_batched
+            ).logits
+
+        expected_frames = model._get_feat_extract_output_lengths(short_len)
+        self.assertEqual(enc_single.last_hidden_state.shape[1], expected_frames)
+        self.assertEqual(int(enc_batched.attention_mask[0].sum().item()), expected_frames)
+        torch.testing.assert_close(
+            enc_batched.last_hidden_state[0, :expected_frames],
+            enc_single.last_hidden_state[0],
+            atol=1e-5,
+            rtol=1e-5,
+        )
+        torch.testing.assert_close(logits_batched[0], logits_single[0], atol=1e-5, rtol=1e-5)
+
     def test_can_init_all_missing_weights(self):
         self.skipTest("MoonshineStreaming uses special parameter initialization that conflicts with this test")
 
