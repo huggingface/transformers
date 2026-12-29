@@ -476,3 +476,63 @@ class RetryTest(unittest.TestCase):
 
         self.assertEqual(my_func.__name__, "my_func")
         self.assertEqual(my_func.__doc__, "My docstring.")
+
+
+@require_torch
+class MergeWithConfigDefaultsTester(unittest.TestCase):
+    def _make_dummy(self, use_cache_default=True, training=True, is_activation_checkpointing=False):
+        from transformers.utils.generic import merge_with_config_defaults
+
+        class DummyConfig:
+            pass
+
+        class DummyModel:
+            def __init__(self):
+                self.config = DummyConfig()
+                if use_cache_default is not None:
+                    self.config.use_cache = use_cache_default
+                self.training = training
+                self.is_activation_checkpointing = is_activation_checkpointing
+
+            @merge_with_config_defaults
+            def forward(self, x, use_cache=None):
+                return use_cache
+
+        return DummyModel()
+
+    def test_eval_uses_config_default(self):
+        model = self._make_dummy(use_cache_default=True, training=False)
+        self.assertTrue(model.forward(0))
+
+    def test_train_disables_config_default(self):
+        model = self._make_dummy(use_cache_default=True, training=True)
+        self.assertFalse(model.forward(0))
+
+    def test_train_keeps_explicit_use_cache_kwarg(self):
+        model = self._make_dummy(use_cache_default=True, training=True)
+        self.assertTrue(model.forward(0, use_cache=True))
+
+    def test_train_keeps_explicit_use_cache_positional(self):
+        model = self._make_dummy(use_cache_default=True, training=True)
+        self.assertTrue(model.forward(0, True))
+
+    def test_train_missing_config_default_stays_none(self):
+        model = self._make_dummy(use_cache_default=None, training=True)
+        self.assertIsNone(model.forward(0))
+
+    def test_train_activation_checkpointing_only_warns_when_explicit(self):
+        from transformers.testing_utils import CaptureLogger
+        from transformers.utils import logging
+
+        logger = logging.get_logger("transformers.utils.generic")
+        logger.warning_once.cache_clear()
+        model = self._make_dummy(use_cache_default=True, training=True, is_activation_checkpointing=True)
+        with CaptureLogger(logger) as cl:
+            self.assertFalse(model.forward(0))
+        self.assertEqual(cl.out, "")
+
+        logger.warning_once.cache_clear()
+        with CaptureLogger(logger) as cl:
+            self.assertFalse(model.forward(0, use_cache=True))
+        self.assertIn("`use_cache=True` is incompatible with gradient checkpointing", cl.out)
+        logger.warning_once.cache_clear()

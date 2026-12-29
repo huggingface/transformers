@@ -2541,6 +2541,52 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
     def test_sdpa_padding_matches_padding_free_with_position_ids_and_fa_kwargs(self):
         self.attention_mask_padding_matches_padding_free_with_position_ids(attn_implementation="sdpa", fa_kwargs=True)
 
+    def test_train_padding_free_matches_no_cache(self):
+        for model_class in self.all_generative_model_classes:
+            if not model_class._supports_attention_backend:
+                self.skipTest(f"{model_class.__name__} does not support new attention mask API")
+
+            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+            dummy_cache = DynamicCache(config=config)
+            if any(isinstance(layer, LinearAttentionCacheLayerMixin) for layer in dummy_cache.layers):
+                self.skipTest(f"{model_class.__name__} doesn't support packing as it uses linear attention!")
+
+            if config.is_encoder_decoder:
+                self.skipTest("Model is an encoder-decoder")
+
+            if "input_ids" not in inputs_dict or inputs_dict["input_ids"].ndim != 2:
+                self.skipTest("Model dummy inputs should contain text input ids")
+
+            if "attention_mask" not in inputs_dict or 0 not in inputs_dict["attention_mask"]:
+                self.skipTest("Model dummy inputs should contain padding in their attention mask")
+
+            model = model_class(config).to(torch_device).train()
+            if "position_ids" not in inspect.signature(model.forward).parameters:
+                self.skipTest("Model does not support position_ids")
+
+            dummy_input_ids = inputs_dict["input_ids"]
+            dummy_attention_mask = inputs_dict["attention_mask"]
+            position_ids = (
+                torch.cat([torch.arange(length) for length in dummy_attention_mask.sum(1).tolist()])
+                .long()
+                .unsqueeze(0)
+                .to(torch_device)
+            )
+            train_inputs = {
+                "input_ids": dummy_input_ids[dummy_attention_mask.bool()].unsqueeze(0).to(torch_device),
+                "position_ids": position_ids,
+            }
+            if "mm_token_type_ids" in inspect.signature(model.forward).parameters:
+                # Some multimodal models require it when training: the inputs are text only
+                train_inputs["mm_token_type_ids"] = torch.zeros_like(train_inputs["input_ids"])
+
+            with torch.no_grad():
+                torch.manual_seed(0)
+                res_train_default = model(**train_inputs)
+                torch.manual_seed(0)
+                res_train_no_cache = model(**train_inputs, use_cache=False)
+            torch.testing.assert_close(res_train_default.logits, res_train_no_cache.logits)
+
     @require_flash_attn
     @require_torch_accelerator
     @pytest.mark.flash_attn_test

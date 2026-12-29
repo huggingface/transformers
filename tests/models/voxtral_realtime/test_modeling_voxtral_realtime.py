@@ -212,6 +212,12 @@ class VoxtralRealtimeForConditionalGenerationModelTest(ALMModelTest, UnittestCom
     @unittest.skip(
         reason="This test does not apply to VoxtralRealtime since input_features must be provided along input_ids"
     )
+    def test_train_padding_free_matches_no_cache(self):
+        pass
+
+    @unittest.skip(
+        reason="This test does not apply to VoxtralRealtime since input_features must be provided along input_ids"
+    )
     def flash_attn_inference_equivalence(self):
         pass
 

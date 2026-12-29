@@ -398,6 +398,10 @@ class Kosmos2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
     def test_sdpa_padding_matches_padding_free_with_position_ids(self):
         pass
 
+    @unittest.skip("KOSMOS-2 doesn't support padding")
+    def test_train_padding_free_matches_no_cache(self):
+        pass
+
     @unittest.skip(reason="Kosmos2 has no separate base model without a head.")
     def test_model_base_model_prefix(self):
         pass
