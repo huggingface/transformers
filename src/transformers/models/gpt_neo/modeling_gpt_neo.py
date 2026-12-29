@@ -23,7 +23,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPastAndCrossAttentions,
@@ -187,7 +187,7 @@ class GPTNeoMLP(nn.Module):
         return hidden_states
 
 
-class GPTNeoBlock(GradientCheckpointingLayer):
+class GPTNeoBlock(ActivationCheckpointingLayer):
     def __init__(self, config, layer_id=None):
         super().__init__()
         hidden_size = config.hidden_size
@@ -233,7 +233,7 @@ class GPTNeoBlock(GradientCheckpointingLayer):
 class GPTNeoPreTrainedModel(PreTrainedModel):
     config: GPTNeoConfig
     base_model_prefix = "transformer"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["GPTNeoBlock"]
     _supports_flash_attn = True
     _supports_sdpa = True

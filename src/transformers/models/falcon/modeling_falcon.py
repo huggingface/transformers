@@ -26,7 +26,7 @@ from ...activations import get_activation
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPastAndCrossAttentions,
     CausalLMOutputWithCrossAttentions,
@@ -354,7 +354,7 @@ class FalconMLP(nn.Module):
         return x
 
 
-class FalconDecoderLayer(GradientCheckpointingLayer):
+class FalconDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: FalconConfig, layer_idx=None):
         super().__init__()
         hidden_size = config.hidden_size
@@ -441,7 +441,7 @@ class FalconDecoderLayer(GradientCheckpointingLayer):
 class FalconPreTrainedModel(PreTrainedModel):
     config: FalconConfig
     base_model_prefix = "transformer"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["FalconDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True

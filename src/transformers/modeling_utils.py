@@ -125,7 +125,13 @@ from .utils import (
     resolve_revision,
 )
 from .utils.generic import GeneralInterface, is_flash_attention_requested, suppress_kernels_logging
-from .utils.hub import DownloadKwargs, create_and_tag_model_card, get_checkpoint_shard_files, hf_api
+from .utils.hub import (
+    DownloadKwargs,
+    _get_gguf_checkpoint_files,
+    create_and_tag_model_card,
+    get_checkpoint_shard_files,
+    hf_api,
+)
 from .utils.import_utils import (
     KERNELS_MAX_VERSION,
     KERNELS_MIN_VERSION,
@@ -768,26 +774,11 @@ def _get_resolved_checkpoint_files(
             logger.info(f"loading weights file {filename} from cache at {resolved_archive_file}")
 
     elif gguf_file:
-        # Case 1: the GGUF file is present locally
-        if os.path.isfile(gguf_file):
-            resolved_archive_file = gguf_file
-        # Case 2: The GGUF path is a location on the Hub
-        # Load from URL or cache if already cached
-        else:
-            cached_file_kwargs = {
-                "cache_dir": cache_dir,
-                "force_download": force_download,
-                "proxies": proxies,
-                "local_files_only": local_files_only,
-                "token": token,
-                "user_agent": user_agent,
-                "revision": revision,
-                "subfolder": subfolder,
-                "_raise_exceptions_for_gated_repo": False,
-                "_raise_exceptions_for_missing_entries": False,
-            }
-
-            resolved_archive_file = cached_file(pretrained_model_name_or_path, gguf_file, **cached_file_kwargs)
+        return _get_gguf_checkpoint_files(
+            pretrained_model_name_or_path,
+            gguf_file,
+            **{**download_kwargs, "revision": revision, "user_agent": user_agent, "tqdm_class": tqdm_class},
+        ), None
 
     # We now download and resolve all checkpoint files if the checkpoint is sharded
     sharded_metadata = None
@@ -1138,7 +1129,8 @@ class PreTrainedModel(
     _supports_context_parallel: bool = True
 
     # Advanced functionalities support
-    supports_gradient_checkpointing: bool = False
+    supports_activation_checkpointing: bool = False
+    supports_gradient_checkpointing: bool = supports_activation_checkpointing  # Deprecated, remove in v6.
     _can_compile_fullgraph: bool = False
     # This flag signal that the model can be used as an efficient backend in TGI and vLLM
     # In practice, it means that they support attention (mask) interface functions, fully pass the kwargs
@@ -1220,6 +1212,15 @@ class PreTrainedModel(
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
+        # `supports_gradient_checkpointing` is a deprecated alias of `supports_activation_checkpointing`, will be
+        # removed in v6. Subclasses that still set the old name (e.g. remote code models) keep working, and the old
+        # name stays readable.
+        if (
+            "supports_gradient_checkpointing" in cls.__dict__
+            and "supports_activation_checkpointing" not in cls.__dict__
+        ):
+            cls.supports_activation_checkpointing = cls.__dict__["supports_gradient_checkpointing"]
+        cls.supports_gradient_checkpointing = cls.supports_activation_checkpointing
         # For BC we keep the original `config_class` definition in case
         # there is a `config_class` attribute (e.g. remote code models),
         # otherwise we derive it from the annotated `config` attribute.
@@ -1355,7 +1356,7 @@ class PreTrainedModel(
         return hf_quantizer.dequantize(self, dtype=dtype)
 
     def _backward_compatibility_gradient_checkpointing(self):
-        if self.supports_gradient_checkpointing and getattr(self.config, "gradient_checkpointing", False):
+        if self.supports_activation_checkpointing and getattr(self.config, "gradient_checkpointing", False):
             self.activation_checkpointing_enable()
             # Remove the attribute now that is has been consumed, so it's no saved in the config.
             delattr(self.config, "gradient_checkpointing")
@@ -3172,7 +3173,9 @@ class PreTrainedModel(
     def _activation_checkpointing_enable(
         self, activation_checkpointing_kwargs=None, every_n_layers: int = 1, offload: bool = False
     ):
-        if not self.supports_gradient_checkpointing:
+        # `supports_gradient_checkpointing` set after class creation (e.g. on a wrapper that inherits support from its
+        # submodules) still counts until v6
+        if not (self.supports_activation_checkpointing or self.supports_gradient_checkpointing):
             raise ValueError(f"{self.__class__.__name__} does not support activation checkpointing.")
 
         if activation_checkpointing_kwargs is None:
@@ -3246,7 +3249,7 @@ class PreTrainedModel(
         every_n_layers: int = 1,
     ):
         # Imported here rather than at module scope: `modeling_layers` imports from this module.
-        from .modeling_layers import GradientCheckpointingLayer
+        from .modeling_layers import ActivationCheckpointingLayer
 
         is_gradient_checkpointing_set = False
         layer_index = 0
@@ -3263,7 +3266,7 @@ class PreTrainedModel(
                 setattr(module, "_gradient_checkpointing_func", gradient_checkpointing_func)
                 # Only the repeated per-layer blocks are counted, so `every_n_layers` means what it says even when
                 # other modules also carry a `gradient_checkpointing` flag.
-                if enable and isinstance(module, GradientCheckpointingLayer):
+                if enable and isinstance(module, ActivationCheckpointingLayer):
                     setattr(module, "gradient_checkpointing", layer_index % every_n_layers == 0)
                     layer_index += 1
                 else:
@@ -3287,7 +3290,7 @@ class PreTrainedModel(
             self._activation_checkpointing_disable()
 
     def _activation_checkpointing_disable(self):
-        if self.supports_gradient_checkpointing:
+        if self.supports_activation_checkpointing or self.supports_gradient_checkpointing:
             # For old GC format (transformers < 4.35.0) for models that live on the Hub
             # we will fall back to the overwritten `_set_gradient_checkpointing` method
             _is_using_old_format = "value" in inspect.signature(self._set_gradient_checkpointing).parameters
@@ -4332,9 +4335,6 @@ class PreTrainedModel(
             )
             device_mesh = mesh_manager.get_mesh(("pp", "fsdp", "tp")) if mesh_manager is not None else None
 
-        if gguf_file is not None and not is_accelerate_available():
-            raise ValueError("accelerate is required when loading a GGUF file `pip install accelerate`.")
-
         if adapter_kwargs is None:
             adapter_kwargs = {}
 
@@ -4433,7 +4433,7 @@ class PreTrainedModel(
 
         if gguf_file:
             # Read before the dtype is settled: a GGUF's own float type is what `dtype="auto"` resolves to.
-            hf_quantizer.read_header(checkpoint_files[0])
+            hf_quantizer.read_header(checkpoint_files)
 
         # Find the correct dtype based on current state
         config, dtype = _get_dtype(
@@ -4481,7 +4481,7 @@ class PreTrainedModel(
                 )
 
         if gguf_file:
-            state_dict = hf_quantizer.get_state_dict(checkpoint_files[0], model)
+            state_dict = hf_quantizer.get_state_dict(checkpoint_files, model)
 
         # Create the dtype_plan to potentially use the `keep_in_fp32` flags (this needs to be called on the already
         # instantiated model, as the flags can be modified by instances sometimes)

@@ -31,7 +31,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation
 from ...masking_utils import build_attention_mask_from_topk, create_causal_mask, create_compression_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeCausalLMOutputWithPast,
@@ -520,7 +520,7 @@ class MiniMaxM3VLIndexer(nn.Module):
         return self.selector(idx_q, idx_k, attention_mask, **kwargs)
 
 
-class MiniMaxM3VLDecoderLayer(GradientCheckpointingLayer):
+class MiniMaxM3VLDecoderLayer(ActivationCheckpointingLayer):
     """M3 decoder layer: per-layer dense/MoE MLP and dense/sparse attention."""
 
     def __init__(self, config: MiniMaxM3VLTextConfig, layer_idx: int):
@@ -567,7 +567,7 @@ class MiniMaxM3VLDecoderLayer(GradientCheckpointingLayer):
 class MiniMaxM3VLPreTrainedModel(PreTrainedModel):
     config: MiniMaxM3VLConfig | MiniMaxM3VLTextConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["MiniMaxM3VLDecoderLayer", "MiniMaxM3VLVisionEncoderLayer"]
     _supports_flash_attn = False
     _supports_sdpa = True
@@ -1061,7 +1061,7 @@ class MiniMaxM3VLVisionMLP(nn.Module):
         return hidden_states
 
 
-class MiniMaxM3VLVisionEncoderLayer(GradientCheckpointingLayer):
+class MiniMaxM3VLVisionEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: MiniMaxM3VLVisionConfig):
         super().__init__()
         self.embed_dim = config.hidden_size

@@ -29,6 +29,7 @@ import signal
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
@@ -130,6 +131,19 @@ class TrainerCheckpointSaveTest(TestCasePlus, TrainerIntegrationCommon):
         trainer = get_regression_trainer(output_dir=tmp_dir, save_steps=5, pretrained=False)
         trainer.train()
         self.check_saved_checkpoints(tmp_dir, 5, int(self.n_epochs * 64 / self.batch_size), False)
+
+    @patch("transformers.trainer.hf_api")
+    def test_failed_hub_upload_warns(self, mock_hf_api):
+        failed_upload = Future()
+        failed_upload.set_exception(OSError("Upload denied"))
+        mock_hf_api.return_value.upload_folder.return_value = failed_upload
+
+        tmp_dir = self.get_auto_remove_tmp_dir()
+        trainer = get_regression_trainer(output_dir=tmp_dir, max_steps=1, save_steps=1, push_to_hub=True)
+        with self.assertLogs("transformers.trainer", level="WARNING") as logs:
+            trainer.train()
+
+        self.assertTrue(any("Upload denied" in line for line in logs.output))
 
     def test_save_collator_tokenizer_by_default(self):
         class FakeCollator:
@@ -819,6 +833,18 @@ class TrainerCheckpointRotationTest(TestCasePlus, TrainerIntegrationCommon):
             sorted_cps = sort_checkpoints(tmp_dir, best_model_checkpoint=best)
             values = [int(re.match(f".*{PREFIX_CHECKPOINT_DIR}-([0-9]+)", d).groups()[0]) for d in sorted_cps]
             self.assertEqual(values, [5, 10, 15, 20, 25])
+
+    def test_checkpoint_rotation_ignores_non_checkpoint_directories(self):
+        ignored = {"checkpoint-9.backup", "checkpoint-10.tmp", "checkpoint-unfinished"}
+        for use_mtime, newest in [(False, "checkpoint-2"), (True, "checkpoint-1")]:
+            with self.subTest(use_mtime=use_mtime), tempfile.TemporaryDirectory() as tmp_dir:
+                for name in ["checkpoint-1", "checkpoint-2", *ignored]:
+                    (Path(tmp_dir) / name).mkdir()
+                # Make checkpoint-1 newer than checkpoint-2 to exercise both sorting modes.
+                os.utime(Path(tmp_dir) / "checkpoint-2", (1, 1))
+
+                rotate_checkpoints(tmp_dir, save_total_limit=1, use_mtime=use_mtime)
+                self.assertEqual(set(os.listdir(tmp_dir)), {newest} | ignored)
 
     def check_checkpoint_deletion(self, trainer, output_dir, expected):
         # Make fake checkpoints
@@ -1968,8 +1994,9 @@ class TrainerBestModelTest(TestCasePlus, TrainerIntegrationCommon):
             assert len(os.listdir(tmpdir)) == trainer.state.global_step
 
         # Case 5. Multiple checkpoints, save_total_limit == 1.
-        # Best metric is found at step 1 and that checkpoint should be saved.
+        # Final cleanup should keep the best checkpoint and leave backups alone.
         with tempfile.TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "checkpoint-10.backup").mkdir()
             trainer = get_regression_trainer(
                 output_dir=tmpdir,
                 eval_strategy="steps",
@@ -2001,7 +2028,7 @@ class TrainerBestModelTest(TestCasePlus, TrainerIntegrationCommon):
             best_ckpt = os.path.join(tmpdir, f"{PREFIX_CHECKPOINT_DIR}-{trainer.state.best_global_step}")
             assert trainer.state.best_model_checkpoint == best_ckpt
 
-            assert len(os.listdir(tmpdir)) == 1
+            assert set(os.listdir(tmpdir)) == {"checkpoint-1", "checkpoint-10.backup"}
 
         # Case 6. Saving happens more often and eval/save mismatch.
         # `best_model_checkpoint` should be None due to a step mismatch.
