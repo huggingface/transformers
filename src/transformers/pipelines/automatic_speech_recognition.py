@@ -798,6 +798,9 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
                     offsets.append({"word": word, "start_offset": start_offset, "end_offset": end_offset})
         elif self.type != "seq2seq_whisper":
             skip_special_tokens = self.type != "ctc"
+            blank_token_id = getattr(self.model.config, "blank_token_id", None)
+            if blank_token_id is not None and self.tokenizer.pad_token_id != blank_token_id:
+                skip_special_tokens = True
             # CTC collapses consecutive identical tokens (a token repeated across frames is one emission); the
             # Parakeet transducers ("tdt") emit each token explicitly and must keep legitimate repeats.
             decode_kwargs = {"group_tokens": False} if self.type == "tdt" else {}
