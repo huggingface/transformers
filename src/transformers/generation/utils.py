@@ -34,7 +34,7 @@ from ..cache_utils import (
     QuantizedCache,
     StaticCache,
 )
-from ..configuration_utils import get_head_shapes
+from ..configuration_utils import PreTrainedConfig, get_head_shapes
 from ..distributed.fsdp import is_fsdp_managed_module
 from ..distributed.tensor_parallel import get_kv_heads_per_rank
 from ..distributed.utils import _get_torch_distributed_world_size
@@ -592,20 +592,15 @@ class GenerationMixin(ContinuousMixin):
                     **repo_loading_kwargs,
                 )
             except OSError:
-                # `self` already has a generation config created from model config, but model config will
-                # not contain any generation-specific params. These are popped at config's `__init__`.
-                # Thus we have to load from `config.json` and create a generation config from it (for BART)
-                logger.info(
-                    "Generation config file not found, using a generation config created from the model config."
-                )
-                self.generation_config = GenerationConfig.from_pretrained(
+                # Older checkpoints (e.g. BART) store generation settings in config.json.
+                config_dict, _ = PreTrainedConfig.get_config_dict(
                     pretrained_model_name_or_path,
-                    config_file_name="config.json",
                     _from_auto=from_auto_class,
                     _from_pipeline=from_pipeline,
-                    _from_model_config=True,
                     **repo_loading_kwargs,
                 )
+                if config_dict:
+                    self.generation_config = GenerationConfig.from_model_config(config_dict)
 
             # Load custom generate function if `pretrained_model_name_or_path` defines it (and override `generate`)
             if hasattr(self, "load_custom_generate") and trust_remote_code:

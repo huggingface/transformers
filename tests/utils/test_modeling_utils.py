@@ -2044,6 +2044,19 @@ class ModelUtilsTest(TestCasePlus):
         model = AutoModelForCausalLM.from_pretrained(TINY_MISTRAL, device_map="auto")
         self.assertEqual(model.generation_config.bos_token_id, 1)
 
+    def test_generation_config_with_weights_only_subfolder(self):
+        config = GPT2Config(n_layer=1, n_head=1, n_embd=16, vocab_size=32, bos_token_id=1, eos_token_id=3)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            GPT2LMHeadModel(config).save_pretrained(tmp_dir)
+            subfolder = Path(tmp_dir) / "weights"
+            subfolder.mkdir()
+            (Path(tmp_dir) / SAFE_WEIGHTS_NAME).rename(subfolder / SAFE_WEIGHTS_NAME)
+
+            config.bos_token_id = 2
+            model = GPT2LMHeadModel.from_pretrained(tmp_dir, subfolder="weights", config=config, use_kernels=False)
+
+        self.assertEqual(model.generation_config.bos_token_id, 2)
+
     def test_safetensors_torch_from_torch(self):
         model = BertModel.from_pretrained("hf-internal-testing/tiny-bert-pt-only")
 

@@ -97,6 +97,15 @@ class GenerationConfigTest(unittest.TestCase):
         self.assertEqual(loaded_config.max_length, None)
         self.assertEqual(loaded_config.max_time, None)
 
+    def test_from_pretrained_prefers_subfolder_over_root(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            GenerationConfig(max_new_tokens=10).save_pretrained(tmp_dir)
+            GenerationConfig(max_new_tokens=75).save_pretrained(os.path.join(tmp_dir, "finetuned"))
+
+            config = GenerationConfig.from_pretrained(tmp_dir, subfolder="finetuned")
+
+        self.assertEqual(config.max_new_tokens, 75)
+
     def test_from_model_config(self):
         model_config = AutoConfig.from_pretrained("openai-community/gpt2")
         generation_config_from_model = GenerationConfig.from_model_config(model_config)
