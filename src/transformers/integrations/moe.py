@@ -20,7 +20,6 @@ from typing import Literal
 from ..utils import logging
 from ..utils.generic import GeneralInterface
 from ..utils.import_utils import (
-    _make_compile_constant,
     get_device_type,
     is_cuda_stream_capturing,
     is_exporting,
@@ -666,9 +665,7 @@ def _rocm_strategy(device: torch.device) -> tuple[float, bool]:
     return bandwidth, False
 
 
-# TODO: Remove @_make_compile_constant once the minimum supported PyTorch includes pytorch/pytorch#190323.
 @lru_cache
-@_make_compile_constant
 def _xpu_strategy(device: torch.device) -> tuple[float, bool]:
     """
     Intel GPUs: memory bandwidth (bytes/s) from the memory clock (MHz), 0 on torch < 2.11 which doesn't report it.

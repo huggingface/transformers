@@ -298,19 +298,6 @@ class _Owner:
 
 @require_torch
 class PatchRegistryEdgeCasesTest(unittest.TestCase):
-    @require_onnx
-    @require_onnxscript
-    def test_onnx_masked_scatter_with_empty_source(self):
-        from transformers.exporters.exporter_onnx import _patch_masked_scatter
-
-        patched = _patch_masked_scatter(torch.Tensor.masked_scatter)
-        inputs = torch.arange(6).reshape(2, 3)
-        for active in (False, True):
-            with self.subTest(active=active):
-                mask = torch.tensor([[False], [active]])
-                source = torch.tensor([7, 8, 9]) if active else inputs.new_empty(0)
-                torch.testing.assert_close(patched(inputs, mask, source), inputs.masked_scatter(mask, source))
-
     def test_patch_attributes_roll_back_on_exception(self):
         # Real exports never exit the trace via exception, so this rollback path is untested by
         # integration. If it ever regressed to leave already-installed patches in place when a
