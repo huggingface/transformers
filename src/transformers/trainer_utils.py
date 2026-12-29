@@ -211,19 +211,22 @@ class EvalPrediction:
     """
     Evaluation output (always contains labels), to be used to compute metrics.
 
+    With `batch_eval_metrics=True`, `Trainer` passes tensors to `compute_metrics` for each batch. Predictions and
+    labels can be tuples when the model has multiple outputs or targets.
+
     Parameters:
-        predictions (`np.ndarray`): Predictions of the model.
-        label_ids (`np.ndarray`): Targets to be matched.
+        predictions (`np.ndarray` or `torch.Tensor`): Predictions of the model.
+        label_ids (`np.ndarray` or `torch.Tensor`): Targets to be matched.
         inputs (`np.ndarray`, *optional*): Input data passed to the model.
-        losses (`np.ndarray`, *optional*): Loss values computed during evaluation.
+        losses (`np.ndarray` or `torch.Tensor`, *optional*): Loss values computed during evaluation.
     """
 
     def __init__(
         self,
-        predictions: np.ndarray | tuple[np.ndarray],
-        label_ids: np.ndarray | tuple[np.ndarray],
+        predictions: "np.ndarray | torch.Tensor | tuple[np.ndarray, ...] | tuple[torch.Tensor, ...]",
+        label_ids: "np.ndarray | torch.Tensor | tuple[np.ndarray, ...] | tuple[torch.Tensor, ...]",
         inputs: np.ndarray | tuple[np.ndarray] | None = None,
-        losses: np.ndarray | tuple[np.ndarray] | None = None,
+        losses: "np.ndarray | torch.Tensor | tuple[np.ndarray, ...] | tuple[torch.Tensor, ...] | None" = None,
     ):
         self.predictions = predictions
         self.label_ids = label_ids
@@ -359,16 +362,14 @@ def sort_checkpoints(
     Returns:
         `list[str]`: Sorted list of checkpoint directory paths (oldest first).
     """
-    glob_checkpoints = [str(x) for x in Path(output_dir).glob(f"{checkpoint_prefix}-*") if os.path.isdir(x)]
-
+    checkpoint_pattern = re.compile(rf"{re.escape(checkpoint_prefix)}-([0-9]+)")
     ordering_and_checkpoint_path = []
-    for path in glob_checkpoints:
-        if use_mtime:
-            ordering_and_checkpoint_path.append((os.path.getmtime(path), path))
-        else:
-            regex_match = re.match(f".*{checkpoint_prefix}-([0-9]+)", path)
-            if regex_match is not None and regex_match.groups() is not None:
-                ordering_and_checkpoint_path.append((int(regex_match.groups()[0]), path))
+    for path in Path(output_dir).glob(f"{checkpoint_prefix}-*"):
+        match = checkpoint_pattern.fullmatch(path.name)
+        if match is None or not path.is_dir():
+            continue
+        order = path.stat().st_mtime if use_mtime else int(match.group(1))
+        ordering_and_checkpoint_path.append((order, str(path)))
 
     checkpoints_sorted = sorted(ordering_and_checkpoint_path)
 
@@ -1111,7 +1112,7 @@ def check_target_module_exists(optim_target_modules, key: str, return_is_regex: 
     return target_module_found
 
 
-def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True):
+def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True, shard_on_load=False):
     """
     This is the same as
     [`torch.nn.Module.load_state_dict`](https://pytorch.org/docs/stable/generated/torch.nn.Module.html?highlight=load_state_dict#torch.nn.Module.load_state_dict)
@@ -1128,6 +1129,9 @@ def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True):
         prefer_safe (`bool`, *optional*, defaults to `True`):
             If both safetensors and PyTorch save files are present in checkpoint and `prefer_safe` is True, the
             safetensors files will be loaded. Otherwise, PyTorch files are always loaded when possible.
+        shard_on_load (`bool`, *optional*, defaults to `False`):
+            Whether the checkpoint holds whole tensors while the model holds shards of them (a model sharded at load
+            time by `DistributedConfig`). Each checkpoint tensor is then split over the mesh of its parameter.
 
     Returns:
         `NamedTuple`: A named tuple with `missing_keys` and `unexpected_keys` fields
@@ -1177,6 +1181,10 @@ def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True):
 
     for shard_file in shard_files:
         state_dict = loader(os.path.join(folder, shard_file))
+        if shard_on_load:
+            from .distributed.sharding_utils import shard_state_dict_for_load
+
+            state_dict = shard_state_dict_for_load(state_dict, model)
         model.load_state_dict(state_dict, strict=False)
 
         # Make sure memory is freed before we load the next state dict.
