@@ -1182,9 +1182,9 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
                     "kernels to run on. Setting `use_optimized_inference=False`."
                 )
                 self.use_optimized_inference = False
-            elif not self.has_fp8_modules:
+            elif not self.has_supported_fp8_modules:
                 logger.info(
-                    "There are no kernels for this scheme. We only support fp8 for now for compressed tensors. "
+                    "Optimized inference requires FP8 weights with per-tensor or per-channel scales. "
                     "Setting `use_optimized_inference=False`."
                 )
                 self.use_optimized_inference = False
@@ -1253,26 +1253,24 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
     def get_loading_attributes(self):
         return {"dequantize": self.dequantize, "use_optimized_inference": self.use_optimized_inference}
 
+    @staticmethod
+    def _supports_fp8_kernel(scheme) -> bool:
+        """Whether the row-wise FP8 kernel supports this scheme's weight scales."""
+        weights = scheme.weights
+        return (
+            weights is not None
+            and weights.type == "float"
+            and weights.num_bits == 8
+            and weights.strategy in ("channel", "tensor")
+        )
+
     @property
-    def has_fp8_modules(self):
-        """Whether any config group uses FP8 weights with tensor/channel scales supported by the row-wise kernel.
-        Group/block strategies (including MXFP8) are excluded. Quantization
-        may only cover part of the model: each group scopes its scheme with `targets`, and
-        mixed configs (e.g. Kimi: FP8 attention + INT4 experts) combine FP8 with other
-        schemes."""
+    def has_supported_fp8_modules(self) -> bool:
+        """Whether at least one config group can use the row-wise FP8 kernel."""
         ct_qconfig = self.quantization_config
         if ct_qconfig is None:
             return False
-        for group in ct_qconfig.config_groups.values():
-            weights = group.weights  # ty: ignore
-            if (
-                weights is not None
-                and weights.type == "float"
-                and weights.num_bits == 8
-                and weights.strategy in ("channel", "tensor")
-            ):
-                return True
-        return False
+        return any(self._supports_fp8_kernel(group) for group in ct_qconfig.config_groups.values())
 
     @property
     def is_quantized(self):

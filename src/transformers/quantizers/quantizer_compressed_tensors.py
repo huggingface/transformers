@@ -29,17 +29,6 @@ if is_torch_available():
 logger = logging.get_logger(__name__)
 
 
-def _is_fp8_scheme(scheme) -> bool:
-    """Whether a scheme uses FP8 weights with tensor/channel scales supported by the row-wise kernel."""
-    weights = scheme.weights
-    return (
-        weights is not None
-        and weights.type == "float"
-        and weights.num_bits == 8
-        and weights.strategy in ("channel", "tensor")
-    )
-
-
 class CompressedTensorsHfQuantizer(HfQuantizer):
     """
     Quantizer for the compressed_tensors package. Loads and restores models to
@@ -105,7 +94,11 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
 
             # Quantization may only target a subset of the layers: each config group scopes
             # its scheme with `targets` (class names or `re:` regexes) minus `ignore`.
-            fp8_groups = {name: group for name, group in ct_config.config_groups.items() if _is_fp8_scheme(group)}
+            fp8_groups = {
+                name: group
+                for name, group in ct_config.config_groups.items()
+                if self.quantization_config._supports_fp8_kernel(group)
+            }
             ct_config.config_groups = {
                 name: group for name, group in ct_config.config_groups.items() if name not in fp8_groups
             }

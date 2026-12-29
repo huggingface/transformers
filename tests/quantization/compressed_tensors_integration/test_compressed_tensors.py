@@ -61,6 +61,13 @@ class CompressedTensorsTest(unittest.TestCase):
 
         self.assertIsInstance(config_from_dict.quantization_config, QuantizationConfig)
 
+    def test_fp8_optimized_inference_schemes(self):
+        for preset in ("FP8", "FP8_DYNAMIC", "FP8_BLOCK", "MXFP8", "MXFP8A16"):
+            with self.subTest(preset=preset):
+                config = CompressedTensorsConfig(config_groups={preset: ["Linear"]}, use_optimized_inference=True)
+                config.post_init()
+                self.assertEqual(config.use_optimized_inference, preset in ("FP8", "FP8_DYNAMIC"))
+
     def test_tinyllama_w4a16(self):
         # Non-FP8 schemes have no kernels and are dequantized at load time.
         self._test_quantized_model(self.tinyllama_w4a16, 20.0, expect_quantized=False)
