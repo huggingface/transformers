@@ -1051,14 +1051,10 @@ class Trainer:
         data_collator = self.data_collator
         sampler_dataset = dataset
         if is_datasets_available() and isinstance(dataset, datasets.Dataset):
-            # Keep precomputed lengths available to the sampler only. When inferring lengths,
-            # use the pruned dataset to avoid decoding unused columns.
-            uses_lengths = self.args.train_sampling_strategy == "group_by_length" or (
-                is_training and self.args.train_sampling_strategy == "batch_rebalance"
-            )
-            has_lengths = uses_lengths and self.args.length_column_name in dataset.column_names
             dataset = self._remove_unused_columns(dataset, description=description)
-            if not has_lengths:
+            # The sampler keeps the original dataset only to read the precomputed lengths column, which is
+            # removed above. Otherwise it gets the pruned one, so inferring lengths doesn't decode unused columns.
+            if self.args.length_column_name not in sampler_dataset.column_names:
                 sampler_dataset = dataset
         else:
             data_collator = self._get_collator_with_removed_columns(self.data_collator, description=description)

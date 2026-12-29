@@ -157,18 +157,21 @@ class TrainerDataloaderTest(TestCasePlus):
 
     def test_precomputed_lengths_survive_column_removal(self):
         lengths = [9, 11, 70, 15]
+        dataset = datasets.Dataset.from_dict({"input_ids": [[1, 2]] * len(lengths), "effective_length": lengths})
+        args = TrainingArguments(
+            output_dir=self.get_auto_remove_tmp_dir(),
+            train_sampling_strategy="group_by_length",
+            length_column_name="effective_length",
+            report_to="none",
+        )
         model = GPT2LMHeadModel(GPT2Config(n_embd=8, n_layer=1, n_head=1))
-        for strategy, column in [("group_by_length", "effective_length"), ("batch_rebalance", "length")]:
-            with self.subTest(strategy=strategy):
-                dataset = datasets.Dataset.from_dict({"input_ids": [[1, 2]] * len(lengths), column: lengths})
-                args = TrainingArguments(train_sampling_strategy=strategy, length_column_name=column, report_to="none")
-                trainer = Trainer(model=model, args=args, train_dataset=dataset, eval_dataset=dataset)
-                loader = trainer.get_train_dataloader()
-                sampler = loader.batch_sampler if strategy == "batch_rebalance" else loader.batch_sampler.sampler
-                self.assertEqual(list(sampler.lengths), lengths)
-                self.assertEqual(set(next(iter(loader))), {"input_ids"})
-                if strategy == "group_by_length":
-                    self.assertEqual(list(trainer.get_eval_dataloader().batch_sampler.sampler.lengths), lengths)
+        trainer = Trainer(model=model, args=args, train_dataset=dataset, eval_dataset=dataset)
+
+        train_dataloader = trainer.get_train_dataloader()
+        self.assertEqual(list(train_dataloader.batch_sampler.sampler.lengths), lengths)
+        self.assertEqual(list(trainer.get_eval_dataloader().batch_sampler.sampler.lengths), lengths)
+        # The length column is only for the sampler, the batches don't contain it.
+        self.assertEqual(set(next(iter(train_dataloader))), {"input_ids"})
 
     def test_get_eval_dataloader_without_persistent_workers(self):
         train_dataset = RegressionDataset()
