@@ -359,16 +359,14 @@ def sort_checkpoints(
     Returns:
         `list[str]`: Sorted list of checkpoint directory paths (oldest first).
     """
-    glob_checkpoints = [str(x) for x in Path(output_dir).glob(f"{checkpoint_prefix}-*") if os.path.isdir(x)]
-
+    checkpoint_pattern = re.compile(rf"{re.escape(checkpoint_prefix)}-([0-9]+)")
     ordering_and_checkpoint_path = []
-    for path in glob_checkpoints:
-        if use_mtime:
-            ordering_and_checkpoint_path.append((os.path.getmtime(path), path))
-        else:
-            regex_match = re.match(f".*{checkpoint_prefix}-([0-9]+)", path)
-            if regex_match is not None and regex_match.groups() is not None:
-                ordering_and_checkpoint_path.append((int(regex_match.groups()[0]), path))
+    for path in Path(output_dir).glob(f"{checkpoint_prefix}-*"):
+        match = checkpoint_pattern.fullmatch(path.name)
+        if match is None or not path.is_dir():
+            continue
+        order = path.stat().st_mtime if use_mtime else int(match.group(1))
+        ordering_and_checkpoint_path.append((order, str(path)))
 
     checkpoints_sorted = sorted(ordering_and_checkpoint_path)
 
