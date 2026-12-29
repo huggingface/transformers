@@ -372,23 +372,28 @@ def shard_state_dict_for_load(state_dict: dict[str, torch.Tensor], model) -> dic
 
 
 def optimizer_state_matches_layout(optimizer, state_dict: dict) -> bool:
-    """Whether the per-parameter tensors of a saved optimizer state (e.g. Adam moments) are sharded like the
-    parameters of `optimizer`. They are not when the checkpoint comes from a different `DistributedConfig`."""
+    """Whether the tensors a saved optimizer state keeps for each parameter (Adam moments, a momentum buffer,
+    Adafactor's row and column statistics...) are sharded like that parameter. They are not when the checkpoint
+    comes from a different `DistributedConfig`."""
     params = [param.data for group in optimizer.param_groups for param in group["params"]]
     for index, param_state in state_dict["state"].items():
         param = params[index]
         for value in param_state.values():
-            if not isinstance(value, torch.Tensor) or value.shape != param.shape:
+            if not isinstance(value, torch.Tensor):
                 continue
-            if isinstance(value, DTensor) != isinstance(param, DTensor):
+            if isinstance(value, DTensor) and isinstance(param, DTensor):
+                same_mesh = (
+                    value.device_mesh.mesh_dim_names == param.device_mesh.mesh_dim_names
+                    and value.device_mesh.shape == param.device_mesh.shape
+                )
+                if not same_mesh:
+                    return False
+                # Placements only compare between tensors of the same shape.
+                if value.shape == param.shape and value.placements != param.placements:
+                    return False
+            elif isinstance(value, DTensor):
                 return False
-            if not isinstance(value, DTensor):
-                continue
-            same_mesh = (
-                value.device_mesh.mesh_dim_names == param.device_mesh.mesh_dim_names
-                and value.device_mesh.shape == param.device_mesh.shape
-            )
-            if not same_mesh or value.placements != param.placements:
+            elif isinstance(param, DTensor) and value.shape == param.shape:
                 return False
     return True
 
