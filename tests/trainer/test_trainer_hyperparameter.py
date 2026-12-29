@@ -306,3 +306,88 @@ class HyperParameterSearchBackendsTest(unittest.TestCase):
             list(ALL_HYPERPARAMETER_SEARCH_BACKENDS.keys()),
             list(HPSearchBackend),
         )
+
+
+@require_torch
+class TrainerHyperParameterSearchSetupTest(unittest.TestCase):
+    """
+    Regression tests for `_hp_search_setup` truncating fractional values sampled for
+    `float` fields: `warmup_steps` accepts a float in [0, 1) as a ratio of the total
+    number of steps, but its default is the int `0`, which used to turn a sampled
+    0.25 into 0 during hyperparameter search. The backends are stubbed at the
+    `_hp_search_setup` level, so neither Optuna, Ray nor W&B need to be installed.
+    """
+
+    def _make_trainer(self, tmp_dir, backend, hp_space=None):
+        trainer = get_regression_trainer(output_dir=tmp_dir, disable_tqdm=True)
+        trainer.hp_search_backend = backend
+        if hp_space is not None:
+            trainer.hp_space = hp_space
+        return trainer
+
+    def test_hp_search_setup_fractional_warmup_steps_optuna(self):
+        class FakeTrial:
+            params = {"warmup_steps": 0.25}
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            trainer = self._make_trainer(
+                tmp_dir, HPSearchBackend.OPTUNA, hp_space=lambda trial: {"warmup_steps": 0.25}
+            )
+            trainer._hp_search_setup(FakeTrial())
+            self.assertEqual(trainer.args.warmup_steps, 0.25)
+            # 0.25 is a ratio: 3 warmup steps out of 10, not 0.
+            self.assertEqual(trainer.args.get_warmup_steps(10), 3)
+
+    def test_hp_search_setup_fractional_warmup_steps_ray(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            trainer = self._make_trainer(tmp_dir, HPSearchBackend.RAY)
+            trainer._hp_search_setup({"warmup_steps": 0.25})
+            self.assertEqual(trainer.args.warmup_steps, 0.25)
+            self.assertEqual(trainer.args.get_warmup_steps(10), 3)
+
+    def test_hp_search_setup_fractional_warmup_steps_wandb(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            trainer = self._make_trainer(tmp_dir, HPSearchBackend.WANDB)
+            trainer._hp_search_setup({"warmup_steps": 0.25})
+            self.assertEqual(trainer.args.warmup_steps, 0.25)
+            self.assertEqual(trainer.args.get_warmup_steps(10), 3)
+
+    def test_hp_search_setup_fractional_warmup_steps_from_integer_value(self):
+        # Case raised by hxaxd on #52463: starting from an integer value
+        # (warmup_steps=2), a sampled 0.25 must still be preserved as a ratio.
+        # Changing the default to 0.0 would not fix this: the cast follows the
+        # type of the *current* value, so an int current value would truncate
+        # the float sample to 0 just the same.
+        class FakeTrial:
+            params = {"warmup_steps": 0.25}
+
+        trials = {
+            HPSearchBackend.OPTUNA: (FakeTrial(), lambda trial: {"warmup_steps": 0.25}),
+            HPSearchBackend.RAY: ({"warmup_steps": 0.25}, None),
+            HPSearchBackend.WANDB: ({"warmup_steps": 0.25}, None),
+        }
+        for backend, (trial, hp_space) in trials.items():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                trainer = self._make_trainer(tmp_dir, backend, hp_space=hp_space)
+                trainer.args.warmup_steps = 2
+                trainer._hp_search_setup(trial)
+                self.assertEqual(trainer.args.warmup_steps, 0.25)
+                # 0.25 is a ratio: 3 warmup steps out of 10, not 0.
+                self.assertEqual(trainer.args.get_warmup_steps(10), 3)
+
+    def test_hp_search_setup_integer_warmup_steps(self):
+        # An integer sample keeps its absolute-step semantics on every backend.
+        class FakeTrial:
+            params = {"warmup_steps": 2}
+
+        trials = {
+            HPSearchBackend.OPTUNA: (FakeTrial(), lambda trial: {"warmup_steps": 2}),
+            HPSearchBackend.RAY: ({"warmup_steps": 2}, None),
+            HPSearchBackend.WANDB: ({"warmup_steps": 2}, None),
+        }
+        for backend, (trial, hp_space) in trials.items():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                trainer = self._make_trainer(tmp_dir, backend, hp_space=hp_space)
+                trainer._hp_search_setup(trial)
+                self.assertEqual(trainer.args.warmup_steps, 2)
+                self.assertEqual(trainer.args.get_warmup_steps(10), 2)
