@@ -137,7 +137,7 @@ class XCLIPVisionModelTester:
 
 
 @require_torch
-class XCLIPVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class XCLIPVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as X-CLIP does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -246,7 +246,7 @@ class XCLIPVisionModelTest(ModelTesterMixin, unittest.TestCase):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
 
         for model_class in self.all_model_classes:
-            if not model_class.supports_gradient_checkpointing:
+            if not model_class.supports_activation_checkpointing:
                 continue
 
             print("Model class:", model_class)
@@ -397,7 +397,7 @@ class XCLIPTextModelTester:
 
 
 @require_torch
-class XCLIPTextModelTest(ModelTesterMixin, unittest.TestCase):
+class XCLIPTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (XCLIPTextModel,) if is_torch_available() else ()
     model_split_percents = [0.7, 0.9]
 

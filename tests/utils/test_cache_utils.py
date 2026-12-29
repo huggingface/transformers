@@ -100,6 +100,7 @@ if is_torch_available():
         LinearAttentionAndStaticFullAttentionLayer,
         LinearAttentionAndStaticSlidingWindowAttentionLayer,
         LinearAttentionLayer,
+        QuantizedLayer,
         QuantoQuantizedLayer,
         StaticCompressedLayer,
         StaticLayer,
@@ -251,6 +252,61 @@ class CacheTest(unittest.TestCase):
             expected = row_values.index_select(0, order).expand_as(keys)
             torch.testing.assert_close(keys, expected, rtol=0, atol=atol)
             torch.testing.assert_close(values, expected, rtol=0, atol=atol)
+
+    @parameterized.expand(["quanto", "fp8", "residual_mock"])
+    def test_quantized_cache_batch_repeat_and_select(self, backend):
+        if backend == "quanto":
+            if not is_optimum_quanto_available():
+                self.skipTest("Quanto is not available")
+            layer = QuantoQuantizedLayer(nbits=4, q_group_size=16, residual_length=4)
+        elif backend == "fp8":
+            layer = Fp8QuantizedLayer()
+        else:
+
+            class IdentityQuantizedLayer(QuantizedLayer):
+                def _quantize(self, tensor, axis):
+                    return tensor.clone()
+
+                def _dequantize(self, tensor):
+                    return tensor
+
+            layer = IdentityQuantizedLayer(residual_length=4)
+
+        cache = Cache(layers=[layer])
+        atol = 1e-2 if backend == "quanto" else 0
+
+        def check_update(rows, seq_len):
+            total_length = cache.get_seq_length() + seq_len
+            states = torch.tensor(rows, dtype=torch.float32).view(-1, 1, 1, 1)
+            inputs = states.expand(-1, 2, seq_len, 8).clone()
+            keys, values = cache.update(inputs, -inputs, 0)
+            expected = states.expand(-1, 2, total_length, 8)
+            torch.testing.assert_close(keys, expected, rtol=0, atol=atol)
+            torch.testing.assert_close(values, -expected, rtol=0, atol=atol)
+            self.assertEqual(cache.get_seq_length(), total_length)
+
+        check_update([1, 2], 5)
+        for indices in (torch.tensor([True]), torch.tensor([0.9])):
+            with self.assertRaises(IndexError):
+                cache.batch_select_indices(indices)
+
+        # Repeat with empty residuals, then select with non-empty residuals.
+        cache.batch_repeat_interleave(2)
+        check_update([1, 1, 2, 2], 1)
+        cache.batch_select_indices((0, 2, -1))
+        check_update([1, 2, 2], 1)
+
+        # Cross a residual flush, then compose selection and repetition before updating.
+        cache.batch_select_indices(torch.tensor([True, False, True]))
+        check_update([1, 2], 4)
+        cache.batch_select_indices([1, 0])
+        cache.batch_repeat_interleave(2)
+        check_update([2, 2, 1, 1], 1)
+
+        cache.reset()
+        check_update([2], 5)
+        cache.batch_repeat_interleave(3)
+        check_update([2, 2, 2], 1)
 
     @parameterized.expand(
         [
@@ -1804,8 +1860,8 @@ class CacheHardIntegrationTest(unittest.TestCase):
         _ = model(**inputs)
         _ = model.generate(**inputs, max_new_tokens=2, cache_implementation="hybrid")
 
-    @require_torch_accelerator
     @parameterized.expand(TEST_CACHE_IMPLEMENTATIONS)
+    @require_torch_accelerator
     def test_cache_gptj_model(self, cache_implementation):
         """Tests caches with GPT-J model. Regression test for https://github.com/huggingface/transformers/pull/34799"""
         _skip_on_failed_cache_prerequisites(self, cache_implementation)

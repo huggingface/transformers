@@ -941,6 +941,7 @@ class GroundingDinoModelIntegrationTests(unittest.TestCase):
                     "loss_bbox_enc": torch.tensor(0.3273),
                     "loss_giou_enc": torch.tensor(0.7411),
                 },
+                ("tpu", None): {"loss_ce": torch.tensor(1.1562), "loss_bbox": torch.tensor(0.1923), "loss_giou": torch.tensor(0.5801), "loss_ce_0": torch.tensor(1.2214), "loss_bbox_0": torch.tensor(0.2008), "loss_giou_0": torch.tensor(0.5482), "loss_ce_1": torch.tensor(1.1832), "loss_bbox_1": torch.tensor(0.1859), "loss_giou_1": torch.tensor(0.5743), "loss_ce_2": torch.tensor(1.2069), "loss_bbox_2": torch.tensor(0.1808), "loss_giou_2": torch.tensor(0.5559), "loss_ce_3": torch.tensor(1.2194), "loss_bbox_3": torch.tensor(0.1853), "loss_giou_3": torch.tensor(0.5565), "loss_ce_4": torch.tensor(1.0821), "loss_bbox_4": torch.tensor(0.1964), "loss_giou_4": torch.tensor(0.5825), "loss_ce_enc": torch.tensor(16224.2344), "loss_bbox_enc": torch.tensor(0.3273), "loss_giou_enc": torch.tensor(0.7411)},
             }
         )  # fmt: skip
         expected_loss_dict = expected_loss_dicts.get_expectation()

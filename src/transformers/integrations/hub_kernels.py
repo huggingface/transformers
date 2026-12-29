@@ -262,6 +262,15 @@ if is_kernels_available():
             ],
         )
 
+        # MoE router
+        add_kernels_community_layers(
+            "triton-routers",
+            version=1,
+            entries=[
+                ("SoftmaxTopKRouter", "SoftmaxTopKRouter", ("cuda",), (Mode.TRAINING, Mode.INFERENCE)),
+            ],
+        )
+
         # Activation functions
         add_kernels_community_layers(
             "activation",
@@ -446,7 +455,7 @@ def load_and_register_attn_kernel(
     except ValueError:
         raise
     except Exception as e:
-        raise ValueError(f"An error occurred while trying to load from '{repo_id}': {e}.")
+        raise ValueError(f"An error occurred while trying to load from '{repo_id}': {e}.") from e
 
     # correctly wrap the kernel
     mask_implementation = "flash_attention_2"

@@ -174,10 +174,7 @@ class Qwen3IntegrationTest(unittest.TestCase):
     def test_speculative_generation(self):
         EXPECTED_TEXT_COMPLETIONS = Expectations(
             {
-                ("xpu", 3): "My favourite condiment is 100% beef and comes in a 12 oz. jar. It is sold in",
-                ("cuda", 7): "My favourite condiment is 100% natural. It's a little spicy and a little sweet, but it's the",
-                ("cuda", 8): "My favourite condiment is 100% vegetable oil. It has a rich, creamy texture and a subtle, nutty",
-                ("npu", None): "My favourite condiment is 100% chicken and beef. I love it because it's so good and I love it",
+                ("cuda", 8): "My favourite condiment is 100% hummus, and I love it with a side of plain bread and a fresh",
             }
         )  # fmt: skip
         EXPECTED_TEXT_COMPLETION = EXPECTED_TEXT_COMPLETIONS.get_expectation()

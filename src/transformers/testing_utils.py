@@ -100,6 +100,7 @@ from .utils import (
     is_flash_attn_3_available,
     is_flash_attn_4_available,
     is_flash_linear_attention_available,
+    is_flashoptim_available,
     is_flute_available,
     is_fouroversix_available,
     is_fp_quant_available,
@@ -185,6 +186,7 @@ from .utils import (
     is_triton_available,
     is_vision_available,
     is_vptq_available,
+    is_zyphra_textnorm_available,
     strtobool,
 )
 
@@ -513,6 +515,13 @@ def require_lomo(test_case):
     return unittest.skipUnless(is_lomo_available(), "test requires LOMO")(test_case)
 
 
+def require_flashoptim(test_case):
+    """
+    Decorator marking a test that requires flashoptim>=0.1.4.
+    """
+    return unittest.skipUnless(is_flashoptim_available(), "test requires flashoptim>=0.1.4")(test_case)
+
+
 def require_grokadamw(test_case):
     """
     Decorator marking a test that requires GrokAdamW. These tests are skipped when GrokAdamW isn't installed.
@@ -603,6 +612,14 @@ def require_g2p_en(test_case):
     Decorator marking a test that requires g2p_en. These tests are skipped when SentencePiece isn't installed.
     """
     return unittest.skipUnless(is_g2p_en_available(), "test requires g2p_en")(test_case)
+
+
+def require_zyphra_textnorm(test_case):
+    """
+    Decorator marking a test that requires zyphra_textnorm. These tests are skipped when zyphra_textnorm isn't
+    installed.
+    """
+    return unittest.skipUnless(is_zyphra_textnorm_available(), "test requires zyphra_textnorm")(test_case)
 
 
 def require_rjieba(test_case):
