@@ -43,6 +43,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -138,7 +139,7 @@ class EmbeddingGemma2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class EmbeddingGemma2TextModelTest(ModelTesterMixin, unittest.TestCase):
+class EmbeddingGemma2TextModelTest(ModelTesterMixin, UnittestCompatMixin):
     # EmbeddingGemma 2 is an encoder: there is no `ForCausalLM` / `ForConditionalGeneration`, hence no
     # `GenerationTesterMixin` and no generative classes.
     model_tester_class = EmbeddingGemma2TextModelTester
@@ -283,7 +284,7 @@ class EmbeddingGemma2ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class EmbeddingGemma2ModelTest(ModelTesterMixin, unittest.TestCase):
+class EmbeddingGemma2ModelTest(ModelTesterMixin, UnittestCompatMixin):
     # No generative classes: EmbeddingGemma 2 only ever produces embeddings.
     model_tester_class = EmbeddingGemma2ModelTester
 

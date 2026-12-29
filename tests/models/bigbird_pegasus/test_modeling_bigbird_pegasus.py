@@ -741,7 +741,7 @@ class BigBirdPegasusStandaloneDecoderModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class BigBirdPegasusStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class BigBirdPegasusStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = BigBirdPegasusStandaloneDecoderModelTester
 
     all_model_classes = (BigBirdPegasusDecoder, BigBirdPegasusForCausalLM) if is_torch_available() else ()

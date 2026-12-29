@@ -39,6 +39,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -210,7 +211,7 @@ class Glm4vVisionText2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Glm4vModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class Glm4vModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     all_model_classes = (Glm4vModel, Glm4vForConditionalGeneration) if is_torch_available() else ()
 
     model_split_percents = [0.7, 0.9]  # model too big to split at 0.5

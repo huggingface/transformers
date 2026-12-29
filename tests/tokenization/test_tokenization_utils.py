@@ -377,7 +377,6 @@ class TokenizerUtilsTest(unittest.TestCase):
             self.assertIn("benign_repo_token", vocab)
             self.assertNotIn("secret_leaked_token", vocab)
 
-    @require_tokenizers
     @parameterized.expand(
         [
             # `TemplateProcessing` post-processor that adds BOS only
@@ -392,6 +391,7 @@ class TokenizerUtilsTest(unittest.TestCase):
             ("hf-internal-testing/tiny-random-Idefics3ForConditionalGeneration",),
         ]
     )
+    @require_tokenizers
     def test_add_eos_token_keeps_bos_from_post_processor(self, repo):
         # tokenizer.json sets add_bos_token in post-processor, setting add_eos_token must keep it
         tokenizer = AutoTokenizer.from_pretrained(repo)

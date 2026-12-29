@@ -28,6 +28,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -151,7 +152,7 @@ class VitPoseModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class VitPoseModelTest(ModelTesterMixin, unittest.TestCase):
+class VitPoseModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as VitPose does not use input_ids, inputs_embeds,
     attention_mask and seq_length.

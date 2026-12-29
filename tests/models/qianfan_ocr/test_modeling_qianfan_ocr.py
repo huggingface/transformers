@@ -32,6 +32,7 @@ from transformers.testing_utils import (
 )
 
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -77,7 +78,7 @@ class QianfanOCRVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class QianfanOCRModelTest(VLMModelTest, unittest.TestCase):
+class QianfanOCRModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = QianfanOCRVisionText2TextModelTester
 
     def test_reverse_loading_mapping(self):

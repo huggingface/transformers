@@ -37,6 +37,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -137,7 +138,7 @@ class FlavaImageModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class FlavaImageModelTest(ModelTesterMixin, unittest.TestCase):
+class FlavaImageModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as FLAVA does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -393,7 +394,7 @@ class FlavaTextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class FlavaTextModelTest(ModelTesterMixin, unittest.TestCase):
+class FlavaTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = FlavaTextModelTester
 
     all_model_classes = (FlavaTextModel,) if is_torch_available() else ()
@@ -515,7 +516,7 @@ class FlavaMultimodalModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class FlavaMultimodalModelTest(ModelTesterMixin, unittest.TestCase):
+class FlavaMultimodalModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = FlavaMultimodalModelTester
 
     all_model_classes = (FlavaMultimodalModel,) if is_torch_available() else ()
@@ -624,7 +625,7 @@ class FlavaImageCodebookTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class FlavaImageCodebookTest(ModelTesterMixin, unittest.TestCase):
+class FlavaImageCodebookTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = FlavaImageCodebookTester
 
     all_model_classes = (FlavaImageCodebook,) if is_torch_available() else ()

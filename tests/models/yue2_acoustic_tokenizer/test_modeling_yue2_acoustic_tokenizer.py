@@ -26,6 +26,7 @@ from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -88,7 +89,7 @@ class YuE2AcousticTokenizerModelTester:
 
 
 @require_torch
-class YuE2AcousticTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
+class YuE2AcousticTokenizerModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (YuE2AcousticTokenizerModel,) if is_torch_available() else ()
     test_resize_embeddings = False
 

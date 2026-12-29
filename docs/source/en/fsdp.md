@@ -242,6 +242,8 @@ Set context parallelism (CP) with FSDP2 through the `cp_size` field of Accelerat
 
 Under FSDP2, CP shards the sequence across ranks so each GPU holds a slice of the context (`allgather` or `alltoall`). That differs from [Ulysses sequence parallelism](./deepspeed_alst), which runs through DeepSpeed ALST and uses `sp_size` on the same config. Pick CP or Ulysses SP. Don't set both `cp_size` and `sp_size` above 1.
 
+With CP enabled, pass a 2D `attention_mask` of shape `(batch_size, sequence_length)` or omit it. [`Trainer`] rejects other shapes, including plain causal 4D masks. CP discards attention masks inside the model and uses full causal attention, so it cannot preserve custom restrictions such as packed-sequence boundaries.
+
 [`~Trainer.evaluate`] uses the same context-parallel context as [`~Trainer.train`] through [`~Trainer.prediction_step`]. Each rank runs its sequence shard while that context is active. `eval_loss` is the correct loss (not multiplied by `cp_size`). Early stopping and `load_best_model_at_end` use that metric.
 
 Logits stay sharded along the sequence, and nothing reassembles them into full-length predictions. Predictions and `compute_metrics` over logits aren't supported under CP.

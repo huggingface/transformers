@@ -52,7 +52,7 @@ class ColModernVBertProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     @require_vision
     def test_process_images(self):
         # Processor configuration
-        image_input = self.prepare_images_inputs()
+        image_input = self.prepare_images_inputs(nested=False)
         image_processor = self.get_component("image_processor")
         tokenizer = self.get_component("tokenizer", max_length=112, padding="max_length")
 

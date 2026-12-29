@@ -82,10 +82,9 @@ class Zonos3SmallProcessor(ProcessorMixin):
     ):
         r"""
         feature_extractor ([`ZacFeatureExtractor`]):
-            Prepares the audio the model listens to for the audio tokenizer.
+            Prepares the audio the model listens to (`audio_values`).
         audio_tokenizer ([`ZacModel`], *optional*):
-            The ZAC-1 codec: it encodes the audio the model listens to into the latents of `audio_latents` and decodes
-            the generated codes into audio.
+            The ZAC-1 codec: it decodes the generated codes into audio.
         num_codebooks (`int`, *optional*, defaults to 10):
             The number of codebooks of each audio frame (the model config's `num_codebooks`).
         audio_stream_eos_id (`int`, *optional*, defaults to 4096):
@@ -131,8 +130,8 @@ class Zonos3SmallProcessor(ProcessorMixin):
             "attention_mask",
             "audio_input_ids",
             "audio_input_ids_mask",
-            "audio_latents",
-            "audio_latents_mask",
+            "audio_values",
+            "audio_values_mask",
             "audio_latents_stride",
             "labels",
             "audio_labels",
@@ -187,22 +186,6 @@ class Zonos3SmallProcessor(ProcessorMixin):
         codebooks = [audio_input_ids[..., idx : idx + num_frames, idx] for idx in range(self.num_codebooks)]
         return torch.stack(codebooks, dim=-1)
 
-    def _process_audio(self, audio: AudioInput, **kwargs) -> list["torch.Tensor"]:
-        """
-        The codec latents `(num_frames, latent_size)` of each clip: the audio tokenizer's codes, then the quantizer's
-        latents of those codes (the original's dequantizer).
-        """
-        audio_tokenizer = self.audio_tokenizer
-        inputs = self.feature_extractor(audio, **{**kwargs, "return_tensors": "pt"})
-        inputs = inputs.to(audio_tokenizer.device, dtype=audio_tokenizer.dtype)
-        with torch.no_grad():
-            encoded = audio_tokenizer.encode(**inputs)
-            # one clip at a time: dequantizing at the padded length moves the latents by float32 rounding
-            return [
-                audio_tokenizer.quantizer.decode(codes[None, :, mask.bool()])[0].T.float().cpu()
-                for codes, mask in zip(encoded.audio_codes, encoded.audio_codes_mask)
-            ]
-
     def _get_context_audio_strides(self, text: list[str]) -> list[int]:
         """
         The stride of each context-audio token of the prompts: a voice reference (in the system turn) or audio the
@@ -253,11 +236,11 @@ class Zonos3SmallProcessor(ProcessorMixin):
             control tokens, except in raw documents (texts starting with the BOS token).
         audio (`np.ndarray`, `torch.Tensor`, or a list of them, *optional*):
             The audio the model listens to (voice references, audio to transcribe or describe), at the feature
-            extractor's sampling rate: encoded into `audio_latents` with the audio tokenizer.
+            extractor's sampling rate: returned as `audio_values`, which the model's wave encoder reads.
 
         Returns:
             [`BatchFeature`] with `input_ids`, `attention_mask`, `audio_input_ids` and `audio_input_ids_mask` (left
-            padded); `audio_latents`, `audio_latents_mask` (right padded) and `audio_latents_stride` when there is
+            padded); `audio_values`, `audio_values_mask` (right padded) and `audio_latents_stride` when there is
             audio to listen to; `labels` and `audio_labels` with `output_labels=True`.
         """
         _, text, _, audio = self.prepare_inputs_layout(text=text, audio=audio, **kwargs)
@@ -276,13 +259,19 @@ class Zonos3SmallProcessor(ProcessorMixin):
             for prompt in text
         ]
 
-        # encode the clips into codec latents
-        audio_latents = self._process_audio(audio, **audio_kwargs) if audio is not None else []
+        # the clips the model listens to: its wave encoder gives one latent frame per `hop_length` samples
+        audio_values, num_frames = [], []
+        if audio is not None:
+            inputs = self.feature_extractor(audio, **{**audio_kwargs, "return_tensors": "pt"})
+            audio_values = [
+                values[mask.bool()] for values, mask in zip(inputs["input_values"], inputs["padding_mask"])
+            ]
+            num_frames = [-(-len(values) // self.feature_extractor.hop_length) for values in audio_values]
 
         # expand the context-audio tokens: one per `stride` latent frames of the clip
         strides = self._get_context_audio_strides(text)
         context_replacements = iter(
-            self.context_audio_token * -(-len(latents) // stride) for latents, stride in zip(audio_latents, strides)
+            self.context_audio_token * -(-num // stride) for num, stride in zip(num_frames, strides)
         )
         context_pattern = _UNMARKED + re.escape(self.context_audio_token)
         text = [re.sub(context_pattern, lambda _: next(context_replacements), prompt) for prompt in text]
@@ -316,10 +305,10 @@ class Zonos3SmallProcessor(ProcessorMixin):
             audio_input_ids, batch_first=True, padding_value=self.audio_stream_bos_id, padding_side="left"
         )
         data["audio_input_ids_mask"] = pad_sequence(audio_input_ids_mask, batch_first=True, padding_side="left")
-        if audio_latents:
-            data["audio_latents"] = pad_sequence(audio_latents, batch_first=True)
-            data["audio_latents_mask"] = pad_sequence(
-                [torch.ones(len(latents), dtype=torch.bool) for latents in audio_latents], batch_first=True
+        if audio_values:
+            data["audio_values"] = pad_sequence(audio_values, batch_first=True)
+            data["audio_values_mask"] = pad_sequence(
+                [torch.ones(len(values), dtype=torch.bool) for values in audio_values], batch_first=True
             )
             data["audio_latents_stride"] = torch.tensor(strides)
 

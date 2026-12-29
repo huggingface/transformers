@@ -116,7 +116,7 @@ class GitVisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class GitVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class GitVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as GIT does not use input_ids, inputs_embeds,
     attention_mask and seq_length.

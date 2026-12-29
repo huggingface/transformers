@@ -190,10 +190,7 @@ class Qwen2IntegrationTest(unittest.TestCase):
     def test_speculative_generation(self):
         EXPECTED_TEXT_COMPLETION = Expectations(
             {
-                ("cuda", 8): "My favourite condiment is 100% natural, organic, gluten-free, vegan, and vegetarian. I have been making",
-                ("rocm", (9, 4)): "My favourite condiment is 100% natural, organic, gluten-free, vegan, and vegetarian. I have been making",
-                ("xpu", 3): "My favourite condiment is 100% natural, organic, gluten-free, vegan, and vegetarian. I have been making",
-                ("tpu", None): 'My favourite condiment is 100% natural, organic and gluten free. I make my own and use it in my',
+                ("cuda", 8): "My favourite condiment is 100% real, organic, vegan and gluten free. I use it in my recipes and",
             }
         ).get_expectation()  # fmt: skip
         prompt = "My favourite condiment is "

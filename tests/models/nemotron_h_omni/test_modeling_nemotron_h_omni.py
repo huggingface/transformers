@@ -45,6 +45,7 @@ from transformers.video_utils import load_video
 
 from ..._helpers import floats_tensor, ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 from ..nemotron_h import test_modeling_nemotron_h
 
@@ -355,7 +356,7 @@ class NemotronHOmniModelTestMixin:
 
 
 @require_torch
-class NemotronHOmniVision2TextModelTest(NemotronHOmniModelTestMixin, VLMModelTest, unittest.TestCase):
+class NemotronHOmniVision2TextModelTest(NemotronHOmniModelTestMixin, VLMModelTest, UnittestCompatMixin):
     model_tester_class = NemotronHOmniVision2TextModelTester
     test_torch_exportable = False  # packed image patches use data-dependent shapes in RadioModel._forward_packed
 
@@ -477,7 +478,7 @@ class NemotronHOmniVision2TextModelTest(NemotronHOmniModelTestMixin, VLMModelTes
 
 
 @require_torch
-class NemotronHOmniAudio2TextModelTest(NemotronHOmniModelTestMixin, ALMModelTest, unittest.TestCase):
+class NemotronHOmniAudio2TextModelTest(NemotronHOmniModelTestMixin, ALMModelTest, UnittestCompatMixin):
     model_tester_class = NemotronHOmniAudio2TextModelTester
 
     # FIXME: @eustlb, config `__post_init__` keeps `model_type: parakeet` (pops it from a copy), and RADIO's

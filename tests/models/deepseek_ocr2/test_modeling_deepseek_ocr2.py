@@ -24,6 +24,7 @@ from transformers import (
 from transformers.testing_utils import Expectations, cleanup, require_torch, slow, torch_device
 
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -80,7 +81,7 @@ class DeepseekOcr2VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class DeepseekOcr2ModelTest(VLMModelTest, unittest.TestCase):
+class DeepseekOcr2ModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = DeepseekOcr2VisionText2TextModelTester
     test_all_params_have_gradient = False
 
