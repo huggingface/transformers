@@ -2778,6 +2778,30 @@ class TestErrorResponses(unittest.TestCase):
         self.assertEqual(resp.status_code, 503)
         self.assertIn("CUDA illegal memory access", resp.json()["error"])
 
+    def test_model_the_hub_does_not_have(self):
+        """A model the Hub doesn't have is a 404 with the loading error as the detail."""
+        from fastapi.testclient import TestClient
+        from huggingface_hub.errors import RepositoryNotFoundError
+
+        # `from_pretrained` raises an `OSError` caused by the Hub's error
+        load_error = OSError("org/typo is not a valid model identifier")
+        load_error.__cause__ = RepositoryNotFoundError("401 Client Error", response=MagicMock(status_code=401))
+        model_manager = ModelManager(MagicMock(**{"load_config.side_effect": load_error}))
+        chat_handler = MagicMock()
+
+        async def handle_request(body, _request_id):
+            model_manager.get_engine(body["model"])
+
+        chat_handler.handle_request = handle_request
+
+        client = TestClient(self._build_app(model_manager, chat_handler=chat_handler))
+        resp = client.post(
+            "/v1/chat/completions", json={"model": "org/typo", "messages": [{"role": "user", "content": "hi"}]}
+        )
+
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.json(), {"detail": "org/typo is not a valid model identifier"})
+
     def test_value_error_returns_400(self):
         """A ValueError raised from a route is the request's fault: a 400 with its message."""
         from fastapi.testclient import TestClient
