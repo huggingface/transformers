@@ -854,13 +854,7 @@ class FocalNetBackbone(BackboneMixin, FocalNetPreTrainedModel):
         lambda self: [idx for idx, stage in enumerate(self.stage_names) if stage in self.out_features]
     )
     @auto_docstring
-    def forward(
-        self,
-        pixel_values: torch.Tensor,
-        output_hidden_states: bool | None = None,
-        return_dict: bool | None = None,
-        **kwargs,
-    ) -> BackboneOutput:
+    def forward(self, pixel_values: torch.Tensor, **kwargs) -> BackboneOutput:
         r"""
         Examples:
 
@@ -881,7 +875,7 @@ class FocalNetBackbone(BackboneMixin, FocalNetPreTrainedModel):
         >>> inputs = processor(image, return_tensors="pt")
         >>> outputs = model(**inputs)
         ```"""
-        outputs = self.focalnet(pixel_values, return_dict=True)
+        outputs = self.focalnet(pixel_values, return_dict=True, **kwargs)
         hidden_states = outputs.reshaped_hidden_states
 
         feature_maps = ()

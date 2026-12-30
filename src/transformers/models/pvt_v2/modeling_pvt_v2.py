@@ -534,7 +534,7 @@ class PvtV2Backbone(BackboneMixin, PvtV2Model):
         >>> list(feature_maps[-1].shape)
         [1, 256, 7, 7]
         ```"""
-        outputs = self.encoder(pixel_values=pixel_values, return_dict=True)
+        outputs = self.encoder(pixel_values=pixel_values, return_dict=True, **kwargs)
         hidden_states = outputs.hidden_states
 
         feature_maps = ()

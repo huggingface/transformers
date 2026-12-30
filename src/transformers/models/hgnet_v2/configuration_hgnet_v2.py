@@ -101,6 +101,10 @@ class HGNetV2Config(BackboneConfigMixin, PreTrainedConfig):
         self.hidden_sizes = list(self.hidden_sizes)
         super().__post_init__(**kwargs)
 
+    @property
+    def num_hidden_layers(self):
+        return len(self.depths)
+
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Validates the architecture of the config."""
         if not (

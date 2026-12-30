@@ -558,7 +558,7 @@ class CLIPSegForImageSegmentation(CLIPSegPreTrainedModel):
         return conditional_embeddings
 
     @can_return_tuple
-    @select_hidden_states(lambda self: [i + 1 for i in self.extract_layers])
+    @select_hidden_states(lambda self: [i + 1 for i in self.extract_layers], subconfig="vision_config")
     @auto_docstring
     def forward(
         self,

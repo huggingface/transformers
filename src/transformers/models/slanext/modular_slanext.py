@@ -232,8 +232,13 @@ class SLANeXtSLAHead(SLANeXtPreTrainedModel):
         self,
         hidden_states: torch.Tensor,
         targets: torch.Tensor | None = None,
+        output_hidden_states: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ):
+        output_hidden_states = (
+            output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
+        )
+
         features = torch.zeros(
             (hidden_states.shape[0], self.config.hidden_size), dtype=torch.float32, device=hidden_states.device
         )
@@ -255,7 +260,8 @@ class SLANeXtSLAHead(SLANeXtPreTrainedModel):
             hidden_states.dtype
         )
 
-        return BaseModelOutput(last_hidden_state=structure_preds, hidden_states=structure_preds_list)
+        hidden_states = structure_preds_list if output_hidden_states else None
+        return BaseModelOutput(last_hidden_state=structure_preds, hidden_states=hidden_states)
 
 
 @auto_docstring
