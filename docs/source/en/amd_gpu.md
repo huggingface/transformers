@@ -166,6 +166,22 @@ torchrun --nproc_per_node=8 train.py
 
 See [Tensor parallelism](./tensor_parallelism), [Expert parallelism](./expert_parallelism), and [FSDP](./fsdp) for the available options.
 
+## Memory management
+
+The PyTorch caching allocator keeps freed GPU memory reserved for reuse. Some operations allocate large transient buffers, such as the full-vocabulary logits in [`generate`] (with `num_return_sequences` enabled the logits can be many GB), and the cache can grow well beyond the memory actually in use. The `garbage_collection_threshold` allocator option only takes effect if you also call `torch.cuda.set_per_process_memory_fraction` with a value below 1.0. This applies to both CUDA and ROCm.
+
+If reserved memory stays high, call `torch.cuda.empty_cache()` after [`generate`] or between training phases. It releases unused cached blocks back to the driver without affecting allocated tensors. Avoid calling it on every training step unless you need to, because later allocations have to request memory from the driver again, which is slower.
+
+```py
+output = model.generate(**inputs, max_new_tokens=50)
+torch.cuda.empty_cache()
+```
+
+`PYTORCH_HIP_ALLOC_CONF=expandable_segments:True` can reduce fragmentation, but it has two separate known issues on ROCm. Check both before enabling it.
+
+- It can hang when the `amdgpu` driver reports a DRM version below 3.64 and the ROCm version doesn't include [ROCm/rocm-systems#9821](https://github.com/ROCm/rocm-systems/pull/9821). See [pytorch/pytorch#192259](https://github.com/pytorch/pytorch/issues/192259).
+- It can silently corrupt tensors on systems where all GPU memory is CPU-visible (Resizable BAR) if the kernel doesn't include the `amdgpu` TLB invalidation fix (mainline commit `566ed98e48be`, backported to Linux 7.3.8). DRM 3.64 and kernels as recent as 7.3.1 are also affected, and upgrading ROCm or PyTorch alone doesn't fix it. See [pytorch/pytorch#204212](https://github.com/pytorch/pytorch/issues/204212) and [ROCm/TheRock#8744](https://github.com/ROCm/TheRock/issues/8744).
+
 ## Limitations
 
 - `CodeCarbonCallback` isn't compatible with ROCm. Set `report_to` in [`TrainingArguments`] to exclude `codecarbon`.
