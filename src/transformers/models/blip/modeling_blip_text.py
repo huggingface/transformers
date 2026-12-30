@@ -704,8 +704,7 @@ class BlipTextLMHeadModel(BlipTextPreTrainedModel, GenerationMixin):
 
     def _prepare_static_cache(self, cache_implementation: str, *args, model_kwargs, **kwargs) -> Cache:
         cache = super()._prepare_static_cache(cache_implementation, *args, model_kwargs=model_kwargs, **kwargs)
-        # The decoder cross-attends to the image embeddings, which need their own static cache sized to the number
-        # of image tokens. Otherwise they are written into the self-attention cache.
+        # Cross-attention to the image embeddings needs its own static cache sized to the number of image tokens.
         encoder_hidden_states = model_kwargs.get("encoder_hidden_states")
         if encoder_hidden_states is not None:
             cross_attention_cache = StaticCache(

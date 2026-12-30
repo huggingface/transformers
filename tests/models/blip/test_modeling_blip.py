@@ -50,7 +50,9 @@ if is_torch_available():
         BlipModel,
         BlipTextModel,
         BlipVisionModel,
+        CompileConfig,
     )
+    from transformers.cache_utils import StaticCache
 
 
 if is_vision_available():
@@ -776,6 +778,43 @@ class BlipVQAModelTest(ModelTesterMixin, UnittestCompatMixin):
     def test_model_get_set_embeddings(self):
         pass
 
+    def _prepare_generate_inputs(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = BlipForQuestionAnswering(config).to(torch_device).eval()
+        inputs = {key: inputs_dict[key] for key in ("input_ids", "attention_mask", "pixel_values")}
+        return model, inputs
+
+    def test_generate_with_static_cache(self):
+        """The decoder cross-attends to the question embeddings, which need their own static cache."""
+        model, inputs = self._prepare_generate_inputs()
+        generate_kwargs = {"do_sample": False, "max_new_tokens": 5, "min_new_tokens": 5, "disable_compile": True}
+
+        dynamic_output = model.generate(**inputs, **generate_kwargs)
+        static_output = model.generate(
+            **inputs, **generate_kwargs, cache_implementation="static", return_dict_in_generate=True
+        )
+
+        cross_attention_cache = static_output.past_key_values.cross_attention_cache
+        self.assertIsInstance(cross_attention_cache, StaticCache)
+        self.assertEqual(cross_attention_cache.layers[0].keys.shape[-2], inputs["input_ids"].shape[1])
+        torch.testing.assert_close(dynamic_output, static_output.sequences)
+
+    @require_torch_accelerator  # `generate` only auto-compiles on an accelerator
+    def test_generate_compile_matches_eager(self):
+        model, inputs = self._prepare_generate_inputs()
+        generate_kwargs = {"do_sample": False, "max_new_tokens": 5, "min_new_tokens": 5}
+
+        eager_output = model.generate(**inputs, **generate_kwargs, disable_compile=True)
+
+        torch._dynamo.reset()
+        torch._dynamo.utils.counters.clear()
+        compiled_output = model.generate(
+            **inputs, **generate_kwargs, cache_implementation="static", compile_config=CompileConfig(fullgraph=True)
+        )
+
+        self.assertEqual(torch._dynamo.utils.counters["stats"]["unique_graphs"], 1)
+        torch.testing.assert_close(eager_output, compiled_output)
+
 
 @require_torch
 class BlipTextRetrievalModelTest(ModelTesterMixin, UnittestCompatMixin):
@@ -1009,6 +1048,44 @@ class BlipTextImageModelTest(ModelTesterMixin, UnittestCompatMixin):
         model_name = "Salesforce/blip-vqa-base"
         model = BlipModel.from_pretrained(model_name)
         self.assertIsNotNone(model)
+
+    def _prepare_generate_inputs(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = BlipForConditionalGeneration(config).to(torch_device).eval()
+        inputs = {key: inputs_dict[key] for key in ("input_ids", "attention_mask", "pixel_values")}
+        return model, inputs
+
+    def test_generate_with_static_cache(self):
+        """The decoder cross-attends to the image embeddings, which need their own static cache."""
+        model, inputs = self._prepare_generate_inputs()
+        generate_kwargs = {"do_sample": False, "max_new_tokens": 5, "min_new_tokens": 5, "disable_compile": True}
+
+        dynamic_output = model.generate(**inputs, **generate_kwargs)
+        static_output = model.generate(
+            **inputs, **generate_kwargs, cache_implementation="static", return_dict_in_generate=True
+        )
+
+        cross_attention_cache = static_output.past_key_values.cross_attention_cache
+        self.assertIsInstance(cross_attention_cache, StaticCache)
+        image_length = self.model_tester.vision_model_tester.seq_length
+        self.assertEqual(cross_attention_cache.layers[0].keys.shape[-2], image_length)
+        torch.testing.assert_close(dynamic_output, static_output.sequences)
+
+    @require_torch_accelerator  # `generate` only auto-compiles on an accelerator
+    def test_generate_compile_matches_eager(self):
+        model, inputs = self._prepare_generate_inputs()
+        generate_kwargs = {"do_sample": False, "max_new_tokens": 5, "min_new_tokens": 5}
+
+        eager_output = model.generate(**inputs, **generate_kwargs, disable_compile=True)
+
+        torch._dynamo.reset()
+        torch._dynamo.utils.counters.clear()
+        compiled_output = model.generate(
+            **inputs, **generate_kwargs, cache_implementation="static", compile_config=CompileConfig(fullgraph=True)
+        )
+
+        self.assertEqual(torch._dynamo.utils.counters["stats"]["unique_graphs"], 1)
+        torch.testing.assert_close(eager_output, compiled_output)
 
 
 # We will verify our results on an image of cute cats
