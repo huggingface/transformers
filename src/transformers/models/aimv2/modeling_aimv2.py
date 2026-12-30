@@ -290,6 +290,7 @@ class Aimv2Attention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        is_causal: bool | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Input shape: Batch x Time x Channel"""
@@ -311,7 +312,7 @@ class Aimv2Attention(nn.Module):
             keys,
             values,
             attention_mask,
-            is_causal=self.is_causal,
+            is_causal=self.is_causal if is_causal is None else is_causal,
             scaling=self.scale,
             dropout=0.0 if not self.training else self.dropout,
         )
@@ -571,18 +572,19 @@ class Aimv2TextModel(Aimv2PreTrainedModel):
 
         position_ids = torch.arange(seq_len, dtype=torch.long, device=hidden_states.device)
         position_ids = position_ids.unsqueeze(0).expand(batch_size, -1)
-        if attention_mask is not None:
-            attention_mask = create_causal_mask(
-                config=self.config,
-                inputs_embeds=hidden_states,
-                position_ids=position_ids,
-                attention_mask=attention_mask,
-                cache=None,
-            )
+        attention_mask = create_causal_mask(
+            config=self.config,
+            inputs_embeds=hidden_states,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            cache=None,
+        )
 
+        kwargs.pop("is_causal", None)
         encoder_outputs = self.encoder(
             inputs_embeds=hidden_states,
             attention_mask=attention_mask,
+            is_causal=True,
             **kwargs,
         )
 
