@@ -42,18 +42,10 @@ def packed_select_indexer_tokens(
         Queries:       [A2, B0, B1]            cu_seq_lens_q: [0, 1, 3]
         Visible keys:  A2 -> [0, 1, 2], B0 -> [3], B1 -> [3, 4]
     """
-    cu_seq_lens_q, cu_seq_lens_k = kwargs["cu_seq_lens_q"], kwargs["cu_seq_lens_k"]
-    queries = torch.arange(scores.shape[-2], device=scores.device, dtype=cu_seq_lens_q.dtype)
-    # Padding queries past the last sequence are counted in it
-    sequences = torch.searchsorted(cu_seq_lens_q[1:-1], queries, right=True)
-    first_key = cu_seq_lens_k[sequences, None]
-    last_key = (queries + cu_seq_lens_k[sequences + 1] - cu_seq_lens_q[sequences + 1])[:, None]
-    candidates = torch.arange(scores.shape[-1], device=scores.device)
-    scores = scores.masked_fill((candidates < first_key) | (candidates > last_key), float("-inf"))
-
-    top_scores, indices = scores.topk(min(budget, scores.shape[-1]), dim=-1)
-    indices = indices.masked_fill(top_scores == float("-inf"), -1)
-    return F.pad(indices, (0, budget - indices.shape[-1]), value=-1).int()
+    # Each key is a complete group of one token
+    return packed_select_compression_indices(
+        scores, attention_mask, budget, group_size=1, include_tail=False, **kwargs
+    )
 
 
 def packed_prepare_compression_groups(
