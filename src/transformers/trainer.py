@@ -1739,6 +1739,10 @@ class Trainer:
             self._evaluate(trial, ignore_keys_for_eval, skip_scheduler=True)
 
         for epoch in range(epochs_trained, num_train_epochs):
+            # When resuming from a checkpoint of a finished run, there may be no step left to train
+            if self.state.global_step >= max_steps:
+                break
+
             self.control = self.callback_handler.on_epoch_begin(self.args, self.state, self.control)
             self._run_epoch(
                 model=model,
