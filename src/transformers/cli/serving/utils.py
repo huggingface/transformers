@@ -635,7 +635,9 @@ _RESPONSE_TEMPLATE_FALLBACKS = {
                 "repeats": True,
                 "content": "xml-inline",
                 "content_args": {
-                    "tag_pattern": r"<parameter=(?P<key>[^>\n]+)>\s*(?P<value>.*?)\s*</parameter>",
+                    # The chat template writes "<parameter=KEY>\nVALUE\n</parameter>": drop only those two newlines,
+                    # so a value keeps its own indentation and trailing newlines (code, file contents)
+                    "tag_pattern": r"<parameter=(?P<key>[^>\n]+)>\n?(?P<value>.*?)\n?</parameter>",
                 },
                 "transform": {"type": "function", "function": {"name": "{name}", "arguments": "{content}"}},
             },
@@ -951,7 +953,8 @@ class GenerateRunner:
             kwargs = {
                 **model_inputs,
                 **{name: value for name, value in generation_kwargs.items() if value is not None},
-                "tokenizer": processor,
+                # `generate` needs the tokenizer itself for stop strings, which a multimodal processor wraps
+                "tokenizer": getattr(processor, "tokenizer", processor),
                 "streamer": streamer,
             }
             if streamer is None:
