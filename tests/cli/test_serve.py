@@ -21,6 +21,7 @@ import atexit
 import contextlib
 import json
 import multiprocessing
+import os
 import queue
 import socket
 import tempfile
@@ -53,6 +54,7 @@ from transformers.cli.serving.utils import (
     Modality,
     ModelNotServedError,
     ModelUsage,
+    ReasoningText,
     ToolCall,
     answer_questions,
     build_response_parser,
@@ -214,6 +216,83 @@ class TestProcessorInputsFromMessages(unittest.TestCase):
         self.assertEqual(len(result[0]["content"]), 2)
         self.assertEqual(result[0]["content"][0]["type"], "text")
         self.assertEqual(result[0]["content"][1], {"type": "image", "url": "https://example.com/img.png"})
+
+    @require_serve
+    def test_request_media_cannot_reach_local_addresses_or_files(self):
+        """A media URL is downloaded by the server, unless it points to a local address, and a path (here one that is
+        also valid base64) never reaches the processor as one."""
+        from fastapi import HTTPException
+
+        received = []
+
+        class Processor:
+            def apply_chat_template(self, messages, **kwargs):
+                received.extend(messages[0]["content"])
+
+        handler = object.__new__(BaseHandler)
+        handler.chat_template_kwargs = {}
+        handler.allowed_media_domains = ()
+        engine = SimpleNamespace(modality=Modality.MULTIMODAL, processor=Processor(), use_cb=False)
+
+        def render(media):
+            parts = [
+                {"type": "image_url", "image_url": {"url": media}},
+                {"type": "audio_url", "audio_url": {"url": media}},
+                {"type": "input_audio", "input_audio": {"data": media}},
+                {"type": "video_url", "video_url": {"url": media}},
+            ]
+            received.clear()
+            for part in parts:
+                handler.render_messages(engine, [{"role": "user", "content": [part]}], {})
+
+        with patch("safehttpx.get_sync", return_value=MagicMock(content=b"media")):
+            render("https://example.com/media.mp4")
+        image, audio_url, input_audio, video = received
+        self.assertEqual(image["url"], "data:image/;base64,bWVkaWE=")
+        self.assertEqual(audio_url["url"], "data:audio/;base64,bWVkaWE=")
+        self.assertEqual(input_audio["url"], "data:audio/;base64,bWVkaWE=")
+        self.assertTrue(video["path"].endswith(".mp4"))
+        self.assertFalse(os.path.exists(video["path"]))
+
+        with self.assertRaises(HTTPException):
+            render("http://127.0.0.1:8000/media")
+        self.assertEqual(received, [])
+
+        with self.assertRaises(HTTPException):
+            render("/usr/bin/env")
+        self.assertEqual(
+            [part["url"] for part in received],
+            ["data:image/;base64,/usr/bin/env", "data:audio/;base64,/usr/bin/env", "data:audio/;base64,/usr/bin/env"],
+        )
+
+    @require_serve
+    def test_allowed_media_domains_are_fetched_from_a_local_address(self):
+        """`--allowed-media-domains`: a URL on a local address is refused, unless its host is one of them."""
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from fastapi import HTTPException
+
+        class Media(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"media")
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Media)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/media"
+
+        handler = object.__new__(BaseHandler)
+        handler.allowed_media_domains = ()
+        with self.assertRaises(HTTPException):
+            handler.fetch_safe_media(url)
+        handler.allowed_media_domains = ("127.0.0.1",)
+        self.assertEqual(handler.fetch_safe_media(url), b"media")
 
     def test_llm_multi_turn_conversation(self):
         """Multi-turn conversation with string content should pass through as-is."""
@@ -511,11 +590,29 @@ class TestBuildGenerationConfig(unittest.TestCase):
         )
         self.assertEqual(result["max_new_tokens"], 7)
 
-    def test_temperature_zero_disables_sampling(self):
+    def test_temperature_sets_sampling(self):
+        """A request samples unless its temperature is 0: the request's, else the model's, else 1.0."""
+        from fastapi import HTTPException
+
         from transformers import GenerationConfig
 
-        result = self._make_handler()._build_generation_kwargs({"temperature": 0.0}, GenerationConfig(do_sample=True))
-        self.assertFalse(result["do_sample"])
+        # the request, the model's generation config, then the expected `do_sample` and temperature
+        cases = [
+            ({"temperature": 0.0}, GenerationConfig(do_sample=True), False, 0.0),
+            ({"temperature": 0.5}, GenerationConfig(), True, 0.5),
+            ({"temperature": 0.5}, GenerationConfig(do_sample=False), True, 0.5),
+            ({}, GenerationConfig(), True, 1.0),
+            ({}, GenerationConfig(do_sample=False, temperature=0.6), True, 0.6),
+        ]
+        for body, model_generation_config, do_sample, temperature in cases:
+            result = self._make_handler()._build_generation_kwargs(body, model_generation_config)
+            self.assertEqual(result["do_sample"], do_sample)
+            self.assertEqual(result["temperature"], temperature)
+
+        for temperature in (-1, float("nan"), float("inf")):
+            with self.assertRaises(HTTPException) as raised:
+                self._make_handler()._build_generation_kwargs({"temperature": temperature}, GenerationConfig())
+            self.assertEqual(raised.exception.status_code, 422)
 
     def test_frequency_penalty(self):
         from transformers import GenerationConfig
@@ -538,12 +635,12 @@ class TestBuildGenerationConfig(unittest.TestCase):
     def test_generation_config_json_overrides(self):
         from transformers import GenerationConfig
 
-        custom = GenerationConfig(max_new_tokens=5, do_sample=False)
+        custom = GenerationConfig(max_new_tokens=5, top_k=3)
         result = self._make_handler()._build_generation_kwargs(
             {"generation_config": custom.to_json_string()}, GenerationConfig(max_new_tokens=100)
         )
         self.assertEqual(result["max_new_tokens"], 5)
-        self.assertFalse(result["do_sample"])
+        self.assertEqual(result["top_k"], 3)
 
     def test_generation_config_json_no_defaults_applied(self):
         """When generation_config JSON is passed, serving defaults should NOT be applied."""
@@ -1799,6 +1896,30 @@ class TestResponseSSEFormat(unittest.TestCase):
         parsed = json.loads(result[len("data: ") :].strip())
         self.assertEqual(parsed["type"], "response.created")
         self.assertEqual(parsed["response"]["status"], "queued")
+
+    def test_streamed_tool_call_output_indices(self):
+        chunks = [ReasoningText("hm"), ToolCall("get_weather", "{}"), "Done."]
+        queue = asyncio.Queue()
+        for chunk in [*chunks, None]:
+            queue.put_nowait(chunk)
+        engine = MagicMock(processor=None, model_id="test", model_config=None)
+        engine.generate_streaming.return_value = queue, MagicMock(total_tokens=3)
+        with patch("transformers.cli.serving.response.build_response_parser", return_value=None):
+            response = ResponseHandler(MagicMock(), GenerationState())._streaming(
+                "req", engine, {}, {"input_ids": []}, {}
+            )
+
+        async def read_stream():
+            return "".join([part async for part in response.body_iterator])
+
+        events = [
+            json.loads(line[6:]) for line in asyncio.run(read_stream()).splitlines() if line.startswith("data: ")
+        ]
+        output = events[-1]["response"]["output"]
+        self.assertEqual([item["type"] for item in output], ["reasoning", "message", "function_call"])
+        # Each item is announced once, at its position in the final output.
+        announced = [(e["output_index"], e["item"]["id"]) for e in events if e["type"] == "response.output_item.added"]
+        self.assertEqual(announced, [(index, item["id"]) for index, item in enumerate(output)])
 
 
 @slow

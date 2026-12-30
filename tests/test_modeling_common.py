@@ -44,7 +44,7 @@ from transformers.integrations.moe import (
     sonicmoe_experts_forward,
 )
 from transformers.integrations.sonicmoe import is_sonicmoe_loadable
-from transformers.modeling_layers import GradientCheckpointingLayer
+from transformers.modeling_layers import ActivationCheckpointingLayer
 from transformers.models.auto import get_values
 from transformers.models.auto.modeling_auto import (
     MODEL_FOR_AUDIO_CLASSIFICATION_MAPPING_NAMES,
@@ -792,7 +792,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
 
         for model_class in self.all_generative_model_classes:
-            if not model_class.supports_gradient_checkpointing:
+            if not model_class.supports_activation_checkpointing:
                 continue
 
             model = model_class(copy.deepcopy(config)).to(torch_device)
@@ -820,7 +820,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
         has_verified_model = False
 
         for model_class in self.all_model_classes:
-            if not getattr(model_class, "supports_gradient_checkpointing", False):
+            if not getattr(model_class, "supports_activation_checkpointing", False):
                 continue
 
             model = model_class(copy.deepcopy(config))
@@ -1124,10 +1124,10 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                         *get_values(MODEL_MAPPING_NAMES),
                         *get_values(MODEL_FOR_BACKBONE_MAPPING_NAMES),
                     ]
-                    or not model_class.supports_gradient_checkpointing
+                    or not model_class.supports_activation_checkpointing
                 ):
                     # TODO (ydshieh): use `skipTest` once pytest-dev/pytest-subtests/pull/169 is merged
-                    # self.skipTest(reason=f"`supports_gradient_checkpointing` is False for {model_class.__name__}.")
+                    # self.skipTest(reason=f"`supports_activation_checkpointing` is False for {model_class.__name__}.")
                     continue
 
                 config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
@@ -1173,7 +1173,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                 # now enable gradient checkpointing and compare the gradients
                 model.activation_checkpointing_enable(activation_checkpointing_kwargs=gradient_checkpointing_kwargs)
 
-                checkpointing_layer = next(m for m in model.modules() if isinstance(m, GradientCheckpointingLayer))
+                checkpointing_layer = next(m for m in model.modules() if isinstance(m, ActivationCheckpointingLayer))
                 # record whether gradients are on at each call of the layer: only those calls are checkpointed (HrmText
                 # runs some of its layers under `torch.no_grad()`)
                 grad_enabled_calls = []

@@ -26,7 +26,8 @@ ZONOS3-Small is an audio-language model by [Zyphra](https://huggingface.co/Zyphr
 ZONOS3-Small scales the [ZONOS3-Mini](./zonos3_mini) architecture ([technical report](https://huggingface.co/papers/2611.16525)) and makes it read audio and write text.
 
 - **Backbone**: 48 layers of width 2560 in the same pattern, three [Gated DeltaNet](https://huggingface.co/papers/2412.06464) layers then one attention layer, with 256-expert feed-forwards (eight per token).
-- **Audio encoder**: a 16-layer bidirectional transformer over [ZAC-1](./zac) latents replaces Mini's speaker encoder; the same encoder reads a voice reference, a recording to transcribe or a sound to describe.
+- **Wave encoder**: transformer stages over patches of the 44.1 kHz waveform, with attention limited to a sliding window, give one latent per 2940 samples of the audio the model listens to.
+- **Audio encoder**: a 16-layer bidirectional transformer over these latents replaces Mini's speaker encoder; the same encoder reads a voice reference, a recording to transcribe or a sound to describe.
 - **Two heads**: a text head next to the per-codebook audio heads.
 - **Block [attention residuals](https://huggingface.co/papers/2603.15031)**: sublayers mix blocks of four layers instead of every earlier output.
 
@@ -39,9 +40,8 @@ from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Small"
-revision = "refs/pr/1"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 conversation = [
     {
@@ -72,9 +72,8 @@ from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Small"
-revision = "refs/pr/1"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 conversation = [
     {
@@ -115,9 +114,8 @@ from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Small"
-revision = "refs/pr/1"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 conversation = [
     {
@@ -147,16 +145,63 @@ audio = processor.decode(outputs.audio_sequences, outputs.sequences)
 processor.save_audio(audio, "output_voice_design.wav")
 ```
 
-### Speech recognition
+### Dialogue
 
 ```python
 from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Small"
-revision = "refs/pr/1"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, device_map="auto")
+
+conversation = [
+    {
+        "role": "system",
+        "content": [
+            {"type": "text", "text": "[speaker:1] A cheerful young woman. [speaker:2] A calm older man with a deep voice."}
+        ],
+    },
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "[speaker:1] Did you hear the news? [speaker:2] No, what happened? [speaker:1] We won the first prize!"}
+        ],
+    },
+]
+
+inputs = processor.apply_chat_template(
+    conversation,
+    task="tts",
+    add_generation_prompt=True,
+    tokenize=True,
+    return_dict=True,
+).to(model.device)
+
+outputs = model.generate(**inputs, return_dict_in_generate=True)
+audio = processor.decode(outputs.audio_sequences, outputs.sequences)
+processor.save_audio(audio, "output_dialogue.wav")
+```
+
+### Prompting
+
+Control the speech from the text and the system message:
+
+- `[laughs]`, `[sighs]` or any short description in square brackets in the text adds a sound or changes the delivery.
+- `[pause:1.5]` in the text pauses for 1.5 seconds. Pass `pauses=True` to `apply_chat_template` with it.
+- A system message such as `"Whispering, close to the microphone."` sets the delivery or the recording conditions.
+
+### Speech recognition
+
+Pass `prompt` to change the output, for example `prompt="Translate the speech into French."` for a translation.
+
+```python
+from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
+
+
+model_id = "Zyphra/ZONOS3-Small"
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 inputs = processor.apply_transcription_request(
     audio="https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/en-Carter_man.wav",
@@ -174,9 +219,8 @@ from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Small"
-revision = "refs/pr/1"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 conversation = [
     {
@@ -210,9 +254,8 @@ from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Small"
-revision = "refs/pr/1"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 conversation = [
     {
@@ -241,20 +284,21 @@ print(text)
 
 ### Sound generation
 
+State the length of the clip in the prompt, as in the prompts the model was trained on.
+
 ```python
 from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Small"
-revision = "refs/pr/1"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 conversation = [
     {
         "role": "system",
         "content": [
-            {"type": "text", "text": "Heavy rain falling on a tin roof."}
+            {"type": "text", "text": "A man laughing out loud.\nDuration: 5 s."}
         ],
     }
 ]
@@ -279,6 +323,10 @@ processor.save_audio(audio, "output_sound.wav")
 ## Zonos3SmallAudioEncoderConfig
 
 [[autodoc]] Zonos3SmallAudioEncoderConfig
+
+## Zonos3SmallWaveEncoderConfig
+
+[[autodoc]] Zonos3SmallWaveEncoderConfig
 
 ## Zonos3SmallProcessor
 

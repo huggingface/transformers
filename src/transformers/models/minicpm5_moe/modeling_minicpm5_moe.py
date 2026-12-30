@@ -29,7 +29,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -311,7 +311,7 @@ class MiniCPM5MoeAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class MiniCPM5MoeDecoderLayer(GradientCheckpointingLayer):
+class MiniCPM5MoeDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: MiniCPM5MoeConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -380,7 +380,7 @@ class MiniCPM5MoeRMSNorm(nn.Module):
 class MiniCPM5MoePreTrainedModel(PreTrainedModel):
     config: MiniCPM5MoeConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["MiniCPM5MoeDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True

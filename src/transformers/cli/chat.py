@@ -551,6 +551,7 @@ class Chat:
                         else:
                             example_error = f"Example {example_name} not found in list of available examples: {list(self.examples.keys())}."
                             interface.print_color(text=example_error, color="red")
+                            continue
 
                     elif user_input == "!status":
                         interface.print_status(config=config)

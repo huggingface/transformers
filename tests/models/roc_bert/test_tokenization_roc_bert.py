@@ -252,3 +252,8 @@ class BertTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
                 input_dict = tokenizer(string_sequence, add_special_tokens=True)
 
                 self.assertEqual(input_dict, prepared_input_dict)
+
+    def test_pair_returns_token_type_ids(self):
+        tokenizer = self.get_tokenizer()
+        encoding = tokenizer("你好", "你是谁")
+        self.assertEqual(encoding["token_type_ids"], [0] * 4 + [1] * 4)
