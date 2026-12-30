@@ -18,7 +18,7 @@ import unittest
 import pytest
 
 from transformers import is_torch_available
-from transformers.testing_utils import require_torch, require_torch_accelerator, skip_tpu, slow
+from transformers.testing_utils import require_torch, require_torch_accelerator, skip_tpu, slow, torch_device
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 
@@ -144,6 +144,24 @@ class DeepseekV32ModelTest(CausalLMModelTest, unittest.TestCase):
         # ("operation failed due to a previous error during capture"). torch >= 2.15 no longer collects by default.
         if hasattr(torch.compiler.config, "force_cudagraph_gc"):
             self.enterContext(torch.compiler.config.patch(force_cudagraph_gc=True))
+
+    def test_packed_forward_with_query_lengths_only(self):
+        """The logits of packed sequences have to match those of each sequence alone when only `cu_seq_lens_q` is
+        given: without a cache, it describes the keys too."""
+        torch.manual_seed(0)
+        config = self.model_tester.get_config()
+        config._attn_implementation = "sdpa"
+        model = DeepseekV32ForCausalLM(config).to(torch_device).eval()
+        lengths = [7, 12, 5]
+        input_ids = torch.randint(1, config.vocab_size, (1, sum(lengths)), device=torch_device)
+        position_ids = torch.cat([torch.arange(length) for length in lengths])[None].to(torch_device)
+        cu_seq_lens_q = torch.tensor([0, 7, 19, 24], dtype=torch.int32, device=torch_device)
+
+        with torch.no_grad():
+            packed = model(input_ids, position_ids=position_ids, cu_seq_lens_q=cu_seq_lens_q).logits
+            alone = torch.cat([model(sequence).logits for sequence in input_ids.split(lengths, dim=1)], dim=1)
+
+        torch.testing.assert_close(packed, alone, rtol=0, atol=1e-5)
 
     @unittest.skip("Dynamic control flow in MoE")
     @pytest.mark.torch_compile_test
