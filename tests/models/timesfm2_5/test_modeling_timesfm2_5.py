@@ -122,6 +122,26 @@ class TimesFm2_5ModelTest(ModelTesterMixin, UnittestCompatMixin):
         results = model(**inputs_dict)
         assert results.mean_predictions is not None
 
+    @torch.no_grad()
+    def test_infer_is_positive_per_series(self):
+        config, past_values = self.model_tester.prepare_config_and_inputs()
+        config.force_flip_invariance = False
+        model = TimesFm2_5ModelForPrediction(config).to(torch_device).eval()
+
+        def force_negative_first_step(module, args, output):
+            output[..., : len(config.quantiles) + 1] = -10
+
+        model.output_projection_point.register_forward_hook(force_negative_first_step)
+        inputs = [past_values[0].abs(), past_values[1]]
+
+        raw = model(past_values=inputs, truncate_negative=False)
+        outputs = model(past_values=inputs)
+
+        for key in ("mean_predictions", "full_predictions"):
+            self.assertTrue((raw[key][:, 0] < 0).all())
+            torch.testing.assert_close(outputs[key][0], raw[key][0].clamp_min(0))
+            torch.testing.assert_close(outputs[key][1], raw[key][1])
+
     @parameterized.expand(
         [
             (torch.float32, torch.float32),
