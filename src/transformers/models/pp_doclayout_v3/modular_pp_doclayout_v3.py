@@ -463,10 +463,12 @@ class PPDocLayoutV3ImageProcessor(ViTImageProcessor):
         labels = index % num_classes
         index = index // num_classes
         boxes = boxes.gather(dim=1, index=index.unsqueeze(-1).repeat(1, 1, boxes.shape[-1]))
-        masks = masks.gather(
-            dim=1, index=index.unsqueeze(-1).unsqueeze(-1).repeat(1, 1, masks.shape[-2], masks.shape[-1])
-        )
-        masks = (masks.sigmoid() > threshold).int()
+        # Keep the full top-k order for sigmoid rounding, without repeating an index for every pixel.
+        batch_indices = torch.arange(index.shape[0], device=index.device)[:, None]
+        masks = masks[batch_indices, index].contiguous()
+        # Advanced indexing created a private copy. Reuse it and keep masks boolean until polygon extraction.
+        masks = masks.sigmoid_() if masks.is_floating_point() else masks.sigmoid()
+        masks = masks > threshold
         order_seqs = order_seqs.gather(dim=1, index=index)
 
         results = []
@@ -477,7 +479,7 @@ class PPDocLayoutV3ImageProcessor(ViTImageProcessor):
             order_seq, indices = torch.sort(order_seq)
             polygon_points = self._extract_polygon_points_by_masks(
                 box[score >= threshold][indices].detach().cpu().numpy(),
-                mask[score >= threshold][indices].detach().cpu().numpy(),
+                mask[score >= threshold][indices].int().detach().cpu().numpy(),
                 [self.size["width"] / target_size[1], self.size["height"] / target_size[0]],
             )
             results.append(

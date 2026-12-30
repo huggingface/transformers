@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from transformers import is_torch_available, is_vision_available
-from transformers.testing_utils import require_torch, require_vision
+from transformers.testing_utils import require_cv2, require_torch, require_vision
 
 from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin
 
@@ -61,6 +61,34 @@ class PPDocLayoutV3ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCa
         for image_processing_class in self.image_processing_classes.values():
             image_processor = image_processing_class(**self.image_processor_dict)
             image_processor.post_process_object_detection(outputs, threshold=0.1, target_sizes=[(24, 24)])
+
+    @require_cv2
+    def test_post_process_masks_follow_repeated_queries_in_reading_order(self):
+        outputs = SimpleNamespace(
+            pred_boxes=torch.tensor([0.5, 0.5, 1.0, 1.0]).repeat(2, 4, 1),
+            logits=torch.full((2, 4, 2), -5.0),
+            order_logits=torch.zeros(2, 4, 4),
+            out_masks=torch.zeros(2, 4, 10, 10),
+        )
+        # Query 2 scores highest under two labels, but query 0 comes first in reading order.
+        outputs.pred_boxes[0, 0] = torch.tensor([0.25, 0.25, 0.5, 0.5])
+        outputs.logits[0, 2] = torch.tensor([5.0, 4.0])
+        outputs.logits[0, 0, 0] = 0.0
+        outputs.out_masks[0, 0, 1:4, 2:5] = 1.0
+        outputs.out_masks[0, 2, 4:9, 4:9] = 1.0
+
+        for image_processing_class in self.image_processing_classes.values():
+            image_processor = image_processing_class(**self.image_processor_dict)
+            page, empty = image_processor.post_process_object_detection(outputs, target_sizes=[(40, 40), (40, 40)])
+            self.assertEqual(page["order_seq"].tolist(), [0, 2, 2])
+            self.assertEqual(page["labels"][0].item(), 0)
+            self.assertCountEqual(page["labels"][1:].tolist(), [0, 1])
+            self.assertEqual(page["boxes"].tolist(), [[0, 0, 20, 20], [0, 0, 40, 40], [0, 0, 40, 40]])
+            self.assertEqual(page["scores"][0].item(), 0.5)
+            self.assertEqual([p.min(axis=0).tolist() for p in page["polygon_points"]], [[8, 4], [16, 16], [16, 16]])
+            np.testing.assert_array_equal(page["polygon_points"][1], page["polygon_points"][2])
+            self.assertEqual(empty["polygon_points"], [])
+            self.assertEqual(empty["boxes"].shape, (0, 4))
 
     def test_non_rgb_images_are_converted_to_rgb_by_default(self):
         """
