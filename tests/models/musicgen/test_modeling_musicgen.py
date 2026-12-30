@@ -45,10 +45,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor, sdpa_kernel
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor, sdpa_kernel
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -166,7 +168,7 @@ class MusicgenDecoderTester:
 
 
 @require_torch
-class MusicgenDecoderTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class MusicgenDecoderTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (MusicgenModel, MusicgenForCausalLM) if is_torch_available() else ()
     # Doesn't run generation tests. See `greedy_sample_model_classes` below
     all_generative_model_classes = ()
@@ -562,7 +564,7 @@ class MusicgenTester:
 
 
 @require_torch
-class MusicgenTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class MusicgenTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (MusicgenForConditionalGeneration,) if is_torch_available() else ()
     # Doesn't run generation tests. See `greedy_sample_model_classes` below
     all_generative_model_classes = ()
@@ -760,7 +762,7 @@ class MusicgenTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin,
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
 
         for model_class in self.all_model_classes:
-            if not model_class.supports_gradient_checkpointing:
+            if not model_class.supports_activation_checkpointing:
                 continue
 
             config.text_encoder.gradient_checkpointing = True

@@ -28,7 +28,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
@@ -103,7 +103,7 @@ class Lfm3VlVisionRotaryEmbedding(nn.Module):
         self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
 
     @staticmethod
-    def compute_axial_rope_parameters(config: Lfm3VlVisionConfig, device=None, **kwargs) -> tuple[torch.Tensor, float]:
+    def compute_axial_rope_parameters(config: Lfm3VlVisionConfig, **kwargs) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
         Args:
@@ -119,10 +119,10 @@ class Lfm3VlVisionRotaryEmbedding(nn.Module):
 
         attention_factor = 1.0  # Unused in this type of RoPE
         inv_freq = 1.0 / (base ** (torch.arange(0, spatial_dim, 2, dtype=torch.float) / spatial_dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
     def forward(self, x, position_ids):
-        # position_ids: (2, N) — row 0 = h coords, row 1 = w coords
+        # position_ids: (N, 2) — column 0 = h coords, column 1 = w coords
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
         cos = freqs.cos() * self.attention_scaling
         sin = freqs.sin() * self.attention_scaling
@@ -135,9 +135,8 @@ class Lfm3VlVisionRotaryEmbedding(nn.Module):
         """
         Recompose the frequencies into the final spatial layout used per each grid.
         """
-        freq_h, freq_w = freq[:, 0], freq[:, 1]
-        freq_hw = torch.cat([freq_h, freq_w], dim=-1)
-        return torch.cat([freq_hw, freq_hw], dim=-1)
+        freq = freq.flatten(1)
+        return torch.cat([freq, freq], dim=-1)
 
 
 def rotate_half(x):
@@ -334,7 +333,7 @@ class Lfm3VlVisionShortConv(nn.Module):
         return self.out_proj(hidden_states)
 
 
-class Lfm3VlVisionLayer(GradientCheckpointingLayer):
+class Lfm3VlVisionLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Lfm3VlVisionConfig, layer_idx: int):
         super().__init__()
         self.is_attention_layer = config.layer_types[layer_idx] != "conv"
@@ -385,7 +384,7 @@ class Lfm3VlPreTrainedModel(PreTrainedModel):
     config: Lfm3VlConfig
     base_model_prefix = "model"
     input_modalities = ("image", "video", "text")
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
 
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -419,7 +418,7 @@ class Lfm3VlVisionModel(Lfm3VlPreTrainedModel):
             config.in_channels * config.temporal_patch_size * config.patch_size**2, config.hidden_size, bias=False
         )
 
-        self.rotary_pos_emb = Lfm3VlVisionRotaryEmbedding(config)
+        self.rotary_emb = Lfm3VlVisionRotaryEmbedding(config)
         self.gradient_checkpointing = False
         self.embedding_norm = Lfm3VlVisionRMSNorm(config.hidden_size, eps=config.norm_eps)
         self.layers = nn.ModuleList(
@@ -447,7 +446,7 @@ class Lfm3VlVisionModel(Lfm3VlPreTrainedModel):
 
         hidden_states = self.patch_embed(pixel_values)
         hidden_states = self.embedding_norm(hidden_states)
-        position_embeddings = self.rotary_pos_emb(hidden_states, position_ids)
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         for layer in self.layers:
             hidden_states = layer(

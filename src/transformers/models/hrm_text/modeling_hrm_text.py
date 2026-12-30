@@ -31,7 +31,7 @@ from ...configuration_utils import PreTrainedConfig
 from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask, create_masks_for_generate
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -46,19 +46,22 @@ from .configuration_hrm_text import HrmTextConfig
 logger = logging.get_logger(__name__)
 
 
-class HrmTextRMSNorm(torch.nn.Module):
-    def __init__(self, eps: float = 1e-6):
+class HrmTextUnweightedRMSNorm(nn.Module):
+    """Weightless RMSNorm that computes in fp32 and casts back to the input dtype once, at the end."""
+
+    def __init__(self, eps: float = 1.0e-6):
         super().__init__()
-        self.eps = eps
+        self.variance_epsilon = eps
 
-    def _norm(self, x):
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-
-    def forward(self, x):
-        return self._norm(x.float()).type_as(x)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+        return hidden_states.to(input_dtype)
 
     def extra_repr(self):
-        return f"eps={self.eps}"
+        return f"eps={self.variance_epsilon}"
 
 
 class HrmTextMLP(nn.Module):
@@ -232,7 +235,7 @@ class HrmTextAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class HrmTextDecoderLayer(GradientCheckpointingLayer):
+class HrmTextDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: HrmTextConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -240,8 +243,8 @@ class HrmTextDecoderLayer(GradientCheckpointingLayer):
         self.self_attn = HrmTextAttention(config=config, layer_idx=layer_idx)
 
         self.mlp = HrmTextMLP(config)
-        self.input_layernorm = HrmTextRMSNorm(eps=config.rms_norm_eps)
-        self.post_attention_layernorm = HrmTextRMSNorm(eps=config.rms_norm_eps)
+        self.input_layernorm = HrmTextUnweightedRMSNorm(eps=config.rms_norm_eps)
+        self.post_attention_layernorm = HrmTextUnweightedRMSNorm(eps=config.rms_norm_eps)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -284,7 +287,7 @@ class HrmTextStack(nn.Module):
         self.layers = nn.ModuleList(
             [HrmTextDecoderLayer(config, layer_idx) for layer_idx in range(config.num_layers_per_stack)]
         )
-        self.final_norm = HrmTextRMSNorm(eps=config.rms_norm_eps)
+        self.final_norm = HrmTextUnweightedRMSNorm(eps=config.rms_norm_eps)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -312,7 +315,7 @@ class HrmTextStack(nn.Module):
 class HrmTextPreTrainedModel(PreTrainedModel):
     config: HrmTextConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["HrmTextDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True

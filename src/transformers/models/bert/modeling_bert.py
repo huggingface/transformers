@@ -26,7 +26,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPastAndCrossAttentions,
     BaseModelOutputWithPoolingAndCrossAttentions,
@@ -353,7 +353,7 @@ class BertOutput(nn.Module):
         return hidden_states
 
 
-class BertLayer(GradientCheckpointingLayer):
+class BertLayer(ActivationCheckpointingLayer):
     def __init__(self, config, layer_idx=None):
         super().__init__()
         self.chunk_size_feed_forward = config.chunk_size_feed_forward
@@ -536,7 +536,7 @@ class BertPreTrainingHeads(nn.Module):
 class BertPreTrainedModel(PreTrainedModel):
     config: BertConfig
     base_model_prefix = "bert"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
@@ -668,6 +668,7 @@ class BertModel(BertPreTrainedModel):
             embedding_output=embedding_output,
             encoder_hidden_states=encoder_hidden_states,
             cache=cache,
+            position_ids=position_ids,
         )
 
         encoder_outputs = self.encoder(
@@ -696,6 +697,7 @@ class BertModel(BertPreTrainedModel):
         embedding_output,
         encoder_hidden_states,
         cache,
+        position_ids,
     ):
         if self.config.is_decoder:
             attention_mask = create_causal_mask(
@@ -703,12 +705,14 @@ class BertModel(BertPreTrainedModel):
                 inputs_embeds=embedding_output,
                 attention_mask=attention_mask,
                 cache=cache,
+                position_ids=position_ids,
             )
         else:
             attention_mask = create_bidirectional_mask(
                 config=self.config,
                 inputs_embeds=embedding_output,
                 attention_mask=attention_mask,
+                position_ids=position_ids,
             )
 
         if encoder_attention_mask is not None:

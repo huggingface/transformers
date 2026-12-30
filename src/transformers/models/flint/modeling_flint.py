@@ -30,7 +30,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -42,7 +42,6 @@ from ...utils.output_capturing import OutputRecorder, capture_outputs
 from .configuration_flint import FlintConfig
 
 
-@use_kernel_forward_from_hub("RMSNorm")
 class FlintRMSNorm(nn.Module):
     def __init__(self, hidden_size, eps: float = 1e-6) -> None:
         """
@@ -308,7 +307,7 @@ class FlintAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class FlintDecoderLayer(GradientCheckpointingLayer):
+class FlintDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: FlintConfig, layer_idx: int):
         super().__init__()
         self.self_attn = FlintAttention(config, layer_idx)
@@ -359,7 +358,7 @@ class FlintDecoderLayer(GradientCheckpointingLayer):
 class FlintPreTrainedModel(PreTrainedModel):
     config: FlintConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["FlintDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = False  # SDPA cannot apply the attention sinks
@@ -619,7 +618,6 @@ class FlintForCausalLM(FlintPreTrainedModel, GenerationMixin):
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
-        output_router_logits: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs: Unpack[TransformersKwargs],
     ) -> MoeCausalLMOutputWithPast:
@@ -637,11 +635,6 @@ class FlintForCausalLM(FlintPreTrainedModel, GenerationMixin):
         >>> outputs = model.generate(**inputs.to(model.device), max_new_tokens=32)
         >>> print(tokenizer.decode(outputs[0][inputs["input_ids"].shape[-1] :], skip_special_tokens=True))
         ```"""
-
-        output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.output_router_logits
-        )
-
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs: MoeModelOutputWithPast = self.model(
             input_ids=input_ids,
@@ -650,7 +643,6 @@ class FlintForCausalLM(FlintPreTrainedModel, GenerationMixin):
             cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
-            output_router_logits=output_router_logits,
             **kwargs,
         )
 
@@ -663,7 +655,7 @@ class FlintForCausalLM(FlintPreTrainedModel, GenerationMixin):
             loss = self.loss_function(logits, labels, self.vocab_size, **kwargs)
 
         aux_loss = None
-        if output_router_logits:
+        if outputs.router_logits is not None:
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.num_experts,

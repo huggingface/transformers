@@ -24,16 +24,13 @@ from transformers import GroupViTConfig, GroupViTTextConfig, GroupViTVisionConfi
 from transformers.testing_utils import is_flaky, require_torch, require_vision, slow, torch_device
 from transformers.utils import is_torch_available, is_vision_available
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -123,7 +120,7 @@ class GroupViTVisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class GroupViTVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class GroupViTVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as GROUPVIT does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -399,7 +396,7 @@ class GroupViTTextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class GroupViTTextModelTest(ModelTesterMixin, unittest.TestCase):
+class GroupViTTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = GroupViTTextModelTester
 
     all_model_classes = (GroupViTTextModel,) if is_torch_available() else ()
@@ -506,7 +503,7 @@ class GroupViTModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class GroupViTModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class GroupViTModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = GroupViTModelTester
 
     all_model_classes = (GroupViTModel,) if is_torch_available() else ()

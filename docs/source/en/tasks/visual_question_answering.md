@@ -48,7 +48,7 @@ illustrate how to use them for zero-shot VQA inference.
 Before you begin, make sure you have all the necessary libraries installed.
 
 ```bash
-pip install -q transformers datasets
+pip install -q transformers datasets accelerate
 ```
 
 We encourage you to share your model with the community. Log in to your Hugging Face account to upload it to the 🤗 Hub.
@@ -310,6 +310,7 @@ Now that you have fine-tuned a ViLT model, and uploaded it to the 🤗 Hub, you 
 ```py
 >>> processor = ViltProcessor.from_pretrained("MariaK/vilt_finetuned_200")
 
+>>> example = dataset[0]
 >>> image = Image.open(example['image_id'])
 >>> question = example['question']
 
@@ -340,7 +341,7 @@ GPU, if available, which we didn't need to do earlier when training, as [`Traine
 
 ```py
 >>> from transformers import AutoProcessor, Blip2ForConditionalGeneration
-from accelerate import Accelerator
+>>> from accelerate import Accelerator
 >>> import torch
 
 >>> processor = AutoProcessor.from_pretrained("Salesforce/blip2-opt-2.7b")

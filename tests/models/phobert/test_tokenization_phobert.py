@@ -21,7 +21,8 @@ from ...test_tokenization_common import TokenizerTesterMixin
 
 
 class PhobertTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
-    from_pretrained_id = "vinai/phobert-base"
+    # Copy of the tokenizer files of `vinai/phobert-base`, which is gated (the CI downloads without a token)
+    from_pretrained_id = "hf-internal-testing/phobert-base-tokenizer"
     tokenizer_class = PhobertTokenizer
     test_rust_tokenizer = False
 

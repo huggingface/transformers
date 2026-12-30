@@ -244,7 +244,8 @@ def _convert_type_hints_to_json_schema(func: Callable) -> dict:
                 properties[param_name] = _parse_type_hint(param_type)
             except TypeHintParsingException:
                 pass
-        else:
+        elif param_name in signature.parameters:
+            # Bound method signatures omit the receiver, but get_type_hints includes its annotation.
             properties[param_name] = _parse_type_hint(param_type)
 
     schema = {"type": "object", "properties": properties}

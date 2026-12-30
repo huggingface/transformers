@@ -28,7 +28,7 @@ from ...masking_utils import create_bidirectional_mask, create_causal_mask
 from ...modeling_flash_attention_utils import (
     FlashAttentionKwargs,
 )
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPastAndCrossAttentions,
@@ -94,9 +94,10 @@ class MBartLearnedPositionalEmbedding(nn.Embedding):
 
         if position_ids is None:
             bsz, seq_len = input_ids.shape[:2]
-            position_ids = torch.arange(
-                cache_length, cache_length + seq_len, dtype=torch.long, device=self.weight.device
-            ).expand(bsz, -1)
+            # Offsetting a fixed-length arange keeps the length static when `cache_length` is data-dependent
+            position_ids = (torch.arange(seq_len, dtype=torch.long, device=self.weight.device) + cache_length).expand(
+                bsz, -1
+            )
         else:
             position_ids = position_ids.unsqueeze(0)
 
@@ -265,7 +266,7 @@ class MBartAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class MBartEncoderLayer(GradientCheckpointingLayer):
+class MBartEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: MBartConfig):
         super().__init__()
         self.embed_dim = config.d_model
@@ -321,7 +322,7 @@ class MBartEncoderLayer(GradientCheckpointingLayer):
         return hidden_states
 
 
-class MBartDecoderLayer(GradientCheckpointingLayer):
+class MBartDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: MBartConfig, layer_idx: int | None = None):
         super().__init__()
         self.embed_dim = config.d_model
@@ -353,7 +354,7 @@ class MBartDecoderLayer(GradientCheckpointingLayer):
         self.fc2 = nn.Linear(config.decoder_ffn_dim, self.embed_dim)
         self.final_layer_norm = nn.LayerNorm(self.embed_dim)
 
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache", expose_in_signature=True)
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -444,7 +445,7 @@ class MBartClassificationHead(nn.Module):
 class MBartPreTrainedModel(PreTrainedModel):
     config: MBartConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["MBartDecoderLayer", "MBartEncoderLayer", "MBartAttention"]
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -512,7 +513,7 @@ class MBartEncoder(MBartPreTrainedModel):
 
     def _backward_compatibility_gradient_checkpointing(self):
         # Override to not delete the attribute from the config
-        if self.supports_gradient_checkpointing and getattr(self.config, "gradient_checkpointing", False):
+        if self.supports_activation_checkpointing and getattr(self.config, "gradient_checkpointing", False):
             self.activation_checkpointing_enable()
 
     @merge_with_config_defaults

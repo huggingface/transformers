@@ -488,7 +488,7 @@ quantization_config = TorchAoConfig(quant_type=quant_config)
 quantized_model = AutoModelForCausalLM.from_pretrained(
     model_id,
     device_map="auto",
-    torch_dtype=torch.bfloat16,
+    dtype=torch.bfloat16,
     quantization_config=quantization_config,
 )
 print("quantized model:", quantized_model)
@@ -524,7 +524,7 @@ print("Response:", correct_output_text[0][len(prompt) :])
 reloaded_model = AutoModelForCausalLM.from_pretrained(
     save_to,
     device_map=torch.accelerator.current_accelerator(),
-    torch_dtype=torch.bfloat16,
+    dtype=torch.bfloat16,
     # quantization_config=quantization_config,
 )
 
@@ -536,6 +536,15 @@ print("Response:", output_text[0][len(prompt) :])
 
 assert(correct_output_text == output_text)
 ```
+
+#### 4. MoE expert parameters
+
+When the torchao backend provides `config_targets_parameter`, `TorchAoConfig` automatically quantizes
+the MoE expert weights it supports, such as `gate_up_proj` and `down_proj`. Otherwise, automatic
+selection covers only linear layers and optionally embeddings.
+
+Use `modules_to_not_convert` to exclude modules while keeping automatic selection. If you use
+`FqnToConfig`, its rules replace automatic expert selection.
 
 ## Serialization
 
