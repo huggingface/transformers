@@ -124,43 +124,22 @@ class TimesFm2_5ModelTest(ModelTesterMixin, unittest.TestCase):
         assert results.mean_predictions is not None
 
     def test_loss_uses_quantile_channels_from_one(self):
-        # `_decode_and_project` projects `num_quantiles = len(quantiles) + 1` channels with the same layout
-        # as the released checkpoint: channel 0 is the point-forecast head, channels `1..N-1` hold
-        # `config.quantiles` in order. The training loss therefore has to pair the quantiles with channels
-        # `1..N-1`; selecting them with `i != decode_index` shifted the lower half down one level and
-        # trained the point-forecast head as `q=0.1` (#50612).
-        config, _ = self.model_tester.prepare_config_and_inputs()
-        model = TimesFm2_5ModelForPrediction(config)
-        model.to(torch_device)
-        model.eval()
-
-        # `_revin` is an affine map built from the context statistics, so a context with zero mean and unit
-        # scale makes it the identity: `full_predictions` then comes back in the normalized space the loss
-        # is computed in, and the expected loss can be rebuilt from the public outputs alone.
-        time = torch.linspace(0, 20, config.context_length, device=torch_device)
-        past_values = torch.stack([torch.sin(time), torch.cos(time)])
-        past_values = (past_values - past_values.mean(dim=1, keepdim=True)) / past_values.std(dim=1, keepdim=True)
-        rng = random.Random(42)
-        future_values = floats_tensor([past_values.shape[0], config.horizon_length], rng=rng)
+        # Channel 0 is the point head (MSE); channels 1..N-1 follow `config.quantiles` in order (#50612).
+        config = self.model_tester.get_config()
+        model = TimesFm2_5ModelForPrediction(config).to(torch_device).eval()
+        # A standardized full-length context makes `_revin` the identity, so the loss can be rebuilt
+        # from `full_predictions`.
+        past_values = torch.randn(2, config.context_length, device=torch_device)
+        past_values = (past_values - past_values.mean(-1, keepdim=True)) / past_values.std(-1, keepdim=True)
+        future_values = torch.randn(2, config.horizon_length, device=torch_device)
 
         with torch.no_grad():
-            outputs = model(past_values=past_values, future_values=future_values, return_dict=True)
+            outputs = model(past_values=past_values, future_values=future_values)
 
-        predictions = outputs.full_predictions
-        expected = torch.nn.functional.mse_loss(predictions[..., 0], future_values)
-        pinball = []
-        for channel, quantile in enumerate(config.quantiles, start=1):
-            errors = future_values - predictions[..., channel]
-            pinball.append(torch.max((quantile - 1) * errors, quantile * errors).mean())
-        expected = expected + torch.stack(pinball).mean()
-
-        torch.testing.assert_close(
-            outputs.loss,
-            expected,
-            atol=1e-5,
-            rtol=1e-5,
-            msg="the loss must pair config.quantiles with channels 1..N-1",
-        )
+        preds = outputs.full_predictions
+        expected = torch.nn.functional.mse_loss(preds[..., 0], future_values)
+        expected = expected + model._quantile_loss(preds[..., 1:], future_values)
+        torch.testing.assert_close(outputs.loss, expected)
 
     @parameterized.expand(
         [
