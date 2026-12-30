@@ -106,7 +106,7 @@ class _ResponseStreamBuilder:
         self.msg_id = f"msg_{request_id}"
         self.reasoning_id = f"rs_{request_id}"
         self.seq = 0
-        self.output_index = 0
+        self.message_index = 0
         self.content = ""
         self.full_reasoning = ""
         self.reasoning_open = False
@@ -142,6 +142,7 @@ class _ResponseStreamBuilder:
         ]
 
     def start_reasoning(self) -> list[str]:
+        # Leading reasoning always occupies output_index 0; interleaved reasoning is out of scope.
         self.reasoning_open = True
         self.reasoning_delta_template = BaseHandler.sse_template(
             BaseHandler.chunk_to_sse(
@@ -149,7 +150,7 @@ class _ResponseStreamBuilder:
                     type="response.reasoning_text.delta",
                     item_id=self.reasoning_id,
                     sequence_number=-1,
-                    output_index=self.output_index,
+                    output_index=0,
                     content_index=0,
                     delta="<text>",
                 )
@@ -162,7 +163,7 @@ class _ResponseStreamBuilder:
                 ResponseOutputItemAddedEvent(
                     type="response.output_item.added",
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=0,
                     item=ResponseReasoningItem(
                         id=self.reasoning_id, type="reasoning", summary=[], content=[], status="in_progress"
                     ),
@@ -195,7 +196,7 @@ class _ResponseStreamBuilder:
                     type="response.reasoning_text.done",
                     item_id=self.reasoning_id,
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=0,
                     content_index=0,
                     text=self.full_reasoning,
                 )
@@ -204,24 +205,24 @@ class _ResponseStreamBuilder:
                 ResponseOutputItemDoneEvent(
                     type="response.output_item.done",
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=0,
                     item=self.reasoning_item,
                 )
             ),
         ]
         self.reasoning_open = False
-        self.output_index += 1
         return parts
 
     def start_message(self) -> list[str]:
         self.message_open = True
+        self.message_index = int(self.reasoning_item is not None)
         self.text_delta_template = BaseHandler.sse_template(
             BaseHandler.chunk_to_sse(
                 ResponseTextDeltaEvent(
                     type="response.output_text.delta",
                     item_id=self.msg_id,
                     sequence_number=-1,
-                    output_index=self.output_index,
+                    output_index=self.message_index,
                     content_index=0,
                     delta="<text>",
                     logprobs=[],
@@ -235,7 +236,7 @@ class _ResponseStreamBuilder:
                 ResponseOutputItemAddedEvent(
                     type="response.output_item.added",
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=self.message_index,
                     item=ResponseOutputMessage(
                         id=self.msg_id, type="message", status="in_progress", role="assistant", content=[]
                     ),
@@ -246,7 +247,7 @@ class _ResponseStreamBuilder:
                     type="response.content_part.added",
                     item_id=self.msg_id,
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=self.message_index,
                     content_index=0,
                     part=ResponseOutputText(type="output_text", text="", annotations=[]),
                 )
@@ -273,7 +274,7 @@ class _ResponseStreamBuilder:
                     type="response.output_text.done",
                     item_id=self.msg_id,
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=self.message_index,
                     content_index=0,
                     text=self.content,
                     logprobs=[],
@@ -284,7 +285,7 @@ class _ResponseStreamBuilder:
                     type="response.content_part.done",
                     item_id=self.msg_id,
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=self.message_index,
                     content_index=0,
                     part=output_text_part,
                 )
@@ -293,7 +294,7 @@ class _ResponseStreamBuilder:
                 ResponseOutputItemDoneEvent(
                     type="response.output_item.done",
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=self.message_index,
                     item=self.message_item,
                 )
             ),
@@ -302,7 +303,8 @@ class _ResponseStreamBuilder:
         return parts
 
     def tool_call(self, tc_id: str, name: str, arguments: str) -> list[str]:
-        self.output_index += 1
+        # Match the output order in completed(): optional reasoning, the assistant message, then tool calls.
+        index = self.message_index + 1 + len(self.tool_calls)
         item = ResponseFunctionToolCall(
             id=tc_id,
             call_id=tc_id,
@@ -317,7 +319,7 @@ class _ResponseStreamBuilder:
                 ResponseOutputItemAddedEvent(
                     type="response.output_item.added",
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=index,
                     item=item,
                 )
             ),
@@ -326,7 +328,7 @@ class _ResponseStreamBuilder:
                     type="response.function_call_arguments.done",
                     sequence_number=self.seq,
                     item_id=tc_id,
-                    output_index=self.output_index,
+                    output_index=index,
                     arguments=arguments,
                     name=name,
                 )
@@ -335,7 +337,7 @@ class _ResponseStreamBuilder:
                 ResponseOutputItemDoneEvent(
                     type="response.output_item.done",
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=index,
                     item=item,
                 )
             ),
@@ -431,8 +433,14 @@ class ResponseHandler(BaseHandler):
         if isinstance(inp, str):
             messages = [{"role": "user", "content": inp}]
         elif isinstance(inp, list):
-            if inp and "role" not in inp[0]:
-                # Flat content list (single-turn, e.g. input_text/input_image)
+            # Flat content list (single-turn, e.g. input_text/input_image). Items replayed from a previous response
+            # (reasoning, function_call, function_call_output) have no role either, so the type is checked too.
+            history_types = ("message", "reasoning", "function_call", "function_call_output")
+            is_content_list = bool(inp) and all(
+                isinstance(item, dict) and "role" not in item and "type" in item and item["type"] not in history_types
+                for item in inp
+            )
+            if is_content_list:
                 messages = [{"role": "user", "content": inp}]
             else:
                 messages = ResponseHandler._normalize_response_items(inp)
@@ -453,26 +461,30 @@ class ResponseHandler(BaseHandler):
 
         Input items may be a mix of:
             - Messages (``EasyInputMessageParam`` with ``role``, or ``type: "message"``).
-            - ``reasoning`` — buffered and attached as ``reasoning_content`` to the next assistant message.
+            - ``reasoning`` — buffered and attached as ``reasoning_content`` to the assistant turn that follows,
+              whether it starts with a message or a ``function_call``.
             - ``function_call`` — merged as ``tool_calls`` onto the preceding assistant message.
             - ``function_call_output`` — converted to ``role: "tool"`` messages.
         """
         messages = []
-        pending_reasoning: str | None = None
+        pending_reasoning = []
 
         for item in items:
+            if not isinstance(item, dict):
+                raise HTTPException(
+                    status_code=422, detail=f"Each input item must be an object, got {type(item).__name__}"
+                )
             item_type = item.get("type")
 
             if item_type == "reasoning":
-                pending_reasoning = "".join(c["text"] for c in item.get("content") or [])
+                # Items with only a summary or encrypted content have no text to give to the chat template
+                text = "".join(c["text"] for c in item.get("content") or [])
+                if text:
+                    pending_reasoning.append(text)
                 continue
 
             if "role" in item:
-                msg = {"role": item["role"], "content": item.get("content", "")}
-                if pending_reasoning is not None and item["role"] == "assistant":
-                    msg["reasoning_content"] = pending_reasoning
-                    pending_reasoning = None
-                messages.append(msg)
+                messages.append({"role": item["role"], "content": item.get("content", "")})
 
             elif item_type == "function_call":
                 tc = {
@@ -495,6 +507,14 @@ class ResponseHandler(BaseHandler):
 
             else:
                 raise HTTPException(status_code=422, detail=f"Unsupported input item type: {item_type!r}")
+
+            # Reasoning goes on the assistant turn it precedes, and is dropped if another turn comes first
+            if pending_reasoning and messages[-1]["role"] == "assistant":
+                # The turn already has reasoning when more of it comes between two of its tool calls
+                if "reasoning_content" in messages[-1]:
+                    pending_reasoning.insert(0, messages[-1]["reasoning_content"])
+                messages[-1]["reasoning_content"] = "\n\n".join(pending_reasoning)
+            pending_reasoning = []
 
         return messages
 
@@ -546,12 +566,11 @@ class ResponseHandler(BaseHandler):
                             yield "".join(parts)
                             return
                         if isinstance(item, ToolCall):
-                            # Make sure any open content/reasoning items are closed
-                            # before emitting the tool call so output ordering stays valid.
                             if builder.reasoning_open:
                                 parts.extend(builder.finish_reasoning())
-                            if builder.message_open:
-                                parts.extend(builder.finish_message())
+                            # The assistant message precedes tools in the output and may receive more text later.
+                            if not builder.message_open:
+                                parts.extend(builder.start_message())
                             parts.extend(
                                 builder.tool_call(
                                     f"{request_id}_tool_call_{tool_call_index}", item.name, item.arguments

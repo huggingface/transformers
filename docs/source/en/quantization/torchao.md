@@ -537,6 +537,15 @@ print("Response:", output_text[0][len(prompt) :])
 assert(correct_output_text == output_text)
 ```
 
+#### 4. MoE expert parameters
+
+When the torchao backend provides `config_targets_parameter`, `TorchAoConfig` automatically quantizes
+the MoE expert weights it supports, such as `gate_up_proj` and `down_proj`. Otherwise, automatic
+selection covers only linear layers and optionally embeddings.
+
+Use `modules_to_not_convert` to exclude modules while keeping automatic selection. If you use
+`FqnToConfig`, its rules replace automatic expert selection.
+
 ## Serialization
 
 Saving the quantized model with `save_pretrained` (in [safetensors](https://huggingface.co/docs/safetensors/en/index) format) is only supported for torchao >= v0.15. For any version below, it is only possible to manually save as unsafe `.bin` checkpoints with [torch.save](https://docs.pytorch.org/docs/stable/generated/torch.save.html).

@@ -70,6 +70,7 @@ class Seq2SeqTrainer(Trainer):
         compute_metrics: Callable[["EvalPrediction"], dict] | None = None,
         callbacks: list["TrainerCallback"] | None = None,
         optimizers: tuple[torch.optim.Optimizer | None, torch.optim.lr_scheduler.LambdaLR | None] = (None, None),
+        optimizer_cls_and_kwargs: tuple[type[torch.optim.Optimizer], dict[str, Any]] | None = None,
         preprocess_logits_for_metrics: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ):
         super().__init__(
@@ -84,6 +85,7 @@ class Seq2SeqTrainer(Trainer):
             compute_metrics=compute_metrics,
             callbacks=callbacks,
             optimizers=optimizers,
+            optimizer_cls_and_kwargs=optimizer_cls_and_kwargs,
             preprocess_logits_for_metrics=preprocess_logits_for_metrics,
         )
 
@@ -266,6 +268,19 @@ class Seq2SeqTrainer(Trainer):
 
         return super().predict(test_dataset, ignore_keys=ignore_keys, metric_key_prefix=metric_key_prefix)
 
+    def _set_signature_columns_if_needed(self) -> None:
+        if self._signature_columns is None:
+            super()._set_signature_columns_if_needed()
+            if self.args.predict_with_generate and not self.model.config.is_encoder_decoder:
+                self._signature_columns.extend(["generation_input_ids", "generation_attention_mask"])
+
+    def _prepare_inputs(self, inputs: dict[str, Any]) -> dict[str, Any]:
+        inputs = super()._prepare_inputs(inputs)
+        # Keep generation prompts out of training and evaluation loss.
+        inputs.pop("generation_input_ids", None)
+        inputs.pop("generation_attention_mask", None)
+        return inputs
+
     def prediction_step(
         self,
         model: nn.Module,
@@ -302,6 +317,8 @@ class Seq2SeqTrainer(Trainer):
                 model, inputs, prediction_loss_only=prediction_loss_only, ignore_keys=ignore_keys
             )
 
+        generation_input_ids = inputs.get("generation_input_ids")
+        generation_attention_mask = inputs.get("generation_attention_mask")
         has_labels = "labels" in inputs
         inputs = self._prepare_inputs(inputs)
 
@@ -329,6 +346,14 @@ class Seq2SeqTrainer(Trainer):
                 k: v for k, v in inputs.items() if k not in ("decoder_input_ids", "decoder_attention_mask")
             }
 
+        prompt_length = 0
+        if not self.model.config.is_encoder_decoder and generation_input_ids is not None:
+            # The full training sequence can contain the answer and sequence-specific fields.
+            generation_inputs = {"input_ids": self._prepare_input(generation_input_ids)}
+            if generation_attention_mask is not None:
+                generation_inputs["attention_mask"] = self._prepare_input(generation_attention_mask)
+            prompt_length = generation_input_ids.shape[-1]
+
         summon_full_params_context = (
             FullyShardedDataParallel.summon_full_params(self.model)
             if torch.distributed.is_available() and isinstance(self.model, FullyShardedDataParallel)
@@ -337,6 +362,8 @@ class Seq2SeqTrainer(Trainer):
 
         with summon_full_params_context:
             generated_tokens = self.model.generate(**generation_inputs, **gen_kwargs)
+        if prompt_length:
+            generated_tokens = generated_tokens[:, prompt_length:]
 
         # Temporary hack to ensure the generation config is not initialized for each iteration of the evaluation loop
         # TODO: remove this hack when the legacy code that initializes generation_config from a model config is

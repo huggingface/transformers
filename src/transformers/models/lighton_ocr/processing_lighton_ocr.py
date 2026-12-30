@@ -92,7 +92,6 @@ class LightOnOcrProcessor(ProcessorMixin):
         "return_tensors": "pt",
     }
     images_kwargs = {
-        "do_pad": True,
         "return_tensors": "pt",
     }
 

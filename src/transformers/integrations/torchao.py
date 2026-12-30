@@ -49,25 +49,48 @@ class TorchAoQuantize(ConversionOps):
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 
-    def _quantize(self, module, config, *args, **kwargs):
-        """Run quantize_, moving to CUDA first if CPU offloading is active.
+    @staticmethod
+    def _get_fqn_config(config, param_name):
+        """Exact parameter and module names take precedence over the first matching regex."""
+        module_name, _, _ = param_name.rpartition(".")
+        rules = config.fqn_to_config
+        if param_name in rules:
+            return rules[param_name]
+        if module_name in rules:
+            return rules[module_name]
+        for key, value in rules.items():
+            if key.startswith("re:"):
+                pattern = key.removeprefix("re:")
+                if re.fullmatch(pattern, param_name) or re.fullmatch(pattern, module_name):
+                    return value
+        return rules.get("_default")
 
-        Some torchao quantization ops (e.g. int4 packing) only have CUDA kernels.
-        When a layer is destined for CPU (e.g. CPU offloading), we temporarily move
-        it to CUDA for quantization, then move the result back to CPU.
-        """
-        from torchao.quantization import quantize_
-
-        target_device = next(module.parameters()).device
-        if self.hf_quantizer.offload_to_cpu and target_device.type == "cpu":
-            device = get_current_accelerator() or "cuda"
+    @staticmethod
+    def _move_to_device(module: torch.nn.Module, device, parameter_name: str | None):
+        if parameter_name is None:
             module.to(device)
-            quantize_(module, config, *args, **kwargs)
-            module.to("cpu")
+            return
+
+        # Other expert projections may still be on meta or already quantized and offloaded.
+        param = module.get_parameter(parameter_name)
+        module._parameters[parameter_name] = torch.nn.Parameter(param.to(device), requires_grad=param.requires_grad)
+
+    def _quantize(self, module: torch.nn.Module, config, *, parameter_name: str | None = None, filter_fn=None):
+        """Pack a module or one named parameter, using the accelerator for CPU-offloaded weights."""
+        from torchao.quantization import FqnToConfig, quantize_
+
+        if parameter_name is None:
+            param = module.weight
         else:
-            quantize_(module, config, *args, **kwargs)
-        # TP must use local tensors because this quantization path does not support DTensor inputs or weights.
-        module._hf_quantized_needs_local_tp = True
+            param = module.get_parameter(parameter_name)
+            config = FqnToConfig({parameter_name: config})
+
+        offload = self.hf_quantizer.offload_to_cpu and param.device.type == "cpu"
+        if offload:
+            self._move_to_device(module, get_current_accelerator() or "cuda", parameter_name)
+        quantize_(module, config, filter_fn=filter_fn)
+        if offload:
+            self._move_to_device(module, "cpu", parameter_name)
 
     def convert(
         self,
@@ -77,91 +100,50 @@ class TorchAoQuantize(ConversionOps):
         missing_keys=None,
         **kwargs,
     ) -> dict[str, torch.Tensor]:
-        _, value = tuple(input_dict.items())[0]
-        value = value[0] if isinstance(value, list) else value
-
-        module, tensor_name = get_module_from_name(model, full_layer_name)
-
-        module._parameters[tensor_name] = torch.nn.Parameter(value, requires_grad=value.requires_grad)
-        # if we are quantizing tied parameters, to avoid tying the quantized weights
-        # the correct order to do it is
-        # 1. load the weight to model
-        # 2. run tie_weights to populate the weights
-        # 3. quantize
-        input_embed = model.get_input_embeddings()
-        is_embedding_param = id(module) == id(input_embed)
-        untie_embedding_weights = self.hf_quantizer.quantization_config.untie_embedding_weights
-
-        if untie_embedding_weights and is_embedding_param:
-            setattr(model.config.get_text_config(decoder=True), "tie_word_embeddings", False)
-
+        """Torchao replaces weights in place, so install the checkpoint tensor before quantizing it."""
         from torchao.quantization import FqnToConfig
 
-        config = self.hf_quantizer.quantization_config.get_apply_tensor_subclass()
-        if isinstance(config, FqnToConfig):
-            module_fqn, top_level_param_name = full_layer_name.rsplit(".", 1)
-            c = None
-            if full_layer_name in config.fqn_to_config:
-                assert not module_fqn.startswith("re:"), (
-                    "param fqn should not start with`re:`, which is used for specifying regex"
-                )
-                c = config.module_fqn_to_config[full_layer_name]
-            elif module_fqn in config.fqn_to_config:
-                assert not module_fqn.startswith("re:"), (
-                    "module fqn should not start with`re:`, which is used for specifying regex"
-                )
-                c = config.module_fqn_to_config[module_fqn]
-            # regex match module and param
-            else:
-                for maybe_module_fqn_pattern in config.fqn_to_config:
-                    # if key doesn't start with re, it is an exact fqn key, so we don't regex match
-                    if not maybe_module_fqn_pattern.startswith("re:"):
-                        continue
-                    # see if param matches first
-                    elif re.fullmatch(maybe_module_fqn_pattern[3:], full_layer_name):
-                        c = config.module_fqn_to_config[maybe_module_fqn_pattern]
-                        break
-                    elif re.fullmatch(maybe_module_fqn_pattern[3:], module_fqn):
-                        # we'll apply the config for first fully matched pattern
-                        c = config.module_fqn_to_config[maybe_module_fqn_pattern]
-                        break
-                else:
-                    c = config.module_fqn_to_config.get("_default", None)
+        value = next(iter(input_dict.values()))
+        if isinstance(value, list):
+            value = value[0]
 
-            if c is not None:
-                if top_level_param_name == "weight":
-                    if is_embedding_param and untie_embedding_weights:
-                        lm_head = module.weight.clone()
-                    # we can apply the module config directly
-                    self._quantize(module, c, (lambda x, fqn: True))
-                    missing_keys.discard(full_layer_name)
-                    module._is_hf_initialized = True
-                    # torchao quantizes weights into a module but some models access the weight directly
-                    # (e.g. module.o_proj.weight). The _is_hf_initialized flag is set at the module
-                    # level only, so we also set it on each parameter to prevent _init_weights from
-                    # calling normal_() on already-quantized Float8Tensors.
-                    for param in module.parameters(recurse=False):
-                        param._is_hf_initialized = True
-                    return {"lm_head.weight": lm_head} if is_embedding_param and untie_embedding_weights else {}
-                else:
-                    # need to apply to custom param name
-                    custom_param_fqn_config = FqnToConfig({top_level_param_name: c})
-                    self._quantize(module, custom_param_fqn_config, filter_fn=None)
-                    missing_keys.discard(full_layer_name)
-                    module._is_hf_initialized = True
-                    for param in module.parameters(recurse=False):
-                        param._is_hf_initialized = True
-                    return {}
-            return {full_layer_name: value}
+        module, tensor_name = get_module_from_name(model, full_layer_name)
+        module._parameters[tensor_name] = torch.nn.Parameter(value, requires_grad=value.requires_grad)
+        quantization_config = self.hf_quantizer.quantization_config
+        untie_embeddings = quantization_config.untie_embedding_weights and module is model.get_input_embeddings()
+        if untie_embeddings:
+            model.config.get_text_config(decoder=True).tie_word_embeddings = False
 
-        if is_embedding_param and untie_embedding_weights:
-            lm_head = module.weight.clone()
-        self._quantize(module, self.hf_quantizer.quantization_config.get_apply_tensor_subclass())
+        config = quantization_config.get_apply_tensor_subclass()
+        explicit_fqn = isinstance(config, FqnToConfig)
+        if explicit_fqn:
+            config = self._get_fqn_config(config, full_layer_name)
+            if config is None:
+                return {full_layer_name: value}
+
+        result = {}
+        # A backend-selected router parameter can also be called "weight".
+        is_module_weight = tensor_name == "weight" and (
+            explicit_fqn or isinstance(module, (torch.nn.Linear, torch.nn.Embedding))
+        )
+        if is_module_weight:
+            if untie_embeddings:
+                result["lm_head.weight"] = module.weight.clone()
+            # An explicit match overrides torchao's default Linear filter.
+            filter_fn = (lambda module, fqn: True) if explicit_fqn else None
+            self._quantize(module, config, filter_fn=filter_fn)
+            module._is_hf_initialized = True
+            for param in module.parameters(recurse=False):
+                param._is_hf_initialized = True
+        else:
+            self._quantize(module, config, parameter_name=tensor_name)
+            # Missing siblings still need initialization after checkpoint loading.
+            module.get_parameter(tensor_name)._is_hf_initialized = True
+
+        # Torchao quantization requires local tensors for tensor parallelism.
+        module._hf_quantized_needs_local_tp = True
         missing_keys.discard(full_layer_name)
-        module._is_hf_initialized = True
-        for param in module.parameters(recurse=False):
-            param._is_hf_initialized = True
-        return {"lm_head.weight": lm_head} if is_embedding_param and untie_embedding_weights else {}
+        return result
 
 
 class TorchAoDeserialize(ConversionOps):
