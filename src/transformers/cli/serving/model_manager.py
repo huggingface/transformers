@@ -950,6 +950,16 @@ class ModelLoader:
         return attn_implementation
 
     def _validate_args(self):
+        if self.tensor_parallel_size > 1:
+            import torch
+
+            # Each rank takes the CUDA GPU of its index: without CUDA (a Mac, a CPU machine) there are none
+            gpu_count = torch.cuda.device_count()
+            if self.tensor_parallel_size > gpu_count:
+                raise ValueError(
+                    f"`--tensor-parallel-size {self.tensor_parallel_size}` needs {self.tensor_parallel_size} CUDA "
+                    f"GPUs, but {gpu_count} are visible."
+                )
         if self.quantization is not None and self.quantization not in ("bnb-4bit", "bnb-8bit"):
             raise ValueError(
                 f"Unsupported quantization method: '{self.quantization}'. Must be 'bnb-4bit' or 'bnb-8bit'."
