@@ -236,6 +236,7 @@ class PPDocLayoutV3ImageProcessor(ViTImageProcessor):
     image_mean = [0, 0, 0]
     image_std = [1, 1, 1]
     size = {"height": 800, "width": 800}
+    do_convert_rgb = True
 
     # We require `self.resize(..., antialias=False)` to approximate the output of `cv2.resize`
     def _preprocess(

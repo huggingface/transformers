@@ -16,15 +16,22 @@ Shared types, constants, and utilities for the serving layer.
 """
 
 import asyncio
+import base64
+import collections
+import contextlib
+import contextvars
 import copy
 import enum
 import gc
 import itertools
 import json
+import math
 import multiprocessing
 import os
 import queue
+import secrets
 import signal
+import tempfile
 import threading
 import time
 import uuid
@@ -33,6 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from huggingface_hub import scan_cache_dir
 from tqdm import tqdm
@@ -45,7 +53,7 @@ from transformers.utils.import_utils import is_serve_available
 
 if is_serve_available():
     from starlette.datastructures import Headers, MutableHeaders
-    from starlette.responses import StreamingResponse
+    from starlette.responses import JSONResponse, StreamingResponse
 
 
 if TYPE_CHECKING:
@@ -225,8 +233,8 @@ X_REQUEST_ID = "x-request-id"
 
 class RequestIdMiddleware:
     """
-    Gets or sets the request ID in the header. A plain ASGI middleware: `@app.middleware("http")` would pass every
-    chunk of a streamed response through an extra task.
+    Gets or sets the request ID in the header, and records the request's endpoint (see `request_endpoint`). A plain
+    ASGI middleware: `@app.middleware("http")` would pass every chunk of a streamed response through an extra task.
     """
 
     def __init__(self, app):
@@ -237,6 +245,7 @@ class RequestIdMiddleware:
             return await self.app(scope, receive, send)
         request_id = Headers(scope=scope).get(X_REQUEST_ID) or str(uuid.uuid4())
         scope.setdefault("state", {})["request_id"] = request_id
+        request_endpoint.set(scope["path"])
 
         async def send_with_request_id(message) -> None:
             if message["type"] == "http.response.start":
@@ -244,6 +253,26 @@ class RequestIdMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_with_request_id)
+
+
+class ApiKeyMiddleware:
+    """
+    Answers 401 to a request that doesn't send `Authorization: Bearer <api_key>`, except `/health` and CORS preflights.
+    A plain ASGI middleware, like `RequestIdMiddleware`.
+    """
+
+    def __init__(self, app, api_key: str):
+        self.app = app
+        self.api_key = api_key.encode()
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope["method"] == "OPTIONS" or scope["path"] == "/health":
+            return await self.app(scope, receive, send)
+        scheme, _, key = Headers(scope=scope).get("Authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not secrets.compare_digest(key.encode(), self.api_key):
+            response = JSONResponse({"error": "Invalid or missing API key."}, status_code=401)
+            return await response(scope, receive, send)
+        await self.app(scope, receive, send)
 
 
 class CancelOnDisconnect:
@@ -303,6 +332,90 @@ if is_serve_available():
             await self.stream_response(send)
             if self.background is not None:
                 await self.background()
+
+
+# Usage data
+# The path of the request being handled, e.g. "/v1/chat/completions": what `ModelUsage` counts the requests by
+request_endpoint: contextvars.ContextVar[str] = contextvars.ContextVar("request_endpoint", default="other")
+
+
+class ModelUsage:
+    """Reports a model from its process, for as long as it runs: the "model" event once it is ready (its architecture
+    and how it runs, never its id, its path or a custom model's name), then a "heartbeat" event every 10 minutes, with
+    the number of requests the model received from each endpoint in that interval (see `count_request`) and the
+    interval's length. There is no event when the process stops, however it stops: the time between the first and
+    the last event is how long the model was served. `attention` is the attention implementation the server was asked
+    for, if any.
+    """
+
+    def __init__(self, attention: str | None):
+        self.attention = attention
+        self.requests = collections.Counter()
+
+    def count_request(self, endpoint: str) -> None:
+        """Counts a request under its endpoint's name: "/v1/chat/completions" as `chat_completions`."""
+        self.requests[endpoint.removeprefix("/v1/").replace("/", "_")] += 1
+
+    def send(self, event: str, **data) -> None:
+        """Sends anonymous usage data to the Hub, from a background thread, unless `HF_HUB_DISABLE_TELEMETRY=1`
+        or offline mode. `http_user_agent` adds the transformers, Python and torch versions."""
+        from huggingface_hub.utils import send_telemetry
+
+        from transformers import __version__
+        from transformers.utils.hub import http_user_agent
+
+        try:
+            send_telemetry(
+                f"transformers/serve/{event}",
+                library_name="transformers",
+                library_version=__version__,
+                user_agent=http_user_agent({key: value for key, value in data.items() if value is not None}),
+            )
+        except Exception as error:  # one event lost must not end the reporting: the next ones are still sent
+            logger.debug(f"Could not send the usage data of the {event} event: {error}")
+
+    def describe(self, model: "PreTrainedModel") -> dict:
+        """How the model runs: its dtype, its quantization and its devices."""
+        import torch
+
+        # The device's backend, e.g. `torch.cuda`: not all count their devices, and only some name them
+        backend = getattr(torch, model.device.type, None)
+        device_count = getattr(backend, "device_count", None)
+        get_device_name = getattr(backend, "get_device_name", None)
+        quantizer = getattr(model, "hf_quantizer", None)
+        quantization = None if quantizer is None else quantizer.quantization_config.quant_method
+        return {
+            "dtype": str(model.dtype).removeprefix("torch."),
+            "quantization": getattr(quantization, "value", quantization),
+            "device_type": model.device.type,
+            "device_count": None if device_count is None else device_count(),
+            "device_name": None if get_device_name is None else get_device_name(0),
+        }
+
+    def report(self, model: "PreTrainedModel", continuous_batching: bool, api_servers: int) -> None:
+        # Only the library's own classes: a custom model's name can say whose it is
+        is_library_model = type(model).__module__.startswith("transformers.")
+        model_architecture = type(model).__name__ if is_library_model else "other"
+        try:
+            description = self.describe(model)
+        except Exception as error:  # e.g. a backend that can't name its device: the model is reported without these
+            logger.debug(f"Could not describe the model for the usage data: {error}")
+            description = {}
+        self.send(
+            "model",
+            model_architecture=model_architecture,
+            attention=self.attention,
+            continuous_batching=continuous_batching,
+            api_servers=api_servers,
+            **description,
+        )
+        interval_seconds = 600
+        while True:
+            time.sleep(interval_seconds)
+            requests, self.requests = self.requests, collections.Counter()
+            self.send(
+                "heartbeat", model_architecture=model_architecture, interval_seconds=interval_seconds, **requests
+            )
 
 
 # Errors
@@ -590,7 +703,7 @@ def build_response_parser(
     Returns ``None`` when no template is available for the model (then text
     streams through unparsed).
 
-    `input_ids` is decoded and passed to the parser as `prefix=` so templates
+    The parser is fed generated token ids, with `input_ids` as `prefix=` so templates
     that declare a `start_anchor` get prefill-aware parsing (e.g. for a future
     prefilled `<think>\\n` opener). Templates without `start_anchor` fail
     closed and ignore the prefix — safe for chat templates where the anchor
@@ -600,7 +713,7 @@ def build_response_parser(
     if template is None:
         return None
     tokenizer = getattr(processor, "tokenizer", processor)
-    return ResponseParser(template, prefix=_decode_prefix(tokenizer, input_ids), tools=tools)
+    return ResponseParser(template, prefix=_unwrap_ids(input_ids), tools=tools, tokenizer=tokenizer)
 
 
 def _normalize_tool_call(value: dict) -> ToolCall:
@@ -620,18 +733,18 @@ def _normalize_tool_call(value: dict) -> ToolCall:
     return ToolCall(name=fn["name"], arguments=args)
 
 
-def _decode_prefix(tokenizer, input_ids) -> str:
-    """Decode ``input_ids`` to the chat prompt string the parser expects as ``prefix=``.
+def _unwrap_ids(input_ids) -> list[int]:
+    """Unwrap ``input_ids`` to the token ids the parser expects as ``prefix=``.
 
     Its shape varies:
     ``apply_chat_template(return_tensors="pt")`` hands us a 2D ``[1, N]`` tensor
     while continuous batching hands us a flat ``list[int]``. Both forms hold a
-    single sequence; this helper unwraps it before decoding."""
+    single sequence."""
     if hasattr(input_ids, "tolist"):
         input_ids = input_ids.tolist()
     if input_ids and isinstance(input_ids[0], list):
         input_ids = input_ids[0]
-    return tokenizer.decode(input_ids)
+    return input_ids
 
 
 def parse_assistant_message(
@@ -649,16 +762,14 @@ def parse_assistant_message(
     ``(cleaned_content, None, None)`` — i.e., surface the raw model decode.
 
     ``cleaned_content`` is the ``skip_special_tokens=True`` decode of
-    ``generated_ids``. The parser itself runs on the raw decode (keeping
-    special tokens so it can match delimiters like Gemma 4's ``<|tool_call>``);
+    ``generated_ids``. The parser itself runs on the token ids (so it can match
+    special-token delimiters like Gemma 4's ``<|tool_call>``);
     ``cleaned_content`` is only used on the no-template path."""
     template = get_response_template(processor, config)
     if template is None:
         return cleaned_content, None, None
     tokenizer = getattr(processor, "tokenizer", processor)
-    parsed = tokenizer.parse_response(
-        generated_ids, template, prefix=_decode_prefix(tokenizer, input_ids), tools=tools
-    )
+    parsed = tokenizer.parse_response(generated_ids, template, prefix=_unwrap_ids(input_ids), tools=tools)
     # Absent ``content`` key means the model emitted only tool calls / thinking;
     # surface that as an empty string rather than swapping in the raw decode.
     content = parsed.get("content", "")
@@ -709,14 +820,14 @@ def response_events_to_chunks(events: list[dict]) -> list:
 class Detokenizer:
     """
     Turns one request's tokens into text, as they come from the model's process: decodes them incrementally (the Rust
-    tokenizer's ``DecodeStream``), and with a response parser, turns the text into typed items: plain ``str`` content,
+    tokenizer's ``DecodeStream``), or with a response parser, parses the tokens into typed items: plain ``str`` content,
     :class:`ReasoningText`, :class:`ToolCall`. The items go to `queue`, which ends with ``None`` (see `end`), or a
     `_StreamError`. `cancel` cancels the request (see `EngineClient.generate_streaming`).
 
     Args:
         tokenizer (`tokenizers.Tokenizer`): The Rust tokenizer (``tokenizer._tokenizer``).
         queue (`asyncio.Queue`): Receives the text, on the event loop.
-        response_parser (`ResponseParser`, *optional*): Parses the text into content, reasoning and tool calls.
+        response_parser (`ResponseParser`, *optional*): Parses the tokens into content, reasoning and tool calls.
             Without it, the text streams as is, without special tokens.
     """
 
@@ -726,7 +837,7 @@ class Detokenizer:
         from tokenizers.decoders import DecodeStream
 
         self._tokenizer, self._queue, self._parser = tokenizer, queue, response_parser
-        self._decode_stream = DecodeStream([], skip_special_tokens=response_parser is None)
+        self._decode_stream = DecodeStream([], skip_special_tokens=True)
         self.total_tokens = 0
         self.task: asyncio.Task | None = None
         if response_parser is not None:
@@ -736,14 +847,11 @@ class Detokenizer:
     def put_token(self, token_id: int) -> None:
         """A token from the model's process: decoded, and its text queued."""
         self.total_tokens += 1
-        text = self._decode_stream.step(self._tokenizer, token_id)
-        if text is None:
-            return
-        if self._parser is None:
-            self._queue.put_nowait(text)
-        else:
-            for item in response_events_to_chunks(self._parser.feed(text)):
+        if self._parser is not None:
+            for item in response_events_to_chunks(self._parser.feed([token_id])):
                 self._queue.put_nowait(item)
+        elif (text := self._decode_stream.step(self._tokenizer, token_id)) is not None:
+            self._queue.put_nowait(text)
 
     def end(self) -> None:
         """The request ended: flushes the parser's last events, then queues ``None``."""
@@ -937,7 +1045,7 @@ class CBGenerateRunner(GenerateRunner):
     A `GenerateRunner` that generates text with continuous batching: each request joins the running batch as it
     arrives, and leaves it once it ends. The batching manager starts with the runner, with the model's generation
     config. Each request has its own ``max_new_tokens`` and end of sequence tokens, and its own temperature, top-k and
-    top-p when the model's config sets them. The other settings are the model's.
+    top-p. The other settings are the model's.
     """
 
     def __init__(
@@ -959,9 +1067,17 @@ class CBGenerateRunner(GenerateRunner):
         if self._fail_if_worker_died(request_id):
             return
         batching_kwargs = self._build_continuous_batching_kwargs(generation_kwargs)
+        # The batching manager would deny the request too, but as a failed request (500): checking first makes it a 400
+        num_prompt_tokens = prompt_length(inputs)
+        cache = self.manager.batch_processor.cache  # type: ignore[union-attr]  # set by the warmup
+        if not cache.can_hold_request(num_prompt_tokens + 1):
+            raise ValueError(
+                f"The prompt has {num_prompt_tokens} tokens, but the KV cache holds at most "
+                f"{cache.max_single_request_tokens} tokens for a single request, prompt and answer."
+            )
         with self.lock:
             self.active_requests[request_id] = [stream, 0]
-        self.count_tokens(prompt=prompt_length(inputs))
+        self.count_tokens(prompt=num_prompt_tokens)
         self.manager.add_request(inputs["input_ids"], request_id=str(request_id), streaming=stream, **batching_kwargs)
 
     def cancel(self, request_id: int) -> None:
@@ -974,10 +1090,15 @@ class CBGenerateRunner(GenerateRunner):
 
     def _build_continuous_batching_kwargs(self, generation_kwargs: dict) -> dict:
         """What the batching manager takes from a request's `generation_kwargs`."""
-        if generation_kwargs["do_sample"] and generation_kwargs["temperature"] != 0:
-            sampling = {name: generation_kwargs[name] for name in ("temperature", "top_k", "top_p")}
+        if generation_kwargs["do_sample"]:
+            # Every request sends the three: without a top-k or a top-p, what `generate` samples with
+            sampling = {
+                "temperature": generation_kwargs["temperature"],
+                "top_k": 50 if generation_kwargs["top_k"] is None else generation_kwargs["top_k"],
+                "top_p": 1.0 if generation_kwargs["top_p"] is None else generation_kwargs["top_p"],
+            }
         else:
-            sampling = {"top_k": 1}
+            sampling = {"temperature": 1.0, "top_k": 1, "top_p": 1.0}  # greedy: only the most likely token is left
         # Only the sampling settings the manager can set per request (those of the model's config), with its types
         supported = self.manager.logit_processor.supported_keys
         ignored = [name for name, value in sampling.items() if name not in supported and value is not None]
@@ -1010,6 +1131,21 @@ class CBGenerateRunner(GenerateRunner):
         self.send_results([], [], [(request_id, error)])
         return True
 
+    def _sampling_generation_config(self, model: "PreTrainedModel") -> "GenerationConfig":
+        """The model's generation config, set to sample with a temperature, a top-k and a top-p: the batching manager
+        only samples, and only lets a request set the three, if the config it starts with has them. The values here
+        are never used, as every request sends its own (see `_build_continuous_batching_kwargs`), but the manager
+        skips the ones that change nothing (a temperature of 1, a top-k of 0, a top-p of 1).
+
+        TODO: remove once the batching manager has the three for every request, whatever its generation config.
+        """
+        generation_config = copy.deepcopy(model.generation_config)
+        generation_config.do_sample = True
+        generation_config.temperature = 0.5
+        generation_config.top_k = 50
+        generation_config.top_p = 0.5
+        return generation_config
+
     def _start_continuous_batching(
         self, model: "PreTrainedModel", cb_config: "ContinuousBatchingConfig | None", context_length: int | None
     ) -> "ContinuousBatchingManager":
@@ -1021,7 +1157,11 @@ class CBGenerateRunner(GenerateRunner):
             cb_config = ContinuousBatchingConfig()
         cb_config.per_request_processors = True  # each request sets its own temperature, top-k and top-p
         hints = WorkloadHints(max_prompt_length=context_length) if context_length else None
-        manager = model.init_continuous_batching(continuous_batching_config=cb_config, workload_hints=hints)
+        manager = model.init_continuous_batching(
+            generation_config=self._sampling_generation_config(model),
+            continuous_batching_config=cb_config,
+            workload_hints=hints,
+        )
         manager.warmup()
         manager.start()
 
@@ -1200,6 +1340,9 @@ class BaseHandler:
             How the models generate.
         chat_template_kwargs (`dict`, *optional*):
             The chat template's arguments for every request (a request's own override them).
+        allowed_media_domains (`list[str]`, *optional*):
+            Hosts whose image, audio and video URLs are fetched even when they resolve to a non-public address
+            (`--allowed-media-domains`).
     """
 
     _valid_params_class: type | None = None
@@ -1212,10 +1355,12 @@ class BaseHandler:
         model_manager: "ModelManager",
         generation_state: GenerationState,
         chat_template_kwargs: dict | None = None,
+        allowed_media_domains: list[str] | None = None,
     ):
         self.model_manager = model_manager
         self.generation_state = generation_state
         self.chat_template_kwargs = chat_template_kwargs or {}
+        self.allowed_media_domains = tuple(allowed_media_domains or ())
 
     def _validate_request(self, body: dict) -> None:
         """Validate request fields against the handler's params class and unused fields."""
@@ -1319,7 +1464,7 @@ class BaseHandler:
         What the request generates with, on top of `model_generation_config` (see `GenerateRunner.generate`). It
         always has ``max_new_tokens`` (at least 1024), ``eos_token_id``, ``do_sample``, ``temperature``, ``top_k`` and
         ``top_p``. Here, the params all the endpoints take (temperature, top_p, seed, and `generation_config`, a JSON
-        of generation settings).
+        of generation settings). It samples unless the temperature is 0.
 
         Subclasses call ``super()._build_generation_kwargs(...)`` then add theirs (``max_tokens``, ``stop``, etc.).
         """
@@ -1336,10 +1481,18 @@ class BaseHandler:
                 raise HTTPException(status_code=422, detail="`trust_remote_code` can't be set by a request.")
             generation_kwargs.update(requested)
 
-        if body.get("temperature") is not None:
-            generation_kwargs["temperature"] = float(body["temperature"])
-            if generation_kwargs["temperature"] == 0.0:
-                generation_kwargs["do_sample"] = False
+        # Which temperature: the request's, else the model's generation config's, else 1.0
+        temperature = body.get("temperature")
+        if temperature is None:
+            temperature = generation_kwargs["temperature"]
+        if temperature is None:
+            temperature = 1.0
+        temperature = float(temperature)
+        if not math.isfinite(temperature) or temperature < 0:
+            raise HTTPException(status_code=422, detail="`temperature` must be a finite number, 0 or more.")
+        generation_kwargs["temperature"] = temperature
+        # Sample unless the temperature is 0. `generate` ignores the temperature when `do_sample` is off.
+        generation_kwargs["do_sample"] = temperature > 0
         if body.get("top_p") is not None:
             generation_kwargs["top_p"] = float(body["top_p"])
         if body.get("seed") is not None:
@@ -1367,16 +1520,18 @@ class BaseHandler:
         # 32 video frames (Gemma 4's default) unless the template's arguments set it: some processors load them all
         kwargs: dict = {"num_frames": 32} if has_video else {}
         kwargs.update(self._chat_template_kwargs(body))
-        return engine.processor.apply_chat_template(
-            processor_inputs,
-            add_generation_prompt=True,
-            tools=self._normalize_tools(body.get("tools")),
-            return_tensors=None if engine.use_cb else "pt",
-            return_dict=True,
-            tokenize=True,
-            load_audio_from_video=engine.modality == Modality.MULTIMODAL and has_video,
-            **kwargs,
-        )
+        with tempfile.TemporaryDirectory() if has_video else contextlib.nullcontext() as video_dir:
+            self._resolve_media(processor_inputs, video_dir)
+            return engine.processor.apply_chat_template(
+                processor_inputs,
+                add_generation_prompt=True,
+                tools=self._normalize_tools(body.get("tools")),
+                return_tensors=None if engine.use_cb else "pt",
+                return_dict=True,
+                tokenize=True,
+                load_audio_from_video=engine.modality == Modality.MULTIMODAL and has_video,
+                **kwargs,
+            )
 
     @staticmethod
     def _normalize_tools(tools: list[dict] | None) -> list[dict] | None:
@@ -1390,6 +1545,56 @@ class BaseHandler:
             {"type": "function", "function": {k: v for k, v in t.items() if k != "type"}} if "function" not in t else t
             for t in tools
         ]
+
+    def fetch_safe_media(self, url: str) -> bytes:
+        """Downloads a media URL sent in a request with `safehttpx`, which only connects to public addresses and checks
+        every redirect the same way."""
+        import httpx2
+        import safehttpx
+        from fastapi import HTTPException
+
+        # Hugging Face hosts resolve to internal addresses inside its infrastructure (e.g. on Spaces)
+        trusted_hosts = ["hf.co", "huggingface.co", "*.hf.co", "*.huggingface.co", *self.allowed_media_domains]
+        try:
+            response = safehttpx.get_sync(url, domain_whitelist=trusted_hosts, follow_redirects=True, timeout=10)
+            response.raise_for_status()
+        except (ValueError, httpx2.HTTPError) as e:
+            raise HTTPException(status_code=400, detail=f"Could not fetch the media URL: {e}") from e
+        return response.content
+
+    @staticmethod
+    def _as_data_uri(media: str, media_type: str) -> str:
+        """Base64 media (or already a `data:` URI) as a `data:` URI, which the loading helpers only ever decode."""
+        if media.startswith("data:"):
+            return media
+        return f"data:{media_type}/;base64,{media}"
+
+    def _resolve_media(self, processor_inputs: list[dict], video_dir: str | None) -> None:
+        """Resolves the media of a request to their content, so that the processor's loading helpers don't: they
+        download a URL wherever it points and open a bare string as a local file when one exists at that path. A URL
+        is downloaded here, with `fetch_safe_media`: images and audios are passed as `data:` URIs, videos as files in
+        `video_dir`."""
+        from fastapi import HTTPException
+
+        for message in processor_inputs:
+            parts = message["content"] if isinstance(message["content"], list) else []
+            for part in parts:
+                if part["type"] not in ("image", "audio", "video"):
+                    continue
+                media = part.pop("url")
+                is_url = media.startswith(("http://", "https://"))
+                if part["type"] == "video":
+                    if not is_url:
+                        raise HTTPException(status_code=400, detail="A video must be an http(s) URL.")
+                    # The loaders pick a decoder from the extension
+                    extension = os.path.splitext(urlparse(media).path)[1]
+                    with tempfile.NamedTemporaryFile(dir=video_dir, suffix=extension, delete=False) as video_file:
+                        video_file.write(self.fetch_safe_media(media))
+                    part["path"] = video_file.name
+                    continue
+                if is_url:
+                    media = base64.b64encode(self.fetch_safe_media(media)).decode("ascii")
+                part["url"] = self._as_data_uri(media, part["type"])
 
     @staticmethod
     def get_processor_inputs_from_messages(messages: list[dict], modality: Modality) -> list[dict]:
@@ -1410,6 +1615,9 @@ class BaseHandler:
 
         for message in messages:
             parsed = {"role": message["role"], "content": []}
+            for field in _REASONING_FIELDS:
+                if message.get(field) is not None:
+                    parsed[field] = message[field]
 
             # Parse function.arguments back to a dict — chat templates iterate it as a mapping.
             if message.get("tool_calls"):

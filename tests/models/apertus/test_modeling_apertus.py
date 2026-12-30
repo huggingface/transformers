@@ -27,6 +27,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -49,7 +50,7 @@ class ApertusModelTester(CausalLMModelTester):
 
 
 @require_torch
-class ApertusModelTest(CausalLMModelTest, unittest.TestCase):
+class ApertusModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = ApertusModelTester
 
     # Need to use `0.8` instead of `0.9` for `test_cpu_offload`

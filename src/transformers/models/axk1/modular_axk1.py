@@ -43,14 +43,13 @@ from ..deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3Model,
     DeepseekV3MoE,
     DeepseekV3PreTrainedModel,
-    DeepseekV3RotaryEmbedding,
     DeepseekV3TopkRouter,
     apply_rotary_pos_emb,
     apply_rotary_pos_emb_interleave,
     eager_attention_forward,
 )
 from ..glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteDecoderLayer
-from ..llama.modeling_llama import LlamaRMSNorm
+from ..llama.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding
 
 
 logger = logging.get_logger(__name__)
@@ -150,7 +149,7 @@ class AXK1RMSNorm(LlamaRMSNorm):
     pass
 
 
-class AXK1RotaryEmbedding(DeepseekV3RotaryEmbedding):
+class AXK1RotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 
@@ -233,7 +232,7 @@ class AXK1Attention(DeepseekV3Attention):
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
 
-        key_states, value_states = self.expand_kv(kv_nope, k_rot)
+        key_states, value_states = self.expand_kv(kv_nope, k_rot, query_length=seq_length, **kwargs)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward

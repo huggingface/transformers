@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from ..modeling_utils import PreTrainedModel
     from ..utils.quantization_config import Mxfp4Config
 
+from ..integrations.hub_kernels import _kernels_enabled
 from ..utils import (
     get_current_accelerator,
     is_accelerate_available,
@@ -119,6 +120,14 @@ class Mxfp4HfQuantizer(HfQuantizer):
                 )
                 self.quantization_config.dequantize = True
                 return
+
+            if device.type == "cpu" and not _kernels_enabled():
+                logger.warning_once(
+                    "MXFP4 inference on CPU requires the MegaBlocks hub kernel, but hub kernels are disabled through "
+                    "`USE_HUB_KERNELS`. We will default to dequantizing the model to bf16."
+                )
+                self.quantization_config.dequantize = True
+                return
         elif not is_device_supported_mxfp4:
             raise ValueError(
                 "MXFP4 quantization is only supported on GPUs with compute capability >= 7.5 "
@@ -131,6 +140,11 @@ class Mxfp4HfQuantizer(HfQuantizer):
             )
         elif not kernels_installed:
             raise ValueError("MXFP4 quantization requires the `kernels` package: `pip install kernels>=0.12.0`")
+        elif device.type == "cpu" and not _kernels_enabled():
+            raise ValueError(
+                "MXFP4 inference on CPU requires the MegaBlocks hub kernel, but hub kernels are disabled through "
+                "`USE_HUB_KERNELS`."
+            )
 
         device_map = kwargs.get("device_map")
         if device_map is not None and isinstance(device_map, dict):

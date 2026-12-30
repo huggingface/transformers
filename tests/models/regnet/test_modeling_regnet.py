@@ -20,10 +20,12 @@ from transformers import RegNetConfig
 from transformers.file_utils import is_torch_available, is_vision_available
 from transformers.testing_utils import Expectations, is_flaky, require_torch, require_vision, slow, torch_device
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -113,7 +115,7 @@ class RegNetModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class RegNetModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class RegNetModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as RegNet does not use input_ids, inputs_embeds,
     attention_mask and seq_length.

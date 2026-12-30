@@ -22,7 +22,7 @@ from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
 from ...masking_utils import create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -33,12 +33,11 @@ from ..deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3ForCausalLM,
     DeepseekV3MLP,
     DeepseekV3Model,
-    DeepseekV3RotaryEmbedding,
     apply_rotary_pos_emb_interleave,
     eager_attention_forward,
 )
 from ..deepseek_v32.modeling_deepseek_v32 import DeepseekV32Attention
-from ..llama.modeling_llama import LlamaRMSNorm
+from ..llama.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding
 from ..mixtral.modeling_mixtral import MixtralExperts, MixtralTopKRouter
 from .configuration_longcat_flash import LongcatFlashConfig
 
@@ -50,7 +49,7 @@ class LongcatFlashRMSNorm(LlamaRMSNorm):
     pass
 
 
-class LongcatFlashRotaryEmbedding(DeepseekV3RotaryEmbedding):
+class LongcatFlashRotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 
@@ -132,6 +131,7 @@ class LongcatFlashMLA(DeepseekV32Attention):
     def __init__(self, config: LongcatFlashConfig, layer_idx: int):
         super().__init__(config, layer_idx)
         del self.indexer
+        self.is_mla = True  # plain MLA: no indexer, unlike the DSA parent
         self.qk_head_dim = config.qk_head_dim  # qk_head_dim is a settable attribute in LongcatFlashConfig
         self.mla_scale_q_lora = (config.hidden_size / self.q_lora_rank) ** 0.5
         self.mla_scale_kv_lora = (config.hidden_size / self.kv_lora_rank) ** 0.5
@@ -174,7 +174,7 @@ class LongcatFlashMLA(DeepseekV32Attention):
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -196,7 +196,7 @@ class LongcatFlashMLA(DeepseekV32Attention):
         return attn_output, attn_weights
 
 
-class LongcatFlashDecoderLayer(GradientCheckpointingLayer):
+class LongcatFlashDecoderLayer(ActivationCheckpointingLayer):
     """
     LongCat decoder layer with dual-sublayer + shortcut MoE architecture.
 
@@ -282,7 +282,7 @@ class LongcatFlashDecoderLayer(GradientCheckpointingLayer):
 class LongcatFlashPreTrainedModel(PreTrainedModel):
     config: LongcatFlashConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["LongcatFlashDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True

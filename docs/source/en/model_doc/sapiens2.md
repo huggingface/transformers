@@ -61,7 +61,7 @@ import torch
 from transformers import AutoImageProcessor, AutoModel
 from transformers.image_utils import load_image
 
-image = load_image("http://images.cocodataset.org/val2017/000000004016.jpg")
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000004016.png")
 
 image_processor = AutoImageProcessor.from_pretrained("facebook/sapiens2-pretrain-0.4b")
 model = AutoModel.from_pretrained("facebook/sapiens2-pretrain-0.4b", device_map="auto")
@@ -86,7 +86,7 @@ import torch
 from transformers import AutoBackbone, AutoImageProcessor
 from transformers.image_utils import load_image
 
-image = load_image("http://images.cocodataset.org/val2017/000000004016.jpg")
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000004016.png")
 
 image_processor = AutoImageProcessor.from_pretrained("facebook/sapiens2-pretrain-0.4b")
 model = AutoBackbone.from_pretrained("facebook/sapiens2-pretrain-0.4b", device_map="auto")
@@ -114,7 +114,7 @@ import torch
 from transformers import AutoImageProcessor, AutoModelForNormalEstimation
 from transformers.image_utils import load_image
 
-image = load_image("http://images.cocodataset.org/val2017/000000004016.jpg")
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000004016.png")
 
 image_processor = AutoImageProcessor.from_pretrained("facebook/sapiens2-normal-0.4b")
 model = AutoModelForNormalEstimation.from_pretrained("facebook/sapiens2-normal-0.4b", device_map="auto")
@@ -160,7 +160,7 @@ import torch
 from transformers import AutoImageProcessor, AutoModelForPointmapEstimation
 from transformers.image_utils import load_image
 
-image = load_image("http://images.cocodataset.org/val2017/000000004016.jpg")
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000004016.png")
 
 image_processor = AutoImageProcessor.from_pretrained("facebook/sapiens2-pointmap-0.4b")
 model = AutoModelForPointmapEstimation.from_pretrained("facebook/sapiens2-pointmap-0.4b", device_map="auto")
@@ -217,7 +217,7 @@ import torch
 from transformers import AutoImageProcessor, AutoModelForPoseEstimation
 from transformers.image_utils import load_image
 
-image = load_image("http://images.cocodataset.org/val2017/000000004016.jpg")
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000004016.png")
 
 image_processor = AutoImageProcessor.from_pretrained("facebook/sapiens2-pose-0.4b")
 model = AutoModelForPoseEstimation.from_pretrained("facebook/sapiens2-pose-0.4b", device_map="auto")
@@ -252,7 +252,7 @@ import torch
 from transformers import AutoImageProcessor, AutoModelForPoseEstimation
 from transformers.image_utils import load_image
 
-image = load_image("http://images.cocodataset.org/val2017/000000004016.jpg")
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000004016.png")
 
 image_processor = AutoImageProcessor.from_pretrained("facebook/sapiens2-pose-0.4b")
 model = AutoModelForPoseEstimation.from_pretrained("facebook/sapiens2-pose-0.4b", device_map="auto")
@@ -283,7 +283,7 @@ import torch
 from transformers import AutoImageProcessor, AutoModelForPoseEstimation
 from transformers.image_utils import load_image
 
-image = load_image("http://images.cocodataset.org/val2017/000000004016.jpg")
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000004016.png")
 
 image_processor = AutoImageProcessor.from_pretrained("facebook/sapiens2-pose-0.4b")
 model = AutoModelForPoseEstimation.from_pretrained("facebook/sapiens2-pose-0.4b", device_map="auto")
@@ -317,7 +317,7 @@ import torch
 from transformers import AutoImageProcessor, AutoModelForSemanticSegmentation
 from transformers.image_utils import load_image
 
-image = load_image("http://images.cocodataset.org/val2017/000000004016.jpg")
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000004016.png")
 
 image_processor = AutoImageProcessor.from_pretrained("facebook/sapiens2-seg-0.4b")
 model = AutoModelForSemanticSegmentation.from_pretrained("facebook/sapiens2-seg-0.4b", device_map="auto")
@@ -351,7 +351,7 @@ import torch
 from transformers import AutoImageProcessor, AutoModelForImageMatting
 from transformers.image_utils import load_image
 
-image = load_image("http://images.cocodataset.org/val2017/000000004016.jpg")
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000004016.png")
 
 image_processor = AutoImageProcessor.from_pretrained("facebook/sapiens2-matting-1b")
 model = AutoModelForImageMatting.from_pretrained("facebook/sapiens2-matting-1b", device_map="auto")

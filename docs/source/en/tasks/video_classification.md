@@ -198,6 +198,7 @@ The warning is telling us we are throwing away some weights (e.g. the weights an
 For preprocessing the videos, you will leverage the [PyTorchVideo library](https://pytorchvideo.org/). Start by importing the dependencies we need.
 
 ```py
+>>> import os
 >>> import pytorchvideo.data
 
 >>> from pytorchvideo.transforms import (
@@ -232,7 +233,7 @@ Start by defining some constants.
 >>> std = image_processor.image_std
 >>> if "shortest_edge" in image_processor.size:
 ...     height = width = image_processor.size["shortest_edge"]
->>> else:
+... else:
 ...     height = image_processor.size["height"]
 ...     width = image_processor.size["width"]
 >>> resize_to = (height, width)
@@ -330,7 +331,6 @@ You can access the `num_videos` argument to know the number of videos in the dat
 
 >>> def create_gif(video_tensor, filename="sample.gif"):
 ...     """Prepares a GIF from a video tensor.
-...
 ...     The video tensor is expected to have the following shape:
 ...     (num_frames, num_channels, height, width).
 ...     """
@@ -369,6 +369,7 @@ Most of the training arguments are self-explanatory, but one that is quite impor
 >>> model_name = model_ckpt.split("/")[-1]
 >>> new_model_name = f"{model_name}-finetuned-ucf101-subset"
 >>> num_epochs = 4
+>>> batch_size = 8
 
 >>> args = TrainingArguments(
 ...     new_model_name,
@@ -409,6 +410,8 @@ In the [VideoMAE paper](https://huggingface.co/papers/2203.12602), the authors u
 Also, define a `collate_fn`, which will be used to batch examples together. Each batch consists of 2 keys, namely `pixel_values` and `labels`.
 
 ```py
+>>> import torch
+
 >>> def collate_fn(examples):
 ...     # permute to (num_frames, num_channels, height, width)
 ...     pixel_values = torch.stack(
@@ -464,7 +467,6 @@ The simplest way to try out your fine-tuned model for inference is to use it in 
 
 ```py
 >>> from transformers import pipeline
-from accelerate import Accelerator
 
 >>> video_cls = pipeline(model="my_awesome_video_cls_model")
 >>> video_cls("https://huggingface.co/datasets/sayakpaul/ucf101-subset/resolve/main/v_BasketballDunk_g14_c06.avi")
@@ -478,32 +480,31 @@ from accelerate import Accelerator
 You can also manually replicate the results of the `pipeline` if you'd like.
 
 ```py
+>>> from accelerate import Accelerator
+
 >>> def run_inference(model, video):
 ...     # (num_frames, num_channels, height, width)
 ...     permuted_sample_test_video = video.permute(1, 0, 2, 3)
 ...     inputs = {
-...         "pixel_values": perumuted_sample_test_video.unsqueeze(0),
+...         "pixel_values": permuted_sample_test_video.unsqueeze(0),
 ...         "labels": torch.tensor(
 ...             [sample_test_video["label"]]
 ...         ),  # this can be skipped if you don't have labels available.
 ...     }
-
 ...     device = Accelerator().device
 ...     inputs = {k: v.to(device) for k, v in inputs.items()}
 ...     model = model.to(device)
-
 ...     # forward pass
 ...     with torch.no_grad():
 ...         outputs = model(**inputs)
 ...         logits = outputs.logits
-
 ...     return logits
 ```
 
 Now, pass your input to the model and return the `logits`:
 
 ```py
->>> logits = run_inference(trained_model, sample_test_video["video"])
+>>> logits = run_inference(model, sample_test_video["video"])
 ```
 
 Decoding the `logits`, we get:

@@ -33,3 +33,5 @@ class CLIPImageProcessingTester(ImageProcessingTester):
 @require_vision
 class CLIPImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
     image_processor_tester_class = CLIPImageProcessingTester
+    # Pillow >= 13 can reverse bicubic resize passes, increasing isolated pixel differences.
+    backend_equivalence_atol = 0.5

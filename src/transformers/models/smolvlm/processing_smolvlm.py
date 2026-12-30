@@ -272,13 +272,15 @@ class SmolVLMProcessor(ProcessorMixin):
     def unused_input_names(self) -> list[str]:
         return ["rows", "cols", "video_metadata"]
 
-    def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
+    def _get_num_multimodal_tokens(self, image_sizes=None, video_sizes=None, **kwargs):
         """
         Computes the number of placeholder tokens needed for multimodal inputs with the given sizes.
 
         Args:
             image_sizes (`list[list[int]]`, *optional*):
                 The input sizes formatted as (height, width) per each image.
+            video_sizes (`list[list[int]]`, *optional*):
+                The input sizes formatted as (num_frames, height, width) per each video.
 
         Returns:
             `MultiModalData`: A `MultiModalData` object holding number of tokens per each of the provided
@@ -299,6 +301,10 @@ class SmolVLMProcessor(ProcessorMixin):
                 num_image_patches.append(num_crops)
 
             vision_data.update({"num_image_tokens": num_image_tokens, "num_image_patches": num_image_patches})
+
+        if video_sizes is not None:
+            # Videos are always processed without image splitting, one global view per frame
+            vision_data["num_video_tokens"] = [num_frames * self.image_seq_len for num_frames, _, _ in video_sizes]
 
         return MultiModalData(**vision_data)
 

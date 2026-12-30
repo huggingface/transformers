@@ -30,6 +30,7 @@ from transformers.testing_utils import (
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -47,7 +48,7 @@ class ExaoneMoeModelTester(CausalLMModelTester):
 
 
 @require_torch
-class ExaoneMoeModelTest(CausalLMModelTest, unittest.TestCase):
+class ExaoneMoeModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = ExaoneMoeModelTester
     model_split_percents = [0.5, 0.8, 0.9]
 
@@ -94,6 +95,9 @@ class ExaoneMoeIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("cuda", None): torch.tensor(
                     [[-2.2491, -3.0824, -3.2191, -3.2712, -3.1991, -3.4087, -3.1384, -3.2601, -3.8869, -0.6940]]
                 ),
+                ("tpu", None): torch.tensor(
+                    [[-2.2491, -3.0824, -3.2191, -3.2712, -3.1991, -3.4087, -3.1384, -3.2601, -3.8869, -0.6940]]
+                ),
             }
         ).get_expectation()
         EXPECTED_SLICE = Expectations(
@@ -104,6 +108,7 @@ class ExaoneMoeIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("cuda", None): torch.tensor(
                     [-2.3906, -3.0469, 2.6875, -3.0156, 0.4941, -1.4219, -1.8672, -2.6719, -1.7656, -2.0938]
                 ),
+                ("tpu", None): torch.tensor([-2.3906, -3.0625, 2.7812, -3.0312, 0.5234, -1.4219, -1.8906, -2.6875, -1.7656, -2.0938]),
             }
         ).get_expectation()
         # fmt: on

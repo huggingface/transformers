@@ -25,8 +25,9 @@ from transformers import (
 from transformers.testing_utils import cleanup, require_torch, slow, torch_device
 from transformers.utils import is_datasets_available, is_torch_available
 
+from ..._helpers import floats_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
-from ...test_modeling_common import floats_tensor
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -72,7 +73,7 @@ class GraniteSpeechPlusForConditionalGenerationModelTester(ALMModelTester):
 
 
 @require_torch
-class GraniteSpeechPlusForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class GraniteSpeechPlusForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     """
     Model tester for `GraniteSpeechPlusForConditionalGeneration`.
     """

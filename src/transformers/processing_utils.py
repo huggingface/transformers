@@ -147,7 +147,10 @@ MODALITY_TO_BASE_CLASS_MAPPING = {
     "audio_tokenizer": (
         "HiggsAudioV2TokenizerModel",
         "DacModel",
+        "LiquidCodecModel",
         "PocketTTSAudioTokenizerModel",
+        "YuE2AcousticTokenizerModel",
+        "ZacModel",
     ),  # TODO: @eustlb, to be replaced with PreTrainedAudioTokenizerBase
     "audio_processor": "FeatureExtractionMixin",
     "tokenizer": ("PreTrainedTokenizerBase", "MistralCommonBackend"),
@@ -177,6 +180,19 @@ def _get_modality_for_attribute(attribute_name: str) -> str:
         f"Cannot determine modality for attribute '{attribute_name}'. "
         f"Attribute name must contain one of: {list(MODALITY_TO_AUTOPROCESSOR_MAPPING.keys())}"
     )
+
+
+def _pop_sub_processor_kwargs(kwargs: dict, names: list[str]) -> dict[str, dict]:
+    """
+    Pop each `<name>_kwargs` from `kwargs`: options for that sub-processor only, beside the shared `kwargs`.
+    """
+    sub_processor_kwargs = {name: kwargs.pop(f"{name}_kwargs", {}) for name in names}
+    for name, own_kwargs in sub_processor_kwargs.items():
+        if own_kwargs and kwargs.get(name) is not None:
+            raise ValueError(f"Pass either `{name}` or `{name}_kwargs`, not both.")
+        if duplicated_keys := sorted(set(own_kwargs) & set(kwargs)):
+            raise ValueError(f"Pass {duplicated_keys} either as shared kwargs or in `{name}_kwargs`, not both.")
+    return sub_processor_kwargs
 
 
 class TextKwargs(TypedDict, total=False):
@@ -2082,21 +2098,24 @@ class ProcessorMixin(PushToHubMixin):
 
         # get attributes from processor init signature
         sub_processors = cls.get_attributes()
+        # `<attribute>_kwargs` go to that sub-processor only, beside the shared kwargs
+        sub_processor_kwargs = _pop_sub_processor_kwargs(kwargs, sub_processors)
         for sub_processor_type in sub_processors:
             # user-provided and already loaded sub-processor, skip loading it again!
             if (attribute := kwargs.pop(sub_processor_type, None)) is not None:
                 processor_dict[sub_processor_type] = attribute
                 continue
+            loading_kwargs = {**kwargs, **sub_processor_kwargs[sub_processor_type]}
 
             if "tokenizer" in sub_processor_type:
                 # This is only necessary for real official checkpoints on the hub. DO NOT remove it
                 if "PixtralProcessor" in cls.__name__:
                     from .tokenization_utils_tokenizers import TokenizersBackend
 
-                    tokenizer = TokenizersBackend.from_pretrained(pretrained_model_name_or_path, **kwargs)
+                    tokenizer = TokenizersBackend.from_pretrained(pretrained_model_name_or_path, **loading_kwargs)
                 else:
                     tokenizer = cls._load_tokenizer_from_pretrained(
-                        sub_processor_type, pretrained_model_name_or_path, **kwargs
+                        sub_processor_type, pretrained_model_name_or_path, **loading_kwargs
                     )
                 processor_dict[sub_processor_type] = tokenizer
             elif (
@@ -2118,7 +2137,7 @@ class ProcessorMixin(PushToHubMixin):
                 sub_processor = auto_processor_class.from_pretrained(
                     pretrained_model_name_or_path,
                     processor_config=sub_processor_config,
-                    **{**kwargs, "return_unused_kwargs": True},
+                    **{**loading_kwargs, "return_unused_kwargs": True},
                 )
                 # Remote-code sub-processors may override `from_dict` / `from_pretrained` without supporting
                 # `return_unused_kwargs` and return the bare object: then none of the kwargs counts as used.
@@ -2432,7 +2451,7 @@ class ProcessorMixin(PushToHubMixin):
         return_dict: bool = False,
         load_audio_from_video: bool = False,
         processor_kwargs: dict | None = None,
-        sanitize_control_tokens: bool = False,
+        sanitize_control_tokens: bool | None = None,
         **kwargs,
     ) -> str:
         """
@@ -2459,11 +2478,12 @@ class ProcessorMixin(PushToHubMixin):
             chat_template (`Optional[str]`, *optional*):
                 The Jinja template to use for formatting the conversation. If not provided, the tokenizer's
                 chat template is used.
-            sanitize_control_tokens (`bool`, defaults to `False`):
+            sanitize_control_tokens (`bool`, *optional*):
                 Whether to encode the control tokens found in the conversation, tools, documents and the template
                 variables passed as `**kwargs` as plain text, so that user input can't write them, nor mm placeholders.
                 See the tokenizer's `apply_chat_template`.
-                Requires `tokenize=True`.
+                Requires `tokenize=True`. Defaults to `tokenizer.sanitize_control_tokens` when the output is tokenized
+                and `return_assistant_tokens_mask` is not set.
         """
         processor_kwargs = processor_kwargs or {}
 
@@ -2484,6 +2504,10 @@ class ProcessorMixin(PushToHubMixin):
                 conversations, audio_loading_params, load_audio_from_video
             )
 
+        if sanitize_control_tokens is None:
+            # Text and assistant masks can't be sanitized, so the tokenizer's default doesn't apply to them
+            default = getattr(self.tokenizer, "sanitize_control_tokens", False)
+            sanitize_control_tokens = default and tokenize and not return_assistant_tokens_mask
         # `kwargs` overwrite special tokens if both are present
         if sanitize_control_tokens:
             conversations, tools, documents, kwargs = self.tokenizer._mark_chat_inputs(

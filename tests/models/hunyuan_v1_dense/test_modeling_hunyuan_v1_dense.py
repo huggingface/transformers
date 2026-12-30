@@ -32,6 +32,7 @@ if is_torch_available():
         HunYuanDenseV1Model,
     )
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class HunYuanDenseV1ModelTester(CausalLMModelTester):
@@ -40,7 +41,7 @@ class HunYuanDenseV1ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class HunYuanDenseV1ModelTest(CausalLMModelTest, unittest.TestCase):
+class HunYuanDenseV1ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = HunYuanDenseV1ModelTester
 
     def is_pipeline_test_to_skip(

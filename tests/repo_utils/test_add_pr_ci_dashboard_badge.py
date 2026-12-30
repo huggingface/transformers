@@ -102,6 +102,37 @@ class BadgeUpdateTest(unittest.TestCase):
         request = self.run_main("Description", event={"pull_request": {"number": 123}}, state="closed")
         request.assert_called_once_with("https://api.github.com/repos/test/repo/pulls/123", token="test")
 
+    def test_edit_that_removes_the_badge_puts_it_back_at_the_top(self):
+        event = {"action": "edited", "changes": {"body": {"from": "old"}}, "pull_request": {"number": 123}}
+        request = self.run_main("## Rewritten\n\nThe author deleted the badge.", event=event)
+        self.assertEqual(request.call_count, 2)
+        body = request.call_args.kwargs["payload"]["body"]
+        badge = render_ci_badge(f"{badge_mod.DASHBOARD_URL}?var-pr=123")
+        self.assertEqual(body, f"{badge}\n\n## Rewritten\n\nThe author deleted the badge.")
+
+    def test_edit_that_keeps_the_badge_does_not_patch(self):
+        badge = render_ci_badge(f"{badge_mod.DASHBOARD_URL}?var-pr=123")
+        event = {"action": "edited", "changes": {"body": {"from": "old"}}, "pull_request": {"number": 123}}
+        request = self.run_main(f"Moved below.\n\n{badge}", event=event)
+        request.assert_called_once_with("https://api.github.com/repos/test/repo/pulls/123", token="test")
+
+    def test_link_kept_without_markers_is_not_duplicated(self):
+        body = f"[![CI](https://x/badge.svg)]({badge_mod.DASHBOARD_URL}?var-pr=123)\n\nDescription"
+        request = self.run_main(body, event={"action": "edited", "pull_request": {"number": 123}})
+        request.assert_called_once_with("https://api.github.com/repos/test/repo/pulls/123", token="test")
+
+    def test_half_deleted_end_marker_does_not_duplicate_the_badge(self):
+        badge = render_ci_badge(f"{badge_mod.DASHBOARD_URL}?var-pr=123")
+        body = badge.replace(f"\n{badge_mod.BADGE_END}", "")
+        request = self.run_main(f"{body}\n\nDescription", event={"action": "edited", "pull_request": {"number": 123}})
+        request.assert_called_once_with("https://api.github.com/repos/test/repo/pulls/123", token="test")
+
+    def test_link_to_another_pr_does_not_count_as_the_badge(self):
+        body = f"Follow-up of [#1234]({badge_mod.DASHBOARD_URL}?var-pr=1234)"
+        request = self.run_main(body, event={"action": "edited", "pull_request": {"number": 123}})
+        self.assertEqual(request.call_count, 2)
+        self.assertIn("?var-pr=123)", request.call_args.kwargs["payload"]["body"])
+
     def test_updates_header_when_badge_is_missing(self):
         request = self.run_main("Description")
         self.assertEqual(request.call_count, 2)

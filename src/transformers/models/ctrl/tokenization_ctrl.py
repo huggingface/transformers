@@ -122,6 +122,7 @@ class CTRLTokenizer(PreTrainedTokenizer):
     """
 
     vocab_files_names = VOCAB_FILES_NAMES
+    model_input_names = ["input_ids", "token_type_ids", "attention_mask"]
     control_codes = CONTROL_CODES
 
     def __init__(self, vocab_file, merges_file, unk_token="<unk>", **kwargs):
@@ -136,7 +137,7 @@ class CTRLTokenizer(PreTrainedTokenizer):
         self.add_bpe_version_header = True
         super().__init__(
             unk_token=unk_token,
-            token_type_ids_pattern="all_zeros",
+            token_type_ids_pattern="bert_style",
             token_type_ids_include_special_tokens=True,
             special_tokens_pattern="none",
             **kwargs,

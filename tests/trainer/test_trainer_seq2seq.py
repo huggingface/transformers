@@ -20,8 +20,12 @@ from transformers import (
     DataCollatorForSeq2Seq,
     EncoderDecoderModel,
     GenerationConfig,
+    GPT2Config,
+    GPT2LMHeadModel,
     Seq2SeqTrainer,
     Seq2SeqTrainingArguments,
+    T5Config,
+    T5ForConditionalGeneration,
     T5Tokenizer,
 )
 from transformers.testing_utils import (
@@ -42,6 +46,68 @@ if is_torch_available():
 
 
 set_seed(42)
+
+
+@require_torch
+class Seq2SeqTrainerDecoderOnlyTester(TestCasePlus):
+    def setUp(self):
+        super().setUp()
+        model = GPT2LMHeadModel(
+            GPT2Config(n_layer=1, n_head=1, n_embd=8, vocab_size=32, pad_token_id=0, eos_token_id=1)
+        )
+        self.trainer = Seq2SeqTrainer(
+            model=model.to(torch.bfloat16),
+            args=Seq2SeqTrainingArguments(
+                self.get_auto_remove_tmp_dir(),
+                use_cpu=True,
+                predict_with_generate=True,
+                report_to="none",
+                dataloader_pin_memory=False,
+            ),
+        )
+        self.trainer._set_signature_columns_if_needed()
+        self.example = {
+            "input_ids": [4, 5, 6],
+            "attention_mask": [1, 1, 1],
+            "labels": [-100, -100, 6],
+            "generation_input_ids": [0, 14, 15],
+            "generation_attention_mask": [0, 1, 1],
+        }
+
+    def test_explicit_prompt_returns_completion(self):
+        from unittest.mock import patch
+
+        with patch.object(self.trainer.model, "generate", return_value=torch.tensor([[0, 14, 15, 9]])) as generate:
+            with patch.object(self.trainer.model, "forward", wraps=self.trainer.model.forward) as forward:
+                result = self.trainer.predict([self.example])
+
+        self.assertEqual(generate.call_args.kwargs["input_ids"].tolist(), [[0, 14, 15]])
+        self.assertEqual(generate.call_args.kwargs["attention_mask"].tolist(), [[0, 1, 1]])
+        self.assertEqual(set(forward.call_args.kwargs), {"input_ids", "attention_mask", "labels"})
+        self.assertEqual(forward.call_args.kwargs["input_ids"].tolist(), [[4, 5, 6]])
+        self.assertEqual(result.predictions[0, 0], 9)
+        self.assertEqual(result.label_ids[0, :3].tolist(), self.example["labels"])
+
+    def test_loss_only_evaluation_ignores_prompt(self):
+        from unittest.mock import patch
+
+        with patch.object(self.trainer.model, "generate") as generate:
+            with patch.object(self.trainer.model, "forward", wraps=self.trainer.model.forward) as forward:
+                self.trainer.evaluate([self.example])
+
+        generate.assert_not_called()
+        self.assertNotIn("generation_input_ids", forward.call_args.kwargs)
+        self.assertNotIn("generation_attention_mask", forward.call_args.kwargs)
+
+    def test_without_explicit_prompt_keeps_full_sequence(self):
+        from unittest.mock import patch
+
+        example = {k: v for k, v in self.example.items() if not k.startswith("generation_")}
+        with patch.object(self.trainer.model, "generate", return_value=torch.tensor([[4, 5, 6, 9]])) as generate:
+            result = self.trainer.predict([example])
+
+        self.assertEqual(generate.call_args.kwargs["input_ids"].tolist(), [[4, 5, 6]])
+        self.assertEqual(result.predictions[0, :4].tolist(), [4, 5, 6, 9])
 
 
 @require_sentencepiece
@@ -226,3 +292,31 @@ class Seq2seqTrainerTester(TestCasePlus):
                 compute_metrics=lambda x: {"samples": x[0].shape[0]},
             )
         self.assertIn("Fix these issues to train your model", str(exc.exception))
+
+
+@require_torch
+class Seq2SeqTrainerOptimizerClsAndKwargsTest(TestCasePlus):
+    def test_optimizer_cls_and_kwargs_forwarded(self):
+        # Regression test for https://github.com/huggingface/transformers/issues/50383
+        # Seq2SeqTrainer must accept and forward optimizer_cls_and_kwargs like Trainer.
+        config = T5Config(
+            vocab_size=128,
+            d_model=32,
+            d_ff=64,
+            d_kv=8,
+            num_layers=1,
+            num_decoder_layers=1,
+            num_heads=4,
+            decoder_start_token_id=0,
+            eos_token_id=1,
+            pad_token_id=0,
+        )
+        model = T5ForConditionalGeneration(config)
+        args = Seq2SeqTrainingArguments(self.get_auto_remove_tmp_dir(), report_to=[])
+        trainer = Seq2SeqTrainer(
+            model=model, args=args, optimizer_cls_and_kwargs=(torch.optim.SGD, {"lr": 0.01, "momentum": 0.9})
+        )
+        trainer.create_optimizer()
+        self.assertIsInstance(trainer.optimizer, torch.optim.SGD)
+        self.assertEqual(trainer.optimizer.param_groups[0]["lr"], 0.01)
+        self.assertEqual(trainer.optimizer.param_groups[0]["momentum"], 0.9)

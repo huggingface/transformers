@@ -40,6 +40,7 @@ from tests_fetcher import (  # noqa: E402
     diff_is_docstring_only,
     extract_imports,
     get_all_tests,
+    get_auto_mapping_entries,
     get_conftest_tests,
     get_diff,
     get_module_dependencies,
@@ -885,6 +886,35 @@ src/transformers/configuration_utils.py
         assert "tests/models/clip/test_processing_clip.py" in triggered, (
             f"{tok_file} must trigger test_processing_clip.py"
         )
+
+    def test_preprocessor_files_trigger_tests_of_models_using_them_via_auto_mappings(self):
+        """
+        Some model types use another model's preprocessor class only through the auto mappings, e.g.
+        `("lfm3_vl", {"torchvision": "Qwen3VLVideoProcessor"})` in video_processing_auto.py: nothing in lfm3_vl
+        imports it. Changing that class must still trigger the processor tests of these model types.
+        """
+        reverse_map = create_reverse_dependency_map()
+        models_dir = "src/transformers/models"
+
+        # VIDEO_PROCESSOR_MAPPING_NAMES
+        triggered = set(reverse_map[f"{models_dir}/qwen3_vl/video_processing_qwen3_vl.py"])
+        assert "tests/models/lfm3_vl/test_processing_lfm3_vl.py" in triggered
+        # IMAGE_PROCESSOR_MAPPING_NAMES (torchvision and PIL backends)
+        for img_proc_file in [
+            f"{models_dir}/qwen2_vl/image_processing_qwen2_vl.py",
+            f"{models_dir}/qwen2_vl/image_processing_pil_qwen2_vl.py",
+        ]:
+            triggered = set(reverse_map[img_proc_file])
+            assert "tests/models/lfm3_vl/test_processing_lfm3_vl.py" in triggered
+            assert "tests/models/qwen2_5_vl/test_processing_qwen2_5_vl.py" in triggered
+
+        entries = get_auto_mapping_entries()
+        # the `MISSING_*` tables merged at import time are read too
+        assert ("test_video_processing", "lfm3_vl", "Qwen3VLVideoProcessor") in entries
+        # only the class names of `{backend: class name}` values, not the backend keys
+        assert ("test_video_processing", "lfm3_vl", "torchvision") not in entries
+        # `"Name" if is_tokenizers_available() else None` values are read whatever the installed backends
+        assert ("test_tokenization", "aimv2", "CLIPTokenizer") in entries
 
     @unittest.skip("Broken for now TODO @ArthurZucker")
     def test_infer_tests_to_run(self):
