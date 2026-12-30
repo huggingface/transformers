@@ -177,6 +177,7 @@ LOSS_MAPPING = {
     "JevForDecision": JevForDecisionLoss,
     "ForSemanticSegmentation": ForSemanticSegmentationLoss,
     "ForCausalLM": ForCausalLMLoss,
+    "GPT2LMHeadModel": ForCausalLMLoss,
     "ForMaskedLM": ForMaskedLMLoss,
     "ForQuestionAnswering": ForQuestionAnsweringLoss,
     "ForSequenceClassification": ForSequenceClassificationLoss,
