@@ -45,8 +45,8 @@ from transformers import (
     AutoModelForCausalLM,
     AutoProcessor,
     AutoTokenizer,
-    Qwen3MoeConfig,
-    Qwen3MoeForCausalLM,
+    MixtralConfig,
+    MixtralForCausalLM,
     Trainer,
     TrainerState,
     TrainingArguments,
@@ -459,43 +459,38 @@ class TrainerResumeTrainingTest(TestCasePlus, TrainerIntegrationCommon):
             self.check_trainer_state_are_the_same(state, state1)
 
     def test_resume_training_with_weight_conversion(self):
-        config = Qwen3MoeConfig(
-            vocab_size=100,
+        # Mixtral renames the MoE layers and fuses the individual experts in numerical order.
+        config = MixtralConfig(
+            vocab_size=64,
             hidden_size=32,
-            moe_intermediate_size=32,
-            num_hidden_layers=2,
+            intermediate_size=48,
+            num_hidden_layers=1,
             num_attention_heads=4,
-            num_experts=2,
-            num_experts_per_tok=1,
+            num_key_value_heads=2,
+            num_local_experts=12,
         )
-        train_dataset = RepeatDataset(torch.randint(0, 100, (16,)))
+        train_dataset = RepeatDataset(torch.arange(16))
+        tmpdir = self.get_auto_remove_tmp_dir()
+        args = TrainingArguments(tmpdir, max_steps=2, save_steps=1, per_device_train_batch_size=2)
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            kwargs = {"output_dir": tmpdir, "max_steps": 2, "save_steps": 1, "per_device_train_batch_size": 2}
-            trainer = Trainer(
-                model=Qwen3MoeForCausalLM(config), args=TrainingArguments(**kwargs), train_dataset=train_dataset
-            )
-            trainer.train()
-            state_dict = trainer.model.state_dict()
+        trainer = Trainer(MixtralForCausalLM(config), args, train_dataset=train_dataset)
+        trainer.train()
+        checkpoint = os.path.join(tmpdir, "checkpoint-1")
+        best_model = MixtralForCausalLM.from_pretrained(checkpoint, device_map=torch_device)
 
-            checkpoint = os.path.join(tmpdir, "checkpoint-1")
-            for sharded in (False, True):
+        for sharded in (False, True):
+            with self.subTest(sharded=sharded):
                 if sharded:
+                    # Put each expert projection in its own shard.
                     self.convert_to_sharded_checkpoint(checkpoint)
 
-                # Reinitialize trainer
-                trainer = Trainer(
-                    model=Qwen3MoeForCausalLM(config), args=TrainingArguments(**kwargs), train_dataset=train_dataset
-                )
-                trainer.train(resume_from_checkpoint=checkpoint)
-                for name, param in trainer.model.state_dict().items():
-                    torch.testing.assert_close(param.cpu(), state_dict[name].cpu())
+                resumed = Trainer(MixtralForCausalLM(config), args, train_dataset=train_dataset)
+                resumed.train(resume_from_checkpoint=checkpoint)
+                torch.testing.assert_close(resumed.model.state_dict(), trainer.model.state_dict())
 
-                trainer.state.best_model_checkpoint = checkpoint
-                trainer._load_best_model()
-                best_state_dict = Qwen3MoeForCausalLM.from_pretrained(checkpoint, device_map=torch_device).state_dict()
-                for name, param in trainer.model.state_dict().items():
-                    torch.testing.assert_close(param.cpu(), best_state_dict[name].cpu())
+                resumed.state.best_model_checkpoint = checkpoint
+                resumed._load_best_model()
+                torch.testing.assert_close(resumed.model.state_dict(), best_model.state_dict())
 
     @require_torch_up_to_2_accelerators
     def test_resume_training_with_checkpoint(self):

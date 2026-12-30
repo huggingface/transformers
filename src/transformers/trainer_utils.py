@@ -1058,7 +1058,7 @@ def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True):
     """
     This is the same as
     [`torch.nn.Module.load_state_dict`](https://pytorch.org/docs/stable/generated/torch.nn.Module.html?highlight=load_state_dict#torch.nn.Module.load_state_dict)
-    but for a sharded checkpoint.
+    but for a sharded checkpoint. Shards are loaded one at a time unless weight conversion is required.
 
     Args:
         model (`torch.nn.Module`): The model in which to load the checkpoint.
@@ -1074,7 +1074,7 @@ def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True):
             - `missing_keys` is a list of str containing the missing keys
             - `unexpected_keys` is a list of str containing the unexpected keys
     """
-    from .core_model_loading import convert_state_dict
+    from .core_model_loading import WeightConverter, convert_state_dict, get_checkpoint_weight_mapping
     from .modeling_utils import PreTrainedModel
 
     # Load the index
@@ -1102,16 +1102,20 @@ def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True):
         check_torch_load_is_safe()
         loader = partial(torch.load, map_location="cpu", weights_only=True)
 
-    # Due to potential many-weights-to-one conversion patterns, we need the whole state_dict at once
-    state_dict = {}
-    for shard_file in shard_files:
-        state_dict.update(loader(os.path.join(folder, shard_file)))
-    if isinstance(model, PreTrainedModel):
-        state_dict = convert_state_dict(model, state_dict)
-
-    # If strict=True, error before loading any of the state dicts.
-    loaded_keys = state_dict.keys()
+    loaded_keys = index["weight_map"].keys()
     model_keys = model.state_dict().keys()
+    converted_state_dict = None
+    if isinstance(model, PreTrainedModel):
+        weight_mapping = get_checkpoint_weight_mapping(model)
+        # A converter can combine weights from different shards or change shapes without changing names.
+        if loaded_keys - model_keys or any(isinstance(transform, WeightConverter) for transform in weight_mapping):
+            state_dict = {}
+            for shard_file in shard_files:
+                state_dict.update(loader(os.path.join(folder, shard_file)))
+            converted_state_dict = convert_state_dict(model, state_dict, weight_mapping)
+            loaded_keys = converted_state_dict.keys()
+
+    # If strict=True, error before updating the model.
     missing_keys = [key for key in model_keys if key not in loaded_keys]
     unexpected_keys = [key for key in loaded_keys if key not in model_keys]
     if strict and (len(missing_keys) > 0 or len(unexpected_keys) > 0):
@@ -1124,7 +1128,14 @@ def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True):
             error_message += f"\nUnexpected key(s): {str_unexpected_keys}."
         raise RuntimeError(error_message)
 
-    model.load_state_dict(state_dict, strict=False)
+    if converted_state_dict is not None:
+        model.load_state_dict(converted_state_dict, strict=False)
+    else:
+        for shard_file in shard_files:
+            state_dict = loader(os.path.join(folder, shard_file))
+            model.load_state_dict(state_dict, strict=False)
+            del state_dict
+            gc.collect()
 
     # Return the same thing as PyTorch load_state_dict function.
     return torch.nn.modules.module._IncompatibleKeys(missing_keys, unexpected_keys)

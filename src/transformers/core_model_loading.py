@@ -1800,10 +1800,17 @@ def convert_and_load_state_dict_in_model(
     return loading_info, disk_offload_index
 
 
+def get_checkpoint_weight_mapping(model: PreTrainedModel) -> list[WeightTransform]:
+    """Use the transforms applied by `from_pretrained`, or the architecture defaults for a new model."""
+    from .conversion_mapping import get_model_conversion_mapping
+
+    return getattr(model, "_weight_conversions", None) or get_model_conversion_mapping(model)
+
+
 def convert_state_dict(
     model: PreTrainedModel,
     state_dict: dict[str, torch.Tensor],
-    weight_mapping: list[WeightConverter | WeightRenaming] | None = None,
+    weight_mapping: list[WeightTransform] | None = None,
 ) -> dict[str, torch.Tensor]:
     """
     Apply the weight conversions (renamings and merging/splitting operations) to a state dict without loading it
@@ -1811,12 +1818,11 @@ def convert_state_dict(
     comes back in the format `model` holds, ready for `load_state_dict`. Keys the model does not have are kept, so
     `load_state_dict` still reports them as unexpected.
 
+    Consumes `state_dict` so input tensors can be freed as each layer is converted.
     With `weight_mapping=None`, uses the mapping the model was loaded with, or the default one for its architecture.
     """
     if weight_mapping is None:
-        from .conversion_mapping import get_model_conversion_mapping
-
-        weight_mapping = getattr(model, "_weight_conversions", None) or get_model_conversion_mapping(model)
+        weight_mapping = get_checkpoint_weight_mapping(model)
     renamings = [transform for transform in weight_mapping if isinstance(transform, WeightRenaming)]
     converters = [transform for transform in weight_mapping if isinstance(transform, WeightConverter)]
     pattern_to_converter = {pattern: converter for converter in converters for pattern in converter.source_patterns}
@@ -1825,15 +1831,20 @@ def convert_state_dict(
 
     new_state_dict, pending = {}, {}
     # sorted so that the tensors of one converter arrive in a consistent order (matters for MoE experts)
-    for key, tensor in sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0])):
+    for key in sorted(state_dict, key=dot_natural_key):
+        tensor = state_dict.pop(key)
         renamed_key, source_pattern = rename_source_key(
             key, renamings, converters, base_model_prefix=model.base_model_prefix, meta_state_dict=model_state_dict
         )
-        if source_pattern is None or renamed_key not in model_state_dict:
+        if renamed_key not in model_state_dict:
+            # Keep native keys and report unexpected keys under their original names.
+            new_state_dict[key] = tensor
+        elif source_pattern is None:
             new_state_dict[renamed_key] = tensor
         else:
-            converter = pending.setdefault(renamed_key, deepcopy(pattern_to_converter[source_pattern]))
-            converter.add_tensor(renamed_key, key, source_pattern, tensor)
+            if renamed_key not in pending:
+                pending[renamed_key] = deepcopy(pattern_to_converter[source_pattern])
+            pending[renamed_key].add_tensor(renamed_key, key, source_pattern, tensor)
     for renamed_key, converter in pending.items():
         for target_key, value in converter.convert(renamed_key, model=model, config=model.config).items():
             new_state_dict[target_key] = value[0] if isinstance(value, list) else value
