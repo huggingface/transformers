@@ -746,6 +746,11 @@ class ModelLoader:
         # A GPU index, as `device_map` takes it
         self.device = int(device) if device.isdigit() else device
         if tensor_parallel_size > 1:
+            if device != "auto":
+                raise ValueError(
+                    f"`--device {device}` can't be used with `--tensor-parallel-size`: each process takes the GPU of "
+                    "its rank. Choose the GPUs with `CUDA_VISIBLE_DEVICES`."
+                )
             # None: each process loads its shard on its rank's GPU (see `set_tensor_parallel_environment`)
             self.device = None
         self.dtype = self._resolve_dtype(dtype)
@@ -953,12 +958,15 @@ class ModelLoader:
         if self.tensor_parallel_size > 1:
             import torch
 
-            # Each rank takes the CUDA GPU of its index: without CUDA (a Mac, a CPU machine) there are none
-            gpu_count = torch.cuda.device_count()
-            if self.tensor_parallel_size > gpu_count:
+            # Each rank takes the accelerator of its index (CUDA, XPU...), so there must be one per rank. Not checked
+            # on TPU, where a process only sees its own chip.
+            accelerator = torch.accelerator.current_accelerator()
+            device_count = torch.accelerator.device_count()
+            is_tpu = accelerator is not None and accelerator.type == "tpu"
+            if self.tensor_parallel_size > device_count and not is_tpu:
                 raise ValueError(
-                    f"`--tensor-parallel-size {self.tensor_parallel_size}` needs {self.tensor_parallel_size} CUDA "
-                    f"GPUs, but {gpu_count} are visible."
+                    f"`--tensor-parallel-size {self.tensor_parallel_size}` needs {self.tensor_parallel_size} "
+                    f"accelerators (GPUs), but only {device_count} can be used."
                 )
         if self.quantization is not None and self.quantization not in ("bnb-4bit", "bnb-8bit"):
             raise ValueError(
