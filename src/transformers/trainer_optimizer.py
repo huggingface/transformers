@@ -582,7 +582,8 @@ class MuonWithAdamW(torch.optim.Optimizer):
         adamw_param_groups = [group for group in adamw_param_groups if len(group["params"]) > 0]
         if not muon_param_groups:
             raise ValueError(
-                "Muon found no trainable 2-D weight matrices to optimize. Use another optimizer for this model."
+                "Muon found no trainable 2-D weight matrices in the repeated layers (`nn.ModuleList`) of the model. Use "
+                "another optimizer for this model."
             )
         self.muon = torch.optim.Muon(muon_param_groups, **(muon_kwargs or {}))
         self.adamw = torch.optim.AdamW(adamw_param_groups, **(adamw_kwargs or {})) if adamw_param_groups else None
@@ -620,8 +621,8 @@ class _MuonFactory:
     """
     Builds a [`MuonWithAdamW`] optimizer from the model, following the factory contract of `Trainer.create_optimizer`.
 
-    Muon handles trainable 2-D weights in the base model, excluding embeddings. AdamW handles the remaining
-    parameters, including task heads. Both optimizers use the Trainer's default weight decay rule.
+    Muon handles trainable 2-D weights in the repeated layers (`nn.ModuleList`), excluding embeddings. AdamW handles the
+    remaining parameters, including task heads. Both optimizers use the Trainer's default weight decay rule.
     """
 
     def __call__(
@@ -631,29 +632,14 @@ class _MuonFactory:
         muon_kwargs: dict[str, Any] | None = None,
         adamw_kwargs: dict[str, Any] | None = None,
     ) -> MuonWithAdamW:
-        excluded_modules = [module for module in model.modules() if isinstance(module, torch.nn.Embedding)]
-        for getter_name in ("get_input_embeddings", "get_output_embeddings"):
-            getter = getattr(model, getter_name, None)
-            if getter is None:
-                continue
-            try:
-                module = getter()
-            except NotImplementedError:
-                module = None
-            if module is not None:
-                excluded_modules.append(module)
+        # The hidden weights are the ones in the repeated layers. Task heads and projections sit outside of them.
+        layers = [module for module in model.modules() if isinstance(module, nn.ModuleList)]
+        excluded_modules = [module for module in model.modules() if isinstance(module, nn.Embedding)]
+        # Models with several codebooks (e.g. MusicGen) hold their output heads in a `ModuleList` too.
+        if hasattr(model, "get_output_embeddings") and model.get_output_embeddings() is not None:
+            excluded_modules.append(model.get_output_embeddings())
         excluded_ids = {id(param) for module in excluded_modules for param in module.parameters()}
-
-        base_model = getattr(model, "base_model", None)
-        # T5ForQuestionAnswering exposes the encoder, decoder and task head on the model itself.
-        encoder, decoder = getattr(model, "encoder", None), getattr(model, "decoder", None)
-        if base_model is model and isinstance(encoder, nn.Module) and isinstance(decoder, nn.Module):
-            base_modules = (encoder, decoder)
-        elif base_model is model and getattr(model, "input_modalities", None) == ("image",):
-            base_modules = (model.get_encoder(modality="image"),)
-        else:
-            base_modules = (base_model if base_model is not None else model,)
-        muon_ids = {id(p) for module in base_modules for p in module.parameters() if p.ndim == 2} - excluded_ids
+        muon_ids = {id(p) for module in layers for p in module.parameters() if p.ndim == 2} - excluded_ids
 
         decay_names = set(get_parameter_names(model, [nn.LayerNorm], _WEIGHT_DECAY_EXCLUDE_PATTERNS))
         muon_params, adamw_params = [], []

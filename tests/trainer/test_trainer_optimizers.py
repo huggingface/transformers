@@ -32,12 +32,15 @@ from transformers import (
     GPT2LMHeadModel,
     LlamaConfig,
     LlamaForCausalLM,
+    LlamaForSequenceClassification,
     SiglipForImageClassification,
     T5Config,
     T5ForQuestionAnswering,
     T5ForSequenceClassification,
     Trainer,
     TrainingArguments,
+    WhisperConfig,
+    WhisperForAudioClassification,
     is_torch_available,
 )
 from transformers.testing_utils import (
@@ -48,12 +51,13 @@ from transformers.testing_utils import (
     require_galore_torch,
     require_grokadamw,
     require_lomo,
+    require_peft,
     require_schedulefree,
     require_torch,
     require_torch_accelerator,
-    require_torch_greater_or_equal,
     require_torch_bf16,
     require_torch_gpu,
+    require_torch_greater_or_equal,
     require_torch_optimi,
     require_torchao,
 )
@@ -694,6 +698,7 @@ class TrainerOptimizerIntegrationTest(TestCasePlus, TrainerIntegrationCommon):
         trainer.train(resume_from_checkpoint=f"{tmp_dir}/checkpoint-3")
         for name, value in trainer.model.state_dict().items():
             torch.testing.assert_close(value, expected_state[name], msg=name)
+
     # torchao optimizer tests
     # ---------------------------------------------------------------------------
 
@@ -724,6 +729,35 @@ class TrainerOptimizerIntegrationTest(TestCasePlus, TrainerIntegrationCommon):
             optimizer.step()
             for key, value in expected.items():
                 self.assertEqual(getattr(optimizer, key), value, f"{optim} {key}")
+
+    @require_torch_greater_or_equal("2.9")
+    def test_muon_audio_classification_head(self):
+        config = WhisperConfig(
+            d_model=16, encoder_layers=1, encoder_attention_heads=2, encoder_ffn_dim=32, classifier_proj_size=8
+        )
+        model = WhisperForAudioClassification(config)
+        args = TrainingArguments(self.get_auto_remove_tmp_dir(), optim="muon")
+        optimizer = Trainer(model, args).create_optimizer()
+
+        adamw_ids = {id(p) for group in optimizer.adamw.param_groups for p in group["params"]}
+        self.assertIn(id(model.classifier.weight), adamw_ids)
+
+    @require_peft
+    @require_torch_greater_or_equal("2.9")
+    def test_muon_peft_classification_head(self):
+        from peft import LoraConfig, get_peft_model
+
+        config = LlamaConfig(
+            vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2
+        )
+        model = get_peft_model(LlamaForSequenceClassification(config), LoraConfig(task_type="SEQ_CLS"))
+        args = TrainingArguments(self.get_auto_remove_tmp_dir(), optim="muon")
+        optimizer = Trainer(model, args).create_optimizer()
+
+        muon_ids = {id(p) for group in optimizer.muon.param_groups for p in group["params"]}
+        for name, param in model.named_parameters():
+            if param.requires_grad:
+                self.assertEqual(id(param) in muon_ids, "lora_" in name, name)
 
     # ---------------------------------------------------------------------------
     # Misc optimizer tests
@@ -824,12 +858,15 @@ class TrainerOptimizerTest(TestCasePlus):
 
         def make_model():
             torch.manual_seed(0)
-            return nn.Sequential(nn.Embedding(10, 8), nn.Linear(8, 8), nn.LayerNorm(8), nn.Linear(8, 10))
+            config = LlamaConfig(
+                vocab_size=10, hidden_size=8, intermediate_size=16, num_hidden_layers=1, num_attention_heads=2
+            )
+            return LlamaForCausalLM(config)
 
         def train(model, optimizer, steps):
             torch.manual_seed(1)
             for _ in range(steps):
-                model(torch.randint(0, 10, (4, 3))).logsumexp(-1).mean().backward()
+                model(torch.randint(0, 10, (4, 3))).logits.logsumexp(-1).mean().backward()
                 optimizer.step()
                 optimizer.zero_grad()
 
@@ -857,10 +894,10 @@ class TrainerOptimizerTest(TestCasePlus):
         from transformers.trainer_optimizer import _MuonFactory
 
         # Only 2-D weights are trainable (e.g. LoRA adapters): no AdamW optimizer is created
-        model = nn.Sequential(nn.Linear(8, 8, bias=False), nn.Linear(8, 8, bias=False))
+        model = nn.ModuleList([nn.Linear(8, 8, bias=False)])
         optimizer = _MuonFactory()(model, muon_kwargs={"lr": 1e-2})
         self.assertIsNone(optimizer.adamw)
-        model(torch.randn(2, 8)).sum().backward()
+        model[0](torch.randn(2, 8)).sum().backward()
         optimizer.step()
 
         # Nothing for Muon to optimize
