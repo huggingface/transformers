@@ -56,12 +56,12 @@ def packed_select_indexer_tokens(
 
 
 def supports_packed_inference_indexer_keys(func: Callable[P, R]) -> Callable[P, R]:
-    """Decorator for `prepare_indexer_keys`. In eval mode, if `cu_seq_lens_q` is in the kwargs, the call is re-routed
+    """Decorator for `prepare_indexer_keys`. In eval mode, if `cu_seq_lens_k` is in the kwargs, the call is re-routed
     to `packed_prepare_indexer_keys`. Otherwise, the decorated function is called as is."""
-    return supports_packed_inference(packed_prepare_indexer_keys)(func)
+    return supports_packed_inference(packed_prepare_indexer_keys, keyword="cu_seq_lens_k")(func)
 
 
 def supports_packed_inference_indexer_tokens(func: Callable[P, R]) -> Callable[P, R]:
-    """Decorator for `select_indexer_tokens`. In eval mode, if `cu_seq_lens_q` is in the kwargs, the call is re-routed
+    """Decorator for `select_indexer_tokens`. In eval mode, if `cu_seq_lens_k` is in the kwargs, the call is re-routed
     to `packed_select_indexer_tokens`. Otherwise, the decorated function is called as is."""
-    return supports_packed_inference(packed_select_indexer_tokens)(func)
+    return supports_packed_inference(packed_select_indexer_tokens, keyword="cu_seq_lens_k")(func)
