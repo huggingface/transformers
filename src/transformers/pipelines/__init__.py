@@ -335,13 +335,8 @@ SUPPORTED_TASKS = {
     },
     "any-to-any": {
         "impl": "transformers.pipelines.any_to_any.AnyToAnyPipeline",
-        "tf": (),
         "pt": (AutoModelForMultimodalLM,) if is_torch_available() else (),
-        "default": {
-            "model": {
-                "pt": ("google/gemma-3n-E4B-it", "c1221e9"),
-            }
-        },
+        "default": {"model": ("google/gemma-3n-E4B-it", "c1221e9")},
         "type": "multimodal",
     },
 }
@@ -1129,10 +1124,14 @@ def pipeline(
     # Load the correct model if possible
     if isinstance(model, str):
         model_classes = targeted_task["pt"]
-        # A decision model reading the checkpoint, which builds its config from the files of the checkpoint itself
+        # A decision model reading the checkpoint, which builds its config from the files of the checkpoint itself,
+        # unless the repo's own `decision` pipeline of `custom_pipelines` is the one used
         if task == "decision" and type(config) in MODEL_FOR_DECISION_MAPPING:
-            model_classes = (MODEL_FOR_DECISION_MAPPING[type(config)],)
-            hub_kwargs.pop("code_revision", None)  # for remote code, which only the auto classes read
+            from .decision import DecisionPipeline
+
+            if task not in custom_tasks or issubclass(pipeline_class, DecisionPipeline):
+                model_classes = (MODEL_FOR_DECISION_MAPPING[type(config)],)
+                hub_kwargs.pop("code_revision", None)  # for remote code, which only the auto classes read
         model = load_model(
             adapter_path if adapter_path is not None else model,
             model_classes=model_classes,

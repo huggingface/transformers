@@ -73,6 +73,10 @@ class DtensorShardOperation:
     | TP + FSDP, same tensor dim (fused/interleaved TP) | [_StridedShard(d, sf=tp_size), Shard(d)]     |
     | TP + FSDP, different dims                         | [Shard(d1), Shard(d2)]                       |
 
+    There is an additional case when we have to force non-empty chunks. This will transform any Shard(n) placements
+    into a [Shard(n), Replicate()].
+    This is intended to solved cases where you have 6 key value heads and 8 process -> 2 process shard(n) replicated 4 times.
+
     Loading (this class)
     --------------------
     During from_pretrained, each rank looks up every tensor key, but does not load the weight bytes yet (safetensors get_slice).
@@ -148,7 +152,6 @@ class DtensorShardOperation:
                         intervals = self._compute_contiguous_slice(intervals, rank, world_size)
                 intervals_by_dim[dim_idx] = intervals
 
-            # finally fetch from the disk only the slices
             # finally fetch from the disk only the slices
             if has_strided_shard:
                 # Multi-interval dim: read each piece separately, then concatenate.
@@ -341,10 +344,66 @@ def _dtensor_from_local_like(local_tensor: torch.Tensor, ref: DTensor) -> DTenso
     )
 
 
+def shard_state_dict_for_load(state_dict: dict[str, torch.Tensor], model) -> dict[str, torch.Tensor]:
+    """Split full checkpoint tensors back over the mesh the model's parameters live on.
+
+    A checkpoint holds whole tensors, while a model sharded at load time holds a shard of each one, so
+    loading the file as it stands fails on every sharded parameter's shape. Tensors whose target is
+    not a DTensor are left untouched.
+    """
+    targets = dict(model.named_parameters(remove_duplicate=False))
+    targets.update(model.named_buffers(remove_duplicate=False))
+    sharded = {}
+    for key, tensor in state_dict.items():
+        target = targets.get(key)
+        if (
+            isinstance(tensor, torch.Tensor)
+            and isinstance(target, torch.Tensor)
+            and isinstance(target.data, DTensor)
+            and not isinstance(tensor, DTensor)
+            and tensor.shape == target.shape
+        ):
+            local = DtensorShardOperation(target.data).shard_tensor(
+                tensor, device=target.data.device, dtype=target.data.dtype
+            )
+            tensor = _dtensor_from_local_like(local, target.data)
+        sharded[key] = tensor
+    return sharded
+
+
+def optimizer_state_matches_layout(optimizer, state_dict: dict) -> bool:
+    """Whether the tensors a saved optimizer state keeps for each parameter (Adam moments, a momentum buffer,
+    Adafactor's row and column statistics...) are sharded like that parameter. They are not when the checkpoint
+    comes from a different `DistributedConfig`."""
+    params = [param.data for group in optimizer.param_groups for param in group["params"]]
+    for index, param_state in state_dict["state"].items():
+        param = params[index]
+        for value in param_state.values():
+            if not isinstance(value, torch.Tensor):
+                continue
+            if isinstance(value, DTensor) and isinstance(param, DTensor):
+                same_mesh = (
+                    value.device_mesh.mesh_dim_names == param.device_mesh.mesh_dim_names
+                    and value.device_mesh.shape == param.device_mesh.shape
+                )
+                if not same_mesh:
+                    return False
+                # Placements only compare between tensors of the same shape.
+                if value.shape == param.shape and value.placements != param.placements:
+                    return False
+            elif isinstance(value, DTensor):
+                return False
+            elif isinstance(param, DTensor) and value.shape == param.shape:
+                return False
+    return True
+
+
 def _tied_params_are_equal(source: torch.Tensor, target: torch.Tensor) -> bool:
     """`torch.equal`, but two DTensors sharded alike agree across ranks with a SUM all-reduce: DTensor's own `equal`
     uses a MIN all-reduce, which some backends (e.g. TPU) cannot lower."""
     if source.shape != target.shape:
+        return False
+    if is_torch_distributed_available() and isinstance(source, DTensor) != isinstance(target, DTensor):
         return False
     if (
         not is_torch_distributed_available()

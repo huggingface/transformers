@@ -33,6 +33,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_lo
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
 from ...utils.deprecation import deprecate_kwarg
+from ...utils.generic import no_inherit_decorator
 from ...utils.output_capturing import OutputRecorder
 from ..deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3ForCausalLM,
@@ -41,7 +42,8 @@ from ..deepseek_v3.modeling_deepseek_v3 import (
 )
 from ..deepseek_v4.modeling_deepseek_v4 import DeepseekV4Experts
 from ..deepseek_v32.modeling_deepseek_v32 import DeepseekV32DecoderLayer
-from ..olmo3.modeling_olmo3 import Olmo3RMSNorm, Olmo3RotaryEmbedding, apply_rotary_pos_emb
+from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
+from ..olmo3.modeling_olmo3 import Olmo3RotaryEmbedding, apply_rotary_pos_emb
 from ..qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
 from ..qwen3_moe.modeling_qwen3_moe import (
     Qwen3MoeAttention,
@@ -158,7 +160,7 @@ def depth_scaled_residual_add(
     return hidden_states * hidden_states_scale + residual * residual_scale
 
 
-class BeamRMSNorm(Olmo3RMSNorm):
+class BeamRMSNorm(Olmo2RMSNorm):
     pass
 
 
@@ -171,6 +173,7 @@ def compute_attention_scaling(position_ids: torch.LongTensor) -> torch.Tensor:
     return torch.exp(0.1 * torch.log1p((position_ids.float() + 1) / 2048))[:, None, :, None]
 
 
+@no_inherit_decorator
 class BeamAttention(Qwen3MoeAttention):
     def __init__(self, config: BeamConfig, layer_idx: int):
         super().__init__(config, layer_idx)

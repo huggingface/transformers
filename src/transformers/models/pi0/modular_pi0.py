@@ -394,7 +394,7 @@ class PI0PreTrainedModel(PreTrainedModel):
     config: PI0Config
     base_model_prefix = "model"
     main_input_name = "state"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
@@ -442,7 +442,7 @@ class PI0Model(PI0PreTrainedModel):
 
         inputs_embeds = self.vlm.get_input_embeddings()(input_ids.masked_fill(special_image_mask, 0))
         image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
-        return torch.where(special_image_mask[..., None], image_embeds, inputs_embeds)
+        return torch.where(special_image_mask[..., None].to(inputs_embeds.device), image_embeds, inputs_embeds)
 
     @can_return_tuple
     @auto_docstring

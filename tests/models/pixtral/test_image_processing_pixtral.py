@@ -99,6 +99,18 @@ class PixtralImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             padded_images = image_processing(image_inputs, do_pad=True).pixel_values
             self.assertEqual(padded_images.shape[-2:], (24, 24))
 
+    def test_null_do_pad_in_config_pads(self):
+        for image_processing_class in self.image_processing_classes.values():
+            image_processing = image_processing_class.from_dict({**self.image_processor_dict, "do_pad": None})
+            image_inputs = [
+                np.zeros((30, 60, 3), dtype=np.uint8),
+                np.zeros((60, 30, 3), dtype=np.uint8),
+            ]
+
+            encoded_images = image_processing(image_inputs, return_tensors="pt").pixel_values
+
+            self.assertEqual(tuple(encoded_images.shape), (2, 3, 24, 24))
+
     def test_rescale_and_normalize_does_not_modify_input(self):
         image_processor = self.image_processing_classes["torchvision"](**self.image_processor_dict)
         image = torch.rand(3, 8, 8)

@@ -53,10 +53,10 @@ from ...utils import (
 )
 from ...utils.generic import ModelOutput, TransformersKwargs, can_return_tuple
 from ..clip.modeling_clip import CLIPMLP
+from ..conditional_detr.image_processing_conditional_detr import ConditionalDetrImageProcessor
 from ..convnext.modeling_convnext import ConvNextLayer, ConvNextLayerNorm
 from ..detr.image_processing_detr import (
     SUPPORTED_ANNOTATION_FORMATS,
-    DetrImageProcessor,
     convert_segmentation_to_rle,
     prepare_coco_detection_annotation,
 )
@@ -84,7 +84,7 @@ from ..lw_detr.modeling_lw_detr import (
 logger = logging.get_logger(__name__)
 
 
-class RfDetrImageProcessor(DetrImageProcessor):
+class RfDetrImageProcessor(ConditionalDetrImageProcessor):
     def _preprocess(
         self,
         images: list["torch.Tensor"],
@@ -238,6 +238,22 @@ class RfDetrImageProcessor(DetrImageProcessor):
         target_sizes: TensorType | list[tuple] | None = None,
         top_k: int | None = None,
     ):
+        """
+        Converts the raw output of [`RfDetrForObjectDetection`] into final bounding boxes in (top_left_x, top_left_y,
+        bottom_right_x, bottom_right_y) format. Only supports PyTorch.
+
+        Args:
+            outputs ([`RfDetrObjectDetectionOutput`]):
+                Raw outputs of the model.
+            threshold (`float`, *optional*):
+                Score threshold to keep object detection predictions.
+            target_sizes (`torch.Tensor` or `list[tuple[int, int]]`, *optional*):
+                Tensor of shape `(batch_size, 2)` or list of tuples (`tuple[int, int]`) containing the target size
+                `(height, width)` of each image in the batch. If unset, predictions will not be resized.
+        Returns:
+            `list[Dict]`: A list of dictionaries, each dictionary containing the scores, labels and boxes for an image
+            in the batch as predicted by the model.
+        """
         out_logits, out_bbox = outputs.logits, outputs.pred_boxes
         if target_sizes is not None:
             if len(out_logits) != len(target_sizes):

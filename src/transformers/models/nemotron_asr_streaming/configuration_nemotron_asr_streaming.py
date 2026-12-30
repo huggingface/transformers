@@ -44,6 +44,8 @@ class NemotronAsrStreamingEncoderConfig(PreTrainedConfig):
         The kernel size of the subsampling convolution layers.
     subsampling_conv_stride (`int`, *optional*, defaults to 2):
         The stride of the subsampling convolution layers.
+    subsampler_hidden_act (`str`, *optional*, defaults to `"relu"`):
+        Activation function of the subsampling convolution layers.
     dropout_positions (`float`, *optional*, defaults to 0.0):
         The dropout ratio for the positions in the input sequence.
     scale_input (`bool`, *optional*, defaults to `True`):
@@ -78,6 +80,7 @@ class NemotronAsrStreamingEncoderConfig(PreTrainedConfig):
     num_attention_heads: int = 8
     intermediate_size: int = 4096
     hidden_act: str = "silu"
+    subsampler_hidden_act: str = "relu"
     attention_bias: bool = True
     convolution_bias: bool = True
     conv_kernel_size: int = 9

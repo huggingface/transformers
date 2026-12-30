@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -52,7 +53,7 @@ class GlmModelTester(CausalLMModelTester):
 
 
 @require_torch
-class GlmModelTest(CausalLMModelTest, unittest.TestCase):
+class GlmModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = GlmModelTester
 
 

@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -49,7 +50,7 @@ class Glm4MoeLiteModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Glm4MoeModelTest(CausalLMModelTest, unittest.TestCase):
+class Glm4MoeModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Glm4MoeLiteModelTester
     model_split_percents = [0.5, 0.7, 0.8]
 

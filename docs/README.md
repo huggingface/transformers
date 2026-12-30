@@ -16,7 +16,7 @@ limitations under the License.
 
 # Writing docs
 
-The Transformers docs live under `docs/source/<lang>/` and are built with [doc-builder](https://github.com/huggingface/doc-builder).
+The Transformers docs live under `docs/source/en/` and are built with [doc-builder](https://github.com/huggingface/doc-builder). Only the English docs are written by hand. The other languages are machine-translated from them (see [TRANSLATING.md](./TRANSLATING.md)).
 
 > [!TIP]
 > You usually don't need to build the docs locally. When you open a PR that touches files under `docs/`, a bot builds a preview and posts the link as a comment on the PR.
@@ -52,14 +52,14 @@ Don't commit the built output. Only changes under `docs/source/` are reviewed.
 
 ## Adding a new file to the docs
 
-Pages live in `docs/source/<lang>/` as Markdown (`.md`) files. The sidebar navigation lives in [_toctree.yml](https://github.com/huggingface/transformers/blob/main/docs/source/en/_toctree.yml), and a new page only shows up in the sidebar after you add it there.
+Pages live in `docs/source/en/` as Markdown (`.md`) files. The sidebar navigation lives in [_toctree.yml](https://github.com/huggingface/transformers/blob/main/docs/source/en/_toctree.yml), and a new page only shows up in the sidebar after you add it there.
 
-1. Create the Markdown file under `docs/source/en/` (or the appropriate language directory). Match the file naming and license header of an existing page. Copying a similar page is the fastest way to start.
+1. Create the Markdown file under `docs/source/en/`. Match the file naming and license header of an existing page. Copying a similar page is the fastest way to start.
 2. Add an entry to `docs/source/en/_toctree.yml` that points to the filename without the `.md` extension.
 
 Each entry has two fields:
 
-- `local`: the file path relative to `docs/source/<lang>/`, without the extension.
+- `local`: the file path relative to `docs/source/en/`, without the extension.
 - `title`: the human-readable label that appears in the sidebar.
 
 For a page nested inside a subsection, add it to the inner `sections` list:

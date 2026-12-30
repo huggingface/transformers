@@ -17,7 +17,6 @@ import unittest
 from tempfile import TemporaryDirectory
 
 import numpy as np
-import pytest
 
 from transformers.image_utils import load_image
 from transformers.testing_utils import (
@@ -67,6 +66,10 @@ class Kosmos2_5ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def test_subprocessor_defaults_1_images(self):
         pass
 
+    @unittest.skip("Kosmos2_5Processor requires images and can't be called with text only")
+    def test_processor_single_text_same_as_batched(self):
+        pass
+
     def test_image_procesor_load_save_reload(self):
         # make sure load from Hub repo. -> save -> reload locally work
         image_processor = Kosmos2_5ImageProcessor.from_pretrained(self.tmpdirname)
@@ -80,33 +83,6 @@ class Kosmos2_5ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         processor = AutoProcessor.from_pretrained(self.tmpdirname)
         tokenizer = AutoTokenizer.from_pretrained(self.tmpdirname)
         self.assertEqual(processor.tokenizer.__class__, tokenizer.__class__)
-
-    @require_torch
-    def test_model_input_names(self):
-        image_processor = self.get_component("image_processor")
-        tokenizer = self.get_component("tokenizer")
-
-        processor = Kosmos2_5Processor(tokenizer=tokenizer, image_processor=image_processor)
-
-        input_str = "This is a test"
-        image_input = self.prepare_images_inputs()
-
-        # both image and text
-        inputs = processor(text=input_str, images=image_input)
-        self.assertListEqual(
-            list(inputs.keys()),
-            [
-                "flattened_patches",
-                "attention_mask",
-                "width",
-                "height",
-                "input_ids",
-                "image_embeds_position_mask",
-            ],
-        )
-        # test if it raises when no input is passed
-        with pytest.raises(ValueError):
-            processor()
 
     # Rewrite as KOSMOS-2.5 processor applies custom normalization and we can't check `out.mean()`
     def _check_modality_outputs(self, inputs: dict, modality: str):

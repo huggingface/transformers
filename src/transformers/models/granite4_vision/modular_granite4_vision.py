@@ -35,7 +35,8 @@ from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import select_hidden_states
 from ..auto import AutoConfig, AutoModel
 from ..granite.configuration_granite import GraniteConfig
-from ..granite.modeling_granite import GraniteAttention, GraniteDecoderLayer, GraniteModel, GraniteRotaryEmbedding
+from ..granite.modeling_granite import GraniteAttention, GraniteDecoderLayer, GraniteModel
+from ..llama.modeling_llama import LlamaRotaryEmbedding
 from ..llava_next.configuration_llava_next import LlavaNextConfig
 from ..llava_next.modeling_llava_next import (
     LlavaNextCausalLMOutputWithPast,
@@ -343,7 +344,7 @@ class Granite4VisionWindowQFormerDownsampler(nn.Module):
 # ── Model ───────────────────────────────────────────────────────────────────
 
 
-class Granite4VisionTextRotaryEmbedding(GraniteRotaryEmbedding):
+class Granite4VisionTextRotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 
@@ -770,11 +771,13 @@ class Granite4VisionForConditionalGeneration(LlavaNextForConditionalGeneration):
         # override -> model has only deepstack features with no pooler output
 
         def repeat_tensor_or_list(inputs: list | torch.Tensor, repeat_times: int):
+            # Each expanded text sample needs the whole image group: [A, B] -> [A, B, A, B].
+            # Interleaving individual images would give [A, A, B, B] and break the placeholder order.
             if isinstance(inputs, torch.Tensor):
-                return inputs.repeat_interleave(repeat_times, dim=0)
+                return inputs.repeat((repeat_times,) + (1,) * (inputs.ndim - 1))
             else:
                 # List of `bs` length where each entry is a tensor (seqlen, dim) is also repeat interleaved
-                return [beam_entry for entry in inputs for beam_entry in [entry] * repeat_times]
+                return list(inputs) * repeat_times
 
         image_outputs = mm_encoder_output.get("image")
         if image_outputs is None or getattr(image_outputs, "deepstack_features", None) is None:
