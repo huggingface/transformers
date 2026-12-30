@@ -53,7 +53,7 @@ class Serve:
             bool,
             typer.Option(help="Enable continuous batching with paged attention. Configure with --cb-* flags."),
         ] = False,
-        tensor_parallel_size: Annotated[
+        tp_size: Annotated[
             int,
             typer.Option(min=1, help="GPUs to split each model over (tensor parallelism), with a process on each."),
         ] = 1,
@@ -191,7 +191,7 @@ class Serve:
             attn_implementation=attn_implementation,
             quantization=quantization,
             continuous_batching=continuous_batching,
-            tensor_parallel_size=tensor_parallel_size,
+            tensor_parallel_size=tp_size,
         )
 
         self.chat_template_kwargs = self.parse_chat_template_kwargs(chat_template_kwargs, reasoning)

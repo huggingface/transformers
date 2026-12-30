@@ -2339,10 +2339,10 @@ transformers serve Qwen/Qwen2.5-0.5B-Instruct --continuous-batching --api-server
 
 ## Tensor parallelism
 
-`--tensor-parallel-size` splits each model over that many GPUs with [tensor parallelism](../tensor_parallelism), one process per GPU. The processes use the first GPUs that are visible: choose them with `CUDA_VISIBLE_DEVICES`, not with `--device`. If one of them stops, the server stops.
+`--tp-size` splits each model over that many GPUs with [tensor parallelism](../tensor_parallelism), one process per GPU. The processes use the first GPUs that are visible: choose them with `CUDA_VISIBLE_DEVICES`, not with `--device`. If one of them stops, the server stops.
 
 ```sh
-transformers serve Qwen/Qwen3-8B --continuous-batching --tensor-parallel-size 2
+transformers serve Qwen/Qwen3-8B --continuous-batching --tp-size 2
 ```
 
 With `--continuous-batching`, a request's `seed` is ignored with tensor parallelism: set `--default-seed` on the server instead.

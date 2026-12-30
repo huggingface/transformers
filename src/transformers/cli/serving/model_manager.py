@@ -748,7 +748,7 @@ class ModelLoader:
         if tensor_parallel_size > 1:
             if device != "auto":
                 raise ValueError(
-                    f"`--device {device}` can't be used with `--tensor-parallel-size`: each process takes the GPU of "
+                    f"`--device {device}` can't be used with `--tp-size`: each process takes the GPU of "
                     "its rank. Choose the GPUs with `CUDA_VISIBLE_DEVICES`."
                 )
             # None: each process loads its shard on its rank's GPU (see `set_tensor_parallel_environment`)
@@ -965,7 +965,7 @@ class ModelLoader:
             is_tpu = accelerator is not None and accelerator.type == "tpu"
             if self.tensor_parallel_size > device_count and not is_tpu:
                 raise ValueError(
-                    f"`--tensor-parallel-size {self.tensor_parallel_size}` needs {self.tensor_parallel_size} "
+                    f"`--tp-size {self.tensor_parallel_size}` needs {self.tensor_parallel_size} "
                     f"accelerators (GPUs), but only {device_count} can be used."
                 )
         if self.quantization is not None and self.quantization not in ("bnb-4bit", "bnb-8bit"):
