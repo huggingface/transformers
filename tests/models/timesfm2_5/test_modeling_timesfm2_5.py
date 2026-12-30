@@ -116,19 +116,10 @@ class TimesFm2_5ModelTest(ModelTesterMixin, unittest.TestCase):
         self.config_tester = ConfigTester(self, config_class=TimesFm2_5Config)
 
     def test_create_and_run_model(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        model = TimesFm2_5ModelForPrediction(config)
-        model.to(torch_device)
-        model.eval()
-        results = model(**inputs_dict)
-        assert results.mean_predictions is not None
-
-    def test_loss_uses_quantile_channels_from_one(self):
-        # Channel 0 is the point head (MSE); channels 1..N-1 follow `config.quantiles` in order (#50612).
         config = self.model_tester.get_config()
         model = TimesFm2_5ModelForPrediction(config).to(torch_device).eval()
-        # A standardized full-length context makes `_revin` the identity, so the loss can be rebuilt
-        # from `full_predictions`.
+        # A standardized full-length context makes `_revin` the identity, so the loss can be rebuilt from
+        # `full_predictions`: MSE on the point head (channel 0), quantile loss on channels 1..N-1 (#50612).
         past_values = torch.randn(2, config.context_length, device=torch_device)
         past_values = (past_values - past_values.mean(-1, keepdim=True)) / past_values.std(-1, keepdim=True)
         future_values = torch.randn(2, config.horizon_length, device=torch_device)
