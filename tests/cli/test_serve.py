@@ -692,40 +692,6 @@ class TestBuildGenerationConfig(unittest.TestCase):
         self.assertEqual(settings["temperature"], 0.7)
         self.assertNotIn("top_k", settings)
 
-    @require_torch
-    def test_request_keeps_its_seed(self):
-        """`generate` reads the seed without removing it: with tensor parallelism, the same request may still be on
-        its way to the model's other ranks, which must sample the same tokens."""
-        import torch
-
-        generation_kwargs = {"seed": 7, "max_new_tokens": 4}
-        model = MagicMock(device="cpu")
-        results = queue.Queue()
-        runner = GenerateRunner(model, None, lambda ids, tokens, finished: results.put(finished))
-        runner.generate(1, {"input_ids": torch.tensor([[1, 2]])}, generation_kwargs, stream=False)
-        results.get(timeout=10)
-        self.assertEqual(generation_kwargs["seed"], 7)
-        self.assertNotIn("seed", model.generate.call_args.kwargs)
-
-    @require_torch
-    def test_tensor_parallel_ranks_stop_a_cancelled_request_together(self):
-        """With tensor parallelism, every rank asks rank 0 at each token whether the request is cancelled, so that
-        they all stop at the same one."""
-        import torch
-
-        model = MagicMock(device="cpu")
-        results = queue.Queue()
-        with patch("torch.distributed.is_initialized", return_value=True):
-            runner = GenerateRunner(model, None, lambda ids, tokens, finished: results.put(finished))
-        runner.generate(1, {"input_ids": torch.tensor([[1, 2]])}, {"max_new_tokens": 4}, stream=True)
-        results.get(timeout=10)
-        (stop_if_cancelled,) = model.generate.call_args.kwargs["stopping_criteria"]
-        runner.cancelled_request_ids.add(1)
-        with patch("torch.distributed.broadcast") as broadcast:
-            stopped = stop_if_cancelled(torch.tensor([[1, 2]]), None)
-        self.assertTrue(stopped.all())
-        self.assertEqual(broadcast.call_args.kwargs, {"src": 0})
-
 
 @require_serve
 class TestValidation(unittest.TestCase):
@@ -889,8 +855,12 @@ class TestModelLoader(unittest.TestCase):
             self.assertIsNone(resolve(None, "mps", continuous_batching=False))
             self.assertEqual(resolve("sdpa", "mps", continuous_batching=True), "sdpa")
 
-    @require_torch
-    def test_tensor_parallel_needs_an_accelerator_per_rank(self):
+
+@require_torch
+class TestTensorParallel(unittest.TestCase):
+    """Tensor parallelism without a server: what the loader refuses, and what keeps the ranks in step."""
+
+    def test_needs_an_accelerator_per_rank(self):
         import torch
 
         with (
@@ -903,29 +873,62 @@ class TestModelLoader(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "--device cuda:1"):
                 ModelLoader(device="cuda:1", tensor_parallel_size=2)
 
+    def test_request_keeps_its_seed(self):
+        """`generate` reads the seed without removing it: with tensor parallelism, the same request may still be on
+        its way to the model's other ranks, which must sample the same tokens."""
+        import torch
+
+        generation_kwargs = {"seed": 7, "max_new_tokens": 4}
+        model = MagicMock(device="cpu")
+        results = queue.Queue()
+        runner = GenerateRunner(model, None, lambda ids, tokens, finished: results.put(finished))
+        runner.generate(1, {"input_ids": torch.tensor([[1, 2]])}, generation_kwargs, stream=False)
+        results.get(timeout=10)
+        self.assertEqual(generation_kwargs["seed"], 7)
+        self.assertNotIn("seed", model.generate.call_args.kwargs)
+
+    def test_ranks_stop_a_cancelled_request_together(self):
+        """With tensor parallelism, every rank asks rank 0 at each token whether the request is cancelled, so that
+        they all stop at the same one."""
+        import torch
+
+        model = MagicMock(device="cpu")
+        results = queue.Queue()
+        with patch("torch.distributed.is_initialized", return_value=True):
+            runner = GenerateRunner(model, None, lambda ids, tokens, finished: results.put(finished))
+        runner.generate(1, {"input_ids": torch.tensor([[1, 2]])}, {"max_new_tokens": 4}, stream=True)
+        results.get(timeout=10)
+        (stop_if_cancelled,) = model.generate.call_args.kwargs["stopping_criteria"]
+        runner.cancelled_request_ids.add(1)
+        with patch("torch.distributed.broadcast") as broadcast:
+            stopped = stop_if_cancelled(torch.tensor([[1, 2]]), None)
+        self.assertTrue(stopped.all())
+        self.assertEqual(broadcast.call_args.kwargs, {"src": 0})
+
 
 @slow
 @require_serve
 @require_torch_multi_accelerator
-class TestTensorParallel(unittest.TestCase):
-    """A model split over two accelerators, a process on each. Each test starts a server of its own."""
+class TestTensorParallelServer(unittest.TestCase):
+    """A server with the model split over two accelerators, a process on each. Each test starts its own."""
 
     MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 
     @parameterized.expand([("generate", False), ("continuous_batching", True)])
-    def test_answers(self, _, continuous_batching):
+    def test_endpoints(self, _, continuous_batching):
         server, port = _start_serve(force_model=self.MODEL, tp_size=2, continuous_batching=continuous_batching)
         self.addCleanup(_stop_serve, server)
-        body = {
-            "model": self.MODEL,
-            "messages": [{"role": "user", "content": "What is 2+2? Reply with the number only."}],
-            "max_tokens": 8,
-            "temperature": 0,
-        }
-        response = httpx.post(f"http://localhost:{port}/v1/chat/completions", json=body, timeout=120)
-        self.assertEqual(response.status_code, 200, response.text)
-        # The ranks sum their halves of each layer: an answer that makes sense means they ran the same request
-        self.assertIn("4", response.json()["choices"][0]["message"]["content"])
+        client = OpenAI(base_url=f"http://localhost:{port}/v1", api_key="unused")
+        question = "What is 2+2? Reply with the number only."
+        # The ranks sum their halves of each layer: answers that make sense mean they ran the same requests
+        chat = client.chat.completions.create(
+            model=self.MODEL, messages=[{"role": "user", "content": question}], max_tokens=8, temperature=0
+        )
+        self.assertIn("4", chat.choices[0].message.content)
+        response = client.responses.create(model=self.MODEL, input=question, max_output_tokens=8, temperature=0)
+        self.assertIn("4", response.output_text)
+        completion = client.completions.create(model=self.MODEL, prompt="2+2=", max_tokens=4, temperature=0)
+        self.assertIn("4", completion.choices[0].text)
 
 
 @slow
