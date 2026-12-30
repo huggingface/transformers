@@ -816,20 +816,35 @@ class Wav2Vec2ConformerAdapter(nn.Module):
         self.layers = nn.ModuleList(Wav2Vec2ConformerAdapterLayer(config) for _ in range(config.num_adapter_layers))
         self.layerdrop = config.layerdrop
 
-    def forward(self, hidden_states):
+    def forward(self, hidden_states, attention_mask=None):
         # down project hidden_states if necessary
         if self.proj is not None and self.proj_layer_norm is not None:
             hidden_states = self.proj(hidden_states)
             hidden_states = self.proj_layer_norm(hidden_states)
 
         hidden_states = hidden_states.transpose(1, 2)
+        input_lengths = attention_mask.cumsum(dim=-1)[:, -1].to(torch.long) if attention_mask is not None else None
 
         for layer in self.layers:
             layerdrop_prob = np.random.random()
             if not self.training or (layerdrop_prob > self.layerdrop):
                 hidden_states = layer(hidden_states)
+                if input_lengths is not None:
+                    conv = layer.conv
+                    output_lengths = (
+                        torch.div(
+                            input_lengths + 2 * conv.padding[0] - conv.kernel_size[0],
+                            conv.stride[0],
+                            rounding_mode="floor",
+                        )
+                        + 1
+                    )
+                    input_lengths = torch.where(input_lengths > 0, output_lengths.clamp_min(0), 0)
 
         hidden_states = hidden_states.transpose(1, 2)
+        if input_lengths is not None:
+            frames = torch.arange(hidden_states.shape[1], device=hidden_states.device)
+            return hidden_states, frames.unsqueeze(0) < input_lengths.unsqueeze(1)
         return hidden_states
 
 
@@ -1165,7 +1180,12 @@ class Wav2Vec2ConformerModel(Wav2Vec2ConformerPreTrainedModel):
         extract_features = self.feature_extractor(input_values)
         extract_features = extract_features.transpose(1, 2)
 
+        output_mask = None
         if attention_mask is not None:
+            non_padded_lengths = attention_mask.cumsum(dim=-1)[:, -1]
+            valid_frames = self._get_feat_extract_output_lengths(non_padded_lengths, add_adapter=False).to(torch.long)
+            frames = torch.arange(extract_features.shape[1], device=attention_mask.device)
+            output_mask = frames.unsqueeze(0) < valid_frames.unsqueeze(1)
             # compute reduced attention_mask corresponding to feature vectors
             attention_mask = self._get_feature_vector_attention_mask(
                 extract_features.shape[1], attention_mask, add_adapter=False
@@ -1185,11 +1205,15 @@ class Wav2Vec2ConformerModel(Wav2Vec2ConformerPreTrainedModel):
         hidden_states = encoder_outputs.last_hidden_state
 
         if self.adapter is not None:
-            hidden_states = self.adapter(hidden_states)
+            if output_mask is not None:
+                hidden_states, output_mask = self.adapter(hidden_states, attention_mask=output_mask)
+            else:
+                hidden_states = self.adapter(hidden_states)
 
         return Wav2Vec2ConformerBaseModelOutput(
             last_hidden_state=hidden_states,
             extract_features=extract_features,
+            attention_mask=output_mask,
         )
 
 

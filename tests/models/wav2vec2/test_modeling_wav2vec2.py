@@ -17,6 +17,7 @@ import math
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from datasets import load_dataset
@@ -420,6 +421,107 @@ class Wav2Vec2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMix
     def test_model(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_model(*config_and_inputs)
+
+    def test_output_attention_mask(self):
+        config, inputs, _ = self.model_tester.prepare_config_and_inputs()
+        inputs = inputs[:3]
+        valid_samples = inputs.shape[1] // 2
+        attention_mask = torch.ones_like(inputs, dtype=torch.long)
+        attention_mask[1, valid_samples:] = 0
+        attention_mask[2] = 0
+
+        for adapter_kernel_size in (None, 1, 2, 3):
+            with self.subTest(adapter_kernel_size=adapter_kernel_size):
+                test_config = Wav2Vec2Config(**config.to_dict())
+                test_config.add_adapter = adapter_kernel_size is not None
+                if test_config.add_adapter:
+                    test_config.adapter_kernel_size = adapter_kernel_size
+                model = Wav2Vec2Model(test_config).to(torch_device).eval()
+
+                with torch.no_grad():
+                    output = model(
+                        inputs,
+                        attention_mask=attention_mask,
+                        output_hidden_states=True,
+                        output_attentions=True,
+                    )
+                    valid_frames = model(inputs[1:2, :valid_samples]).last_hidden_state.shape[1]
+
+                expected = torch.ones_like(output.last_hidden_state[:, :, 0], dtype=torch.bool)
+                expected[1, valid_frames:] = False
+                expected[2] = False
+
+                self.assertEqual(output.attention_mask.dtype, torch.bool)
+                self.assertEqual(output.attention_mask.shape, output.last_hidden_state.shape[:2])
+                self.assertTrue(torch.equal(output.attention_mask, expected))
+
+                output_tuple = output.to_tuple()
+                self.assertEqual(len(output_tuple), 5)
+                self.assertIs(output_tuple[-1], output.attention_mask)
+                self.assertIs(output_tuple[-2], output.attentions)
+                self.assertIs(output_tuple[-3], output.hidden_states)
+                self.assertIs(output[2], output.hidden_states)
+                self.assertIs(output[3], output.attentions)
+                self.assertIs(output[4], output.attention_mask)
+
+                with torch.no_grad():
+                    raw_tuple = model(
+                        inputs,
+                        attention_mask=attention_mask,
+                        output_hidden_states=True,
+                        output_attentions=True,
+                        return_dict=False,
+                    )
+                    no_mask_output = model(inputs)
+                    no_mask_tuple = model(inputs, return_dict=False)
+                    no_mask_with_extras = model(
+                        inputs,
+                        output_hidden_states=True,
+                        output_attentions=True,
+                        return_dict=False,
+                    )
+
+                self.assertEqual(len(raw_tuple), 5)
+                self.assertTrue(torch.equal(raw_tuple[-1], output.attention_mask))
+                torch.testing.assert_close(raw_tuple[0], output.last_hidden_state)
+                self.assertIsNone(no_mask_output.attention_mask)
+                self.assertEqual(len(no_mask_output.to_tuple()), 2)
+                self.assertEqual(len(no_mask_tuple), 2)
+                self.assertEqual(len(no_mask_with_extras), 4)
+
+                if adapter_kernel_size is None:
+                    with torch.inference_mode():
+                        inf_output = model(inputs, attention_mask=attention_mask)
+                    self.assertEqual(inf_output.attention_mask.dtype, torch.bool)
+                    self.assertTrue(torch.equal(inf_output.attention_mask, expected))
+
+        # Verify adapter LayerDrop during training updates the mask only for executed layers.
+        layerdrop_config = Wav2Vec2Config(**config.to_dict())
+        layerdrop_config.add_adapter = True
+        layerdrop_config.num_adapter_layers = 3
+        layerdrop_config.layerdrop = 0.5
+        layerdrop_config.apply_spec_augment = False
+        model = Wav2Vec2Model(layerdrop_config).to(torch_device).train()
+
+        for probs in ([0.1, 0.9, 0.1], [0.1, 0.1, 0.1]):
+            with self.subTest(layerdrop_probs=probs):
+                with torch.no_grad():
+                    with patch(
+                        "transformers.models.wav2vec2.modeling_wav2vec2.np.random.random",
+                        side_effect=probs,
+                    ):
+                        output = model(inputs, attention_mask=attention_mask)
+                    with patch(
+                        "transformers.models.wav2vec2.modeling_wav2vec2.np.random.random",
+                        side_effect=probs,
+                    ):
+                        valid_frames = model(inputs[1:2, :valid_samples]).last_hidden_state.shape[1]
+
+                expected = torch.ones_like(output.last_hidden_state[:, :, 0], dtype=torch.bool)
+                expected[1, valid_frames:] = False
+                expected[2] = False
+                self.assertEqual(output.attention_mask.shape, output.last_hidden_state.shape[:2])
+                self.assertTrue(torch.equal(output.attention_mask, expected))
 
     def test_model_with_adapter(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
