@@ -163,6 +163,14 @@ class SpatialLMModelTest(MultiModalModelTest, UnittestCompatMixin):
         torch.testing.assert_close(hidden_states, tuple(map(torch.cat, zip(*single_hidden_states))))
         torch.testing.assert_close(last_hidden_state, hidden_states[-1])
 
+    def test_point_outputs_as_tuple(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        for model_class in self.all_model_classes:
+            model = model_class(copy.deepcopy(config)).to(torch_device).eval()
+            with torch.no_grad():
+                outputs = model(**inputs_dict, return_dict=False)
+            self.assertIsInstance(outputs[-1], tuple)
+
     def test_encoder_in_full_precision(self):
         """Like in the original implementation, the encoder stays in full precision when the model is loaded in half."""
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()

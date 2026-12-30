@@ -53,6 +53,10 @@ class SpatialLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         expected_values = [[[0, 0, 0, -1, 0, 1], [1.1, 0, 0, 1, 1, 1], [8, 0, 0, -1, -1, -1]]]
         np.testing.assert_allclose(inputs["point_values"], expected_values, rtol=1e-6, atol=1e-6)
 
+        for empty_point_cloud in (point_cloud[:0], point_cloud[-1:]):
+            with self.assertRaisesRegex(ValueError, "at least one point"):
+                processor(point_clouds=empty_point_cloud)
+
     def test_point_tokens(self):
         """The point token is repeated for each voxel of 0.4 meters, and the point clouds of a batch are padded."""
         processor = self.get_processor()
@@ -93,6 +97,8 @@ class SpatialLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             "door_1=Door(wall_7,40,80,120,50,100)\n"  # there is no such wall
             "wall_1=Wall(wall_0,0,40,80,1280,40,80,100,0)\n"  # walls do not have a name
             "bbox_1=Bbox(40,80,120,640,64,128,192)\n"  # the class is missing
+            "bbox_1=Wall(40,80,120,640,64,128,192)\n"  # this is not a wall
+            "wall_1=Door(wall_0,0,40,80,1280,40,80,100,0)\n"  # this is not a door
             "bbox_2=Bbox(chair,40,80,120,640,64,128,19\n"  # incomplete
             "bbox_0=Bbox(3d_printer,40,80,120,640,64,128,192)<|im_end|>"
         )

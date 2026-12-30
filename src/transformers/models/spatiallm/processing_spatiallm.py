@@ -97,8 +97,9 @@ class SpatialLMProcessor(ProcessorMixin):
             raise ValueError("You need to specify at least one of `text` and `point_clouds`.")
 
         text_inputs, point_inputs, num_point_tokens = {}, {}, []
-        if point_clouds is not None and len(point_clouds) > 0:
-            point_clouds = point_clouds if isinstance(point_clouds, (list, tuple)) else [point_clouds]
+        if point_clouds is not None and not isinstance(point_clouds, (list, tuple)):
+            point_clouds = [point_clouds]
+        if point_clouds:
             values, coordinates = zip(*[self._voxelize(point_cloud) for point_cloud in point_clouds])
             # The encoder outputs a hidden state per occupied voxel of its last, coarser, grid
             num_point_tokens = [len((voxels // self.downsampling_ratio).unique(dim=0)) for voxels in coordinates]
@@ -143,6 +144,8 @@ class SpatialLMProcessor(ProcessorMixin):
                 f"Got {point_cloud.shape}."
             )
         point_cloud = point_cloud[np.isfinite(point_cloud).all(axis=1)]
+        if len(point_cloud) == 0:
+            raise ValueError("A point cloud must have at least one point with a finite position and color.")
         positions = point_cloud[:, :3] - point_cloud[:, :3].min(axis=0)
         coordinates = (positions / self.voxel_size).astype(np.int64)
         if coordinates.max() >= self.num_bins:
@@ -167,18 +170,21 @@ class SpatialLMProcessor(ProcessorMixin):
             text (`str`):
                 Generated text, after decoding.
             origin (`np.ndarray` or `tuple`, *optional*, defaults to `(0.0, 0.0, 0.0)`):
-                Minimum `xyz` corner of the point cloud, to get the positions in the coordinate system of the point
+                Minimum `xyz` corner of the finite points, to get the positions in the coordinate system of the point
                 cloud. By default, positions are relative to this corner.
 
         Returns:
             `list[dict]`: The elements of the layout. Each of them has a `type`, an `id`, and its parameters.
         """
         # For example `wall_1=Wall(0,40,80,1280,40,80,100,0)` or `door_0=Door(wall_1,40,80,120,50,100)`
-        pattern = r"^((wall|door|window|bbox)_\d+)=(?:Wall\(|(?:Door|Window|Bbox)\(([^,()]+), *)(\d+(?:, *\d+)*)\)"
+        pattern = r"^((wall|door|window|bbox)_\d+)=(?i:\2)\((?:([^,()]+), *)??(\d+(?:, *\d+)*)\)"
         layout, walls = [], set()
         for element_id, element_type, name, values in re.findall(pattern, text, flags=re.MULTILINE):
             parameters, values = LAYOUT_PARAMETERS[element_type], values.split(",")
-            if len(values) != len(parameters) or (element_type in ("door", "window") and name not in walls):
+            # Only walls have no name
+            if len(values) != len(parameters) or bool(name) == (element_type == "wall"):
+                continue
+            if element_type in ("door", "window") and name not in walls:
                 continue
             element = {"type": element_type, "id": element_id}
             if element_type == "wall":

@@ -40,7 +40,7 @@ The original SpatialLM1.1 checkpoints, [SpatialLM1.1-Qwen-0.5B](https://huggingf
 - [`SpatialLMProcessor`] repeats the `<|point_pad|>` token as many times as the point cloud needs. Each prompt can only have one point cloud, but the prompts of a batch can have different ones. To generate from a batch, load the processor with `padding_side="left"`.
 - For training, set the labels of the `<|point_pad|>` and padding tokens to `-100`, so that the loss ignores them.
 - Use the system message of the example below with the Qwen checkpoint, and no system message with the Llama checkpoint.
-- The encoder is loaded in full precision, whatever the `dtype` of the language model. It does not support flash attention, which has to be enabled for the language model alone with `attn_implementation={"text_config": "flash_attention_2"}`.
+- The encoder is loaded in full precision, whatever the `dtype` of the language model. It does not return attention maps, and does not support flash attention, which has to be enabled for the language model alone with `attn_implementation={"text_config": "flash_attention_2"}`.
 - During training, the space-filling curves that order the points are shuffled in each stage of the encoder. The original implementation also shuffles them during inference, which makes its outputs random even with greedy decoding.
 
 ## Usage example
