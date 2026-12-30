@@ -24,12 +24,13 @@ import queue
 import threading
 from collections.abc import Callable
 from functools import cached_property, partial
+from multiprocessing.connection import wait
 from typing import TYPE_CHECKING, Any
 
 from huggingface_hub import CacheNotFound
 
 import transformers
-from transformers import BitsAndBytesConfig
+from transformers import BitsAndBytesConfig, DistributedConfig
 
 from ...utils import logging
 from .utils import (
@@ -51,10 +52,12 @@ from .utils import (
     make_request_id,
     model_owner,
     parse_model_id,
+    pick_tensor_parallel_port,
     prompt_length,
     request_endpoint,
     run_until_parent_exits,
     set_serve_log_level,
+    set_tensor_parallel_environment,
     set_torch_seed,
     set_torch_threads_for_serving,
 )
@@ -118,7 +121,8 @@ class EngineClient:
         self.requests_queue: Any = None
         self.results_queue: Any = None
         self.api_server_id = 0
-        self.managed_process: multiprocessing.process.BaseProcess | None = None
+        # The model's processes this client started: one, or one per rank with tensor parallelism (rank 0 first)
+        self.managed_processes: list[multiprocessing.process.BaseProcess] = []
         self.is_dead = False
         self.fatal_error: str | None = None
         # The requests in progress, by id: the future of their result, and the streamer of those that stream
@@ -147,11 +151,11 @@ class EngineClient:
                 return
             if self.is_dead:
                 raise EngineDeadError(self.fatal_error)
-            process, requests, results = self.start_process(
+            processes, requests, results = self.start_process(
                 self.model_id, self.loader, self.generation_state, on_progress=on_progress
             )
             self.requests_queue, self.results_queue = requests, results[0]
-            self.managed_process = process
+            self.managed_processes = processes
             self._start_reading_results()
             if self._loop is not None:  # its idle timer starts now, for a model no request comes to
                 self._loop.call_soon_threadsafe(self._schedule_idle_shutdown)
@@ -182,12 +186,12 @@ class EngineClient:
         return self._send_streaming_request("submit", (function, args))
 
     def shutdown(self, reason: str = "The model's process stopped.") -> None:
-        """Stops the model's process, if this client manages it. Its requests in progress fail with `reason`."""
-        process = self.managed_process
-        if process is None:  # not started, stopped already, or managed externally
+        """Stops the model's processes, if this client manages them. Its requests in progress fail with `reason`."""
+        processes = self.managed_processes
+        if not processes:  # not started, stopped already, or managed externally
             return
 
-        self.managed_process = None
+        self.managed_processes = []
         self._shutdown_requested.set()
         self.requests_queue.cancel_join_thread()
         error = EngineDeadError(reason) if self.is_dead else RuntimeError(reason)
@@ -202,13 +206,15 @@ class EngineClient:
             self._loop.call_soon_threadsafe(self._cancel_idle_shutdown)
 
         self._lock.acquire()
-        process.terminate()
+        for process in processes:
+            process.terminate()
 
         def release_once_exited() -> None:
-            process.join(5)
-            if process.is_alive():  # it ignored SIGTERM
-                process.kill()
-                process.join()
+            for process in processes:
+                process.join(5)
+                if process.is_alive():  # it ignored SIGTERM
+                    process.kill()
+                    process.join()
             self._lock.release()
 
         threading.Thread(target=release_once_exited, daemon=True).start()
@@ -274,10 +280,11 @@ class EngineClient:
                                                           each end to its request's future
 
         A thread, as the queue can only be read by blocking. After each second without a message, it checks that the
-        process is alive when this client manages it; with several API servers, the supervisor watches it instead (see
+        model's processes are alive when this client manages them (with tensor parallelism, the model can't run
+        without one of its ranks); with several API servers, the supervisor watches them instead (see
         `Serve.run_api_servers`). It stops with `shutdown`.
         """
-        process, shutdown_requested = self.managed_process, threading.Event()
+        processes, shutdown_requested = self.managed_processes, threading.Event()
         self._shutdown_requested = shutdown_requested
 
         def read_results(results_queue) -> None:
@@ -308,8 +315,11 @@ class EngineClient:
                 except queue.Empty:
                     if shutdown_requested.is_set():
                         return
-                    if process is not None and not process.is_alive():
-                        self._mark_dead(f"The model's process crashed (exit code {process.exitcode}).")
+                    crashed = [process for process in processes if not process.is_alive()]
+                    if crashed:
+                        self._mark_dead(
+                            f"The model's process crashed ({crashed[0].name}, exit code {crashed[0].exitcode})."
+                        )
                         self.shutdown(self.fatal_error)
                         return
                     continue
@@ -320,7 +330,7 @@ class EngineClient:
 
     def _schedule_idle_shutdown(self) -> None:
         """Stops the model's process if no request comes for `timeout` seconds."""
-        if self.timeout <= 0 or self.managed_process is None or self._loop is None or self.pending_requests:
+        if self.timeout <= 0 or not self.managed_processes or self._loop is None or self.pending_requests:
             return
 
         def shutdown_if_idle() -> None:
@@ -352,7 +362,7 @@ class EngineClient:
     @property
     def process_running(self) -> bool:
         """Whether the model's process is running."""
-        return self.externally_managed or self.managed_process is not None
+        return self.externally_managed or bool(self.managed_processes)
 
     @staticmethod
     def start_process(
@@ -361,44 +371,59 @@ class EngineClient:
         generation_state: "GenerationState",
         api_servers: int = 1,
         on_progress: Callable[[dict], None] | None = None,
-    ) -> tuple[multiprocessing.process.BaseProcess, Any, list]:
-        """Starts a model's process, and waits for the model to load. Returns the process, its requests queue, and its
-        results queues (one per API server)."""
+    ) -> tuple[list[multiprocessing.process.BaseProcess], Any, list]:
+        """Starts a model's process, and waits for the model to load. With tensor parallelism, the model is split
+        over one process per rank (GPU): rank 0 is the one that takes the requests, and passes them on to the others.
+        Returns the processes (rank 0 first), the requests queue, and the results queues (one per API server)."""
         load = partial(loader.load_model_and_processor, canonical_model_id(model))
         context = multiprocessing.get_context("spawn")
         requests, results = context.Queue(), [context.Queue() for _ in range(api_servers)]
         reader, writer = context.Pipe(duplex=False)
         log_level = logging.get_logger("transformers.cli").level
-        process = context.Process(
-            target=run_until_parent_exits,
-            args=(
-                EngineClient.run_engine,
-                load,
-                generation_state,
-                requests,
-                results,
-                writer,
-                on_progress is not None,
-                log_level,
-                ModelUsage(loader.attn_implementation),
-            ),
-            name="model",
-            daemon=True,
-        )
-        process.start()
+        usage = ModelUsage(loader.attn_implementation)
+        tensor_parallel_size = loader.tensor_parallel_size
+        tensor_parallel_port = None
+        if tensor_parallel_size > 1:
+            tensor_parallel_port = pick_tensor_parallel_port()
+        # The requests queues of the other ranks, which rank 0 fills
+        rank_requests = [context.Queue() for _ in range(tensor_parallel_size - 1)]
+        processes = []
+        for rank in range(tensor_parallel_size):
+            if rank == 0:
+                args = (load, generation_state, requests, results, writer, on_progress is not None, log_level, usage)
+                tensor_parallel_args = (rank, tensor_parallel_size, tensor_parallel_port, rank_requests)
+            else:  # rank 0 alone answers: the others have no results queue
+                args = (load, generation_state, rank_requests[rank - 1], [], writer, False, log_level, usage)
+                tensor_parallel_args = (rank, tensor_parallel_size, tensor_parallel_port, [])
+            process = context.Process(
+                target=run_until_parent_exits,
+                args=(EngineClient.run_engine, *args, *tensor_parallel_args),
+                name="model" if tensor_parallel_size == 1 else f"model-rank-{rank}",
+                daemon=True,
+            )
+            processes.append(process)
+        for process in processes:
+            process.start()
         writer.close()
-        try:
-            message = reader.recv()
-            while isinstance(message, dict):
-                if on_progress is not None:
-                    on_progress(message)
-                message = reader.recv()
-        except EOFError:
-            raise RuntimeError("The model's process stopped while loading the model.") from None
+
+        message = {}
+        while isinstance(message, dict):  # progress events, then None once loaded, or the error of a process
+            ready = wait([reader, *[process.sentinel for process in processes]])
+            message = RuntimeError("The model's process stopped while loading the model.")  # it exited without a word
+            if reader in ready:
+                try:
+                    message = reader.recv()
+                except EOFError:
+                    pass
+            if isinstance(message, dict) and on_progress is not None:
+                on_progress(message)
         if message is not None:
-            process.join(60)
+            for process in processes:
+                process.terminate()
+            for process in processes:
+                process.join()
             raise message
-        return process, requests, results
+        return processes, requests, results
 
     @staticmethod
     def run_engine(
@@ -410,11 +435,23 @@ class EngineClient:
         report_progress: bool,
         log_level: int,
         usage: ModelUsage,
+        tensor_parallel_rank: int = 0,
+        tensor_parallel_size: int = 1,
+        tensor_parallel_port: int | None = None,
+        rank_requests: tuple | list = (),
     ) -> None:
-        """What the model's process runs: loads the model, then hands each request to a runner."""
+        """What the model's process runs: loads the model, then hands each request to a runner. With tensor
+        parallelism, each of the `tensor_parallel_size` ranks runs it, on its shard of the model, and they join their
+        group on `tensor_parallel_port`. All ranks run each request, and rank 0 alone gets them from the server and
+        answers: continuous batching shares them between ranks itself, and for `model.generate()` rank 0 passes them
+        on through `rank_requests`, the requests queues of the other ranks."""
         set_serve_log_level(log_level)
+        if tensor_parallel_size > 1:
+            set_tensor_parallel_environment(tensor_parallel_rank, tensor_parallel_size, tensor_parallel_port)
         if generation_state.seed is not None:
             set_torch_seed(generation_state.seed)
+        elif tensor_parallel_size > 1:
+            set_torch_seed(tensor_parallel_port)  # any seed, the same on every rank: they must sample the same tokens
 
         def send_results(ids: list[int], tokens: list[int], finished: list[tuple[int | None, Any]]) -> None:
             if len(results) == 1:
@@ -440,16 +477,23 @@ class EngineClient:
             logger.exception("Loading the model failed")
             writer.send(RuntimeError(f"{type(error).__name__}: {error}"))
             return
-        writer.send(None)  # loaded
+        if tensor_parallel_rank == 0:
+            writer.send(None)  # loaded
         writer.close()
-        # In a thread of its own: it reports for as long as the process runs, and must never fail it
-        usage_args = (model, isinstance(runner, CBGenerateRunner), len(results))
-        threading.Thread(target=usage.report, args=usage_args, name="usage", daemon=True).start()
-        threading.Thread(target=runner.log_stats, name="stats", daemon=True).start()
+        if tensor_parallel_rank == 0:
+            # In a thread of its own: it reports for as long as the process runs, and must never fail it
+            usage_args = (model, isinstance(runner, CBGenerateRunner), len(results))
+            threading.Thread(target=usage.report, args=usage_args, name="usage", daemon=True).start()
+            threading.Thread(target=runner.log_stats, name="stats", daemon=True).start()
         freeze_garbage_collector()
 
         while True:
             method, request_id, *args = requests.get()
+            # `model.generate()` runs on every rank, so rank 0 passes the request on to the others (continuous
+            # batching shares it between ranks itself). A cancel stays on rank 0, which stops the request on all.
+            if method != "cancel" and not isinstance(runner, CBGenerateRunner):
+                for other_rank_requests in rank_requests:
+                    other_rank_requests.put((method, request_id, *args))
             try:
                 if method != "cancel":
                     endpoint, *args = args
@@ -685,6 +729,7 @@ class ModelLoader:
         quantization: Quantization method ("bnb-4bit" or "bnb-8bit").
         continuous_batching: Whether models generate with continuous batching, to default to a Metal flash kernel on
             MPS.
+        tensor_parallel_size: The GPUs each model is split over (tensor parallelism), with a process each.
     """
 
     def __init__(
@@ -695,9 +740,19 @@ class ModelLoader:
         attn_implementation: str | None = None,
         quantization: str | None = None,
         continuous_batching: bool = False,
+        tensor_parallel_size: int = 1,
     ):
+        self.tensor_parallel_size = tensor_parallel_size
         # A GPU index, as `device_map` takes it
         self.device = int(device) if device.isdigit() else device
+        if tensor_parallel_size > 1:
+            if device != "auto":
+                raise ValueError(
+                    f"`--device {device}` can't be used with `--tp-size`: each process takes the GPU of "
+                    "its rank. Choose the GPUs with `CUDA_VISIBLE_DEVICES`."
+                )
+            # None: each process loads its shard on its rank's GPU (see `set_tensor_parallel_environment`)
+            self.device = None
         self.dtype = self._resolve_dtype(dtype)
         self.trust_remote_code = trust_remote_code
         self.attn_implementation = self._resolve_attn_implementation(
@@ -814,6 +869,8 @@ class ModelLoader:
             "trust_remote_code": self.trust_remote_code,
             "tqdm_class": tqdm_class,
         }
+        if self.tensor_parallel_size > 1:
+            model_kwargs["distributed_config"] = DistributedConfig(tp_size=self.tensor_parallel_size)
         quantization_config = self.get_quantization_config()
         if quantization_config is not None:
             model_kwargs["quantization_config"] = quantization_config
@@ -898,6 +955,19 @@ class ModelLoader:
         return attn_implementation
 
     def _validate_args(self):
+        if self.tensor_parallel_size > 1:
+            import torch
+
+            # Each rank takes the accelerator of its index (CUDA, XPU...), so there must be one per rank. Not checked
+            # on TPU, where a process only sees its own chip.
+            accelerator = torch.accelerator.current_accelerator()
+            device_count = torch.accelerator.device_count()
+            is_tpu = accelerator is not None and accelerator.type == "tpu"
+            if self.tensor_parallel_size > device_count and not is_tpu:
+                raise ValueError(
+                    f"`--tp-size {self.tensor_parallel_size}` needs {self.tensor_parallel_size} "
+                    f"accelerators (GPUs), but only {device_count} can be used."
+                )
         if self.quantization is not None and self.quantization not in ("bnb-4bit", "bnb-8bit"):
             raise ValueError(
                 f"Unsupported quantization method: '{self.quantization}'. Must be 'bnb-4bit' or 'bnb-8bit'."

@@ -29,8 +29,10 @@ import math
 import multiprocessing
 import os
 import queue
+import random
 import secrets
 import signal
+import socket
 import tempfile
 import threading
 import time
@@ -219,6 +221,29 @@ def run_until_parent_exits(target: Callable, *args) -> None:
 
     threading.Thread(target=wait_and_exit, name="exit-with-parent", daemon=True).start()
     target(*args)
+
+
+def pick_tensor_parallel_port() -> int:
+    """A local port for the group the model's ranks form: one nothing listens on, below those the system gives to
+    outgoing connections (32768 and up on Linux), which could be taken before rank 0 opens it."""
+    port = None
+    while port is None:
+        candidate = random.randrange(22000, 30000)
+        with socket.socket() as sock:
+            if sock.connect_ex(("127.0.0.1", candidate)) != 0:
+                port = candidate
+    return port
+
+
+def set_tensor_parallel_environment(rank: int, size: int, port: int) -> None:
+    """Sets, in the process of rank `rank` of a model split over `size` GPUs, the environment variables its ranks
+    form their group from when the model loads (those `torchrun` sets): the model's shard of this rank then goes on
+    GPU `rank`, and the ranks meet on the local port `port`."""
+    os.environ.update(
+        RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(size), MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port)
+    )
+    # Before the group starts: continuous batching's CUDA graphs are faster without NCCL's graph mixing
+    os.environ.setdefault("NCCL_GRAPH_MIXING_SUPPORT", "0")
 
 
 def freeze_garbage_collector() -> None:
@@ -889,7 +914,7 @@ def api_server_of(request_id: int) -> int:
 
 class _TokenStreamer:
     """The streamer of a request's `model.generate()`: sends each new token (not the prompt's), and stops the
-    generation once the request is cancelled."""
+    generation once the request is cancelled (with tensor parallelism, `GenerateRunner.generate` stops it)."""
 
     def __init__(self, request_id: int, runner: "GenerateRunner"):
         self.request_id = request_id
@@ -897,7 +922,7 @@ class _TokenStreamer:
         self.prompt = True
 
     def put(self, value) -> None:
-        if self.request_id in self.runner.cancelled_request_ids:
+        if self.request_id in self.runner.cancelled_request_ids and not self.runner.distributed:
             raise _GenerationCancelled()
         if self.prompt:
             self.prompt = False
@@ -927,6 +952,10 @@ class GenerateRunner:
         self.busy = False
         self.lock = threading.Lock()
         self.prompt_tokens = self.generated_tokens = 0  # since the last stats line
+        import torch
+
+        # Whether the model is split over several ranks: they all run each request, and must stop it at the same token
+        self.distributed = torch.distributed.is_initialized()  # type: ignore
         threading.Thread(target=self._process_requests, name="generate", daemon=True).start()
 
     def generate(self, request_id: int, inputs: dict, generation_kwargs: dict, stream: bool) -> None:
@@ -935,14 +964,20 @@ class GenerateRunner:
 
         def stop_if_cancelled(input_ids: "torch.LongTensor", scores: "torch.FloatTensor", **kwargs) -> "torch.Tensor":
             """Stops the generation of a request that doesn't stream once it's cancelled (one that streams stops in
-            `_TokenStreamer.put`, but `generate` takes no streamer with beam search)."""
+            `_TokenStreamer.put`, but `generate` takes no streamer with beam search). With tensor parallelism, it
+            stops every request: rank 0, which gets the cancel, tells the other ranks at each token."""
             import torch
 
-            cancelled = request_id in self.cancelled_request_ids
-            return torch.full((input_ids.shape[0],), cancelled, device=input_ids.device)
+            cancelled = torch.tensor(
+                [request_id in self.cancelled_request_ids], dtype=torch.int32, device=input_ids.device
+            )
+            if self.distributed:
+                torch.distributed.broadcast(cancelled, src=0)  # type: ignore
+            return cancelled.bool().expand(input_ids.shape[0])
 
         def generate_tokens(model: "PreTrainedModel", processor: Any, streamer: Any = None) -> list[int]:
-            seed = generation_kwargs.pop("seed", None)
+            # Read, not removed: the request may still be on its way to the model's other ranks
+            seed = generation_kwargs.get("seed")
             if seed is not None:
                 set_torch_seed(seed)
             model_inputs = {
@@ -950,11 +985,11 @@ class GenerateRunner:
             }
             kwargs = {
                 **model_inputs,
-                **{name: value for name, value in generation_kwargs.items() if value is not None},
+                **{name: value for name, value in generation_kwargs.items() if value is not None and name != "seed"},
                 "tokenizer": processor,
                 "streamer": streamer,
             }
-            if streamer is None:
+            if streamer is None or self.distributed:
                 kwargs["stopping_criteria"] = [stop_if_cancelled]
             # Multimodal models (e.g. Qwen2.5-Omni) may generate audio alongside text by default: text only
             if hasattr(model, "has_talker"):
@@ -1011,7 +1046,8 @@ class GenerateRunner:
     def _process_requests(self) -> None:
         while True:
             request_id, function, args, stream = self.queue.get()
-            if request_id in self.cancelled_request_ids:
+            # With tensor parallelism the other ranks run it too: it starts, and stops at its first token
+            if request_id in self.cancelled_request_ids and not self.distributed:
                 with self.lock:
                     self.unfinished_request_ids.discard(request_id)
                     self.cancelled_request_ids.discard(request_id)
@@ -1062,7 +1098,11 @@ class CBGenerateRunner(GenerateRunner):
 
     def generate(self, request_id: int, inputs: dict, generation_kwargs: dict, stream: bool) -> None:
         seed = generation_kwargs.pop("seed", None)  # the request's: continuous batching shares the random numbers
-        if seed is not None:
+        if seed is not None and self.manager.distributed_helper.tp_size > 1:
+            logger.warning_once(
+                "Requests' seeds are ignored with tensor parallelism: all ranks draw the same numbers."
+            )
+        elif seed is not None:
             set_torch_seed(seed)
         if self._fail_if_worker_died(request_id):
             return
