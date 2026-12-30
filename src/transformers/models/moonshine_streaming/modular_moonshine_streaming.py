@@ -29,7 +29,8 @@ from ...modeling_outputs import (
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import ProcessingKwargs, Unpack
 from ...utils import TransformersKwargs, auto_docstring, logging
-from ...utils.generic import merge_with_config_defaults
+from ...utils.deprecation import deprecate_attr, deprecate_kwarg
+from ...utils.generic import is_flash_attention_requested, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..llama.modeling_llama import LlamaMLP, eager_attention_forward
 from ..moonshine.modeling_moonshine import (
@@ -47,17 +48,13 @@ from .configuration_moonshine_streaming import MoonshineStreamingConfig, Moonshi
 logger = logging.get_logger(__name__)
 
 
-class MoonshineStreamingProcessorKwargs(ProcessingKwargs, total=False):
-    _defaults = {
-        "audio_kwargs": {
-            "pad_to_multiple_of": 80,
-            "padding": True,
-        },
-        "common_kwargs": {"return_tensors": "pt"},
+class MoonshineStreamingProcessor(Wav2Vec2Processor):
+    text_kwargs = {"return_tensors": "pt"}
+    audio_kwargs = {
+        "pad_to_multiple_of": 80,
+        "padding": True,
+        "return_tensors": "pt",
     }
-
-
-class MoonshineStreamingProcessor(Wav2Vec2Processor): ...
 
 
 @auto_docstring(
@@ -155,6 +152,8 @@ class MoonshineStreamingEncoderAttention(nn.Module):
         self.scaling = self.head_dim**-0.5
         self.attention_dropout = config.attention_dropout
         self.is_causal = False
+        # Flash Attention takes the window as inclusive (left, right) bounds, the other implementations use the mask
+        self.sliding_window = tuple(max(window_size - 1, 0) for window_size in config.sliding_windows[layer_idx])
 
         self.q_proj = nn.Linear(
             config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
@@ -194,6 +193,7 @@ class MoonshineStreamingEncoderAttention(nn.Module):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
+            sliding_window=self.sliding_window,
             **kwargs,
         )
 
@@ -327,7 +327,10 @@ class MoonshineStreamingEncoder(MoonshineStreamingPreTrainedModel):
             }
             per_layer_attention_mask = [
                 create_bidirectional_mask(
-                    and_mask_function=sliding_window_mask_function(self.config.sliding_windows[layer_idx]),
+                    # Flash Attention applies the windows itself, from the `sliding_window` of the attention layers
+                    and_mask_function=None
+                    if is_flash_attention_requested(self.config)
+                    else sliding_window_mask_function(self.config.sliding_windows[layer_idx]),
                     **mask_kwargs,
                 )
                 for layer_idx in range(self.config.num_hidden_layers)
@@ -361,12 +364,13 @@ class MoonshineStreamingDecoder(MoonshineDecoder):
 
     @merge_with_config_defaults
     @capture_outputs
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
         encoder_hidden_states: torch.Tensor | None = None,
@@ -393,7 +397,7 @@ class MoonshineStreamingDecoder(MoonshineDecoder):
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             encoder_hidden_states=encoder_hidden_states,
@@ -411,6 +415,8 @@ class MoonshineStreamingModel(MoonshineModel):
 
 class MoonshineStreamingForConditionalGeneration(MoonshineForConditionalGeneration): ...
 
+
+__getattr__ = deprecate_attr(__name__, rename={"MoonshineStreamingProcessorKwargs": (ProcessingKwargs, "5.29.0")})
 
 __all__ = [
     "MoonshineStreamingPreTrainedModel",

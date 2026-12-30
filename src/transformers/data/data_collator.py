@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import multiprocessing as mp
+import os
 import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -459,16 +460,18 @@ class DataCollatorForMultipleChoice(DataCollatorMixin):
 
         # Take labels out of the examples beforehand, because they aren't nested.
         label_name = "label" if "label" in examples[0] else "labels"
-        labels = [example.pop(label_name) for example in examples]
+        labels = [example[label_name] for example in examples]
 
         batch_size = len(examples)
         num_choices = len(examples[0]["input_ids"])
 
         # Go from e.g. 2 examples of 2 choices [{input_ids: [[1], [2]]}, {input_ids: [[3], [4]]}]
         # to 4 examples [{input_ids: [1]}, {input_ids: [2]}] + [{input_ids: [3]}, {input_ids: [4]}]
-        flat_examples = sum(
-            ([{k: v[i] for k, v in example.items()} for i in range(num_choices)] for example in examples), start=[]
-        )
+        flat_examples = [
+            {k: v[i] for k, v in example.items() if k != label_name}
+            for example in examples
+            for i in range(num_choices)
+        ]
 
         # Pad all choices of all examples as if you're padding any other batch of examples.
         batch = self.tokenizer.pad(
@@ -732,19 +735,20 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
         self.random_replace_prob = float(self.random_replace_prob)
 
         self.generator = None
+        self._generator_pid = None
 
-    def get_generator(self, seed):
-        if self.return_tensors == "pt":
+    def get_generator(self, seed, return_tensors=None):
+        if (return_tensors or self.return_tensors) == "pt":
             import torch
 
             return torch.Generator().manual_seed(seed)
         else:
             return np.random.default_rng(seed)
 
-    def create_rng(self):
+    def create_rng(self, return_tensors=None):
         if mp.current_process().name == "MainProcess":
             # If we are in the main process, we create a generator object with the seed
-            self.generator = self.get_generator(self.seed)
+            self.generator = self.get_generator(self.seed, return_tensors)
         else:
             # If we are in a worker process (i.e using multiprocessing), we need to set a unique seed for each
             # worker's generator, generated as the main seed + the worker's ID.
@@ -762,15 +766,17 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
                 )
                 raise ValueError(error_string)
 
-            self.generator = self.get_generator(self.seed + worker_info.id)
+            self.generator = self.get_generator(self.seed + worker_info.id, return_tensors)
+        self._generator_pid = os.getpid()
 
     def torch_call(self, examples: list[list[int] | Any | dict[str, Any]]) -> dict[str, Any]:
         # Handle dict or lists with proper padding and conversion to tensor.
 
-        if self.seed is not None and self.generator is None:
-            # If we have a seed, we need to create a generator object. Subsequent calls to this function will use the same generator.
-            # If no seed supplied, we will use the global RNG
-            self.create_rng()
+        if self.seed is not None:
+            import torch
+
+            if not isinstance(self.generator, torch.Generator) or self._generator_pid != os.getpid():
+                self.create_rng("pt")
 
         if isinstance(examples[0], Mapping):
             batch = pad_without_fast_tokenizer_warning(
@@ -813,7 +819,7 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
 
         if self.whole_word_mask:
             word_ids, no_mask_mask = self._calc_word_ids_and_prob_mask(
-                to_numpy(offset_mapping), to_numpy(special_tokens_mask)
+                to_numpy(offset_mapping), to_numpy(special_tokens_mask), self._starts_with_space(to_numpy(inputs))
             )
             no_mask_mask = torch.tensor(no_mask_mask, dtype=torch.bool)
         else:
@@ -861,10 +867,10 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
     def numpy_call(self, examples: list[list[int] | Any | dict[str, Any]]) -> dict[str, Any]:
         # Handle dict or lists with proper padding and conversion to tensor.
 
-        if self.seed is not None and self.generator is None:
-            # If we have a seed, we need to create a generator object. Subsequent calls to this function will use the same generator.
-            # If no seed supplied, we will use the global RNG
-            self.create_rng()
+        if self.seed is not None and (
+            not isinstance(self.generator, np.random.Generator) or self._generator_pid != os.getpid()
+        ):
+            self.create_rng("np")
 
         if isinstance(examples[0], Mapping):
             batch = pad_without_fast_tokenizer_warning(
@@ -908,7 +914,7 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
 
         if self.whole_word_mask:
             word_ids, no_mask_mask = self._calc_word_ids_and_prob_mask(
-                to_numpy(offset_mapping), to_numpy(special_tokens_mask)
+                to_numpy(offset_mapping), to_numpy(special_tokens_mask), self._starts_with_space(to_numpy(inputs))
             )
         else:
             no_mask_mask = (
@@ -971,9 +977,27 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
         # The rest of the time (10% of the time) we keep the masked input tokens unchanged
         return inputs, labels
 
+    def _starts_with_space(self, input_ids: np.ndarray[np.ndarray[int]]) -> np.ndarray[np.ndarray[bool]]:
+        # Byte-level BPE marks a token that follows a space with "Ġ", and SentencePiece-style tokenizers use "▁".
+        prefixes = ("Ġ", "▁")
+        backend = getattr(self.tokenizer, "backend_tokenizer", None)
+        if backend is not None:
+            from tokenizers.decoders import ByteLevel
+
+            if isinstance(backend.decoder, ByteLevel):
+                # Byte-level encodings of tab, newline, and carriage return.
+                prefixes += ("ĉ", "Ċ", "č")
+
+        # A few vocabularies (e.g. ModernBERT's runs of spaces) also have tokens with literal whitespace in them.
+        tokens = self.tokenizer.convert_ids_to_tokens(input_ids.flatten().tolist())
+        starts_with_space = [token.startswith(prefixes) or token[:1].isspace() for token in tokens]
+        return np.array(starts_with_space).reshape(input_ids.shape)
+
     @staticmethod
     def _calc_word_ids_and_prob_mask(
-        offsets: np.ndarray[np.ndarray[tuple[int, int]]], special_tokens_mask: np.ndarray[np.ndarray[int]]
+        offsets: np.ndarray[np.ndarray[tuple[int, int]]],
+        special_tokens_mask: np.ndarray[np.ndarray[int]],
+        starts_with_space: np.ndarray[np.ndarray[bool]] | bool = False,
     ) -> tuple[np.ndarray[np.ndarray[int]], np.ndarray[np.ndarray[int]]]:
         """
         Map tokens to word ids and create mask of tokens to not mask.
@@ -990,9 +1014,13 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
         prev_token_special = np.roll(special_tokens_mask, 1, axis=1)
         prev_token_special[:, 0] = 0
 
-        # Not special token AND (gap from previous or previous token was special)
+        # A gap from the previous token, or a special token before us, means we're at the start of a word. Some
+        # tokenizers (e.g. ModernBERT, DeBERTa) count the space before a token as part of its offsets though, so
+        # their words have no gaps between them and the token itself is the only sign of a new word.
+        after_boundary = (token_starts != prev_token_ends) | (prev_token_special == 1) | starts_with_space
+
         special_tokens_mask = special_tokens_mask.astype(bool)
-        is_new_word = (~special_tokens_mask) & ((token_starts != prev_token_ends) | (prev_token_special == 1))
+        is_new_word = (~special_tokens_mask) & after_boundary
 
         word_ids = np.cumsum(is_new_word, axis=1)
         word_ids[special_tokens_mask] = -1
@@ -1010,11 +1038,11 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
 
         valid_ids = word_ids != -1
 
-        # Create 3D mask where [batch, token_i, token_j] is True if token_i and token_j are the same word
-        same_word = (word_ids[:, :, None] == word_ids[:, None, :]) & valid_ids[:, :, None] & valid_ids[:, None, :]
+        # Offset each row's word ids so they're unique across the batch
+        global_ids = word_ids + np.arange(word_ids.shape[0])[:, None] * (word_ids.max() + 1)
 
-        # For each token, set True if any token in the same word is masked
-        return np.any(same_word & mask[:, None, :], axis=2)
+        # A token is masked if any token in its word was masked. Special tokens are never masked.
+        return np.isin(global_ids, global_ids[mask & valid_ids]) & valid_ids
 
 
 def to_numpy(x) -> np.ndarray[Any]:
@@ -1317,6 +1345,9 @@ class DataCollatorWithFlattening(DefaultDataCollator):
             return_tensors = self.return_tensors
         if separator_id is None:
             separator_id = self.separator_id
+        features = [feature for feature in features if len(feature["input_ids"]) > 0]
+        if not features:
+            raise ValueError("DataCollatorWithFlattening received a batch where every example is empty.")
         is_labels_provided = "labels" in features[0]
         batch = {"input_ids": [], "labels": []}
         if self.return_position_ids:

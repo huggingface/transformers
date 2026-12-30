@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import json
 import logging
 import os
 import tempfile
@@ -22,7 +23,13 @@ import warnings
 from huggingface_hub import create_pull_request
 from parameterized import parameterized
 
-from transformers import AutoConfig, GenerationConfig, WatermarkingConfig, is_torch_available
+from transformers import (
+    AutoConfig,
+    GenerationConfig,
+    SynthIDTextWatermarkingConfig,
+    WatermarkingConfig,
+    is_torch_available,
+)
 from transformers import logging as transformers_logging
 
 
@@ -387,6 +394,28 @@ class GenerationConfigTest(unittest.TestCase):
             self.assertEqual(len(captured_warnings), 0)
             self.assertEqual(len(captured_logs.out), 0)
             self.assertEqual(len(os.listdir(tmp_dir)), 1)
+
+    def test_save_unmodified_loaded_config(self):
+        """Tests that a config with issues can be saved back unchanged after loading, but not once it is modified."""
+        with tempfile.TemporaryDirectory() as load_dir:
+            # A Hub file may set `top_p` without `do_sample=True`, which `save_pretrained` would normally refuse
+            with open(os.path.join(load_dir, "generation_config.json"), "w", encoding="utf-8") as f:
+                json.dump({"top_p": 0.95}, f)
+
+            # Untouched -> saved
+            config = GenerationConfig.from_pretrained(load_dir)
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                config.save_pretrained(tmp_dir)
+                self.assertEqual(GenerationConfig.from_pretrained(tmp_dir).top_p, 0.95)
+
+            # Modified -> refused, even if the change itself is valid
+            config = GenerationConfig.from_pretrained(load_dir)
+            config.max_new_tokens = 10
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                with self.assertRaises(ValueError) as exc:
+                    config.save_pretrained(tmp_dir)
+                self.assertTrue("`top_p` is set to `0.95`" in str(exc.exception))
+                self.assertEqual(len(os.listdir(tmp_dir)), 0)
 
     def test_generation_mode(self):
         """Tests that the `get_generation_mode` method is working as expected."""
@@ -797,6 +826,23 @@ class GenerationConfigSerializationTest(unittest.TestCase):
         self.assertEqual(watermark.hash_key, hashing_key)
         self.assertEqual(watermark.seeding_scheme, seeding_scheme)
         self.assertEqual(watermark.context_width, context_width)
+
+    def test_serialize_generation_synthid_watermarking_config(self):
+        """Tests that a SynthID watermarking config is restored as `SynthIDTextWatermarkingConfig` after a round trip"""
+        watermarking_config = SynthIDTextWatermarkingConfig(keys=[654, 400, 836], ngram_len=5, context_history_size=64)
+        generation_config = GenerationConfig(do_sample=True, watermarking_config=watermarking_config)
+
+        with tempfile.TemporaryDirectory("test-generation-config") as tmp_dir:
+            generation_config.save_pretrained(tmp_dir)
+            new_config = GenerationConfig.from_pretrained(tmp_dir)
+        self.assertIsInstance(new_config.watermarking_config, SynthIDTextWatermarkingConfig)
+        self.assertEqual(new_config.watermarking_config.to_dict(), watermarking_config.to_dict())
+
+        # `update` converts dicts too
+        new_config.update(watermarking_config=watermarking_config.to_dict())
+        self.assertIsInstance(new_config.watermarking_config, SynthIDTextWatermarkingConfig)
+        new_config.update(watermarking_config={"greenlist_ratio": 0.5})
+        self.assertIsInstance(new_config.watermarking_config, WatermarkingConfig)
 
 
 @is_staging_test

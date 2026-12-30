@@ -47,6 +47,7 @@ from .utils import (
     resolve_revision,
 )
 from .utils.generic import is_timm_config_dict
+from .utils.hub import _get_gguf_checkpoint_files
 
 
 if TYPE_CHECKING:
@@ -71,7 +72,6 @@ ALLOWED_ATTN_LAYER_TYPES = (
     "indexed_attention",  # For indexer-based attentions
     "compressed_sparse_attention",  # CSA, used in deepseek_v4
     "heavily_compressed_attention",  # HCA, used in deepseek_v4
-    "minimax_m3_sparse",  # lightning-index sparse attention, used in minimax_m3_vl
     "conv",
     "moe",  # for nemotron_h, which uses either attention, mamba or moe
     "hybrid",  # layers that combine attention + mamba/linear-attention-shaped states (zamba2, falcon_h1, zaya1)
@@ -96,6 +96,7 @@ _LEGACY_LAYER_TYPE_REMAP = {
     "attention": "full_attention",
     "deepseek_sparse_attention": "indexed_attention",  # for models with DSA indexer (GLM MoE DSA, DeepSeek V32, ...)
     "qwen_sparse_attention": "indexed_attention",  # QSA with block-compressed indexer keys (Qwen4-Exp)
+    "minimax_m3_sparse": "indexed_attention",  # Minimax lightning indexer (minimax m3 vl)
 }
 
 
@@ -235,12 +236,15 @@ class SubConfigSpec:
         if isinstance(subconfig, PreTrainedConfig):
             return subconfig, kwargs
 
+        if isinstance(subconfig, dict):
+            subconfig = copy.deepcopy(subconfig)
+
         # Vision model backbones have their own utility for BC/Timm
         if key == "backbone_config":
             backbone_config, kwargs = consolidate_backbone_kwargs_to_config(
                 backbone_config=subconfig,
                 default_config_type=self.model_type,
-                default_config_kwargs=self.init_kwargs,
+                default_config_kwargs=copy.deepcopy(self.init_kwargs) if subconfig is None else None,
                 **kwargs,
             )
             return backbone_config, kwargs
@@ -256,20 +260,17 @@ class SubConfigSpec:
         else:
             subconfig_cls = self.config_class
 
-        # Copy the dict to not mutate it in-place
-        if isinstance(subconfig, dict):
-            pass
-        elif subconfig is None:
-            subconfig = self.init_kwargs
+        if subconfig is None:
+            subconfig = copy.deepcopy(self.init_kwargs)
             logger.info(f"`{key}` is None, initializing {subconfig_cls.__name__} with default values.")
-        else:
+        elif not isinstance(subconfig, dict):
             raise TypeError(f"`{key}` must be a `dict`, `PreTrainedConfig`, or `None`, got `{type(subconfig)}`")
 
         return subconfig_cls(**subconfig), kwargs
 
     @property
     def default_config(self):
-        return self.get_config_class(self.model_type)(**self.init_kwargs)
+        return self.get_config_class(self.model_type)(**copy.deepcopy(self.init_kwargs))
 
     def default_config_fields(self):
         """
@@ -403,6 +404,9 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
     base_model_pp_plan: ClassVar[dict[str, Sequence[list[str]]] | None] = None
     base_model_ep_plan: ClassVar[dict[str, Sequence[list[str]]] | None] = None
     _auto_class: ClassVar[str | None] = None
+    # EXPERIMENTAL: files of checkpoints that ship a decision head next to their weights, read with them
+    extra_files: ClassVar[tuple[str, ...]] = ()  # safetensors weights
+    extra_config_files: ClassVar[tuple[str, ...]] = ()  # json configs
 
     # Attributes set internally when saving and used to infer model
     # class for `Auto` mapping
@@ -493,10 +497,16 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
         # HeterogeneousConfigMixin: `per_layer_config` should be applied last, as heterogeneity needs to have all of the other kwargs set
         per_layer_config = kwargs.pop("per_layer_config", None)
 
+        # Avoid deserializing problematic fields from hub configs - they should use the public field
+        ignored_keys = {
+            "_attn_implementation",
+            "_attn_implementation_internal",
+            "_experts_implementation",
+            "_experts_implementation_internal",
+        }
         # Additional attributes without default values
         for key, value in kwargs.items():
-            # Check this to avoid deserializing problematic fields from hub configs - they should use the public field
-            if key not in ("_attn_implementation_internal", "_experts_implementation_internal"):
+            if key not in ignored_keys:
                 try:
                     setattr(self, key, value)
                 except AttributeError as err:
@@ -609,6 +619,17 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
                     value if not isinstance(value, dict) else value.get(subconfig_key, current_subconfig_attn)
                 )
                 subconfig._attn_implementation = sub_implementation
+
+    def _is_attn_implementation_set(self) -> bool:
+        """Whether an attention implementation is set on this config or any of its sub-configs: a VLM or ALM can get
+        one for its `text_config` only, which leaves the top-level `_attn_implementation` unset."""
+        if self._attn_implementation is not None:
+            return True
+        return any(
+            subconfig._is_attn_implementation_set()
+            for key in self.sub_configs
+            if (subconfig := getattr(self, key, None)) is not None
+        )
 
     @property
     def _experts_implementation(self):
@@ -973,12 +994,31 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
         pretrained_model_name_or_path = str(pretrained_model_name_or_path)
 
         is_local = os.path.isdir(pretrained_model_name_or_path)
-        if os.path.isfile(os.path.join(subfolder, pretrained_model_name_or_path)):
+        if gguf_file:
+            configuration_file = gguf_file
+            if os.path.isfile(pretrained_model_name_or_path):
+                configuration_file = pretrained_model_name_or_path
+            gguf_checkpoint_files = _get_gguf_checkpoint_files(
+                pretrained_model_name_or_path,
+                configuration_file,
+                cache_dir=cache_dir,
+                force_download=force_download,
+                proxies=proxies,
+                local_files_only=local_files_only,
+                token=token,
+                user_agent=user_agent,
+                revision=revision,
+                subfolder=subfolder,
+                tqdm_class=kwargs.pop("tqdm_class", None),
+            )
+            resolved_config_file = gguf_checkpoint_files[0]
+            is_local = is_local or os.path.isfile(configuration_file)
+        elif os.path.isfile(os.path.join(subfolder, pretrained_model_name_or_path)):
             # Special case when pretrained_model_name_or_path is a local file
             resolved_config_file = pretrained_model_name_or_path
             is_local = True
         else:
-            configuration_file = kwargs.pop("_configuration_file", CONFIG_NAME) if gguf_file is None else gguf_file
+            configuration_file = kwargs.pop("_configuration_file", CONFIG_NAME)
 
             try:
                 # Load from local folder or from cache or download from model Hub and cache
@@ -1015,13 +1055,13 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
                 # reader covers rebuild it from those keys; the rest go to the legacy reader.
                 from .integrations.gguf import GGUF_CONFIG_ARCHS, get_gguf_config, read_gguf_metadata
 
-                metadata, tensor_names = read_gguf_metadata(resolved_config_file)
+                metadata, tensor_names = read_gguf_metadata(gguf_checkpoint_files)
                 if metadata["general.architecture"] in GGUF_CONFIG_ARCHS:
                     config_dict = get_gguf_config(metadata, tensor_names)
                 else:
                     from .modeling_gguf_pytorch_utils import load_gguf_checkpoint
 
-                    config_dict = load_gguf_checkpoint(resolved_config_file, return_tensors=False)["config"]
+                    config_dict = load_gguf_checkpoint(gguf_checkpoint_files, return_tensors=False)["config"]
             else:
                 # Load config dict
                 config_dict = cls._dict_from_json_file(resolved_config_file)
@@ -1630,6 +1670,10 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
         # In some models this is used to discriminate between MLP or MoE layers, but MTP layers always use MoE -> artifically set to 0
         if hasattr(text_config, "first_k_dense_replace"):
             text_config.first_k_dense_replace = 0
+
+        # Per-layer embedding (PLE) ids index the main decoder stack, MTP layers never have PLE (e.g. Qwen4)
+        if getattr(text_config, "ple_layer_ids", None):
+            text_config.ple_layer_ids = []
 
         # MTP uses independent per-layer overrides
         text_config.per_layer_config = getattr(text_config, "mtp_per_layer_config", None)

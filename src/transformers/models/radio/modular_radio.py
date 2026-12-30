@@ -254,7 +254,7 @@ class RadioPreTrainedModel(PreTrainedModel):
     config: RadioConfig
     base_model_prefix = "model"
     main_input_name = "pixel_values"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["RadioLayer"]
     _keys_to_ignore_on_load_missing = [r"layer_scale\d+\.lambda1"]
     _supports_sdpa = True
@@ -264,7 +264,6 @@ class RadioPreTrainedModel(PreTrainedModel):
         "attentions": RadioAttention,
     }
 
-    @torch.no_grad()
     def _init_weights(self, module):
         # Use `transformers.initialization` (not in-place `.data` ops) so the
         # framework's `_is_hf_initialized` guard skips already-loaded params.

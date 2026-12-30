@@ -29,6 +29,7 @@ from transformers.testing_utils import (
 )
 
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -38,13 +39,13 @@ class DeepseekVLVisionText2TextModelTester(VLMModelTester):
 
     conditional_generation_class = DeepseekVLForConditionalGeneration
 
-    def __init__(self, parent, **kwargs):
-        kwargs.setdefault("vision_use_head", False)
-        super().__init__(parent, **kwargs)
+    small_config_overrides = {
+        "vision_use_head": False,
+    }
 
 
 @require_torch
-class DeepseekVLModelTest(VLMModelTest, unittest.TestCase):
+class DeepseekVLModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = DeepseekVLVisionText2TextModelTester
     pipeline_model_mapping = (
         {

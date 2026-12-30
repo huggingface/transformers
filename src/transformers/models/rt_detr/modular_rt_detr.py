@@ -52,10 +52,10 @@ from ...utils import (
 from ...utils.generic import can_return_tuple, merge_with_config_defaults
 from ...utils.import_utils import requires
 from ...utils.output_capturing import capture_outputs
+from ..conditional_detr.image_processing_conditional_detr import ConditionalDetrImageProcessor
+from ..conditional_detr.image_processing_pil_conditional_detr import ConditionalDetrImageProcessorPil
 from ..conditional_detr.modeling_conditional_detr import inverse_sigmoid
 from ..deformable_detr.modeling_deformable_detr import DeformableDetrMultiscaleDeformableAttention
-from ..detr.image_processing_detr import DetrImageProcessor
-from ..detr.image_processing_pil_detr import DetrImageProcessorPil
 from ..detr.modeling_detr import DetrFrozenBatchNorm2d, DetrMLPPredictionHead, DetrSelfAttention, replace_batch_norm
 from ..vit_mae.modeling_vit_mae import build_2d_sinusoidal_position_embedding
 from .configuration_rt_detr import RTDetrConfig
@@ -194,7 +194,7 @@ class RTDetrImageProcessorKwargs(ImagesKwargs, total=False):
     do_convert_annotations: bool
 
 
-class RTDetrImageProcessor(DetrImageProcessor):
+class RTDetrImageProcessor(ConditionalDetrImageProcessor):
     resample = PILImageResampling.BILINEAR
     image_mean = IMAGENET_DEFAULT_MEAN
     image_std = IMAGENET_DEFAULT_STD
@@ -320,7 +320,7 @@ class RTDetrImageProcessor(DetrImageProcessor):
         raise NotImplementedError("Panoptic segmentation post-processing is not implemented for RT-DETR yet.")
 
 
-class RTDetrImageProcessorPil(DetrImageProcessorPil):
+class RTDetrImageProcessorPil(ConditionalDetrImageProcessorPil):
     resample = PILImageResampling.BILINEAR
     image_mean = IMAGENET_DEFAULT_MEAN
     image_std = IMAGENET_DEFAULT_STD
@@ -1260,7 +1260,6 @@ class RTDetrPreTrainedModel(PreTrainedModel):
     _supports_attention_backend = True
     _supports_flex_attn = True
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         super()._init_weights(module)

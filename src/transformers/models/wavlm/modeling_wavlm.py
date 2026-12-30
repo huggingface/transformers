@@ -16,9 +16,10 @@ from torch.nn import CrossEntropyLoss
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...backbone_utils import filter_output_hidden_states
+from ...integrations.accelerate import force_accelerate_hooks
 from ...integrations.deepspeed import is_deepspeed_zero3_enabled
 from ...integrations.fsdp import is_fsdp_managed_module
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     CausalLMOutput,
@@ -298,7 +299,7 @@ class WavLMFeedForward(nn.Module):
         return hidden_states
 
 
-class WavLMEncoderLayer(GradientCheckpointingLayer):
+class WavLMEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: WavLMConfig, has_relative_position_bias: bool = True):
         super().__init__()
         self.attention = WavLMAttention(
@@ -341,7 +342,7 @@ class WavLMEncoderLayer(GradientCheckpointingLayer):
         return hidden_states, position_bias
 
 
-class WavLMEncoderLayerStableLayerNorm(GradientCheckpointingLayer):
+class WavLMEncoderLayerStableLayerNorm(ActivationCheckpointingLayer):
     def __init__(self, config: WavLMConfig, has_relative_position_bias: bool = True):
         super().__init__()
         self.attention = WavLMAttention(
@@ -412,9 +413,10 @@ class WavLMEncoder(nn.Module):
 
         for i, layer in enumerate(self.layers):
             # add LayerDrop (see https://huggingface.co/papers/1909.11556 for description)
-            dropout_probability = torch.rand([])
-
-            skip_the_layer = self.training and i > 0 and (dropout_probability < self.config.layerdrop)
+            skip_the_layer = False
+            if self.training and i > 0 and self.config.layerdrop > 0.0:
+                dropout_probability = torch.rand([])
+                skip_the_layer = dropout_probability < self.config.layerdrop
             if not skip_the_layer or synced_gpus:
                 # under fsdp or deepspeed zero3 all gpus must run in sync
                 hidden_states, position_bias = layer(
@@ -463,9 +465,10 @@ class WavLMEncoderStableLayerNorm(nn.Module):
 
         for i, layer in enumerate(self.layers):
             # add LayerDrop (see https://huggingface.co/papers/1909.11556 for description)
-            dropout_probability = torch.rand([])
-
-            skip_the_layer = self.training and i > 0 and (dropout_probability < self.config.layerdrop)
+            skip_the_layer = False
+            if self.training and i > 0 and self.config.layerdrop > 0.0:
+                dropout_probability = torch.rand([])
+                skip_the_layer = dropout_probability < self.config.layerdrop
             if not skip_the_layer or synced_gpus:
                 # under fsdp or deepspeed zero3 all gpus must run in sync
                 # XXX: could optimize this like synced_gpus in generate_utils but not sure if it's worth the code complication
@@ -580,7 +583,7 @@ class WavLMPreTrainedModel(PreTrainedModel):
     base_model_prefix = "wavlm"
     main_input_name = "input_values"
     input_modalities = "audio"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_flash_attn = False
     _supports_sdpa = False
     _supports_flex_attn = False
@@ -589,7 +592,6 @@ class WavLMPreTrainedModel(PreTrainedModel):
         "attentions": OutputRecorder(WavLMAttention, index=1, layer_name="encoder"),
     }
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         super()._init_weights(module)
@@ -664,7 +666,7 @@ class WavLMPreTrainedModel(PreTrainedModel):
         return attention_mask
 
 
-class WavLMNoLayerNormConvLayer(GradientCheckpointingLayer):
+class WavLMNoLayerNormConvLayer(ActivationCheckpointingLayer):
     def __init__(self, config, layer_id=0):
         super().__init__()
         self.in_conv_dim = config.conv_dim[layer_id - 1] if layer_id > 0 else 1
@@ -685,7 +687,7 @@ class WavLMNoLayerNormConvLayer(GradientCheckpointingLayer):
         return hidden_states
 
 
-class WavLMLayerNormConvLayer(GradientCheckpointingLayer):
+class WavLMLayerNormConvLayer(ActivationCheckpointingLayer):
     def __init__(self, config, layer_id=0):
         super().__init__()
         self.in_conv_dim = config.conv_dim[layer_id - 1] if layer_id > 0 else 1
@@ -712,7 +714,7 @@ class WavLMLayerNormConvLayer(GradientCheckpointingLayer):
         return hidden_states
 
 
-class WavLMGroupNormConvLayer(GradientCheckpointingLayer):
+class WavLMGroupNormConvLayer(ActivationCheckpointingLayer):
     def __init__(self, config, layer_id=0):
         super().__init__()
         self.in_conv_dim = config.conv_dim[layer_id - 1] if layer_id > 0 else 1
@@ -1388,6 +1390,8 @@ class TDNNLayer(nn.Module):
         self.kernel = nn.Linear(self.in_conv_dim * self.kernel_size, self.out_conv_dim)
         self.activation = nn.ReLU()
 
+    # `self.kernel` weights are used directly in `F.conv1d` below, so its hooks have to be fired explicitly
+    @force_accelerate_hooks("kernel")
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if is_peft_available():
             from peft.tuners.lora import LoraLayer

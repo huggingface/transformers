@@ -17,7 +17,7 @@ Handler for the /v1/responses endpoint (OpenAI Responses API).
 Supports streaming (SSE) and non-streaming (JSON) responses.
 """
 
-import asyncio
+import json
 import time
 from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING
@@ -56,19 +56,21 @@ if is_serve_available():
 
 
 from .utils import (
-    BaseGenerateManager,
     BaseHandler,
-    Modality,
+    EventStream,
     ReasoningText,
     ToolCall,
     _StreamError,
     build_response_parser,
     parse_assistant_message,
+    prompt_length,
 )
 
 
 if TYPE_CHECKING:
-    from transformers import GenerationConfig, PreTrainedModel, PreTrainedTokenizerFast, ProcessorMixin
+    from transformers import GenerationConfig
+
+    from .model_manager import EngineClient
 
 
 logger = logging.get_logger(__name__)
@@ -104,7 +106,7 @@ class _ResponseStreamBuilder:
         self.msg_id = f"msg_{request_id}"
         self.reasoning_id = f"rs_{request_id}"
         self.seq = 0
-        self.output_index = 0
+        self.message_index = 0
         self.content = ""
         self.full_reasoning = ""
         self.reasoning_open = False
@@ -140,13 +142,28 @@ class _ResponseStreamBuilder:
         ]
 
     def start_reasoning(self) -> list[str]:
+        # Leading reasoning always occupies output_index 0; interleaved reasoning is out of scope.
         self.reasoning_open = True
+        self.reasoning_delta_template = BaseHandler.sse_template(
+            BaseHandler.chunk_to_sse(
+                ResponseReasoningTextDeltaEvent(
+                    type="response.reasoning_text.delta",
+                    item_id=self.reasoning_id,
+                    sequence_number=-1,
+                    output_index=0,
+                    content_index=0,
+                    delta="<text>",
+                )
+            ),
+            delta="<text>",
+            sequence_number=-1,
+        )
         return [
             self._emit(
                 ResponseOutputItemAddedEvent(
                     type="response.output_item.added",
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=0,
                     item=ResponseReasoningItem(
                         id=self.reasoning_id, type="reasoning", summary=[], content=[], status="in_progress"
                     ),
@@ -154,20 +171,16 @@ class _ResponseStreamBuilder:
             )
         ]
 
+    def _delta(self, template: str, text: str) -> str:
+        """The event of a token of text or reasoning, from its `template` (see `BaseHandler.sse_template`): one per
+        token, so it isn't built as the others are (`_emit`)."""
+        sse = template.format(delta=json.dumps(text, ensure_ascii=False), sequence_number=self.seq)
+        self.seq += 1
+        return sse
+
     def reasoning_delta(self, text: str) -> list[str]:
         self.full_reasoning += text
-        return [
-            self._emit(
-                ResponseReasoningTextDeltaEvent(
-                    type="response.reasoning_text.delta",
-                    item_id=self.reasoning_id,
-                    sequence_number=self.seq,
-                    output_index=self.output_index,
-                    content_index=0,
-                    delta=text,
-                )
-            )
-        ]
+        return [self._delta(self.reasoning_delta_template, text)]
 
     def finish_reasoning(self) -> list[str]:
         self.reasoning_item = ResponseReasoningItem(
@@ -183,7 +196,7 @@ class _ResponseStreamBuilder:
                     type="response.reasoning_text.done",
                     item_id=self.reasoning_id,
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=0,
                     content_index=0,
                     text=self.full_reasoning,
                 )
@@ -192,23 +205,38 @@ class _ResponseStreamBuilder:
                 ResponseOutputItemDoneEvent(
                     type="response.output_item.done",
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=0,
                     item=self.reasoning_item,
                 )
             ),
         ]
         self.reasoning_open = False
-        self.output_index += 1
         return parts
 
     def start_message(self) -> list[str]:
         self.message_open = True
+        self.message_index = int(self.reasoning_item is not None)
+        self.text_delta_template = BaseHandler.sse_template(
+            BaseHandler.chunk_to_sse(
+                ResponseTextDeltaEvent(
+                    type="response.output_text.delta",
+                    item_id=self.msg_id,
+                    sequence_number=-1,
+                    output_index=self.message_index,
+                    content_index=0,
+                    delta="<text>",
+                    logprobs=[],
+                )
+            ),
+            delta="<text>",
+            sequence_number=-1,
+        )
         return [
             self._emit(
                 ResponseOutputItemAddedEvent(
                     type="response.output_item.added",
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=self.message_index,
                     item=ResponseOutputMessage(
                         id=self.msg_id, type="message", status="in_progress", role="assistant", content=[]
                     ),
@@ -219,7 +247,7 @@ class _ResponseStreamBuilder:
                     type="response.content_part.added",
                     item_id=self.msg_id,
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=self.message_index,
                     content_index=0,
                     part=ResponseOutputText(type="output_text", text="", annotations=[]),
                 )
@@ -228,19 +256,7 @@ class _ResponseStreamBuilder:
 
     def text_delta(self, text: str) -> list[str]:
         self.content += text
-        return [
-            self._emit(
-                ResponseTextDeltaEvent(
-                    type="response.output_text.delta",
-                    item_id=self.msg_id,
-                    sequence_number=self.seq,
-                    output_index=self.output_index,
-                    content_index=0,
-                    delta=text,
-                    logprobs=[],
-                )
-            )
-        ]
+        return [self._delta(self.text_delta_template, text)]
 
     def finish_message(self) -> list[str]:
         output_text_part = ResponseOutputText(type="output_text", text=self.content, annotations=[])
@@ -258,7 +274,7 @@ class _ResponseStreamBuilder:
                     type="response.output_text.done",
                     item_id=self.msg_id,
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=self.message_index,
                     content_index=0,
                     text=self.content,
                     logprobs=[],
@@ -269,7 +285,7 @@ class _ResponseStreamBuilder:
                     type="response.content_part.done",
                     item_id=self.msg_id,
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=self.message_index,
                     content_index=0,
                     part=output_text_part,
                 )
@@ -278,7 +294,7 @@ class _ResponseStreamBuilder:
                 ResponseOutputItemDoneEvent(
                     type="response.output_item.done",
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=self.message_index,
                     item=self.message_item,
                 )
             ),
@@ -287,7 +303,8 @@ class _ResponseStreamBuilder:
         return parts
 
     def tool_call(self, tc_id: str, name: str, arguments: str) -> list[str]:
-        self.output_index += 1
+        # Match the output order in completed(): optional reasoning, the assistant message, then tool calls.
+        index = self.message_index + 1 + len(self.tool_calls)
         item = ResponseFunctionToolCall(
             id=tc_id,
             call_id=tc_id,
@@ -302,7 +319,7 @@ class _ResponseStreamBuilder:
                 ResponseOutputItemAddedEvent(
                     type="response.output_item.added",
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=index,
                     item=item,
                 )
             ),
@@ -311,7 +328,7 @@ class _ResponseStreamBuilder:
                     type="response.function_call_arguments.done",
                     sequence_number=self.seq,
                     item_id=tc_id,
-                    output_index=self.output_index,
+                    output_index=index,
                     arguments=arguments,
                     name=name,
                 )
@@ -320,7 +337,7 @@ class _ResponseStreamBuilder:
                 ResponseOutputItemDoneEvent(
                     type="response.output_item.done",
                     sequence_number=self.seq,
-                    output_index=self.output_index,
+                    output_index=index,
                     item=item,
                 )
             ),
@@ -375,91 +392,18 @@ class ResponseHandler(BaseHandler):
         """
         self._validate_request(body)
 
-        model_id, model, processor = self._resolve_model(body)
-        modality = self.model_manager.get_model_modality(model, processor=processor)
-        use_cb = self.generation_state.use_continuous_batching(model, modality)
-        logger.warning(f"[Request received] Model: {model_id}, CB: {use_cb}")
-        gen_manager = self.generation_state.get_manager(model_id, use_cb=use_cb)
-
-        # Two-step input conversion (chat completions skips step 1 since messages are already standard):
-        # 1. Normalize Responses API input (string/list/dict + instructions) → standard messages list
-        # 2. Transform message content for the HF processor (VLM image handling, text joining, etc.)
-        messages = self._normalize_input(body)
-        processor_inputs = self.get_processor_inputs_from_messages(messages, modality)
-
-        has_video = any(
-            c.get("type") == "video"
-            for msg in processor_inputs
-            for c in (msg.get("content") if isinstance(msg.get("content"), list) else [])
-        )
-
-        # Default to 32 frames for video (Gemma 4 default); some processors load all frames otherwise.
-        # Merge order (later wins): custom default -> server default → request-level kwargs.
-        chat_template_kwargs: dict = {}
-        if has_video:
-            chat_template_kwargs["num_frames"] = 32
-        chat_template_kwargs.update(self.chat_template_kwargs)
-        chat_template_kwargs.update(body.get("chat_template_kwargs") or {})
-        # updates the flat tool structure to the one expected by the `apply_chat_template` method.
-        tools = self._normalize_tools(body.get("tools"))
-        inputs = processor.apply_chat_template(
-            processor_inputs,
-            add_generation_prompt=True,
-            tools=tools,
-            return_tensors=None if use_cb else "pt",
-            return_dict=True,
-            tokenize=True,
-            load_audio_from_video=modality == Modality.MULTIMODAL and has_video,
-            **chat_template_kwargs,
-        )
-        if not use_cb:
-            inputs = inputs.to(model.device)  # type: ignore[union-attr]
-
-        gen_config = self._build_generation_config(body, model.generation_config, use_cb=use_cb)
-        # TODO: remove when CB supports per-request generation config
-        if use_cb:
-            gen_manager.init_cb(model, gen_config)
-        streaming = body.get("stream", True)
+        engine = self.model_manager.get_engine(body.get("model"))
+        inputs = await self.run_in_thread(self.render_messages, engine, self._normalize_input(body), body)
+        generation_kwargs = self._build_generation_kwargs(body, engine.generation_config)
+        streaming = body.get("stream", False)
+        self._check_prompt_length(engine, inputs)
+        self._log_request(request_id, engine, inputs, generation_kwargs, streaming, body)
         if streaming:
-            return self._streaming(
-                request_id,
-                model,
-                processor,
-                model_id,
-                body,
-                inputs,
-                gen_config,
-                gen_manager=gen_manager,
-            )
+            return self._streaming(request_id, engine, body, inputs, generation_kwargs)
         else:
-            return await self._non_streaming(
-                request_id,
-                model,
-                processor,
-                model_id,
-                body,
-                inputs,
-                gen_config,
-                gen_manager=gen_manager,
-            )
+            return await self._non_streaming(request_id, engine, body, inputs, generation_kwargs)
 
     # ----- input conversion -----
-
-    @staticmethod
-    def _normalize_tools(tools: list[dict] | None) -> list[dict] | None:
-        """Normalize Responses API tool definitions for ``apply_chat_template``.
-
-        The Responses API uses a flat format: ``{"type": "function", "name": ..., "parameters": ...}``
-        while ``apply_chat_template`` expects a nested format:
-        ``{"type": "function", "function": {"name": ..., "parameters": ...}}``.
-        Already-nested tools are passed through unchanged.
-        """
-        if not tools:
-            return tools
-        return [
-            {"type": "function", "function": {k: v for k, v in t.items() if k != "type"}} if "function" not in t else t
-            for t in tools
-        ]
 
     @staticmethod
     def _normalize_input(body: dict) -> list[dict]:
@@ -497,7 +441,6 @@ class ResponseHandler(BaseHandler):
         else:
             raise HTTPException(status_code=422, detail="'input' must be a string or list")
 
-        # Prepend instructions as a system message
         if instructions:
             if messages and messages[0]["role"] == "system":
                 messages[0]["content"] = instructions
@@ -562,34 +505,24 @@ class ResponseHandler(BaseHandler):
     def _streaming(
         self,
         request_id: str,
-        model: "PreTrainedModel",
-        processor: "ProcessorMixin | PreTrainedTokenizerFast",
-        model_id: str,
+        engine: "EngineClient",
         body: dict,
         inputs: dict,
-        gen_config: "GenerationConfig",
-        gen_manager: BaseGenerateManager,
+        generation_kwargs: dict,
     ) -> StreamingResponse:
-        """Generate a streaming Responses API reply (SSE) using DirectStreamer."""
-        response_parser = build_response_parser(processor, model, inputs["input_ids"])
-        queue, streamer = gen_manager.generate_streaming(
-            model,
-            processor,
-            inputs,
-            gen_config,
-            request_id=request_id,
-            response_parser=response_parser,
-        )
-        input_ids = inputs["input_ids"]
-        # CB returns plain lists, regular path returns tensors
-        input_len = len(input_ids) if isinstance(input_ids, list) else input_ids.shape[-1]
+        """Generate a streaming Responses API reply (SSE), decoded by a `Detokenizer`."""
+        processor, model_id = engine.processor, engine.model_id
+        tools = self._normalize_tools(body.get("tools"))
+        response_parser = build_response_parser(processor, engine.model_config, inputs["input_ids"], tools=tools)
+        queue, streamer = engine.generate_streaming(inputs, generation_kwargs, response_parser=response_parser)
+        input_len = prompt_length(inputs)
 
         response_defaults = {
             "id": f"resp_{request_id}",
             "created_at": time.time(),
             "model": model_id,
             "object": "response",
-            # Required by pydantic but not used — echo request config back
+            # Required by pydantic
             "tools": [],
             "parallel_tool_calls": body.get("parallel_tool_calls", False),
             "tool_choice": "auto",
@@ -603,15 +536,9 @@ class ResponseHandler(BaseHandler):
                 tool_call_index = 0
                 done = False
                 while not done:
-                    batch = [await queue.get()]
-                    try:
-                        while True:
-                            batch.append(queue.get_nowait())
-                    except asyncio.QueueEmpty:
-                        pass
-
+                    new_outputs = await self.read_queue_outputs(queue)
                     parts: list[str] = []
-                    for item in batch:
+                    for item in new_outputs:
                         if item is None:
                             done = True
                             break
@@ -621,12 +548,11 @@ class ResponseHandler(BaseHandler):
                             yield "".join(parts)
                             return
                         if isinstance(item, ToolCall):
-                            # Make sure any open content/reasoning items are closed
-                            # before emitting the tool call so output ordering stays valid.
                             if builder.reasoning_open:
                                 parts.extend(builder.finish_reasoning())
-                            if builder.message_open:
-                                parts.extend(builder.finish_message())
+                            # The assistant message precedes tools in the output and may receive more text later.
+                            if not builder.message_open:
+                                parts.extend(builder.start_message())
                             parts.extend(
                                 builder.tool_call(
                                     f"{request_id}_tool_call_{tool_call_index}", item.name, item.arguments
@@ -655,34 +581,32 @@ class ResponseHandler(BaseHandler):
                 yield "".join(builder.finish_message())
 
                 yield "".join(builder.completed(compute_usage(input_len, streamer.total_tokens)))
-            except (GeneratorExit, asyncio.CancelledError):
-                # Client disconnected — abort generation to free GPU.
-                # Re-raise is mandatory: Python raises RuntimeError if GeneratorExit is swallowed.
+            finally:  # stops the generation if the client left
                 streamer.cancel()
-                raise
 
-        return StreamingResponse(event_stream(), media_type="text/event-stream")
+        return EventStream(event_stream(), media_type="text/event-stream")
 
     # ----- non-streaming -----
 
     async def _non_streaming(
         self,
         request_id: str,
-        model: "PreTrainedModel",
-        processor: "ProcessorMixin | PreTrainedTokenizerFast",
-        model_id: str,
+        engine: "EngineClient",
         body: dict,
         inputs: dict,
-        gen_config: "GenerationConfig",
-        gen_manager: BaseGenerateManager,
+        generation_kwargs: dict,
     ) -> JSONResponse:
         """Generate a non-streaming Responses API reply (single JSON)."""
-        content, input_len, generated_ids = await gen_manager.generate_non_streaming(
-            model, processor, inputs, gen_config, request_id=request_id
-        )
+        processor, model_id = engine.processor, engine.model_id
+        content, input_len, generated_ids = await engine.generate_non_streaming(inputs, generation_kwargs)
 
         content, reasoning_content, parsed_tool_calls = parse_assistant_message(
-            processor, model, generated_ids, input_ids=inputs["input_ids"], cleaned_content=content
+            processor,
+            engine.model_config,
+            generated_ids,
+            input_ids=inputs["input_ids"],
+            cleaned_content=content,
+            tools=self._normalize_tools(body.get("tools")),
         )
 
         output_items = []
@@ -731,7 +655,7 @@ class ResponseHandler(BaseHandler):
             output=output_items,
             object="response",
             usage=usage,
-            # Required by pydantic but not used — echo request config back
+            # Required by pydantic
             tools=[],
             parallel_tool_calls=body.get("parallel_tool_calls", False),
             tool_choice="auto",
@@ -740,14 +664,14 @@ class ResponseHandler(BaseHandler):
 
     # ----- helpers -----
 
-    def _build_generation_config(self, body: dict, model_generation_config: "GenerationConfig", use_cb: bool = False):
-        """Apply Responses API params (``max_output_tokens``) on top of the base generation config."""
-        generation_config = super()._build_generation_config(body, model_generation_config, use_cb=use_cb)
+    def _build_generation_kwargs(self, body: dict, model_generation_config: "GenerationConfig") -> dict:
+        """Adds the Responses API params (``max_output_tokens``) to the shared ones."""
+        generation_kwargs = super()._build_generation_kwargs(body, model_generation_config)
 
         if body.get("max_output_tokens") is not None:
-            generation_config.max_new_tokens = int(body["max_output_tokens"])
+            generation_kwargs["max_new_tokens"] = int(body["max_output_tokens"])
 
-        return generation_config
+        return generation_kwargs
 
 
 def compute_usage(input_tokens: int, output_tokens: int) -> ResponseUsage:

@@ -15,6 +15,7 @@
 import inspect
 import json
 import os
+import sys
 import tempfile
 import warnings
 from copy import deepcopy
@@ -23,6 +24,7 @@ import numpy as np
 import pytest
 
 from transformers import AutoVideoProcessor
+from transformers.processing_utils import VideosKwargs
 from transformers.testing_utils import (
     check_json_file_has_correct_format,
     require_torch,
@@ -62,6 +64,7 @@ def prepare_video(num_frames, num_channels, width=10, height=10, return_tensors=
     return video
 
 
+# TODO: use only `size` arg as a dict to control size and delete `max/min_resolution/equal_resolution`
 def prepare_video_inputs(
     batch_size,
     num_frames,
@@ -70,6 +73,7 @@ def prepare_video_inputs(
     max_resolution,
     equal_resolution=False,
     return_tensors="pil",
+    size=None,
 ):
     """This function prepares a batch of videos: a list of list of PIL images, or a list of list of numpy arrays if
     one specifies return_tensors="np", or a list of list of PyTorch tensors if one specifies return_tensors="torch".
@@ -79,7 +83,9 @@ def prepare_video_inputs(
 
     video_inputs = []
     for i in range(batch_size):
-        if equal_resolution:
+        if size is not None:
+            height, width = size["height"], size["width"]
+        elif equal_resolution:
             width = height = max_resolution
         else:
             width, height = np.random.choice(np.arange(min_resolution, max_resolution), 2)
@@ -527,3 +533,15 @@ class VideoProcessingTestMixin:
         # check that the modified attributes of the first instance are not affected by the second instance
         self.assertEqual(video_processor_1.size, modified_copied_size_1)
         self.assertEqual(video_processor_1.image_mean, modified_copied_image_mean_1)
+
+    def test_valid_kwargs_set(self):
+        """Check that valid_kwargs is set to the correct class."""
+        for video_processing_class in self.video_processor_list:
+            processor = video_processing_class(**self.video_processor_dict)
+            processor_module = sys.modules[processor.__class__.__module__]
+            # Kwargs are either called <Model>VideoProcessorInitKwargs or <Model>VideoProcessorKwargs
+            expected_kwargs_class = vars(processor_module).get(
+                f"{processor.__class__.__name__}InitKwargs",
+                vars(processor_module).get(f"{processor.__class__.__name__}Kwargs", VideosKwargs),
+            )
+            self.assertIs(processor.valid_kwargs, expected_kwargs_class)

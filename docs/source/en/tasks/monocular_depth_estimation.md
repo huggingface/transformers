@@ -42,7 +42,7 @@ Check the [Depth Estimation](https://huggingface.co/tasks/depth-estimation) task
 Before we begin, we need to install the latest version of Transformers:
 
 ```bash
-pip install -q -U transformers
+pip install -q -U transformers accelerate
 ```
 
 ## Depth estimation pipeline
@@ -52,7 +52,7 @@ Instantiate a pipeline from a [checkpoint on the Hugging Face Hub](https://huggi
 
 ```py
 >>> from transformers import pipeline
-from accelerate import Accelerator
+>>> from accelerate import Accelerator
 >>> import torch
 >>> device = Accelerator().device
 >>> checkpoint = "depth-anything/Depth-Anything-V2-base-hf"
@@ -146,7 +146,7 @@ Let's post-process the results to remove any padding and resize the depth map to
 <p>In the <a href="https://github.com/isl-org/ZoeDepth/blob/edb6daf45458569e24f50250ef1ed08c015f17a7/zoedepth/models/depth_model.py#L131">original implementation</a> ZoeDepth model performs inference on both the original and flipped images and averages out the results. The <code>post_process_depth_estimation</code> function can handle this for us by passing the flipped outputs to the optional <code>outputs_flipped</code> argument:</p>
 <pre><code class="language-Python">&gt;&gt;&gt; with torch.no_grad():
 ...     outputs = model(pixel_values)
-...     outputs_flipped = model(pixel_values=torch.flip(inputs.pixel_values, dims=[3]))
+...     outputs_flipped = model(pixel_values=torch.flip(pixel_values, dims=[3]))
 &gt;&gt;&gt; post_processed_output = image_processor.post_process_depth_estimation(
 ...     outputs,
 ...     source_sizes=[(image.height, image.width)],

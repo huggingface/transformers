@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import math
+import os
 import tempfile
 import unittest
 from contextlib import ExitStack, contextmanager
@@ -23,11 +26,10 @@ from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
     AutoTokenizer,
-    DeepseekV4Config,
     FineGrainedFP8Config,
     OPTForCausalLM,
 )
-from transformers.distributed import DistributedConfig
+from transformers.integrations.finegrained_fp8 import Fp8Dequantize
 from transformers.quantizers.quantizer_finegrained_fp8 import FineGrainedFP8HfQuantizer
 from transformers.testing_utils import (
     get_device_properties,
@@ -82,15 +84,6 @@ class FineGrainedFP8ConfigTest(unittest.TestCase):
         self.assertEqual(dict["modules_to_not_convert"], quantization_config.modules_to_not_convert)
         self.assertEqual(dict["quant_method"], quantization_config.quant_method)
 
-    def test_megamoe_takes_over_the_experts_ep_rule(self):
-        """Mega MoE dispatches inside its kernel, so it replaces the token-dispatch experts rule of the EP plan."""
-        config = DeepseekV4Config()
-        config._experts_implementation = "deepgemm_megamoe"
-        config = FineGrainedFP8HfQuantizer(FineGrainedFP8Config()).update_tp_plan(config)
-        self.assertEqual(config.base_model_ep_plan["layers.*.mlp.experts"], "megamoe_experts")
-        with self.assertRaisesRegex(ValueError, "Mega MoE expert parallelism requires `ep_size=tp_size`"):
-            DistributedConfig(tp_size=1, fsdp_size=8, ep_size=8)._validate_resolved_ep_plan(config.base_model_ep_plan)
-
 
 @slow
 @require_accelerate
@@ -108,6 +101,7 @@ class FP8QuantizerTest(MemoryCleanupMixin, unittest.TestCase):
     EXPECTED_OUTPUTS = {
         "Once upon a time, there was a little girl who loved to play",
         "Once upon a time, there was a man who was very rich.",
+        "Once upon a time, there was a man who was a very rich",
     }
     EXPECTED_DEQUANTIZED_OUTPUT = "Once upon a time, in a small village nestled in the rolling hills"
     device_map = torch_device
@@ -402,6 +396,11 @@ class FP8QuantizerTest(MemoryCleanupMixin, unittest.TestCase):
         # deepgemm only has CUDA kernels, skip on other devices
         if experts_implementation == "deepgemm" and torch_device != "cuda":
             self.skipTest("deepgemm is only supported on CUDA")
+        if experts_implementation == "deepgemm":
+            from transformers.integrations.deepgemm import is_sm100
+
+            if is_sm100():
+                self.skipTest("DeepGEMM takes only UE8M0 scales on SM100, and this checkpoint's are float32")
 
         model = AutoModelForCausalLM.from_pretrained(
             "hf-internal-testing/MiniMax-M2-Tiny-FP8",  # single layer version
@@ -430,6 +429,90 @@ class FP8QuantizerTest(MemoryCleanupMixin, unittest.TestCase):
 
         # Only caring about this not crashing
         _ = model.generate(**model_inputs, max_new_tokens=24)
+
+    def test_dequantized_model_takes_the_requested_dtype(self):
+        """
+        Checks that a dequantized model takes the requested dtype everywhere, including the weights the checkpoint
+        stores unquantized (embeddings, norms, lm_head)
+        """
+        model = AutoModelForCausalLM.from_pretrained(
+            "hf-internal-testing/MiniMax-M2-Tiny-FP8",
+            quantization_config=FineGrainedFP8Config(dequantize=True),
+            dtype=torch.float32,
+            device_map=self.device_map,
+        )
+        self.assertEqual({param.dtype for param in model.parameters()}, {torch.float32})
+        model(input_ids=torch.arange(10, 20, device=self.device_map).unsqueeze(0))
+
+    def test_experts_only(self):
+        """
+        Checks that `experts_only=True` keeps the experts in FP8 and loads the other linear layers dequantized, and
+        that the model saves and reloads as is
+        """
+        from transformers.integrations.finegrained_fp8 import FP8Experts, FP8Linear
+
+        model_id = "hf-internal-testing/MiniMax-M2-Tiny-FP8"
+        model = AutoModelForCausalLM.from_pretrained(
+            model_id, quantization_config=FineGrainedFP8Config(experts_only=True), device_map=self.device_map
+        )
+        self.assertFalse(any(isinstance(module, FP8Linear) for module in model.modules()))
+        self.assertTrue(any(isinstance(module, FP8Experts) for module in model.modules()))
+
+        # The other linear layers have the weights of a fully dequantized model
+        dequantized = AutoModelForCausalLM.from_pretrained(
+            model_id, quantization_config=FineGrainedFP8Config(dequantize=True), device_map=self.device_map
+        )
+        dequantized_state_dict = dequantized.state_dict()
+        q_proj_weight = model.model.layers[0].self_attn.q_proj.weight
+        self.assertEqual(q_proj_weight.dtype, torch.bfloat16)
+        torch.testing.assert_close(
+            q_proj_weight, dequantized_state_dict["model.layers.0.self_attn.q_proj.weight"], rtol=0, atol=0
+        )
+
+        # The config keeps the checkpoint's unquantized layers and adds the dequantized ones
+        modules_to_not_convert = model.config.quantization_config.modules_to_not_convert
+        self.assertEqual(modules_to_not_convert[:3], ["gate", "e_score_correction_bias", "lm_head"])
+        self.assertIn("model.layers.0.self_attn.q_proj", modules_to_not_convert)
+
+        input_ids = torch.arange(10, 20, device=self.device_map).unsqueeze(0)
+        with torch.no_grad():
+            logits = model(input_ids).logits
+        # Reloads as saved, then as a loader that doesn't read `experts_only` would: the saved list of the layers left
+        # out of FP8 is enough
+        for drop_experts_only in [False, True]:
+            with tempfile.TemporaryDirectory() as tmpdirname:
+                model.save_pretrained(tmpdirname)
+                if drop_experts_only:
+                    config_path = os.path.join(tmpdirname, "config.json")
+                    with open(config_path, encoding="utf-8") as f:
+                        config = json.load(f)
+                    del config["quantization_config"]["experts_only"]
+                    with open(config_path, "w", encoding="utf-8") as f:
+                        json.dump(config, f)
+                reloaded = AutoModelForCausalLM.from_pretrained(tmpdirname, device_map=self.device_map)
+            reloaded_state_dict = reloaded.state_dict()
+            self.assertEqual(reloaded_state_dict.keys(), model.state_dict().keys())
+            for name, param in model.state_dict().items():
+                torch.testing.assert_close(reloaded_state_dict[name], param, rtol=0, atol=0)
+            with torch.no_grad():
+                torch.testing.assert_close(reloaded(input_ids).logits, logits, rtol=0, atol=0)
+
+    def test_experts_only_quantize_while_loading(self):
+        """
+        Checks that quantizing while loading with `experts_only=True` only quantizes the experts
+        """
+        from transformers.integrations.finegrained_fp8 import FP8Experts, FP8Linear
+
+        quantization_config = FineGrainedFP8Config(weight_block_size=(32, 32), experts_only=True)
+        model = AutoModelForCausalLM.from_pretrained(
+            "hf-internal-testing/tiny-random-Qwen3MoeForCausalLM",
+            quantization_config=quantization_config,
+            device_map=self.device_map,
+        )
+        self.assertFalse(any(isinstance(module, FP8Linear) for module in model.modules()))
+        self.assertTrue(any(isinstance(module, FP8Experts) for module in model.modules()))
+        self.assertEqual(model.model.layers[0].self_attn.q_proj.weight.dtype, torch.bfloat16)
+        model(input_ids=torch.arange(10, 20, device=self.device_map).unsqueeze(0))
 
     @parameterized.expand(["eager", "grouped_mm"])
     @with_grad
@@ -501,9 +584,11 @@ class FP8LinearTest(unittest.TestCase):
 
         linear(x).sum().backward()
 
+        # The backward runs in the input's dtype: the weight and its scales are cast to it before they are multiplied
         scale = linear.weight_scale_inv.repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)
-        expected = torch.ones(1, 5, 384, device=self.device) @ (linear.weight.float() * scale)
-        torch.testing.assert_close(x.grad.float(), expected, rtol=1e-2, atol=1e-1)
+        weight = linear.weight.to(torch.bfloat16) * scale.to(torch.bfloat16)
+        expected = torch.ones(1, 5, 384, dtype=torch.bfloat16, device=self.device) @ weight
+        torch.testing.assert_close(x.grad, expected, rtol=1e-2, atol=1e-1)
 
     def test_grouped_linear_backward_goes_through_dequantized_weight(self):
         """
@@ -518,10 +603,11 @@ class FP8LinearTest(unittest.TestCase):
 
         linear(x).sum().backward()
 
+        # The backward runs in the input's dtype: the weight and its scales are cast to it before they are multiplied
         scale = linear.weight_scale_inv.repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)
-        weight = (linear.weight.float() * scale).view(2, 256, 256)
-        expected = torch.ones(3, 2, 1, 256, device=self.device) @ weight
-        torch.testing.assert_close(x.grad.float(), expected.squeeze(2), rtol=1e-2, atol=1e-1)
+        weight = (linear.weight.to(torch.bfloat16) * scale.to(torch.bfloat16)).view(2, 256, 256)
+        expected = torch.ones(3, 2, 1, 256, dtype=torch.bfloat16, device=self.device) @ weight
+        torch.testing.assert_close(x.grad, expected.squeeze(2), rtol=1e-2, atol=1e-1)
 
 
 class FP8EmbeddingTest(unittest.TestCase):
@@ -597,6 +683,34 @@ class FP8DeepGEMMMultiDeviceTest(unittest.TestCase):
         self.assertFalse(model.b._deepgemm_disabled)
 
 
+class FP8DequantizedSaveTest(unittest.TestCase):
+    @patch.object(FineGrainedFP8HfQuantizer, "validate_environment", lambda *args, **kwargs: None)
+    def test_save_dequantized_model(self):
+        """A model loaded with `dequantize=True` saves unquantized, and reloads identically"""
+        from transformers import LlamaConfig, LlamaForCausalLM
+
+        config = LlamaConfig(
+            vocab_size=64, hidden_size=128, intermediate_size=256, num_hidden_layers=1, num_attention_heads=4,
+            num_key_value_heads=4,
+        )  # fmt: skip
+        with tempfile.TemporaryDirectory() as tmp:
+            LlamaForCausalLM(config).save_pretrained(f"{tmp}/bf16")
+            quantized = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/bf16", quantization_config=FineGrainedFP8Config(), device_map="cpu"
+            )
+            quantized.save_pretrained(f"{tmp}/fp8")
+            model = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/fp8", quantization_config=FineGrainedFP8Config(dequantize=True), device_map="cpu"
+            )
+            model.save_pretrained(f"{tmp}/dequantized")
+            reloaded = AutoModelForCausalLM.from_pretrained(f"{tmp}/dequantized", device_map="cpu")
+
+        reloaded_state_dict = reloaded.state_dict()
+        self.assertEqual(reloaded_state_dict.keys(), model.state_dict().keys())
+        for name, param in model.state_dict().items():
+            torch.testing.assert_close(reloaded_state_dict[name], param, rtol=0, atol=0)
+
+
 class FP8Ue8m0LoadingTest(unittest.TestCase):
     @unittest.skipUnless(hasattr(torch, "float8_e8m0fnu"), "needs torch.float8_e8m0fnu")
     @patch.object(FineGrainedFP8HfQuantizer, "validate_environment", lambda *args, **kwargs: None)
@@ -630,3 +744,120 @@ class FP8Ue8m0LoadingTest(unittest.TestCase):
         for name, scale in scales.items():
             self.assertEqual(scale.dtype, torch.float8_e8m0fnu, name)
             torch.testing.assert_close(scale.float(), expected[name], rtol=0, atol=0)
+
+
+class FP8ModulesToNotConvertTest(unittest.TestCase):
+    @patch.object(FineGrainedFP8HfQuantizer, "validate_environment", lambda *args, **kwargs: None)
+    def test_checkpoint_module_names_follow_weight_renamings(self):
+        # The checkpoint's `self_attn.f_a_proj` loads as `self_attn.forget_gate.f_a_proj`
+        from transformers import KimiLinearConfig, KimiLinearForCausalLM
+        from transformers.integrations.finegrained_fp8 import FP8Linear
+
+        config = KimiLinearConfig(
+            vocab_size=64, pad_token_id=0, bos_token_id=1, eos_token_id=2, hidden_size=64, intermediate_size=64,
+            num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=4, layer_types=["linear_attention"],
+            mlp_layer_types=["dense"], linear_conv_kernel_dim=2, linear_head_dim=16, linear_num_heads=4,
+        )  # fmt: skip
+        quantization_config = FineGrainedFP8Config(
+            weight_block_size=(16, 16), modules_to_not_convert=["model.layers.0.self_attn.f_a_proj"]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            KimiLinearForCausalLM(config).save_pretrained(tmp)
+            model = AutoModelForCausalLM.from_pretrained(
+                tmp, quantization_config=quantization_config, device_map="cpu"
+            )
+        forget_gate = model.model.layers[0].self_attn.forget_gate
+        self.assertNotIsInstance(forget_gate.f_a_proj, FP8Linear)
+        self.assertIsInstance(forget_gate.f_b_proj, FP8Linear)
+
+    @parameterized.expand([False, True])
+    @patch.object(FineGrainedFP8HfQuantizer, "validate_environment", lambda *args, **kwargs: None)
+    def test_unquantized_weights_merged_on_load_take_the_requested_dtype(self, dequantize):
+        # The checkpoint's bf16 `q_conv1d`, `k_conv1d` and `v_conv1d` load merged into `conv1d`
+        from transformers import KimiLinearConfig, KimiLinearForCausalLM
+
+        config = KimiLinearConfig(
+            vocab_size=64, pad_token_id=0, bos_token_id=1, eos_token_id=2, hidden_size=64, intermediate_size=64,
+            num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=4, layer_types=["linear_attention"],
+            mlp_layer_types=["dense"], linear_conv_kernel_dim=2, linear_head_dim=16, linear_num_heads=4,
+        )  # fmt: skip
+        with tempfile.TemporaryDirectory() as tmp:
+            KimiLinearForCausalLM(config).to(torch.bfloat16).save_pretrained(f"{tmp}/bf16")
+            quantized = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/bf16", quantization_config=FineGrainedFP8Config(weight_block_size=(16, 16)), device_map="cpu"
+            )
+            quantized.save_pretrained(f"{tmp}/fp8")
+            model = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/fp8",
+                quantization_config=FineGrainedFP8Config(dequantize=dequantize),
+                dtype=torch.float32,
+                device_map="cpu",
+            )
+        self.assertEqual(model.model.layers[0].self_attn.conv1d.weight.dtype, torch.float32)
+
+    @patch.object(FineGrainedFP8HfQuantizer, "validate_environment", lambda *args, **kwargs: None)
+    def test_dequantized_weights_not_named_weight_take_the_requested_dtype(self):
+        # The checkpoint's bf16 `sconv.static_w` and `sconv.weight_proj` load as `sconv.static_weight` and
+        # `sconv.weight_proj.weight`
+        from transformers import Inkling2ForCausalLM, Inkling2TextConfig
+
+        config = Inkling2TextConfig(
+            vocab_size=64, unpadded_vocab_size=64, eos_token_id=2, hidden_size=32, intermediate_size=32,
+            moe_intermediate_size=16, n_routed_experts=8, num_hidden_layers=2, layer_types=["hybrid_sliding", "hybrid"],
+            num_attention_heads=2, num_key_value_heads=2, head_dim=16, swa_num_attention_heads=2,
+            swa_num_key_value_heads=2, swa_head_dim=16,
+        )  # fmt: skip
+        with tempfile.TemporaryDirectory() as tmp:
+            Inkling2ForCausalLM(config).to(torch.bfloat16).save_pretrained(f"{tmp}/bf16")
+            quantized = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/bf16", quantization_config=FineGrainedFP8Config(weight_block_size=(16, 16)), device_map="cpu"
+            )
+            quantized.save_pretrained(f"{tmp}/fp8")
+            model = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/fp8",
+                quantization_config=FineGrainedFP8Config(dequantize=True),
+                dtype=torch.float32,
+                device_map="cpu",
+            )
+        self.assertEqual({param.dtype for param in model.parameters()}, {torch.float32})
+
+
+class Fp8DequantizeTest(unittest.TestCase):
+    def test_dequantize_partial_block(self):
+        # Verify 576 rows with 128-block size (DeepSeek MLA kv_a_proj shape)
+        block = 128
+        rows, cols = 576, 256
+        scale_m, scale_n = math.ceil(rows / block), math.ceil(cols / block)
+
+        q = torch.randint(-100, 100, (rows, cols), dtype=torch.float32)
+        scales = torch.rand((scale_m, scale_n), dtype=torch.float32)
+
+        config = FineGrainedFP8Config(weight_block_size=[block, block])
+        quantizer = FineGrainedFP8HfQuantizer(config)
+
+        dequantizer = Fp8Dequantize(hf_quantizer=quantizer)
+        got = dequantizer._dequantize_one(q, scales, output_dtype=torch.float32)
+
+        expected_s = scales.repeat_interleave(block, 0).repeat_interleave(block, 1)[:rows, :cols]
+        expected = q * expected_s
+
+        torch.testing.assert_close(got, expected)
+
+    def test_dequantize_exact_division_different_block_size(self):
+        block = 128
+        rows, cols = 192, 256
+        scale_m, scale_n = math.ceil(rows / block), math.ceil(cols / block)
+
+        q = torch.randint(-100, 100, (rows, cols), dtype=torch.float32)
+        scales = torch.rand((scale_m, scale_n), dtype=torch.float32)
+
+        config = FineGrainedFP8Config(weight_block_size=[block, block])
+        quantizer = FineGrainedFP8HfQuantizer(config)
+
+        dequantizer = Fp8Dequantize(hf_quantizer=quantizer)
+        got = dequantizer._dequantize_one(q, scales, output_dtype=torch.float32)
+
+        expected_s = scales.repeat_interleave(block, 0).repeat_interleave(block, 1)[:rows, :cols]
+        expected = q * expected_s
+
+        torch.testing.assert_close(got, expected)

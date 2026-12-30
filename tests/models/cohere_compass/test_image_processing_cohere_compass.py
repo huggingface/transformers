@@ -27,7 +27,6 @@ from ...test_image_processing_common import (
     ImageProcessingTester,
     ImageProcessingTestMixin,
     load_coco_image,
-    prepare_video_inputs,
 )
 
 
@@ -43,7 +42,6 @@ class CohereCompassImageProcessingTester(ImageProcessingTester):
         # Random test inputs kwargs
         kwargs.setdefault("batch_size", 7)
         kwargs.setdefault("num_channels", 3)
-        kwargs.setdefault("num_frames", 10)
         kwargs.setdefault("min_resolution", 56)
         kwargs.setdefault("max_resolution", 1024)
 
@@ -79,24 +77,14 @@ class CohereCompassImageProcessingTester(ImageProcessingTester):
         )
         return [[image] for image in images]
 
-    def prepare_video_inputs(self, equal_resolution=False, numpify=False, torchify=False):
-        return prepare_video_inputs(
-            batch_size=self.batch_size,
-            num_channels=self.num_channels,
-            num_frames=self.num_frames,
-            min_resolution=self.min_resolution,
-            max_resolution=self.max_resolution,
-            equal_resolution=equal_resolution,
-            numpify=numpify,
-            torchify=torchify,
-        )
-
 
 @require_torch
 @require_vision
 class CohereCompassImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
     # Pillow >= 13 can reverse bicubic resize passes, increasing isolated pixel differences.
     backend_equivalence_atol = 0.5
+    # PIL and torchvision resize small, upscaled random images differently: the mean diff can reach ~5e-3
+    backend_equivalence_mean_atol = 1e-2
 
     image_processor_tester_class = CohereCompassImageProcessingTester
 

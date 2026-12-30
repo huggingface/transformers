@@ -27,11 +27,13 @@ from ..deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3MLP,
     DeepseekV3Model,
     DeepseekV3PreTrainedModel,
-    DeepseekV3RMSNorm,
     DeepseekV3TopkRouter,
 )
-from ..glm.modeling_glm import GlmRotaryEmbedding
-from ..gpt_neox.modeling_gpt_neox import apply_rotary_pos_emb  # noqa
+from ..gpt_neox.modeling_gpt_neox import (
+    GPTNeoXRotaryEmbedding,
+    apply_rotary_pos_emb,  # noqa
+)
+from ..llama.modeling_llama import LlamaRMSNorm
 
 
 logger = logging.get_logger(__name__)
@@ -67,7 +69,6 @@ class Glm4MoeConfig(PreTrainedConfig):
     ```"""
 
     model_type = "glm4_moe"
-    keys_to_ignore_at_inference = ["past_key_values"]
 
     # Default tensor parallel plan for base model `Glm4Moe`
     base_model_tp_plan = {
@@ -75,9 +76,6 @@ class Glm4MoeConfig(PreTrainedConfig):
         "layers.*.self_attn.k_proj": "colwise",
         "layers.*.self_attn.v_proj": "colwise",
         "layers.*.self_attn.o_proj": "rowwise",
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
         "layers.*.mlp.shared_experts.gate_proj": "colwise",
         "layers.*.mlp.shared_experts.up_proj": "colwise",
         "layers.*.mlp.shared_experts.down_proj": "rowwise",
@@ -137,7 +135,7 @@ class Glm4MoeConfig(PreTrainedConfig):
         super().__post_init__(**kwargs)
 
 
-class Glm4MoeRotaryEmbedding(GlmRotaryEmbedding):
+class Glm4MoeRotaryEmbedding(GPTNeoXRotaryEmbedding):
     pass
 
 
@@ -179,7 +177,7 @@ class Glm4MoeTopkRouter(DeepseekV3TopkRouter):
         self.top_k = config.num_experts_per_tok
         self.num_experts = config.num_local_experts
         self.hidden_dim = config.hidden_size
-        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim))
+        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim, dtype=torch.float32))
         self.routed_scaling_factor = config.routed_scaling_factor
         self.num_group = config.n_group
         self.topk_group = config.topk_group
@@ -187,7 +185,7 @@ class Glm4MoeTopkRouter(DeepseekV3TopkRouter):
         self.e_score_correction_bias = nn.Buffer(torch.zeros((self.num_experts), dtype=torch.float32))
 
 
-class Glm4MoeRMSNorm(DeepseekV3RMSNorm):
+class Glm4MoeRMSNorm(LlamaRMSNorm):
     pass
 
 

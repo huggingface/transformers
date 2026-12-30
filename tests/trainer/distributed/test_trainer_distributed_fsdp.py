@@ -36,6 +36,7 @@ from transformers.testing_utils import (
     mockenv_context,
     require_torch,
     require_torch_accelerator,
+    require_torch_bf16,
     require_torch_multi_accelerator,
     slow,
     torch_device,
@@ -372,7 +373,7 @@ class TestFSDPConfig(TestCasePlus):
 class TestTrainerDistributedFSDP(FSDPCommandsMixin, TestCasePlus):
     def _run_env_check(self, cmd, num_processes):
         """Run the env check script and return per-rank results."""
-        execute_subprocess_async(cmd, env=self.get_env())
+        execute_subprocess_async(cmd, env=self.get_env(), allow_empty_output=True)
         # output_dir is always the last script_arg value
         output_dir = cmd[cmd.index("--output_dir") + 1]
         results = []
@@ -530,6 +531,7 @@ class TestTrainerDistributedFSDPCommon(
 
     @parameterized.expand(resume_params, name_func=_parameterized_custom_name_func)
     def test_training_and_can_resume_normally(self, state_dict_type, fsdp_version):
+        """Resume without repeating completed steps, preserving the learning-rate history."""
         output_dir = self.get_auto_remove_tmp_dir()
         args = self._get_default_script_args(output_dir, num_epochs=2, logging_steps=2, save_steps=2)
 
@@ -541,9 +543,7 @@ class TestTrainerDistributedFSDPCommon(
             output_dir,
         )
 
-        # resume from ckpt
         checkpoint = os.path.join(output_dir, "checkpoint-2")
-        resume_args = args + ["--resume_from_checkpoint", checkpoint]
 
         is_fsdp_ckpt = os.path.isdir(checkpoint) and (
             # this checks the FSDP state dict when `SHARDED_STATE_DICT` is used
@@ -557,11 +557,17 @@ class TestTrainerDistributedFSDPCommon(
         )
         self.assertTrue(is_fsdp_ckpt)
 
+        resume_output_dir = self.get_auto_remove_tmp_dir()
+        resume_args = args + ["--resume_from_checkpoint", checkpoint, "--output_dir", resume_output_dir]
         logs_resume = self._train_and_get_log_history(
             self.get_accelerate_cmd(TRAIN_SCRIPT, script_args=resume_args, **cmd_kwargs),
-            output_dir,
+            resume_output_dir,
         )
 
+        # Restarting from scratch would save checkpoint-2 again instead of continuing after it.
+        self.assertFalse(os.path.exists(os.path.join(resume_output_dir, "checkpoint-2")))
+
+        self.assertEqual(len(logs), len(logs_resume))
         for log, log1 in zip(logs, logs_resume):
             if "learning_rate" in log:
                 self.assertAlmostEqual(log["learning_rate"], log1["learning_rate"], delta=1e-5)
@@ -569,6 +575,18 @@ class TestTrainerDistributedFSDPCommon(
     # -------------------------------------------------------------------
     # Context parallel tests
     # -------------------------------------------------------------------
+    @parameterized.expand([1, 2])
+    @require_torch_bf16
+    def test_cp_prediction(self, cp_size):
+        output_dir = self.get_auto_remove_tmp_dir()
+        cmd = self.get_accelerate_cmd(
+            os.path.join(SCRIPTS_DIR, "context_parallel_predict.py"),
+            config_file=FSDP2_CP_CONFIG_FILE if cp_size > 1 else FSDP2_CONFIG_FILE,
+            num_processes=2,
+            script_args=["--output_dir", output_dir, "--expected_cp_size", str(cp_size)],
+        )
+        execute_subprocess_async(cmd, env=self.get_env())
+
     def test_cp_equivalence(self):
         """Test that CP produces the same losses as without CP."""
 

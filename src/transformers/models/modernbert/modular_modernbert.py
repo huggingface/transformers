@@ -27,7 +27,7 @@ from ...activations import ACT2FN
 from ...configuration_utils import PreTrainedConfig
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_bidirectional_mask, create_bidirectional_sliding_window_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     MaskedLMOutput,
@@ -95,7 +95,6 @@ class ModernBertConfig(PreTrainedConfig):
     ```"""
 
     model_type = "modernbert"
-    keys_to_ignore_at_inference = ["past_key_values"]
     default_theta = {"global": 160_000.0, "local": 10_000.0}
 
     vocab_size: int = 50368
@@ -232,11 +231,11 @@ class ModernBertMLP(nn.Module):
 
 
 class ModernBertRotaryEmbedding(Gemma3RotaryEmbedding):
-    def __init__(self, config: ModernBertConfig, device=None):
+    def __init__(self, config: ModernBertConfig):
         super().__init__(config)
 
     def compute_default_rope_parameters(
-        config: ModernBertConfig, device=None, layer_type: str | None = None, **kwargs
+        config: ModernBertConfig, layer_type: str | None = None, **kwargs
     ) -> tuple[torch.Tensor, float]:
         return super().compute_default_rope_parameters(config, layer_type)
 
@@ -350,7 +349,7 @@ class ModernBertAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class ModernBertEncoderLayer(GradientCheckpointingLayer):
+class ModernBertEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: ModernBertConfig, layer_idx: int | None = None):
         super().__init__()
         self.config = config
@@ -386,7 +385,7 @@ class ModernBertEncoderLayer(GradientCheckpointingLayer):
 class ModernBertPreTrainedModel(PreTrainedModel):
     config: ModernBertConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["ModernBertEmbeddings", "ModernBertEncoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -398,7 +397,6 @@ class ModernBertPreTrainedModel(PreTrainedModel):
         "attentions": ModernBertAttention,
     }
 
-    @torch.no_grad()
     def _init_weights(self, module: nn.Module):
         super()._init_weights(module)
         cutoff_factor = self.config.initializer_cutoff_factor

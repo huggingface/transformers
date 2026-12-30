@@ -12,13 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import tempfile
 import time
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from transformers import AutoTokenizer, is_torch_available
+from transformers import AutoTokenizer, ClvpTokenizer, is_torch_available
 from transformers.testing_utils import require_torch, torch_device
 
-from ..test_modeling_common import ids_tensor
+from .._helpers import ids_tensor
 
 
 if is_torch_available():
@@ -202,6 +206,22 @@ class StoppingCriteriaTestCase(unittest.TestCase):
             criteria = StopStringCriteria(tokenizer=tokenizer, stop_strings=[stop_string])
             self.assertEqual(bool(criteria(input_ids, scores=None)[0]), expected)
 
+    def test_stop_string_criteria_python_byte_decoder(self):
+        # Python byte-level tokenizers can expose the GPT-2 byte map without a backend decoder.
+        with tempfile.TemporaryDirectory() as directory:
+            vocab = Path(directory) / "vocab.json"
+            merges = Path(directory) / "merges.txt"
+            vocab.write_text(json.dumps(StopStringCriteria._byte_level_decoder()), encoding="utf-8")
+            merges.write_text("#version: 0.2\n", encoding="utf-8")
+            tokenizer = ClvpTokenizer(vocab_file=str(vocab), merges_file=str(merges))
+
+        criteria = StopStringCriteria(tokenizer, ["💡"])
+        # Each generated ID represents one byte, even when it is only part of a character.
+        ids = torch.tensor([list("💡".encode())])
+        self.assertEqual(tokenizer.decode(ids[0]), "💡")
+        self.assertFalse(criteria(ids[:, :-1], scores=None).item())
+        self.assertTrue(criteria(ids, scores=None).item())
+
     def test_stop_string_criteria_byte_fallback_fragments(self):
         STOP_STRING_EMBEDDING_CACHE.clear()
         tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/llama-tokenizer", use_fast=True)
@@ -308,6 +328,23 @@ class StoppingCriteriaTestCase(unittest.TestCase):
         # This should not raise an error and should return False since no stop string is matched
         self.assertFalse(criteria(input_ids, scores))
 
+    def test_stop_string_cache_vocab_order(self):
+        tokenizer = AutoTokenizer.from_pretrained("openai-community/gpt2")
+        vocab = tokenizer.get_vocab()
+        reordered_vocab = dict(reversed(vocab.items()))
+        STOP_STRING_EMBEDDING_CACHE.clear()
+        with patch.object(tokenizer, "get_vocab", side_effect=[vocab, vocab, reordered_vocab, reordered_vocab]):
+            first = StopStringCriteria(tokenizer, ["stop"])
+            second = StopStringCriteria(tokenizer, ["stop"])
+        self.assertIs(first.embedding_vec, second.embedding_vec)
+        self.assertEqual(len(STOP_STRING_EMBEDDING_CACHE), 1)
+
+        tokenizer.add_tokens(["new_stop_string_cache_token"])
+        updated = StopStringCriteria(tokenizer, ["stop"])
+        self.assertIsNot(first.embedding_vec, updated.embedding_vec)
+        self.assertEqual(len(STOP_STRING_EMBEDDING_CACHE), 2)
+        STOP_STRING_EMBEDDING_CACHE.clear()
+
     def test_stop_string_matching_positions(self):
         stop_string = "stop"
         token_list = ["last", "top", "topper", "s", "p"]
@@ -321,6 +358,27 @@ class StoppingCriteriaTestCase(unittest.TestCase):
         end_overlaps = {token_list[idx]: overlaps for idx, overlaps in all_token_end_overlaps[stop_string].items()}
         self.assertEqual(valid_positions, {"s": [3], "last": [2]})
         self.assertEqual(end_overlaps, {"top": [3], "topper": [3], "p": [1]})
+
+    def test_stop_string_matching_positions_repeated_overlaps(self):
+        for as_bytes in (False, True):
+            with self.subTest(as_bytes=as_bytes):
+                tokens = ["a", "ba", "aba", "ababa", "zzabaX", "", "xab", "b", "baaba"]
+                stop_string = "aba"
+                if as_bytes:
+                    tokens = [token.encode("utf-8") for token in tokens]
+                    stop_string = stop_string.encode("utf-8")
+                token_indices = [2 * i for i in range(len(tokens))]
+                positions, overlaps = StopStringCriteria._stop_string_get_matching_positions(
+                    tokens, token_indices, [stop_string]
+                )
+                self.assertEqual(
+                    positions[stop_string],
+                    {0: [2], 2: [2], 4: [2], 6: [2], 10: [1, 2], 12: [1], 14: [1], 16: [2]},
+                )
+                self.assertEqual(
+                    overlaps[stop_string],
+                    {0: [1], 2: [2], 4: [1, 3], 6: [1, 3, 3], 8: [3], 16: [2, 3]},
+                )
 
     def test_stop_string_embedding_vecs(self):
         stop_string = "stop"

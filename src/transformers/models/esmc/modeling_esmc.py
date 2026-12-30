@@ -29,12 +29,13 @@ from torch.nn import functional as F
 from ...activations import ACT2FN
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_bidirectional_mask, packed_sequence_mask_function
-from ...modeling_layers import GenericForTokenClassification, GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer, GenericForTokenClassification
 from ...modeling_outputs import BaseModelOutput, MaskedLMOutput, SequenceClassifierOutput
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
+from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import is_flash_attention_requested, merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from .configuration_esmc import EsmcConfig
@@ -88,7 +89,6 @@ class EsmcRotaryEmbedding(nn.Module):
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
         return inv_freq, attention_factor
 
-    @torch.no_grad()
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids):
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
@@ -206,6 +206,7 @@ class EsmcAttention(nn.Module):
         self.q_norm = EsmcLayerNorm(config.hidden_size, bias=False)
         self.k_norm = EsmcLayerNorm(config.hidden_size, bias=False)
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -245,7 +246,7 @@ class EsmcAttention(nn.Module):
         return self.o_proj(attn_output), attn_weights
 
 
-class EsmcLayer(GradientCheckpointingLayer):
+class EsmcLayer(ActivationCheckpointingLayer):
     """Single transformer block: pre-norm attention + pre-norm FFN with residual scaling."""
 
     def __init__(self, config: EsmcConfig, layer_idx: int | None = None):
@@ -261,6 +262,7 @@ class EsmcLayer(GradientCheckpointingLayer):
         # ESM3 residual scaling to stabilise deep networks; every released checkpoint uses it.
         self.scaling_factor = math.sqrt(config.num_hidden_layers / 36)
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -286,7 +288,7 @@ class EsmcLayer(GradientCheckpointingLayer):
 class EsmcPreTrainedModel(PreTrainedModel):
     config: EsmcConfig
     base_model_prefix = "esmc"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True

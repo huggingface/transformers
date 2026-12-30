@@ -30,6 +30,8 @@ class ParakeetEncoderConfig(PreTrainedConfig):
         The factor by which the input sequence is subsampled.
     subsampling_conv_channels (`int`, *optional*, defaults to 256):
         The number of channels in the subsampling convolution layers.
+    subsampler_hidden_act (`str`, *optional*, defaults to `"relu"`):
+        Activation function of the subsampling convolution layers.
     num_mel_bins (`int`, *optional*, defaults to 80):
         Number of mel features.
     subsampling_conv_kernel_size (`int`, *optional*, defaults to 3):
@@ -57,13 +59,13 @@ class ParakeetEncoderConfig(PreTrainedConfig):
     """
 
     model_type = "parakeet_encoder"
-    keys_to_ignore_at_inference = ["past_key_values"]
 
     hidden_size: int = 1024
     num_hidden_layers: int = 24
     num_attention_heads: int = 8
     intermediate_size: int = 4096
     hidden_act: str = "silu"
+    subsampler_hidden_act: str = "relu"
     attention_bias: bool = True
     convolution_bias: bool = True
     conv_kernel_size: int = 9

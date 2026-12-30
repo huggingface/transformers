@@ -2,7 +2,6 @@ import os
 
 import torch
 
-from ..generation.continuous_batching.cache import PagedAttentionCache
 from ..utils import is_torch_mps_available, is_torch_npu_available, is_torch_xpu_available, logging
 from ..utils.import_utils import is_torch_greater_or_equal, is_torchdynamo_compiling
 
@@ -67,7 +66,8 @@ def create_position_bias_mask(
     Note that we cannot create this in advance when we create the mask in the model, as the position_bias is usually learned
     differently in every layer.
     """
-    min_dtype = torch.finfo(key.dtype).min
+    # Under autocast, the position bias can be lower precision than the key: the fill value must fit both
+    min_dtype = max(torch.finfo(key.dtype).min, torch.finfo(position_bias.dtype).min)
     # If we don't have a mask already, we need to check causality to be sure to respect it
     if attention_mask is None:
         # If we were gonna rely on `is_causal`, we need to create a mask to respect causality on top of the position_bias mask
@@ -102,7 +102,6 @@ def sdpa_attention_forward(
     scaling: float | None = None,
     is_causal: bool | None = None,
     position_bias: torch.Tensor | None = None,
-    cache: PagedAttentionCache | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     if kwargs.get("softcap") is not None:
@@ -113,15 +112,6 @@ def sdpa_attention_forward(
         logger.warning_once(
             "`sdpa` attention does not support `output_attentions=True`."
             " Please set your attention to `eager` if you want any of these features."
-        )
-
-    # If there is a paged cache, it is updated before the KV heads are repeated.
-    if isinstance(cache, PagedAttentionCache):
-        key, value = cache.update(
-            key_states=key,
-            value_states=value,
-            layer_idx=module.layer_idx,
-            kwargs=kwargs,
         )
 
     sdpa_kwargs = {}

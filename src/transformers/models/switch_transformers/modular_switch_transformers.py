@@ -22,7 +22,7 @@ from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     MoEModelOutput,
     MoEModelOutputWithPastAndCrossAttentions,
@@ -37,6 +37,7 @@ from ...utils import (
     is_torchdynamo_compiling,
     logging,
 )
+from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import (
     can_return_tuple,
     merge_with_config_defaults,
@@ -53,65 +54,6 @@ logger = logging.get_logger(__name__)
 # This dict contains ids and associated url
 # for the pretrained weights provided with the models
 ####################################################
-
-
-def router_z_loss_func(router_logits: torch.Tensor) -> float:
-    r"""
-    Compute the router z-loss implemented in PyTorch.
-
-    The router z-loss was introduced in [Designing Effective Sparse Expert Models](https://huggingface.co/papers/2202.08906).
-    It encourages router logits to remain small in an effort to improve stability.
-
-    Args:
-        router_logits (`float`):
-            Input logits of shape [batch_size, sequence_length, num_experts]
-
-    Returns:
-        Scalar router z-loss.
-    """
-    num_groups, tokens_per_group, _ = router_logits.shape
-    log_z = torch.logsumexp(router_logits, dim=-1)
-    z_loss = log_z**2
-    return torch.sum(z_loss) / (num_groups * tokens_per_group)
-
-
-def load_balancing_loss_func(router_probs: torch.Tensor, expert_indices: torch.Tensor) -> float:
-    r"""
-    Computes auxiliary load balancing loss as in Switch Transformer - implemented in Pytorch.
-
-    See Switch Transformer (https://huggingface.co/papers/2101.03961) for more details. This function implements the loss
-    function presented in equations (4) - (6) of the paper. It aims at penalizing cases where the routing between
-    experts is too unbalanced.
-
-    Args:
-        router_probs (`torch.Tensor`):
-            Probability assigned to each expert per token. Shape: [batch_size, sequence_length, num_experts].
-        expert_indices (`torch.Tensor`):
-            Indices tensor of shape [batch_size, sequence_length] identifying the selected expert for a given token.
-
-    Returns:
-        The auxiliary loss.
-    """
-    num_experts = router_probs.shape[-1]
-
-    # cast the expert indices to int64, otherwise one-hot encoding will fail
-    if expert_indices.dtype != torch.int64:
-        expert_indices = expert_indices.to(torch.int64)
-
-    if len(expert_indices.shape) == 2:
-        expert_indices = expert_indices.unsqueeze(2)
-
-    expert_mask = torch.nn.functional.one_hot(expert_indices, num_experts)
-
-    # For a given token, determine if it was routed to a given expert.
-    expert_mask = torch.max(expert_mask, axis=-2).values
-
-    # cast to float32 otherwise mean will fail
-    expert_mask = expert_mask.to(torch.float32)
-    tokens_per_group_and_expert = torch.mean(expert_mask, axis=-2)
-
-    router_prob_per_group_and_expert = torch.mean(router_probs, axis=-2)
-    return torch.mean(tokens_per_group_and_expert * router_prob_per_group_and_expert) * (num_experts**2)
 
 
 class SwitchTransformersTop1Router(nn.Module):
@@ -267,7 +209,7 @@ class SwitchTransformersLayerCrossAttention(T5LayerCrossAttention):
     pass
 
 
-class SwitchTransformersBlock(GradientCheckpointingLayer):
+class SwitchTransformersBlock(ActivationCheckpointingLayer):
     def __init__(self, config, has_relative_attention_bias=False, is_sparse=False, layer_idx: int | None = None):
         super().__init__()
         self.is_decoder = config.is_decoder
@@ -283,6 +225,7 @@ class SwitchTransformersBlock(GradientCheckpointingLayer):
 
         self.layer.append(SwitchTransformersLayerFF(config, is_sparse=self.is_sparse))
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states,
@@ -291,14 +234,14 @@ class SwitchTransformersBlock(GradientCheckpointingLayer):
         encoder_hidden_states=None,
         encoder_attention_mask=None,
         encoder_decoder_position_bias=None,
-        past_key_values=None,
+        cache=None,
         **kwargs: Unpack[TransformersKwargs],
     ):
         hidden_states, self_attn_position_bias, _ = self.layer[0](
             hidden_states,
             attention_mask=attention_mask,
             position_bias=position_bias,
-            past_key_values=past_key_values,
+            cache=cache,
             **kwargs,
         )
 
@@ -319,7 +262,7 @@ class SwitchTransformersBlock(GradientCheckpointingLayer):
                 key_value_states=encoder_hidden_states,
                 attention_mask=encoder_attention_mask,
                 position_bias=encoder_decoder_position_bias,
-                past_key_values=past_key_values,
+                cache=cache,
                 **kwargs,
             )
 
@@ -350,11 +293,10 @@ class SwitchTransformersBlock(GradientCheckpointingLayer):
 class SwitchTransformersPreTrainedModel(PreTrainedModel):
     config: SwitchTransformersConfig
     base_model_prefix = "switch_transformers"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _can_compile_fullgraph = False
     _no_split_modules = ["SwitchTransformersBlock"]
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         super()._init_weights(module)
@@ -450,6 +392,7 @@ class SwitchTransformersStack(SwitchTransformersPreTrainedModel):
 
     @merge_with_config_defaults
     @capture_outputs
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids=None,
@@ -457,7 +400,7 @@ class SwitchTransformersStack(SwitchTransformersPreTrainedModel):
         encoder_hidden_states=None,
         encoder_attention_mask=None,
         inputs_embeds=None,
-        past_key_values=None,
+        cache=None,
         use_cache=None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | MoEModelOutputWithPastAndCrossAttentions:
@@ -476,22 +419,20 @@ class SwitchTransformersStack(SwitchTransformersPreTrainedModel):
                 raise ValueError(f"`use_cache` can only be set to `True` if {self} is used as a decoder")
 
         if self.is_decoder:
-            if use_cache and past_key_values is None:
+            if use_cache and cache is None:
                 if self.config.is_encoder_decoder:
-                    past_key_values = EncoderDecoderCache(
-                        DynamicCache(config=self.config), DynamicCache(config=self.config)
-                    )
+                    cache = EncoderDecoderCache(DynamicCache(config=self.config), DynamicCache(config=self.config))
                 else:
-                    past_key_values = DynamicCache(config=self.config)
+                    cache = DynamicCache(config=self.config)
         elif not self.is_decoder:
             # do not pass cache object down the line for encoder stack
             # it messes indexing later in decoder-stack because cache object is modified in-place
-            past_key_values = None
+            cache = None
 
-        past_key_values_length = past_key_values.get_seq_length() if past_key_values is not None else 0
+        cache_length = cache.get_seq_length() if cache is not None else 0
         if attention_mask is None and not is_torchdynamo_compiling():
             # required mask seq length can be calculated via length of past cache
-            mask_seq_length = past_key_values_length + seq_length
+            mask_seq_length = cache_length + seq_length
             attention_mask = torch.ones(batch_size, mask_seq_length, device=inputs_embeds.device)
 
         if self.config.is_decoder:
@@ -499,7 +440,7 @@ class SwitchTransformersStack(SwitchTransformersPreTrainedModel):
                 config=self.config,
                 inputs_embeds=inputs_embeds,
                 attention_mask=attention_mask,
-                past_key_values=past_key_values,
+                cache=cache,
             )
         else:
             causal_mask = attention_mask[:, None, None, :]
@@ -527,7 +468,7 @@ class SwitchTransformersStack(SwitchTransformersPreTrainedModel):
                 encoder_hidden_states,
                 encoder_attention_mask,
                 encoder_decoder_position_bias,
-                past_key_values=past_key_values,
+                cache=cache,
                 **kwargs,
             )
 
@@ -541,7 +482,7 @@ class SwitchTransformersStack(SwitchTransformersPreTrainedModel):
 
         return MoEModelOutputWithPastAndCrossAttentions(
             last_hidden_state=hidden_states,
-            past_key_values=past_key_values,
+            cache=cache,
         )
 
 
@@ -576,6 +517,7 @@ class SwitchTransformersModel(SwitchTransformersPreTrainedModel):
 
     @auto_docstring
     @can_return_tuple
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -583,7 +525,7 @@ class SwitchTransformersModel(SwitchTransformersPreTrainedModel):
         decoder_input_ids: torch.LongTensor | None = None,
         decoder_attention_mask: torch.BoolTensor | None = None,
         encoder_outputs: tuple[tuple[torch.Tensor]] | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         decoder_inputs_embeds: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
@@ -598,7 +540,7 @@ class SwitchTransformersModel(SwitchTransformersPreTrainedModel):
             input_ids=decoder_input_ids,
             attention_mask=decoder_attention_mask,
             inputs_embeds=decoder_inputs_embeds,
-            past_key_values=past_key_values,
+            cache=cache,
             encoder_hidden_states=hidden_states,
             encoder_attention_mask=attention_mask,
             **kwargs,
@@ -606,7 +548,7 @@ class SwitchTransformersModel(SwitchTransformersPreTrainedModel):
 
         return Seq2SeqMoEModelOutput(
             last_hidden_state=decoder_outputs.last_hidden_state,
-            past_key_values=decoder_outputs.past_key_values,
+            cache=decoder_outputs.cache,
             decoder_hidden_states=decoder_outputs.hidden_states,
             decoder_attentions=decoder_outputs.attentions,
             cross_attentions=decoder_outputs.cross_attentions,
@@ -662,6 +604,7 @@ class SwitchTransformersForConditionalGeneration(SwitchTransformersPreTrainedMod
 
     @auto_docstring
     @can_return_tuple
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -669,11 +612,10 @@ class SwitchTransformersForConditionalGeneration(SwitchTransformersPreTrainedMod
         decoder_input_ids: torch.LongTensor | None = None,
         decoder_attention_mask: torch.BoolTensor | None = None,
         encoder_outputs: tuple[tuple[torch.Tensor]] | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         decoder_inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
-        output_router_logits: bool | None = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor] | Seq2SeqMoEOutput:
         if encoder_outputs is None:
@@ -681,7 +623,6 @@ class SwitchTransformersForConditionalGeneration(SwitchTransformersPreTrainedMod
                 input_ids=input_ids,
                 attention_mask=attention_mask,
                 inputs_embeds=inputs_embeds,
-                output_router_logits=output_router_logits,
                 **kwargs,
             )
 
@@ -696,10 +637,9 @@ class SwitchTransformersForConditionalGeneration(SwitchTransformersPreTrainedMod
             input_ids=decoder_input_ids,
             attention_mask=decoder_attention_mask,
             inputs_embeds=decoder_inputs_embeds,
-            past_key_values=past_key_values,
+            cache=cache,
             encoder_hidden_states=hidden_states,
             encoder_attention_mask=attention_mask,
-            output_router_logits=output_router_logits,
             **kwargs,
         )
 
@@ -712,39 +652,18 @@ class SwitchTransformersForConditionalGeneration(SwitchTransformersPreTrainedMod
 
         lm_logits = self.lm_head(sequence_output)
 
-        loss = None
-        encoder_z_loss = None
-        encoder_aux_loss = None
-        decoder_z_loss = None
-        decoder_aux_loss = None
-
-        if output_router_logits:
-            # Compute the router loss (z_loss + auxiliary loss) for each router in the encoder and decoder
-            if self.encoder.config.encoder_sparse_step > 1:
-                encoder_router_logits, encoder_expert_indexes = self._unpack_router_logits(encoder_outputs[-1])
-                encoder_z_loss = router_z_loss_func(encoder_router_logits)
-                encoder_router_probs = nn.Softmax(dim=-1)(encoder_router_logits)
-                encoder_aux_loss = load_balancing_loss_func(encoder_router_probs, encoder_expert_indexes)
-            else:
-                encoder_z_loss = 0
-                encoder_aux_loss = 0
-
-            if self.decoder.config.decoder_sparse_step > 1:
-                decoder_router_logits, decoder_expert_indexes = self._unpack_router_logits(decoder_outputs[-1])
-                decoder_z_loss = router_z_loss_func(decoder_router_logits)
-                decoder_router_probs = nn.Softmax(dim=-1)(decoder_router_logits)
-                decoder_aux_loss = load_balancing_loss_func(decoder_router_probs, decoder_expert_indexes)
-            else:
-                decoder_z_loss = 0
-                decoder_aux_loss = 0
-
-        if labels is not None:
-            router_loss = None
-            if output_router_logits:
-                z_loss = self.router_z_loss_coef * (encoder_z_loss + decoder_z_loss)
-                aux_loss = self.router_aux_loss_coef * (encoder_aux_loss + decoder_aux_loss)
-                router_loss = z_loss + aux_loss
-            loss = self.loss_function(lm_logits, labels, lm_logits.size(-1), aux_loss=router_loss, **kwargs)
+        loss, encoder_z_loss, encoder_aux_loss, decoder_z_loss, decoder_aux_loss = self.loss_function(
+            lm_logits,
+            labels,
+            lm_logits.size(-1),
+            encoder_router_logits=encoder_outputs.router_logits,
+            decoder_router_logits=decoder_outputs.router_logits,
+            encoder_sparse_step=self.encoder.config.encoder_sparse_step,
+            decoder_sparse_step=self.decoder.config.decoder_sparse_step,
+            router_z_loss_coef=self.router_z_loss_coef,
+            router_aux_loss_coef=self.router_aux_loss_coef,
+            **kwargs,
+        )
 
         return Seq2SeqMoEOutput(
             loss=loss,
@@ -753,7 +672,7 @@ class SwitchTransformersForConditionalGeneration(SwitchTransformersPreTrainedMod
             encoder_aux_loss=encoder_aux_loss,
             decoder_z_loss=decoder_z_loss,
             decoder_aux_loss=decoder_aux_loss,
-            past_key_values=decoder_outputs.past_key_values,
+            cache=decoder_outputs.cache,
             decoder_hidden_states=decoder_outputs.hidden_states,
             decoder_attentions=decoder_outputs.attentions,
             cross_attentions=decoder_outputs.cross_attentions,
@@ -763,12 +682,6 @@ class SwitchTransformersForConditionalGeneration(SwitchTransformersPreTrainedMod
             encoder_attentions=encoder_outputs.attentions,
             encoder_router_logits=encoder_outputs.router_logits,
         )
-
-    def _unpack_router_logits(self, router_outputs):
-        # `router_outputs` holds the raw router logits recorded for each sparse layer, of shape
-        # (batch_size, sequence_length, num_experts)
-        router_logits = torch.cat(router_outputs, dim=1)
-        return router_logits, router_logits.argmax(dim=-1)
 
     def prepare_decoder_input_ids_from_labels(self, labels: torch.Tensor):
         return self._shift_right(labels)

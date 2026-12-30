@@ -26,7 +26,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 
-from ...test_modeling_common import ids_tensor
+from ..._helpers import ids_tensor
 from ..bart.test_modeling_bart import BartStandaloneDecoderModelTester
 from ..bert.test_modeling_bert import BertModelTester
 from ..bert_generation.test_modeling_bert_generation import BertGenerationEncoderTester
@@ -855,6 +855,7 @@ class BertGenerationEncoderDecoderModelTest(EncoderDecoderMixin, unittest.TestCa
             {
                 ("xpu", 3): """Sony has said that a bug in its PlayStation 3 console is preventing them from using the machine as a computer .""",
                 ("cuda", 7): """Sony has said that a bug in its PlayStation 3 console is preventing them from using the machine as a computer.""",
+                ("tpu", None): """Sony has said that a bug in its PlayStation 3 console is preventing them from using the machine as a computer .""",
             }
         ) # fmt: on
         EXPECTED_SUMMARY_PS3 = EXPECTED_SUMMARIES_PS3.get_expectation()
@@ -869,6 +870,7 @@ class BertGenerationEncoderDecoderModelTest(EncoderDecoderMixin, unittest.TestCa
                     "cuda",
                     7,
                 ): """Japanese electronics giant Toshiba overstated its annual earnings by more than a third last year, according to a report.""",
+                ("tpu", None): "Japanese electronics giant Toshiba overstated its annual earnings by more than a third last year , according to a report .",
             }
         )
         EXPECTED_SUMMARY_TOSHIBA = EXPECTED_SUMMARIES_TOSHIBA.get_expectation()

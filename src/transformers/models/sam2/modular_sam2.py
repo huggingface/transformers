@@ -34,7 +34,7 @@ from ...image_utils import (
     PILImageResampling,
     SizeDict,
 )
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPooling
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import ImagesKwargs, Unpack
@@ -46,10 +46,10 @@ from ...utils.generic import (
 )
 from ...utils.output_capturing import capture_outputs
 from ..auto import AutoModel
+from ..convnext.modeling_convnext import ConvNextLayerNorm
 from ..detr.modeling_detr import DetrSinePositionEmbedding
 from ..sam.image_processing_sam import SamImageProcessor
 from ..sam.modeling_sam import (
-    SamLayerNorm,
     SamMaskDecoder,
     SamMaskEmbedding,
     SamModel,
@@ -447,9 +447,6 @@ class Sam2MultiScaleAttention(nn.Module):
         # q, k, v with shape (B, H * W, nheads, C)
         query, key, value = torch.unbind(qkv, 2)
 
-        attn_weights = (query * self.scale) @ key.transpose(-2, -1)
-        attn_weights = torch.nn.functional.softmax(attn_weights, dtype=torch.float32, dim=-1).to(query.dtype)
-
         # Q pooling (for downsample at stage changes)
         if self.query_stride:
             query = do_pool(query.reshape(batch_size, height, width, -1), self.query_stride)
@@ -511,7 +508,7 @@ class Sam2FeedForward(nn.Module):
         return hidden_states
 
 
-class Sam2MultiScaleBlock(GradientCheckpointingLayer):
+class Sam2MultiScaleBlock(ActivationCheckpointingLayer):
     def __init__(
         self,
         config: Sam2HieraDetConfig,
@@ -642,7 +639,6 @@ class Sam2PreTrainedModel(PreTrainedModel):
         "occlusion_spatial_embedding_parameter",
     ]
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, Sam2HieraDetModel):
@@ -934,7 +930,7 @@ class Sam2Attention(nn.Module):
         return attn_output, attn_weights
 
 
-class Sam2TwoWayAttentionBlock(SamTwoWayAttentionBlock, GradientCheckpointingLayer):
+class Sam2TwoWayAttentionBlock(SamTwoWayAttentionBlock, ActivationCheckpointingLayer):
     def __init__(self, config: Sam2MaskDecoderConfig, skip_first_layer_pe: bool = False):
         nn.Module.__init__(self)
         self.self_attn = Sam2Attention(config, downsample_rate=1)
@@ -958,7 +954,7 @@ class Sam2TwoWayTransformer(SamTwoWayTransformer):
     pass
 
 
-class Sam2LayerNorm(SamLayerNorm):
+class Sam2LayerNorm(ConvNextLayerNorm):
     pass
 
 

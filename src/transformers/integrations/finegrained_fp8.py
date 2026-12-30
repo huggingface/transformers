@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import functools
+import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -23,7 +24,7 @@ import torch.nn as nn
 from torch.nn import functional as F
 
 from ..activations import ACT2FN
-from ..core_model_loading import ConversionOps
+from ..core_model_loading import ConversionOps, _IdentityOp
 from ..quantizers.quantizers_utils import get_module_from_name, should_convert_module
 from ..utils import logging
 from ..utils.import_utils import is_kernels_available
@@ -35,7 +36,7 @@ from .deepgemm import (
     is_sm100,
 )
 from .hub_kernels import _MISSING_KERNELS_MESSAGE, lazy_load_kernel
-from .moe import ExpertsInterface, _grouped_mm, use_experts_implementation
+from .moe import ExpertsInterface, _grouped_mm, get_best_experts_implementation, use_experts_implementation
 
 
 logger = logging.get_logger(__name__)
@@ -595,6 +596,10 @@ def fp8_batched_mm_experts_forward(
         expert_ids=expert_ids,
     )  # (S, hidden_dim)
 
+    # Apply optional post expert norm (sentinel rows are masked below, so any in-bounds id does)
+    if self.has_post_expert_norm:
+        proj_out = self._apply_post_expert_norm(proj_out, expert_ids.clamp(max=self.num_experts - 1))
+
     # Apply routing weights
     weighted_out = proj_out * sample_weights.to(proj_out.dtype).unsqueeze(-1)  # (S, hidden_dim)
 
@@ -691,6 +696,10 @@ def fp8_grouped_mm_experts_forward(
         self.block_size,
     )  # (S, hidden_dim)
 
+    # Apply optional post expert norm (sentinel rows are masked below, so any in-bounds id does)
+    if self.has_post_expert_norm:
+        proj_out = self._apply_post_expert_norm(proj_out, expert_ids_g.clamp(max=self.num_experts - 1))
+
     # Apply routing weights
     weighted_out = proj_out * sample_weights_g.to(proj_out.dtype).unsqueeze(-1)  # (S, hidden_dim)
 
@@ -713,14 +722,6 @@ def fp8_grouped_mm_experts_forward(
 class FP8Experts(nn.Module):
     # Internal: set True by `_disable_deepgemm_on_multi_device` when the model spans >1 CUDA device.
     _deepgemm_disabled = False
-    # `_experts_implementation` -> {default TP/EP plan style: impl-specific style}, applied by the quantizer.
-    _impl_tp_layer_overrides: dict[str, dict[str, str]] = {
-        "deepgemm_megamoe": {
-            "ep_dispatch_experts": "megamoe_experts",
-            "moe_tp_experts": "megamoe_experts",
-            "ep_router": "megamoe_router",
-        },
-    }
 
     def __init__(
         self,
@@ -731,6 +732,7 @@ class FP8Experts(nn.Module):
         has_bias: bool = False,
         has_gate: bool = True,
         expert_dtype: str = "fp8",
+        swiglu_limit: float | None = None,
     ):
         super().__init__()
 
@@ -747,9 +749,11 @@ class FP8Experts(nn.Module):
         self.num_experts = _first_attr(config, "num_local_experts", "num_experts")
         self.intermediate_dim = _first_attr(config, "moe_intermediate_size", "intermediate_size")
         self.swiglu_alpha = getattr(config, "swiglu_alpha", None)
-        self.swiglu_limit = getattr(config, "swiglu_limit", None)
         self.act_fn = ACT2FN[_first_attr(config, "hidden_activation", "hidden_act")]
-        self.limit = getattr(config, "swiglu_limit", None)
+        self.limit_after_act = getattr(config, "limit_after_act", False)
+        self.limit = swiglu_limit if swiglu_limit is not None else getattr(config, "swiglu_limit", None)
+        self.gate_softcap = getattr(config, "mlp_gate_softcap", None)
+        self.up_softcap = getattr(config, "mlp_up_softcap", None)
 
         # Expert weight precision is FP8 by default; DeepSeek V4-style models declare
         # `expert_dtype = "fp4"` for FP4-packed expert weights. FP4 storage:
@@ -795,12 +799,23 @@ class FP8Experts(nn.Module):
 
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
         gate, up = gate_up.chunk(2, dim=-1)
+        if self.gate_softcap is not None:
+            # Softcapped SwiGLU (e.g. Inkling2, same math as the model's non-quantized experts)
+            input_dtype = gate.dtype
+            gate, up = gate.float(), up.float()
+            gate_factor = torch.tanh(gate / self.gate_softcap) * self.gate_softcap
+            up = torch.tanh(up / self.up_softcap) * self.up_softcap
+            return (gate_factor * torch.sigmoid(gate) * up).to(input_dtype)
         if self.swiglu_alpha is not None:
             # Clamped SwiGLU-OAI gate (same math as the model's non-quantized experts).
-            gate = gate.clamp(max=self.swiglu_limit)
-            up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+            gate = gate.clamp(max=self.limit)
+            up = up.clamp(min=-self.limit, max=self.limit)
             glu = gate * torch.sigmoid(gate * self.swiglu_alpha)
             return (up + 1.0) * glu
+        elif self.limit is not None and self.limit_after_act:
+            gate = self.act_fn(gate).clamp(max=self.limit)
+            up = up.clamp(min=-self.limit, max=self.limit)
+            return gate * up
         elif self.limit is not None:
             gate = gate.clamp(max=self.limit)
             up = up.clamp(min=-self.limit, max=self.limit)
@@ -871,10 +886,23 @@ class FP8Experts(nn.Module):
         )
 
 
+def fp8_auto_experts_forward(
+    self: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+) -> torch.Tensor:
+    """`batched_mm` or `grouped_mm`, whichever is faster on these tokens (see `get_best_experts_implementation`)."""
+    if get_best_experts_implementation(self, hidden_states, top_k_index) == "batched_mm":
+        return fp8_batched_mm_experts_forward(self, hidden_states, top_k_index, top_k_weights)
+    return fp8_grouped_mm_experts_forward(self, hidden_states, top_k_index, top_k_weights)
+
+
 class FP8ExpertsInterface(ExpertsInterface):
     """Interface for registering custom FP8 experts forward functions."""
 
     _global_mapping = {
+        "auto": fp8_auto_experts_forward,
         "batched_mm": fp8_batched_mm_experts_forward,
         "grouped_mm": fp8_grouped_mm_experts_forward,
         "deepgemm": deepgemm_fp8_fp4_experts_forward,
@@ -955,12 +983,15 @@ def replace_with_fp8_linear(
     for module_name, module in model.named_modules():
         if not should_convert_module(module_name, modules_to_not_convert):
             continue
+        if quantization_config.experts_only and not module_name.endswith(".experts"):
+            continue
 
         new_module = None
         with torch.device("meta"):
             if module_name.endswith(".experts"):
                 has_gate = getattr(module, "has_gate", True)
                 has_bias = getattr(module, "has_bias", False)
+                swiglu_limit = getattr(module, "limit", None)
                 config = getattr(module, "config", model.config.get_text_config())
                 new_class = use_experts_implementation(
                     experts_class=FP8Experts,
@@ -976,6 +1007,7 @@ def replace_with_fp8_linear(
                     has_bias=has_bias,
                     has_gate=has_gate,
                     expert_dtype=quantization_config.expert_dtype,
+                    swiglu_limit=swiglu_limit,
                 )
             elif type(module) is nn.Linear:
                 # Vanilla `nn.Linear` → standard FP8Linear swap.
@@ -1137,20 +1169,32 @@ class Fp8Dequantize(ConversionOps):
         else:
             quantized_fp32 = quantized.to(torch.float32)
         rows, cols = quantized_fp32.shape[-2:]
-        # Derive block size from the scale grid rather than the global config: MoE experts
-        # ship MXFP4 with a ``[1, 32]`` block, dense linears ship FP8 with ``[128, 128]``,
-        # and the same dequant has to handle both within one checkpoint.
+
         try:
             scale_rows, scale_cols = scales.shape[-2:]
         except Exception:
             # scale can be a single tensor in extreme cases where it was not wrapped properly but is [1,0].
             scale_rows, scale_cols = 1, 1
-        if rows % scale_rows or cols % scale_cols:
+
+        # Determine block size directly from the quantizer's configuration
+        block = self.hf_quantizer.quantization_config.weight_block_size if self.hf_quantizer is not None else None
+
+        # Check if exact division applies (enabling the memory-efficient broadcast path)
+        is_exact_division = rows % scale_rows == 0 and cols % scale_cols == 0
+
+        if (
+            block is not None
+            and len(block) == 2
+            and (scale_rows, scale_cols) == (math.ceil(rows / block[0]), math.ceil(cols / block[1]))
+        ):
+            block_m, block_n = block
+        elif is_exact_division:
+            block_m, block_n = rows // scale_rows, cols // scale_cols
+        else:
             raise ValueError(
-                f"Weight shape ({rows}, {cols}) not divisible by scale grid ({scale_rows}, {scale_cols})."
+                f"Weight shape ({rows}, {cols}) not divisible by scale grid ({scale_rows}, {scale_cols}) and does not match weight_block_size {block}."
             )
-        block_m = rows // scale_rows
-        block_n = cols // scale_cols
+
         # ``ue8m0`` (``float8_e8m0fnu``) scales have no CUDA ``mul`` kernel, and casting
         # the FP8 weight to that dtype loses precision. Promote both sides to fp32 for
         # the math; prefer the destination parameter's dtype when known so eager modules
@@ -1166,10 +1210,16 @@ class Fp8Dequantize(ConversionOps):
             s_fp32 = (scales.to(torch.float32) - 127.0).exp2()
         else:
             s_fp32 = scales.to(torch.float32)
+
         original_shape = quantized_fp32.shape
-        q = quantized_fp32.reshape(-1, scale_rows, block_m, scale_cols, block_n)
-        s = s_fp32.reshape(-1, scale_rows, scale_cols).unsqueeze(-1).unsqueeze(2)
-        return (q * s).to(output_dtype).reshape(original_shape)
+
+        # Use memory-efficient broadcast path for exact divisions; use repeat_interleave/crop only for partial blocks
+        if (rows, cols) == (scale_rows * block_m, scale_cols * block_n):
+            q = quantized_fp32.reshape(-1, scale_rows, block_m, scale_cols, block_n)
+            s = s_fp32.reshape(-1, scale_rows, scale_cols).unsqueeze(-1).unsqueeze(2)
+            return (q * s).to(output_dtype).reshape(original_shape)
+        s = s_fp32.repeat_interleave(block_m, dim=-2).repeat_interleave(block_n, dim=-1)[..., :rows, :cols]
+        return (quantized_fp32 * s).to(output_dtype).reshape(original_shape)
 
     def _get_target_dtype(self, model: torch.nn.Module | None, full_layer_name: str | None) -> torch.dtype | None:
         if model is None or full_layer_name is None:
@@ -1197,7 +1247,8 @@ class Fp8Dequantize(ConversionOps):
                 scales = input_dict["weight_scale_inv"]
                 scales = scales[0] if isinstance(scales, list) else scales
                 return {target_key: self._dequantize_one(quantized, scales, output_dtype=output_dtype)}
-            return {target_key: quantized}
+            # A weight the checkpoint stores unquantized (e.g. the embeddings or a norm) still takes the model's dtype
+            return {target_key: quantized if output_dtype is None else quantized.to(output_dtype)}
 
         # Generic chain path: dequantize every weight pattern that has a sibling scale.
         result: dict[str, list[torch.Tensor] | torch.Tensor] = {}
@@ -1225,4 +1276,7 @@ class Fp8Dequantize(ConversionOps):
         # Round-trip: dequantize on load -> re-quantize on save, so the saved
         # checkpoint preserves the FP8 format (weight + per-block ``weight_scale_inv``)
         # whether the in-memory state stayed quantized or was dequantized for compute.
+        # With `experts_only`, the dequantized layers save as they are: their config says they're not quantized
+        if self.hf_quantizer.quantization_config.experts_only:
+            return _IdentityOp()
         return Fp8Quantize(self.hf_quantizer)

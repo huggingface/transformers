@@ -92,7 +92,7 @@ class PaliGemmaProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         text_single_image = "<image>Dummy text!"
         text_no_image = "Dummy text!"
 
-        image = self.prepare_images_inputs()
+        image = self.prepare_images_inputs(nested=False)[0]
 
         out_noimage = processor(text=text_no_image, images=image, return_tensors="pt")
         out_singlimage = processor(text=text_single_image, images=image, return_tensors="pt")
@@ -116,3 +116,7 @@ class PaliGemmaProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         out_noimage = processor(text=text_batched, images=[image, image], return_tensors="pt")
         for k in out_noimage:
             self.assertTrue(out_noimage[k].tolist() == out_images[k].tolist() == out_noimage_nested[k].tolist())
+
+    @unittest.skip("PaliGemmaProcessor requires images and can't be called with text only")
+    def test_processor_single_text_same_as_batched(self):
+        pass

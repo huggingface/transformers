@@ -30,13 +30,13 @@ from torch import nn
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...masking_utils import create_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import ModelOutput, TransformersKwargs, auto_docstring, torch_int
 from ...utils.generic import can_return_tuple, merge_with_config_defaults
-from ...utils.output_capturing import capture_outputs
+from ...utils.output_capturing import capture_outputs, select_hidden_states
 from .configuration_clipseg import CLIPSegConfig, CLIPSegTextConfig, CLIPSegVisionConfig
 
 
@@ -338,7 +338,7 @@ class CLIPSegMLP(nn.Module):
         return hidden_states
 
 
-class CLIPSegEncoderLayer(GradientCheckpointingLayer):
+class CLIPSegEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: CLIPSegVisionConfig | CLIPSegTextConfig):
         super().__init__()
         self.embed_dim = config.hidden_size
@@ -371,7 +371,7 @@ class CLIPSegEncoderLayer(GradientCheckpointingLayer):
         return hidden_states
 
 
-class CLIPSegDecoderLayer(GradientCheckpointingLayer):
+class CLIPSegDecoderLayer(ActivationCheckpointingLayer):
     """
     CLIPSeg decoder layer, which is identical to `CLIPSegEncoderLayer`, except that normalization is applied after
     self-attention/MLP, rather than before.
@@ -415,9 +415,14 @@ class CLIPSegPreTrainedModel(PreTrainedModel):
     config: CLIPSegConfig
     base_model_prefix = "clip"
     input_modalities = ("image", "text")
-    _no_split_modules = ["CLIPSegTextEmbeddings", "CLIPSegEncoderLayer", "CLIPSegVisionEmbeddings"]
+    _no_split_modules = [
+        "CLIPSegTextEmbeddings",
+        "CLIPSegEncoderLayer",
+        "CLIPSegVisionEmbeddings",
+        "CLIPSegDecoderLayer",
+    ]
 
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_sdpa = True
     _supports_flash_attn = True
     _supports_flex_attn = True
@@ -427,7 +432,6 @@ class CLIPSegPreTrainedModel(PreTrainedModel):
         "attentions": CLIPSegAttention,
     }
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         super()._init_weights(module)
@@ -644,7 +648,7 @@ class CLIPSegTextModel(CLIPSegPreTrainedModel):
             config=self.config,
             inputs_embeds=hidden_states,
             attention_mask=attention_mask,
-            past_key_values=None,
+            cache=None,
         )
 
         kwargs.pop("is_causal", None)
@@ -757,7 +761,7 @@ class CLIPSegVisionModel(CLIPSegPreTrainedModel):
 
 
 # contrastive loss function, adapted from
-# https://sachinruk.github.io/blog/2021-03-07-clipseg.html
+# https://sachinruk.github.io/blog/2021-03-07-clip.html
 def contrastive_loss(logits: torch.Tensor) -> torch.Tensor:
     return nn.functional.cross_entropy(logits, torch.arange(len(logits), device=logits.device))
 
@@ -999,6 +1003,7 @@ class CLIPSegForImageSegmentation(CLIPSegPreTrainedModel):
         return conditional_embeddings
 
     @can_return_tuple
+    @select_hidden_states(lambda self: [i + 1 for i in self.extract_layers])
     @auto_docstring
     def forward(
         self,
@@ -1047,7 +1052,6 @@ class CLIPSegForImageSegmentation(CLIPSegPreTrainedModel):
         ```"""
         # step 1: forward the query images through the frozen CLIP vision encoder
         with torch.no_grad():
-            kwargs["output_hidden_states"] = True  # required to extract layers for the stages
             vision_outputs = self.clip.get_image_features(
                 pixel_values=pixel_values,
                 interpolate_pos_encoding=interpolate_pos_encoding,

@@ -31,7 +31,7 @@ Some noteworthy use case examples for VQA include:
 
 In this guide you'll learn how to:
 
-- Fine-tune a classification VQA model, specifically [ViLT](../model_doc/vilt), on the [`Graphcore/vqa` dataset](https://huggingface.co/datasets/Graphcore/vqa).
+- Fine-tune a classification VQA model, specifically [ViLT](../model_doc/vilt), on the Graphcore/vqa dataset.
 - Use your fine-tuned ViLT for inference.
 - Run zero-shot VQA inference with a generative model, like BLIP-2.
 
@@ -48,7 +48,7 @@ illustrate how to use them for zero-shot VQA inference.
 Before you begin, make sure you have all the necessary libraries installed.
 
 ```bash
-pip install -q transformers datasets
+pip install -q transformers datasets accelerate
 ```
 
 We encourage you to share your model with the community. Log in to your Hugging Face account to upload it to the 🤗 Hub.
@@ -69,9 +69,8 @@ Let's define the model checkpoint as a global variable.
 ## Load the data
 
 For illustration purposes, in this guide we use a very small sample of the annotated visual question answering `Graphcore/vqa` dataset.
-You can find the full dataset on [🤗 Hub](https://huggingface.co/datasets/Graphcore/vqa).
 
-As an alternative to the [`Graphcore/vqa` dataset](https://huggingface.co/datasets/Graphcore/vqa), you can download the
+As an alternative to the Graphcore/vqa dataset, you can download the
 same data manually from the official [VQA dataset page](https://visualqa.org/download.html). If you prefer to follow the
 tutorial with your custom data, check out how to [Create an image dataset](https://huggingface.co/docs/datasets/image_dataset#loading-script)
 guide in the 🤗 Datasets documentation.
@@ -311,6 +310,7 @@ Now that you have fine-tuned a ViLT model, and uploaded it to the 🤗 Hub, you 
 ```py
 >>> processor = ViltProcessor.from_pretrained("MariaK/vilt_finetuned_200")
 
+>>> example = dataset[0]
 >>> image = Image.open(example['image_id'])
 >>> question = example['question']
 
@@ -341,7 +341,7 @@ GPU, if available, which we didn't need to do earlier when training, as [`Traine
 
 ```py
 >>> from transformers import AutoProcessor, Blip2ForConditionalGeneration
-from accelerate import Accelerator
+>>> from accelerate import Accelerator
 >>> import torch
 
 >>> processor = AutoProcessor.from_pretrained("Salesforce/blip2-opt-2.7b")

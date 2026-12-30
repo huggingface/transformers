@@ -28,7 +28,7 @@ from torch import nn
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -323,9 +323,7 @@ class Nemotron3DiarizationRotaryEmbedding(nn.Module):
         self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
 
     @staticmethod
-    def compute_default_rope_parameters(
-        config: Nemotron3DiarizationConfig, device=None, **kwargs
-    ) -> tuple[torch.Tensor, float]:
+    def compute_default_rope_parameters(config: Nemotron3DiarizationConfig, **kwargs) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
         Args:
@@ -343,9 +341,8 @@ class Nemotron3DiarizationRotaryEmbedding(nn.Module):
         attention_factor = 1.0  # Unused in this type of RoPE
         # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
-    @torch.no_grad()
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids):
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
@@ -488,7 +485,7 @@ class Nemotron3DiarizationMLP(nn.Module):
         return hidden_states
 
 
-class Nemotron3DiarizationAudioLayer(GradientCheckpointingLayer):
+class Nemotron3DiarizationAudioLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Nemotron3DiarizationAudioConfig, layer_idx: int):
         super().__init__()
         self.embed_dim = config.hidden_size
@@ -525,9 +522,8 @@ class Nemotron3DiarizationAudioLayer(GradientCheckpointingLayer):
 class Nemotron3DiarizationPreTrainedModel(PreTrainedModel):
     config: Nemotron3DiarizationConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["Nemotron3DiarizationAudioLayer"]
-    _skip_keys_device_placement = ["speaker_cache"]
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
@@ -540,8 +536,8 @@ class Nemotron3DiarizationPreTrainedModel(PreTrainedModel):
     }
     main_input_name = "input_features"
     input_modalities = "audio"
+    _skip_keys_device_placement = ["speaker_cache"]
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, Nemotron3DiarizationForAudioFrameClassification):

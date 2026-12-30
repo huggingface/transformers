@@ -38,6 +38,7 @@ if is_torch_available():
     )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class StableLmModelTester(CausalLMModelTester):
@@ -46,7 +47,7 @@ class StableLmModelTester(CausalLMModelTester):
 
 
 @require_torch
-class StableLmModelTest(CausalLMModelTest, unittest.TestCase):
+class StableLmModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = StableLmModelTester
 
 

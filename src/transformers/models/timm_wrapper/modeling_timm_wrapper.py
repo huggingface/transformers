@@ -94,7 +94,9 @@ class TimmWrapperPreTrainedModel(PreTrainedModel):
     accepts_loss_kwargs = False
 
     def post_init(self):
-        self.supports_gradient_checkpointing = self._timm_model_supports_gradient_checkpointing()
+        self.supports_activation_checkpointing = self._timm_model_supports_gradient_checkpointing()
+        # Support depends on the wrapped model, so update the deprecated alias on the instance until v6.
+        self.supports_gradient_checkpointing = self.supports_activation_checkpointing
         # trf-ignore: TRF051 (warning only, `timm` owns its own attention dispatch)
         if self.config._attn_implementation == "eager":
             # `timm` resolves the attention implementation on its own, there is no model level API to change it yet
@@ -112,7 +114,6 @@ class TimmWrapperPreTrainedModel(PreTrainedModel):
         state_dict = {f"timm_model.{k}" if "timm_model." not in k else k: v for k, v in state_dict.items()}
         return super().load_state_dict(state_dict, *args, **kwargs)
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """
         Initialize weights function to properly initialize Linear layer weights.

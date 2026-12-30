@@ -36,7 +36,8 @@ from ...modeling_outputs import (
 )
 from ...modeling_utils import PreTrainedModel
 from ...pytorch_utils import apply_chunking_to_forward
-from ...utils import ModelOutput, auto_docstring, logging
+from ...utils import ModelOutput, auto_docstring, logging, torch_compilable_check
+from ...utils.deprecation import deprecate_kwarg
 from .configuration_flaubert import FlaubertConfig
 
 
@@ -62,7 +63,9 @@ def get_masks(slen, lengths, causal, padding_mask=None):
     if padding_mask is not None:
         mask = padding_mask
     else:
-        assert lengths.max().item() <= slen
+        torch_compilable_check(
+            torch.all(lengths <= slen), "lengths must not exceed sequence length", error_type=RuntimeError
+        )
         mask = alen < lengths[:, None]
 
     # attention mask is the same as mask, or triangular inferior attention (causal)
@@ -95,6 +98,7 @@ class MultiHeadAttention(nn.Module):
         self.v_lin = nn.Linear(dim, dim)
         self.out_lin = nn.Linear(dim, dim)
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input,
@@ -119,17 +123,17 @@ class MultiHeadAttention(nn.Module):
                 is_updated = cache.is_updated.get(self.layer_id)
                 if is_cross_attention:
                     # after the first generated id, we can subsequently re-use all key/value_states from cache
-                    curr_past_key_values = cache.cross_attention_cache
+                    curr_cache = cache.cross_attention_cache
                 else:
-                    curr_past_key_values = cache.self_attention_cache
+                    curr_cache = cache.self_attention_cache
             else:
-                curr_past_key_values = cache
+                curr_cache = cache
 
         current_states = kv if is_cross_attention else input
         if is_cross_attention and cache is not None and is_updated:
             # reuse k,v, cross_attentions
-            k = curr_past_key_values.key_cache[self.layer_id]
-            v = curr_past_key_values.value_cache[self.layer_id]
+            k = curr_cache.key_cache[self.layer_id]
+            v = curr_cache.value_cache[self.layer_id]
         else:
             k = self.k_lin(current_states)
             v = self.v_lin(current_states)
@@ -138,13 +142,15 @@ class MultiHeadAttention(nn.Module):
 
             if cache is not None:
                 # save all key/value_states to cache to be re-used for fast auto-regressive generation
-                k, v = curr_past_key_values.update(k, v, self.layer_id)
+                k, v = curr_cache.update(k, v, self.layer_id, kwargs=kwargs)
                 # set flag that curr layer for cross-attn is already updated so we can re-use in subsequent calls
                 if is_cross_attention:
                     cache.is_updated[self.layer_id] = True
 
         q = q / math.sqrt(self.head_dim)  # (bs, n_heads, qlen, head_dim)
         scores = torch.matmul(q, k.transpose(2, 3))  # (bs, n_heads, qlen, klen)
+        if cache is not None and scores.shape[-1] > mask.shape[-1]:
+            mask = nn.functional.pad(mask, (0, scores.shape[-1] - mask.shape[-1]))
         mask = (mask == 0).view(mask_reshape).expand_as(scores)  # (bs, n_heads, qlen, klen)
         scores.masked_fill_(mask, torch.finfo(scores.dtype).min)  # (bs, n_heads, qlen, klen)
 
@@ -663,7 +669,6 @@ class FlaubertPreTrainedModel(PreTrainedModel):
             langs_list = None
         return {"input_ids": inputs_list, "attention_mask": attns_list, "langs": langs_list}
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights."""
         super()._init_weights(module)
@@ -880,7 +885,7 @@ class FlaubertModel(FlaubertPreTrainedModel):
         attentions = () if output_attentions else None
         for i in range(self.n_layers):
             # LayerDrop
-            if self.training:
+            if self.training and self.layerdrop > 0.0:
                 dropout_probability = torch.rand([])
                 if dropout_probability < self.layerdrop:
                     continue

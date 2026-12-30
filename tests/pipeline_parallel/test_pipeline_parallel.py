@@ -232,8 +232,10 @@ def _pp_generation(rank, config_dict, pp_size, port, max_new_tokens):
         )
         pp_model.eval()
 
-        ref_model = AutoModelForCausalLM.from_pretrained(model_dir, torch_dtype=torch.float32)
-        ref_model = ref_model.to(pp_model.device)
+        # Load on the device (not `.to()`), so the reference gets the same kernels as `pp_model`
+        ref_model = AutoModelForCausalLM.from_pretrained(
+            model_dir, torch_dtype=torch.float32, device_map=pp_model.device
+        )
         ref_model.eval()
         dist.barrier()
 
@@ -298,6 +300,12 @@ class TestPipelineStage(unittest.TestCase):
         self.assertEqual(stage.pp_next_rank, 2)
         self.assertTrue(stage.comm_on_cpu)
         mock_get_backend.assert_called_once_with(stage.pp_group)
+
+    @patch("transformers.distributed.pipeline_parallel.dist.get_backend", return_value="gloo")
+    def test_layer_range_for_rank(self, mock_get_backend):
+        stage = PipelineStage(_FakeDeviceMesh(rank=0, size=3))
+        ranges = [stage.layer_range_for_rank(rank, 32) for rank in range(3)]
+        self.assertEqual(ranges, [(0, 11), (11, 22), (22, 32)])
 
 
 class TestPipelineParallelLoadReport(TestCasePlus):

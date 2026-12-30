@@ -45,6 +45,7 @@ from .distributed_testing_utils import (
     _get_distributed_device_type,
     _get_rank_device,
     _set_rank_device,
+    _start_rank_processes,
 )
 
 
@@ -54,7 +55,6 @@ logger = logging.getLogger("transformers.training_test")
 if is_torch_available():
     import torch
     import torch.distributed as dist
-    import torch.multiprocessing as mp
     from torch.distributed.tensor import Replicate, Shard
     from torch.nn.parallel import DistributedDataParallel as DDP
 
@@ -91,7 +91,7 @@ FSDP_DISTRIBUTED_TEST_MODEL_TYPES = {
 
 
 # =============================================================================
-# Distributed helpers (top-level for pickling by mp.spawn)
+# Distributed helpers (top-level for pickling to the rank processes)
 # =============================================================================
 
 
@@ -323,7 +323,7 @@ def train_fsdp2(
 
 
 # =============================================================================
-# Distributed test implementations (top-level for pickling by mp.spawn)
+# Distributed test implementations (top-level for pickling to the rank processes)
 # =============================================================================
 
 
@@ -619,6 +619,7 @@ def _test_fsdp2_expert_parallel_bf16_grads_impl(rank, config_class, config_dict)
 
     with _deterministic_init_model_dir(rank, config, dtype) as init_model_dir:
         reference = AutoModelForCausalLM.from_pretrained(init_model_dir, torch_dtype=dtype).to(device)
+        reference.train()
         reference_loss = reference(input_ids=input_ids, labels=input_ids, use_cache=False).loss
         reference_loss.backward()
         expected = {name: param.grad.float() for name, param in reference.named_parameters() if param.grad is not None}
@@ -629,6 +630,7 @@ def _test_fsdp2_expert_parallel_bf16_grads_impl(rank, config_class, config_dict)
             torch_dtype=dtype,
             distributed_config=DistributedConfig(fsdp_size=world_size, ep_size=2),
         )
+        model.train()
         dp_rank = model._device_mesh["fsdp"].get_local_rank()
         dp_group = model._device_mesh["fsdp"].get_group()
         rows = slice(dp_rank * BATCH_SIZE, (dp_rank + 1) * BATCH_SIZE)
@@ -829,7 +831,7 @@ class FSDPTesterMixin(ABC):
         rendezvous_store = dist.TCPStore("localhost", 0, world_size=None, is_master=True, wait_for_workers=False)
 
         try:
-            mp.spawn(
+            _start_rank_processes(
                 _fsdp_global_wrapper,
                 args=(
                     test_name,

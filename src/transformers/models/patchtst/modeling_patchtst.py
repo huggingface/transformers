@@ -549,12 +549,11 @@ class PatchTSTPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     main_input_name = "past_values"
     input_modalities = ("time",)
-    supports_gradient_checkpointing = False
+    supports_activation_checkpointing = False
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
 
-    @torch.no_grad()
     def _init_weights(self, module: nn.Module):
         """
         Initialize weights
@@ -642,7 +641,7 @@ class PatchTSTPositionalEncoding(nn.Module):
         )
 
     @staticmethod
-    def _init_pe(config: PatchTSTConfig, num_patches: int) -> nn.Parameter:
+    def _init_pe(config: PatchTSTConfig, num_patches: int) -> nn.Parameter | nn.Buffer:
         # Positional encoding
         if config.positional_encoding_type == "random":
             position_enc = nn.Parameter(torch.randn(num_patches, config.d_model), requires_grad=True)
@@ -654,7 +653,7 @@ class PatchTSTPositionalEncoding(nn.Module):
             position_enc[:, 1::2] = torch.cos(position * div_term)
             position_enc = position_enc - position_enc.mean()
             position_enc = position_enc / (position_enc.std() * 10)
-            position_enc = nn.Parameter(position_enc, requires_grad=False)
+            position_enc = nn.Buffer(position_enc)
         else:
             raise ValueError(
                 f"{config.positional_encoding_type} is not a valid positional encoder. Available types are 'random' and 'sincos'."

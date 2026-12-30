@@ -29,6 +29,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -46,25 +47,17 @@ class YoutuModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = YoutuModel
 
-    def __init__(
-        self,
-        parent,
-        kv_lora_rank=16,
-        q_lora_rank=32,
-        qk_rope_head_dim=32,
-        qk_nope_head_dim=32,
-        v_head_dim=32,
-    ):
-        super().__init__(parent=parent)
-        self.kv_lora_rank = kv_lora_rank
-        self.q_lora_rank = q_lora_rank
-        self.qk_nope_head_dim = qk_nope_head_dim
-        self.qk_rope_head_dim = qk_rope_head_dim
-        self.v_head_dim = v_head_dim
+    small_config_overrides = {
+        "kv_lora_rank": 16,
+        "q_lora_rank": 32,
+        "qk_rope_head_dim": 32,
+        "qk_nope_head_dim": 32,
+        "v_head_dim": 32,
+    }
 
 
 @require_torch
-class YoutuModelTest(CausalLMModelTest, unittest.TestCase):
+class YoutuModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = YoutuModelTester
 
     @unittest.skip(reason="SDPA can't dispatch on flash due to unsupported head dims")

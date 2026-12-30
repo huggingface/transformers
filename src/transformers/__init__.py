@@ -18,7 +18,7 @@
 # to defer the actual importing for when the objects are requested. This way `import transformers` provides the names
 # in the namespace without actually importing anything (and especially none of the backends).
 
-__version__ = "5.23.0.dev0"
+__version__ = "5.28.0.dev0"
 
 import re
 import sys
@@ -78,6 +78,7 @@ _import_structure = {
         "default_data_collator",
     ],
     "debug_utils": [],
+    "decision": ["DecisionConfig"],
     "dependency_versions_check": [],
     "dependency_versions_table": [],
     "distributed": ["DistributedConfig"],
@@ -119,6 +120,7 @@ _import_structure = {
         "AudioClassificationPipeline",
         "AutomaticSpeechRecognitionPipeline",
         "CsvPipelineDataFormat",
+        "DecisionPipeline",
         "DepthEstimationPipeline",
         "DocumentQuestionAnsweringPipeline",
         "FeatureExtractionPipeline",
@@ -218,6 +220,7 @@ _import_structure = {
         "is_torch_musa_available",
         "is_torch_neuroncore_available",
         "is_torch_npu_available",
+        "is_torch_supa_available",
         "is_torchvision_available",
         "is_torch_xla_available",
         "is_torch_xpu_available",
@@ -346,7 +349,7 @@ else:
         "Cache",
         "CacheLayerMixin",
         "DynamicCache",
-        "DynamicIndexedLayer",
+        "DynamicCompressedLayer",
         "DynamicLayer",
         "EncoderDecoderCache",
         "Fp8QuantizedLayer",
@@ -354,7 +357,7 @@ else:
         "QuantizedCache",
         "QuantoQuantizedLayer",
         "StaticCache",
-        "StaticIndexedLayer",
+        "StaticCompressedLayer",
         "StaticLayer",
         "StaticSlidingWindowLayer",
     ]
@@ -431,7 +434,7 @@ else:
     _import_structure["masking_utils"] = ["AttentionMaskInterface"]
     _import_structure["model_debugging_utils"] = ["model_addition_debugger_context"]
     _import_structure["modeling_flash_attention_utils"] = []
-    _import_structure["modeling_layers"] = ["GradientCheckpointingLayer"]
+    _import_structure["modeling_layers"] = ["ActivationCheckpointingLayer", "GradientCheckpointingLayer"]
     _import_structure["modeling_outputs"] = []
     _import_structure["modeling_rope_utils"] = ["ROPE_INIT_FUNCTIONS", "RopeParameters", "dynamic_rope_update"]
     _import_structure["modeling_utils"] = ["AttentionInterface", "PreTrainedModel"]
@@ -466,7 +469,7 @@ if TYPE_CHECKING:
     from .backbone_utils import BackboneConfigMixin, BackboneMixin
     from .cache_utils import Cache as Cache
     from .cache_utils import DynamicCache as DynamicCache
-    from .cache_utils import DynamicIndexedLayer as DynamicIndexedLayer
+    from .cache_utils import DynamicCompressedLayer as DynamicCompressedLayer
     from .cache_utils import DynamicLayer as DynamicLayer
     from .cache_utils import EncoderDecoderCache as EncoderDecoderCache
     from .cache_utils import Fp8QuantizedLayer as Fp8QuantizedLayer
@@ -474,7 +477,7 @@ if TYPE_CHECKING:
     from .cache_utils import QuantizedCache as QuantizedCache
     from .cache_utils import QuantoQuantizedLayer as QuantoQuantizedLayer
     from .cache_utils import StaticCache as StaticCache
-    from .cache_utils import StaticIndexedLayer as StaticIndexedLayer
+    from .cache_utils import StaticCompressedLayer as StaticCompressedLayer
     from .cache_utils import StaticLayer as StaticLayer
     from .cache_utils import StaticSlidingWindowLayer as StaticSlidingWindowLayer
     from .configuration_utils import PreTrainedConfig as PreTrainedConfig
@@ -505,6 +508,7 @@ if TYPE_CHECKING:
     from .data.data_collator import DataCollatorWithPadding as DataCollatorWithPadding
     from .data.data_collator import DefaultDataCollator as DefaultDataCollator
     from .data.data_collator import default_data_collator as default_data_collator
+    from .decision import DecisionConfig as DecisionConfig
     from .distributed import DistributedConfig as DistributedConfig
     from .feature_extraction_sequence_utils import SequenceFeatureExtractor as SequenceFeatureExtractor
 
@@ -593,6 +597,7 @@ if TYPE_CHECKING:
     from .integrations.hub_kernels import kernelize as kernelize
     from .masking_utils import AttentionMaskInterface as AttentionMaskInterface
     from .model_debugging_utils import model_addition_debugger_context as model_addition_debugger_context
+    from .modeling_layers import ActivationCheckpointingLayer as ActivationCheckpointingLayer
     from .modeling_layers import GradientCheckpointingLayer as GradientCheckpointingLayer
     from .modeling_rope_utils import ROPE_INIT_FUNCTIONS as ROPE_INIT_FUNCTIONS
     from .modeling_rope_utils import RopeParameters as RopeParameters
@@ -629,6 +634,7 @@ if TYPE_CHECKING:
     from .pipelines import AudioClassificationPipeline as AudioClassificationPipeline
     from .pipelines import AutomaticSpeechRecognitionPipeline as AutomaticSpeechRecognitionPipeline
     from .pipelines import CsvPipelineDataFormat as CsvPipelineDataFormat
+    from .pipelines import DecisionPipeline as DecisionPipeline
     from .pipelines import DepthEstimationPipeline as DepthEstimationPipeline
     from .pipelines import DocumentQuestionAnsweringPipeline as DocumentQuestionAnsweringPipeline
     from .pipelines import FeatureExtractionPipeline as FeatureExtractionPipeline
@@ -724,6 +730,7 @@ if TYPE_CHECKING:
     from .utils import is_torch_musa_available as is_torch_musa_available
     from .utils import is_torch_neuroncore_available as is_torch_neuroncore_available
     from .utils import is_torch_npu_available as is_torch_npu_available
+    from .utils import is_torch_supa_available as is_torch_supa_available
     from .utils import is_torch_xla_available as is_torch_xla_available
     from .utils import is_torch_xpu_available as is_torch_xpu_available
     from .utils.import_utils import requires_backends

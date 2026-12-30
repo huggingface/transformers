@@ -42,9 +42,11 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 from ..encodec.test_modeling_encodec import EncodecModelTester
 
 
@@ -154,7 +156,7 @@ class BarkSemanticModelTester:
         # first forward pass
         outputs = model(input_ids, attention_mask=attention_mask, use_cache=True)
 
-        output, past_key_values = outputs.to_tuple()
+        output, cache = outputs.to_tuple()
 
         # create hypothetical multiple next token and extent to next_input_ids
         next_tokens = ids_tensor((self.batch_size, 3), config.vocab_size)
@@ -165,9 +167,7 @@ class BarkSemanticModelTester:
         next_attention_mask = torch.cat([attention_mask, next_attn_mask], dim=-1)
 
         output_from_no_past = model(next_input_ids, attention_mask=next_attention_mask)["logits"]
-        output_from_past = model(next_tokens, attention_mask=next_attention_mask, past_key_values=past_key_values)[
-            "logits"
-        ]
+        output_from_past = model(next_tokens, attention_mask=next_attention_mask, cache=cache)["logits"]
 
         # select random slice
         random_slice_idx = ids_tensor((1,), output_from_past.shape[-1]).item()
@@ -181,10 +181,10 @@ class BarkSemanticModelTester:
 
         # test no attention_mask works
         outputs = model(input_ids, use_cache=True)
-        _, past_key_values = outputs.to_tuple()
+        _, cache = outputs.to_tuple()
         output_from_no_past = model(next_input_ids)["logits"]
 
-        output_from_past = model(next_tokens, past_key_values=past_key_values)["logits"]
+        output_from_past = model(next_tokens, cache=cache)["logits"]
 
         random_slice_idx = ids_tensor((1,), output_from_past.shape[-1]).item()
         output_from_no_past_slice = output_from_no_past[:, -3:, random_slice_idx].detach()
@@ -287,7 +287,7 @@ class BarkCoarseModelTester:
         # first forward pass
         outputs = model(input_ids, attention_mask=attention_mask, use_cache=True)
 
-        output, past_key_values = outputs.to_tuple()
+        output, cache = outputs.to_tuple()
 
         # create hypothetical multiple next token and extent to next_input_ids
         next_tokens = ids_tensor((self.batch_size, 3), config.vocab_size)
@@ -298,9 +298,7 @@ class BarkCoarseModelTester:
         next_attention_mask = torch.cat([attention_mask, next_attn_mask], dim=-1)
 
         output_from_no_past = model(next_input_ids, attention_mask=next_attention_mask)["logits"]
-        output_from_past = model(next_tokens, attention_mask=next_attention_mask, past_key_values=past_key_values)[
-            "logits"
-        ]
+        output_from_past = model(next_tokens, attention_mask=next_attention_mask, cache=cache)["logits"]
 
         # select random slice
         random_slice_idx = ids_tensor((1,), output_from_past.shape[-1]).item()
@@ -314,10 +312,10 @@ class BarkCoarseModelTester:
 
         # test no attention_mask works
         outputs = model(input_ids, use_cache=True)
-        _, past_key_values = outputs.to_tuple()
+        _, cache = outputs.to_tuple()
         output_from_no_past = model(next_input_ids)["logits"]
 
-        output_from_past = model(next_tokens, past_key_values=past_key_values)["logits"]
+        output_from_past = model(next_tokens, cache=cache)["logits"]
 
         random_slice_idx = ids_tensor((1,), output_from_past.shape[-1]).item()
         output_from_no_past_slice = output_from_no_past[:, -3:, random_slice_idx].detach()
@@ -424,7 +422,7 @@ class BarkFineModelTester:
         # first forward pass
         outputs = model(input_ids, attention_mask=attention_mask, use_cache=True)
 
-        output, past_key_values = outputs.to_tuple()
+        output, cache = outputs.to_tuple()
 
         # create hypothetical multiple next token and extent to next_input_ids
         next_tokens = ids_tensor((self.batch_size, 3), config.vocab_size)
@@ -435,9 +433,7 @@ class BarkFineModelTester:
         next_attention_mask = torch.cat([attention_mask, next_attn_mask], dim=-1)
 
         output_from_no_past = model(next_input_ids, attention_mask=next_attention_mask)["logits"]
-        output_from_past = model(next_tokens, attention_mask=next_attention_mask, past_key_values=past_key_values)[
-            "logits"
-        ]
+        output_from_past = model(next_tokens, attention_mask=next_attention_mask, cache=cache)["logits"]
 
         # select random slice
         random_slice_idx = ids_tensor((1,), output_from_past.shape[-1]).item()
@@ -451,10 +447,10 @@ class BarkFineModelTester:
 
         # test no attention_mask works
         outputs = model(input_ids, use_cache=True)
-        _, past_key_values = outputs.to_tuple()
+        _, cache = outputs.to_tuple()
         output_from_no_past = model(next_input_ids)["logits"]
 
-        output_from_past = model(next_tokens, past_key_values=past_key_values)["logits"]
+        output_from_past = model(next_tokens, cache=cache)["logits"]
 
         random_slice_idx = ids_tensor((1,), output_from_past.shape[-1]).item()
         output_from_no_past_slice = output_from_no_past[:, -3:, random_slice_idx].detach()
@@ -514,7 +510,7 @@ class BarkModelTester:
 
 
 @require_torch
-class BarkSemanticModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class BarkSemanticModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     all_model_classes = (BarkSemanticModel,) if is_torch_available() else ()
     # `BarkSemanticModel` inherits from `BarkCausalModel`, but requires an advanced generation config.
     # `BarkCausalModel` does not, so we run generation tests there.
@@ -562,7 +558,7 @@ class BarkSemanticModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.Te
 
 
 @require_torch
-class BarkCoarseModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class BarkCoarseModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     all_model_classes = (BarkCoarseModel,) if is_torch_available() else ()
     # `BarkCoarseModel` inherits from `BarkCausalModel`, but requires an advanced generation config.
     # `BarkCausalModel` does not, so we run generation tests there.
@@ -610,7 +606,7 @@ class BarkCoarseModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.Test
 
 
 @require_torch
-class BarkFineModelTest(ModelTesterMixin, unittest.TestCase):
+class BarkFineModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (BarkFineModel,) if is_torch_available() else ()
 
     is_encoder_decoder = False

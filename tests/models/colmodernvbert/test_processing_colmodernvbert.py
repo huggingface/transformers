@@ -52,7 +52,7 @@ class ColModernVBertProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     @require_vision
     def test_process_images(self):
         # Processor configuration
-        image_input = self.prepare_images_inputs()
+        image_input = self.prepare_images_inputs(nested=False)
         image_processor = self.get_component("image_processor")
         tokenizer = self.get_component("tokenizer", max_length=112, padding="max_length")
 
@@ -228,4 +228,8 @@ class ColModernVBertProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     @unittest.skip("ColModernVBert has no chat template, force-set to None at runtime")
     def test_chat_template_save_loading(self):
+        pass
+
+    @unittest.skip(reason="Cannot remove image_seq_len argument from __call__ without breaking BC.")
+    def test_call_arguments_not_in_attributes(self):
         pass

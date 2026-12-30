@@ -26,10 +26,12 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available
 
+from ..._helpers import _config_zero_init, floats_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_coco_image
-from ...test_modeling_common import ModelTesterMixin, _config_zero_init, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -104,7 +106,7 @@ class EomtDinov3ForUniversalSegmentationTester:
 
 
 @require_torch
-class EomtDinov3ForUniversalSegmentationTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class EomtDinov3ForUniversalSegmentationTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (EomtDinov3ForUniversalSegmentation,) if is_torch_available() else ()
     pipeline_model_mapping = {"image-segmentation": EomtDinov3ForUniversalSegmentation} if is_torch_available() else {}
     is_encoder_decoder = False
@@ -287,10 +289,10 @@ class EomtDinov3ForUniversalSegmentationIntegrationTest(unittest.TestCase):
                     [ 0.0767, -6.8125, -2.1406],
                     [-1.3984, -6.0000, -5.4688]
                 ],
-                ("cuda", 8): [
-                    [-0.3184, -5.6875, -0.7578],
-                    [ 0.0654, -6.8438, -2.1406],
-                    [-1.4062, -6.0312, -5.4688]
+                ("cuda", (8, 6)): [
+                    [-0.3281, -5.6875, -0.7539],
+                    [0.0781, -6.8125, -2.1406],
+                    [-1.4062, -6.0312, -5.4688],
                 ],
             }
         )
@@ -311,10 +313,10 @@ class EomtDinov3ForUniversalSegmentationIntegrationTest(unittest.TestCase):
                     [ 2.5625,  5.3125,  6.1562],
                     [ 3.7656,  7.1562,  8.1250]
                 ],
-                ("cuda", 8): [
-                    [-1.5859, -1.1406, -1.0078],
-                    [ 2.5938,  5.3438,  6.2188],
-                    [ 3.7812,  7.1562,  8.1875]
+                ("cuda", (8, 6)): [
+                    [-1.5469, -1.1094, -0.9766],
+                    [2.6406, 5.3750, 6.2188],
+                    [3.8281, 7.1875, 8.1875],
                 ],
             }
         )
