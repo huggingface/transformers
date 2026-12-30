@@ -355,40 +355,34 @@ class EmbeddingParallel(TensorParallelLayer):
         return output.to_local() if self.use_local_output else output
 
     def install_forward(self, module, mesh):
-        """A vocab-parallel lookup runs on plain tensors: each rank looks up the ids of its rows of the vocabulary and
-        gives zeros for the others, then the ranks' outputs are summed. DTensor's own lookup keeps the mask of the ids
-        on a placement that torch caches for the whole process, while it fills it per thread: a forward in a second
-        thread (e.g. a generation thread started after a warmup) finds the cached placement without its mask."""
+        """Run vocab-parallel (`shard_dim=0`) lookup on plain tensors: DTensor's `MaskPartial` caches its placement
+        process-wide while filling its mask per thread, which fails in a second thread."""
         if self.shard_dim != 0:
             return super().install_forward(module, mesh)
         original_forward = module.forward
-        dtensor_forward = super().install_forward(module, mesh).forward
 
-        def vocab_parallel_forward(input_ids, *args, **kwargs):
-            if self.should_use_local_tensors(module):
-                return dtensor_forward(input_ids, *args, **kwargs)
+        def tp_forward(input_ids, *args, **kwargs):
             if isinstance(input_ids, DTensor):
                 input_ids = input_ids.redistribute(placements=[Replicate()]).to_local()
-            start, num_rows = self._local_rows(module, mesh)
-            outside = (input_ids < start) | (input_ids >= start + num_rows)
-            with _use_local_dtensor_params(module), _use_local_padding_idx(module, start, num_rows):
-                output = original_forward((input_ids - start).masked_fill(outside, 0), *args, **kwargs)
+
+            chunk_size = math.ceil(module.num_embeddings / mesh.size())
+            start = chunk_size * mesh.get_local_rank()
+            end = min(start + chunk_size, module.num_embeddings)
+
+            outside = (input_ids < start) | (input_ids >= end)
+            local_ids = (input_ids - start).masked_fill(outside, 0)
+            with _use_local_dtensor_params(module), _use_local_padding_idx(module, start, end - start):
+                output = original_forward(local_ids, *args, **kwargs)
             output = output.masked_fill(outside.unsqueeze(-1), 0)
-            if not self.use_local_output:
-                return self.transform_output_post_forward(module, output, mesh)
+
             process_group = mesh.get_group() if mesh.ndim == 1 else mesh.get_group("tp")
-            return _AllReduceForward.apply(output, process_group)
+            output = _AllReduceForward.apply(output, process_group)
+            if self.use_local_output:
+                return output
+            return DTensor.from_local(output, mesh, [Replicate()], run_check=False)
 
-        module.forward = vocab_parallel_forward
+        module.forward = tp_forward
         return module
-
-    @staticmethod
-    def _local_rows(module, mesh) -> tuple[int, int]:
-        """The first row of the vocabulary this rank holds, and how many rows it holds."""
-        weight = module.weight
-        num_rows = weight.to_local().size(0) if isinstance(weight, DTensor) else weight.size(0)
-        rows_per_rank = -(-module.num_embeddings // mesh.size())  # ceil, as `torch.chunk` splits the vocabulary
-        return rows_per_rank * mesh.get_local_rank(), num_rows
 
 
 @contextlib.contextmanager
