@@ -26,14 +26,14 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...integrations import use_experts_implementation
-from ...loss.loss_utils import load_balancing_loss_func
+from ...loss.loss_utils import load_balancing_loss_func as _load_balancing_loss_func
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, logging
-from ...utils.deprecation import deprecate_kwarg
+from ...utils.deprecation import deprecate_attr, deprecate_kwarg
 from ...utils.output_capturing import OutputRecorder
 from ..llama.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding
 from ..mistral.modeling_mistral import (
@@ -345,8 +345,10 @@ class MixtralForQuestionAnswering(MistralForQuestionAnswering):
     pass
 
 
+__getattr__ = deprecate_attr(__name__, remove={"load_balancing_loss_func": (_load_balancing_loss_func, "6.0.0")})
+
+
 __all__ = [
-    "load_balancing_loss_func",
     "MixtralForCausalLM",
     "MixtralForQuestionAnswering",
     "MixtralModel",

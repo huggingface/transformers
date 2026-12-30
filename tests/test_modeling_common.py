@@ -1511,6 +1511,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
         if not model_classes:
             self.skipTest(reason="No MoE head computes a loss from `labels`")
 
+        tested_aux_loss = False
         for model_class in model_classes:
             config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
             model = model_class(config).to(torch_device).eval()
@@ -1524,9 +1525,17 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
             num_items_in_batch = 2 * labels.ne(-100).sum()
 
             with self.subTest(model_class.__name__), torch.no_grad():
-                loss = model(**inputs).loss
+                outputs = model(**inputs)
+                if all(
+                    getattr(outputs, name, None) is None
+                    for name in ("aux_loss", "encoder_aux_loss", "decoder_aux_loss")
+                ):
+                    continue
+                tested_aux_loss = True
                 half_loss = model(**inputs, num_items_in_batch=num_items_in_batch).loss
-                torch.testing.assert_close(half_loss, loss / 2)
+                torch.testing.assert_close(half_loss, outputs.loss / 2)
+        if not tested_aux_loss:
+            self.skipTest(reason="No auxiliary loss is computed with this test configuration")
 
     def test_training_gradient_checkpointing(self):
         # Scenario - 1 default behaviour

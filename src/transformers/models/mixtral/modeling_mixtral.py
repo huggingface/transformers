@@ -34,7 +34,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub, use_kernelized_func
-from ...loss.loss_utils import load_balancing_loss_func
+from ...loss.loss_utils import load_balancing_loss_func as _load_balancing_loss_func
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import (
@@ -48,7 +48,7 @@ from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
-from ...utils.deprecation import deprecate_kwarg
+from ...utils.deprecation import deprecate_attr, deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from .configuration_mixtral import MixtralConfig
@@ -575,8 +575,10 @@ class MixtralForQuestionAnswering(GenericForQuestionAnswering, MixtralPreTrained
     pass
 
 
+__getattr__ = deprecate_attr(__name__, remove={"load_balancing_loss_func": (_load_balancing_loss_func, "6.0.0")})
+
+
 __all__ = [
-    "load_balancing_loss_func",
     "MixtralForCausalLM",
     "MixtralForQuestionAnswering",
     "MixtralModel",

@@ -91,7 +91,7 @@ def SwitchTransformersForConditionalGenerationLoss(
     **kwargs,
 ):
     # Import here because loss_utils also registers the model-specific losses.
-    from .loss_utils import ForMaskedLMLoss, loss_share
+    from .loss_utils import fixed_cross_entropy, loss_share
 
     encoder_z_loss = None
     encoder_aux_loss = None
@@ -121,8 +121,13 @@ def SwitchTransformersForConditionalGenerationLoss(
         aux_loss = aux_loss + router_aux_loss_coef * (encoder_aux_loss + decoder_aux_loss)
     loss = None
     if labels is not None:
-        loss = ForMaskedLMLoss(
-            logits, labels, vocab_size, num_items_in_batch=num_items_in_batch, ignore_index=ignore_index, **kwargs
+        # Preserve the model's original cross-entropy dtype.
+        loss = fixed_cross_entropy(
+            logits.view(-1, vocab_size),
+            labels.to(logits.device).view(-1),
+            num_items_in_batch=num_items_in_batch,
+            ignore_index=ignore_index,
+            **kwargs,
         )
         if aux_loss is not None:
             loss = loss + loss_share(

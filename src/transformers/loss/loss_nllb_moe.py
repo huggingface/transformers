@@ -31,7 +31,7 @@ def NllbMoeForConditionalGenerationLoss(
     **kwargs,
 ):
     # Import here because loss_utils also registers the model-specific losses.
-    from .loss_utils import ForMaskedLMLoss, load_balancing_loss_func, loss_share
+    from .loss_utils import fixed_cross_entropy, load_balancing_loss_func, loss_share
 
     encoder_aux_loss = None
     decoder_aux_loss = None
@@ -46,8 +46,13 @@ def NllbMoeForConditionalGenerationLoss(
         aux_loss = encoder_aux_loss + decoder_aux_loss
     loss = None
     if labels is not None:
-        loss = ForMaskedLMLoss(
-            logits, labels, vocab_size, num_items_in_batch=num_items_in_batch, ignore_index=ignore_index, **kwargs
+        # Preserve the model's original cross-entropy dtype.
+        loss = fixed_cross_entropy(
+            logits.view(-1, vocab_size),
+            labels.to(logits.device).view(-1),
+            num_items_in_batch=num_items_in_batch,
+            ignore_index=ignore_index,
+            **kwargs,
         )
         if aux_loss is not None:
             loss = loss + router_aux_loss_coef * loss_share(

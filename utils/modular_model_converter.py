@@ -1333,15 +1333,6 @@ def get_needed_imports(body: dict[str, dict], all_imports: list[cst.CSTNode]) ->
     # Similar imports may be redefined, and only used between their 1st and 2nd definition so if we already have
     # a ref count > 0 at any point, the imports is actually used
     unused_imports = {name for name, count in import_ref_count.items() if count <= 0 or name in body}
-    # Imports named in __all__ are public even if nothing else in this module uses them.
-    if "__all__" in body:
-        exports = body["__all__"]["node"].body[0].value
-        if isinstance(exports, cst.List):
-            unused_imports.difference_update(
-                element.value.evaluated_value
-                for element in exports.elements
-                if isinstance(element.value, cst.SimpleString) and element.value.evaluated_value not in body
-            )
 
     imports_to_keep = []
     # We need to keep track of which names were already imported, because some import may be duplicated from multiple sources
