@@ -244,6 +244,7 @@ class Glm4vMoeTextModel(Glm4vTextModel):
         "hidden_states": Glm4vMoeTextDecoderLayer,
         "attentions": Glm4vMoeTextAttention,
         "router_logits": OutputRecorder(Glm4vMoeTextTopkRouter, index=0),
+        "router_indices": OutputRecorder(Glm4vMoeTextTopkRouter, index=2),
     }
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -452,6 +453,7 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
             vocab_size=self.config.text_config.vocab_size,
             aux_loss_coef=self.config.text_config.router_aux_loss_coef,
             router_logits=outputs.router_logits,
+            router_indices=outputs.router_indices,
             num_experts=self.num_experts,
             top_k=self.num_experts_per_tok,
             attention_mask=attention_mask,

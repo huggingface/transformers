@@ -897,6 +897,7 @@ class DeepseekV4PreTrainedModel(MixtralPreTrainedModel):
     _keys_to_ignore_on_load_unexpected = [r"(^|\.)mtp\..*"]
     _can_record_outputs = {
         "router_logits": OutputRecorder(DeepseekV4TopKRouter, index=0),
+        "router_indices": OutputRecorder(DeepseekV4TopKRouter, index=2),
         "hidden_states": DeepseekV4DecoderLayer,
         "attentions": DeepseekV4Attention,
     }
