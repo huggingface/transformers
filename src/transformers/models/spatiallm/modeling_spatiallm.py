@@ -234,21 +234,12 @@ class SpatialLMPointLayer(ActivationCheckpointingLayer):
         residual = hidden_states
         hidden_states, _ = self.attention(self.layernorm_before(hidden_states)[patch_index], **kwargs)
         # Back to the order of the points, without the ones that complete the last patch: they are after all the others
-        order, hidden_states = patch_index.flatten()[: len(residual)], hidden_states.flatten(0, 1)[: len(residual)]
-        hidden_states = torch.empty_like(hidden_states).index_copy(0, order, hidden_states)
+        hidden_states = hidden_states.flatten(0, 1)[patch_index.flatten()[: len(residual)].argsort()]
         hidden_states = residual + self.drop_path(hidden_states)
 
         residual = hidden_states
         hidden_states = self.mlp(self.layernorm_after(hidden_states))
         return residual + self.drop_path(hidden_states)
-
-
-def pack_coordinates(coordinates: torch.Tensor) -> torch.Tensor:
-    """
-    One integer per voxel, in the lexicographic order of the coordinates. It is linear: the integer of a neighbor is
-    the integer of the voxel plus the one of the offset.
-    """
-    return (coordinates * torch.tensor([1 << 32, 1 << 16, 1], device=coordinates.device)).sum(-1)
 
 
 class SpatialLMPointDownsample(nn.Module):
@@ -264,12 +255,9 @@ class SpatialLMPointDownsample(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, coordinates: torch.LongTensor
     ) -> tuple[torch.Tensor, torch.LongTensor]:
-        coordinates = coordinates // 2
-        voxels, cluster = torch.unique(pack_coordinates(coordinates), return_inverse=True)
-        coordinates = coordinates.new_empty(len(voxels), 3).index_copy(0, cluster, coordinates)
-
+        coordinates, cluster = torch.unique(coordinates // 2, dim=0, return_inverse=True)
         hidden_states = self.projection(hidden_states)
-        pooled = hidden_states.new_zeros(len(voxels), hidden_states.shape[-1])
+        pooled = hidden_states.new_zeros(len(coordinates), hidden_states.shape[-1])
         pooled = pooled.scatter_reduce(
             0, cluster[:, None].expand_as(hidden_states), hidden_states, reduce="amax", include_self=False
         )
@@ -337,8 +325,10 @@ class SpatialLMPointStage(nn.Module):
     def get_neighbors(self, coordinates: torch.LongTensor) -> torch.LongTensor:
         """Index of the point in each of the 3x3x3 neighboring voxels, or `num_points` for the empty ones."""
         offsets = torch.cartesian_prod(*[torch.arange(-1, 2, device=coordinates.device)] * 3)
-        neighbors = pack_coordinates(coordinates) + pack_coordinates(offsets)[:, None]
-        voxels, order = pack_coordinates(coordinates).sort()
+        # One integer per voxel. The one of a neighbor is the sum of the ones of the voxel and of the offset
+        strides = torch.tensor([1 << 32, 1 << 16, 1], device=coordinates.device)
+        voxels, order = (coordinates * strides).sum(-1).sort()
+        neighbors = (coordinates * strides).sum(-1) + (offsets * strides).sum(-1)[:, None]
         position = torch.searchsorted(voxels, neighbors).clamp(max=len(voxels) - 1)
         return torch.where(voxels[position] == neighbors, order[position], len(voxels))
 

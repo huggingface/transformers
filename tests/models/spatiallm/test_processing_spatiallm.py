@@ -16,7 +16,7 @@ import unittest
 
 import numpy as np
 
-from transformers import AutoTokenizer, SpatialLMFeatureExtractor, SpatialLMProcessor
+from transformers import SpatialLMProcessor
 from transformers.testing_utils import require_torch
 
 from ...test_processing_common import ProcessorTesterMixin
@@ -25,97 +25,66 @@ from ...test_processing_common import ProcessorTesterMixin
 @require_torch
 class SpatialLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = SpatialLMProcessor
-
-    @classmethod
-    def _setup_tokenizer(cls):
-        return AutoTokenizer.from_pretrained("manycore-research/SpatialLM1.1-Qwen-0.5B", padding_side="left")
-
-    @classmethod
-    def _setup_feature_extractor(cls):
-        return SpatialLMFeatureExtractor()
-
-    def prepare_point_clouds(self):
-        """Point clouds that occupy 2 and 1 voxels of the output of the encoder, which are 0.4 meters wide."""
-        first = np.zeros((3, 6))
-        first[:, 0] = [0.0, 0.1, 0.5]
-        return [first, np.zeros((1, 6))]
-
-    def maybe_skip_typed_test_for_modality(self, modality: str, attributes: list):
-        if modality == "audio":
-            self.skipTest("The feature extractor is for point clouds")
-        super().maybe_skip_typed_test_for_modality(modality, attributes)
-
-    @unittest.skip("The point clouds are not one of the modalities of the common tests")
-    def test_model_input_names(self):
-        pass
-
-    @unittest.skip("The point clouds are not one of the modalities of the common tests")
-    def test_processor_with_multiple_inputs(self):
-        pass
-
-    def _test_apply_chat_template(self, modality: str, *args, **kwargs):
-        self.skipTest(f"The model does not support the {modality} modality")
-
-    @unittest.skip("The feature extractor is for point clouds")
-    def test_subprocessor_defaults_3_audio(self):
-        pass
-
-    @unittest.skip("The feature extractor is for point clouds")
-    def test_chat_template_audio_sampling_rate(self):
-        pass
+    model_id = "manycore-research/SpatialLM1.1-Qwen-0.5B"
 
     @unittest.skip("The chat template only supports messages whose content is a string")
     def test_apply_chat_template_tool_calls_no_content(self):
         pass
 
-    def test_point_tokens(self):
+    def test_model_input_names(self):
         processor = self.get_processor()
-        text = [
-            "<|point_start|><|point_pad|><|point_end|>Detect walls.",
-            "<|point_start|><|point_pad|><|point_end|>Hi",
-        ]
-        inputs = processor(text=text, point_clouds=self.prepare_point_clouds(), return_tensors="pt")
-
+        inputs = processor(text="<|point_pad|>", point_clouds=np.zeros((1, 6)))
         self.assertEqual(set(inputs), set(processor.model_input_names))
+
+    def test_voxels(self):
+        processor = SpatialLMProcessor(self.get_component("tokenizer"), voxel_size=0.5, num_bins=8)
+        point_cloud = np.array(
+            [
+                [1.0, 2.0, 3.0, 0, 127.5, 255],
+                [2.1, 2.0, 3.0, 255, 255, 255],
+                [1.2, 2.3, 3.4, 255, 0, 0],  # same voxel as the first point
+                [9.0, 2.0, 3.0, 0, 0, 0],  # outside of the grid
+                [np.nan, 0.0, 0.0, 0, 0, 0],
+            ]
+        )
+        with self.assertLogs("transformers.models.spatiallm.processing_spatiallm", level="WARNING"):
+            inputs = processor(point_clouds=point_cloud)
+        np.testing.assert_array_equal(inputs["point_coordinates"], [[[0, 0, 0], [2, 0, 0], [7, 0, 0]]])
+        expected_values = [[[0, 0, 0, -1, 0, 1], [1.1, 0, 0, 1, 1, 1], [8, 0, 0, -1, -1, -1]]]
+        np.testing.assert_allclose(inputs["point_values"], expected_values, rtol=1e-6, atol=1e-6)
+
+    def test_point_tokens(self):
+        """The point token is repeated for each voxel of 0.4 meters, and the point clouds of a batch are padded."""
+        processor = self.get_processor()
+        point_clouds = [np.zeros((3, 6)), np.zeros((1, 6))]
+        point_clouds[0][:, 0] = [0.0, 0.1, 0.5]
+        inputs = processor(text=["<|point_pad|>Detect walls."] * 2, point_clouds=point_clouds, return_tensors="pt")
         self.assertEqual((inputs["input_ids"] == processor.point_token_id).sum(1).tolist(), [2, 1])
         self.assertEqual(inputs["point_values"].shape, (2, 3, 6))
         self.assertEqual((inputs["point_coordinates"][..., 0] >= 0).sum(1).tolist(), [3, 1])
-        # Padded on the left, for generation
-        self.assertEqual(inputs["attention_mask"][:, -1].tolist(), [1, 1])
 
-    def test_mismatching_point_tokens(self):
-        point_clouds = self.prepare_point_clouds()
-        invalid_inputs = [
+        for text, clouds in (
             ("<|point_pad|>", point_clouds),
             ("<|point_pad|>", None),
             ("<|point_pad|>" * 2, point_clouds),
-        ]
-        for text, point_clouds in invalid_inputs:
+        ):
             with self.assertRaisesRegex(ValueError, "There must be one"):
-                self.get_processor()(text=text, point_clouds=point_clouds)
+                processor(text=text, point_clouds=clouds)
 
-    def test_assistant_mask_with_point_clouds(self):
-        """The assistant mask must not be shifted by the expansion of the point tokens before it."""
+    def test_assistant_mask(self):
+        """The mask must not be shifted by the expansion of the point token."""
         processor = self.get_processor()
-        template = (
-            "{% for message in messages %}{% if message['role'] == 'assistant' %}{% generation %}"
-            "{{ message['content'] }}{% endgeneration %}{% else %}{{ message['content'] }}{% endif %}{% endfor %}"
-        )
-        messages = [
-            {"role": "user", "content": "<|point_pad|>Detect walls.\n"},
-            {"role": "assistant", "content": "wall_0=Wall(1,2,3)"},
-        ]
         inputs = processor.apply_chat_template(
-            messages,
-            chat_template=template,
+            [{"role": "user", "content": "<|point_pad|>Detect walls.\n"}, {"role": "assistant", "content": "wall_0"}],
+            chat_template="{{ messages[0].content }}{% generation %}{{ messages[1].content }}{% endgeneration %}",
             tokenize=True,
             return_dict=True,
             return_tensors="pt",
             return_assistant_tokens_mask=True,
-            processor_kwargs={"point_clouds": self.prepare_point_clouds()[0]},
+            processor_kwargs={"point_clouds": np.eye(6) * 4},
         )
         assistant_ids = inputs["input_ids"][inputs["assistant_masks"].bool()]
-        self.assertEqual(processor.decode(assistant_ids), "wall_0=Wall(1,2,3)")
+        self.assertEqual(processor.decode(assistant_ids), "wall_0")
 
     def test_post_process_layout(self):
         text = (
@@ -127,33 +96,16 @@ class SpatialLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             "bbox_2=Bbox(chair,40,80,120,640,64,128,19\n"  # incomplete
             "bbox_0=Bbox(3d_printer,40,80,120,640,64,128,192)<|im_end|>"
         )
-        (layout,) = self.get_processor().post_process_layout(text, origins=[[1.0, 2.0, 3.0]])
+        layout = self.get_processor().post_process_layout(text, origin=(1.0, 2.0, 3.0))
 
-        expected = [
-            {
-                "type": "wall",
-                "id": "wall_0",
-                **{"ax": 1.0, "ay": 3.0, "az": 5.0, "bx": 33.0, "by": 3.0, "bz": 5.0, "height": 2.0, "thickness": 0.0},
-            },
-            {
-                "type": "door",
-                "id": "door_0",
-                "wall_id": "wall_0",
-                **{"position_x": 2.0, "position_y": 4.0, "position_z": 6.0, "width": 1.0, "height": 2.0},
-            },
-            {
-                "type": "bbox",
-                "id": "bbox_0",
-                "class": "3d_printer",
-                **{"position_x": 2.0, "position_y": 4.0, "position_z": 6.0, "angle_z": 0.0},
-                **{"scale_x": 1.0, "scale_y": 2.0, "scale_z": 3.0},
-            },
-        ]
-        self.assertEqual(len(layout), len(expected))
-        for element, expected_element in zip(layout, expected):
-            self.assertEqual(element.keys(), expected_element.keys())
-            for name, value in expected_element.items():
-                if isinstance(value, str):
-                    self.assertEqual(element[name], value)
-                else:
-                    self.assertAlmostEqual(element[name], value)
+        corners = {"ax": 1.0, "ay": 3.0, "az": 5.0, "bx": 33.0, "by": 3.0, "bz": 5.0}
+        position = {"position_x": 2.0, "position_y": 4.0, "position_z": 6.0}
+        scale = {"scale_x": 1.0, "scale_y": 2.0, "scale_z": 3.0}
+        self.assertEqual(
+            layout,
+            [
+                {"type": "wall", "id": "wall_0", **corners, "height": 2.0, "thickness": 0.0},
+                {"type": "door", "id": "door_0", "wall_id": "wall_0", **position, "width": 1.0, "height": 2.0},
+                {"type": "bbox", "id": "bbox_0", "class": "3d_printer", **position, "angle_z": 0.0, **scale},
+            ],
+        )

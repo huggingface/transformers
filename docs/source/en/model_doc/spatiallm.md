@@ -37,7 +37,6 @@ The original SpatialLM1.1 checkpoints, [SpatialLM1.1-Qwen-0.5B](https://huggingf
 - The point cloud must be in meters, with the `z` axis pointing up and the walls roughly aligned with the `x` and `y` axes. The model supports scenes of up to 32 meters.
 - The original implementation removes the noise of the scan before using the model, for example with `voxel_down_sample(0.025)` and `remove_statistical_outlier(15, std_ratio=2.0)` from Open3D. This step is not part of [`SpatialLMProcessor`].
 - The prompt must contain the definition of the elements that the model writes, as in the example below. Replace the task by `Detect walls, doors, windows.` or `Detect boxes.` to detect fewer elements, or replace `boxes` by categories such as `bed, chair`.
-- The original checkpoints don't have the configuration of a processor, so [`AutoProcessor`] can't load it. Pass the feature extractor to [`SpatialLMProcessor`] as in the example below. Once the processor is saved with [`~ProcessorMixin.save_pretrained`], [`AutoProcessor`] can load it.
 - [`SpatialLMProcessor`] repeats the `<|point_pad|>` token as many times as the point cloud needs. Each prompt can only have one point cloud, but the prompts of a batch can have different ones. To generate from a batch, load the processor with `padding_side="left"`.
 - For training, set the labels of the `<|point_pad|>` and padding tokens to `-100`, so that the loss ignores them.
 - Use the system message of the example below with the Qwen checkpoint, and no system message with the Llama checkpoint.
@@ -48,12 +47,13 @@ The original SpatialLM1.1 checkpoints, [SpatialLM1.1-Qwen-0.5B](https://huggingf
 
 ```python
 import numpy as np
+import requests
 from huggingface_hub import hf_hub_download
-from transformers import AutoModelForMultimodalLM, SpatialLMFeatureExtractor, SpatialLMProcessor
+from transformers import AutoModelForMultimodalLM, AutoProcessor
 
 
 checkpoint = "manycore-research/SpatialLM1.1-Qwen-0.5B"
-processor = SpatialLMProcessor.from_pretrained(checkpoint, feature_extractor=SpatialLMFeatureExtractor())
+processor = AutoProcessor.from_pretrained(checkpoint)
 model = AutoModelForMultimodalLM.from_pretrained(checkpoint, device_map="auto")
 
 # Array of shape `(num_points, 6)`: `xyz` position in meters, and `rgb` color between 0 and 255
@@ -63,48 +63,10 @@ with open(path, "rb") as file:
 num_points = int(header.split(b"element vertex ")[1].split()[0])
 points = np.frombuffer(data, dtype=[("position", "<f4", 3), ("color", "u1", 4)], count=num_points)
 point_cloud = np.concatenate([points["position"], points["color"][:, :3]], axis=1)
-# The processor ignores these points, so the origin must not depend on them
-point_cloud = point_cloud[np.isfinite(point_cloud).all(axis=1)]
 
-code_template = """@dataclass
-class Wall:
-    ax: int
-    ay: int
-    az: int
-    bx: int
-    by: int
-    bz: int
-    height: int
-    thickness: int
-
-@dataclass
-class Door:
-    wall_id: str
-    position_x: int
-    position_y: int
-    position_z: int
-    width: int
-    height: int
-
-@dataclass
-class Window:
-    wall_id: str
-    position_x: int
-    position_y: int
-    position_z: int
-    width: int
-    height: int
-
-@dataclass
-class Bbox:
-    class: str
-    position_x: int
-    position_y: int
-    position_z: int
-    angle_z: int
-    scale_x: int
-    scale_y: int
-    scale_z: int"""
+# Definition of the elements that the model writes
+url = "https://raw.githubusercontent.com/manycore-research/SpatialLM/8913c44d84a450c53e9340b13317f8cf7144a738/code_template.txt"
+code_template = requests.get(url).text
 messages = [
     {"role": "system", "content": "You are a helpful assistant."},
     {
@@ -126,7 +88,7 @@ output = model.generate(**inputs, max_new_tokens=4096, do_sample=True, temperatu
 text = processor.decode(output[0, inputs["input_ids"].shape[1] :], skip_special_tokens=True)
 
 # Convert the text to meters, in the coordinate system of the point cloud
-layout = processor.post_process_layout(text, origins=[point_cloud[:, :3].min(axis=0)])[0]
+layout = processor.post_process_layout(text, origin=point_cloud[:, :3].min(axis=0))
 print(layout)
 ```
 
@@ -145,11 +107,6 @@ print(layout)
 ## SpatialLMPointConfig
 
 [[autodoc]] SpatialLMPointConfig
-
-## SpatialLMFeatureExtractor
-
-[[autodoc]] SpatialLMFeatureExtractor
-    - __call__
 
 ## SpatialLMProcessor
 

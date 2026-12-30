@@ -25,7 +25,6 @@ from ...utils.import_utils import define_import_structure
 
 if TYPE_CHECKING:
     from .configuration_spatiallm import *
-    from .feature_extraction_spatiallm import *
     from .modeling_spatiallm import *
     from .processing_spatiallm import *
 else:

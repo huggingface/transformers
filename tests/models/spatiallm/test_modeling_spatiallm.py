@@ -20,13 +20,7 @@ import unittest
 import numpy as np
 from huggingface_hub import hf_hub_download
 
-from transformers import (
-    CONFIG_MAPPING,
-    SpatialLMConfig,
-    SpatialLMFeatureExtractor,
-    SpatialLMProcessor,
-    is_torch_available,
-)
+from transformers import CONFIG_MAPPING, AutoProcessor, SpatialLMConfig, is_torch_available
 from transformers.testing_utils import require_torch, slow, torch_device
 
 from ..._helpers import floats_tensor, prepare_config_headdim
@@ -238,9 +232,7 @@ class SpatialLMIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             "    position_x: int\n    position_y: int\n    position_z: int\n    angle_z: int\n    scale_x: int\n"
             "    scale_y: int\n    scale_z: int"
         )
-        processor = SpatialLMProcessor.from_pretrained(
-            checkpoint, feature_extractor=SpatialLMFeatureExtractor(), padding_side="left"
-        )
+        processor = AutoProcessor.from_pretrained(checkpoint, padding_side="left")
         inputs = processor.apply_chat_template(
             [[*system_messages, {"role": "user", "content": prompt}]] * 2,
             add_generation_prompt=True,
