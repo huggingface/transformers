@@ -657,9 +657,30 @@ _FLASHOPTIM_OPTIMIZERS = [
 
 # =============================================================================
 # Built-in optimizer handlers registry
+def _get_muon(ctx: OptimizerContext) -> tuple[Any, dict[str, Any]]:
+    from .muon import Muon
+
+    kwargs = {
+        **ctx.optimizer_kwargs,
+        **ctx.adam_kwargs,
+        "weight_decay": ctx.args.weight_decay,
+    }
+    for key in ("momentum", "nesterov", "ns_steps", "adamw_lr", "use_triton"):
+        if key in ctx.optim_args:
+            val = ctx.optim_args[key]
+            if key == "ns_steps":
+                kwargs[key] = int(val)
+            elif key in ("nesterov", "use_triton"):
+                kwargs[key] = str(val).lower() == "true"
+            else:
+                kwargs[key] = float(val)
+    return Muon, kwargs
+
+
 # =============================================================================
 
 _OPTIMIZER_HANDLERS: dict[str, OptimizerHandler] = {
+    OptimizerNames.MUON: _get_muon,
     OptimizerNames.ADAFACTOR: _get_adafactor,
     OptimizerNames.ADAMW_TORCH: _get_adamw_torch,
     OptimizerNames.ADAMW_TORCH_FUSED: _get_adamw_torch,

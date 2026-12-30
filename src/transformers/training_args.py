@@ -161,6 +161,7 @@ class OptimizerNames(ExplicitEnum):
     FLASH_SGD = "flash_sgd"
     FLASH_SGDW = "flash_sgdw"
     FLASH_LION = "flash_lion"
+    MUON = "muon"
 
 
 def _convert_str_dict(passed_value: dict):
