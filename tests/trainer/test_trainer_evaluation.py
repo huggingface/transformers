@@ -150,6 +150,22 @@ class TrainerEvaluationTest(TestCasePlus, TrainerIntegrationCommon):
             self.assertTrue(np.array_equal(labels[0], trainer.eval_dataset.ys[0]))
             self.assertTrue(np.array_equal(labels[1], trainer.eval_dataset.ys[1]))
 
+    def test_causal_lm_eval_loss_is_independent_of_batch_size(self):
+        model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-LlamaForCausalLM")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            args = TrainingArguments(tmp_dir, per_device_eval_batch_size=1)
+            trainer = Trainer(model, args)
+            # The first batch has one prediction target per row, the second has four.
+            dataset = [
+                {"input_ids": [1, 2, 3, 4, 5], "labels": [1, 2, -100, -100, -100]},
+                {"input_ids": [1, 2, 3, 4, 5], "labels": [1, 2, 3, 4, 5]},
+            ]
+            dataset = [row for row in dataset for _ in range(args.eval_batch_size)]
+            separate = trainer.evaluate(dataset)["eval_loss"]
+            args.per_device_eval_batch_size = 2
+            together = trainer.evaluate(dataset)["eval_loss"]
+            self.assertAlmostEqual(separate, together, places=5)
+
     def test_train_and_predict_loss_parity(self):
         """
         Tests that the loss computed during a training_step is the same as the one computed during prediction_step.

@@ -3081,6 +3081,10 @@ class Trainer:
 
         # Initialize containers
         all_losses = EvalLoopContainer(self.args.eval_do_concat_batches, padding_index=-100)
+        all_loss_weights = EvalLoopContainer(do_nested_concat=False)
+        weight_by_tokens = (
+            self._loss_shifts_labels and self.model_accepts_loss_kwargs and self.compute_loss_func is None
+        )
         all_preds = EvalLoopContainer(self.args.eval_do_concat_batches, padding_index=-100)
         all_labels = EvalLoopContainer(self.args.eval_do_concat_batches, padding_index=-100)
         all_inputs = EvalLoopContainer(self.args.eval_do_concat_batches, padding_index=-100)
@@ -3113,7 +3117,21 @@ class Trainer:
 
             # Update containers
             if losses is not None:
-                losses = self.gather_function(losses.repeat(batch_size))
+                if weight_by_tokens and isinstance(inputs.get("labels"), torch.Tensor):
+                    # The causal loss is a mean over prediction targets. Gather the target counts alongside the
+                    # usual per-example losses so regrouping sequences of different lengths cannot change the mean.
+                    targets = inputs.get("shift_labels", inputs["labels"][..., 1:])
+                    counts = targets.ne(-100).reshape(inputs["labels"].size(0), -1).sum(dim=1).to(losses.device)
+                    stats = self.gather_function(torch.stack((losses.float().expand_as(counts), counts), dim=-1))
+                    if isinstance(stats, list):  # eval_use_gather_object
+                        stats = torch.stack(stats)
+                    losses, counts = stats.unbind(dim=-1)
+                    if args.average_tokens_across_devices and args.world_size > 1:
+                        # Each rank's loss already uses the same global denominator.
+                        counts = counts.mean().expand_as(losses)
+                    all_loss_weights.add(counts)
+                else:
+                    losses = self.gather_function(losses.repeat(batch_size))
                 all_losses.add(losses)
             if inputs_decode is not None:
                 inputs_decode = self.accelerator.pad_across_processes(inputs_decode, dim=1, pad_index=-100)
@@ -3154,6 +3172,7 @@ class Trainer:
             # Gather all tensors and put them back on the CPU if we have done enough accumulation steps.
             elif args.eval_accumulation_steps is not None and (step + 1) % args.eval_accumulation_steps == 0:
                 all_losses.to_cpu_and_numpy()
+                all_loss_weights.to_cpu_and_numpy()
                 all_preds.to_cpu_and_numpy()
                 all_labels.to_cpu_and_numpy()
                 all_inputs.to_cpu_and_numpy()
@@ -3205,10 +3224,18 @@ class Trainer:
 
         losses = np.concatenate(all_losses) if isinstance(all_losses, list) and all_losses else all_losses
         if isinstance(losses, np.ndarray):
+            weights = all_loss_weights.get_arrays()
+            if weights is not None:
+                weights = np.concatenate(weights)
             finite = np.isfinite(losses)
             if self.args.logging_nan_inf_filter and finite.any():
                 losses = losses[finite]
-            metrics[f"{metric_key_prefix}_loss"] = losses.mean().item()
+                if weights is not None:
+                    weights = weights[finite]
+            if weights is not None and weights.any():
+                metrics[f"{metric_key_prefix}_loss"] = np.average(losses, weights=weights).item()
+            else:
+                metrics[f"{metric_key_prefix}_loss"] = losses.mean().item()
         if hasattr(self, "model_preparation_time"):
             metrics[f"{metric_key_prefix}_model_preparation_time"] = self.model_preparation_time
 
