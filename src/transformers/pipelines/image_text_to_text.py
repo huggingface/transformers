@@ -13,6 +13,10 @@
 # limitations under the License.
 
 import enum
+import os
+from collections.abc import Sized
+from functools import partial
+from itertools import groupby
 from typing import Any, Union, overload
 
 from ..generation import GenerationConfig
@@ -25,7 +29,11 @@ from ..utils import (
     requires_backends,
 )
 from ..utils.chat_template_utils import Chat
-from .base import Pipeline, build_pipeline_init_args
+from .base import (
+    Pipeline,
+    build_pipeline_init_args,
+    pad_collate_fn,
+)
 
 
 if is_vision_available():
@@ -35,8 +43,14 @@ if is_vision_available():
 
 
 if is_torch_available():
+    from torch.utils.data import DataLoader
+
     from ..models.auto.modeling_auto import MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES
-    from .pt_utils import KeyDataset
+    from .pt_utils import (
+        KeyDataset,
+        PipelineChunkIterator,
+        PipelineIterator,
+    )
 
 logger = logging.get_logger(__name__)
 
@@ -338,51 +352,72 @@ class ImageTextToTextPipeline(Pipeline):
 
         return super().__call__({"images": images, "text": text}, **kwargs)
 
-    def preprocess(self, inputs=None, timeout=None, continue_final_message=None, **processing_kwargs):
-        if isinstance(inputs, Chat):
-            # If the user passes a chat that ends in an assistant message, we treat it as a prefill by default
-            # because very few models support multiple separate, consecutive assistant messages
-            if continue_final_message is None:
-                continue_final_message = inputs.messages[-1]["role"] == "assistant"
+    def _preprocess_chat(self, inputs, continue_final_message=None, timeout=None, **processing_kwargs):
+        is_batched = isinstance(inputs, list)
+        chats = inputs if is_batched else [inputs]
 
-            # Processor kwargs are passed separately from jinja kwargs to chat template
-            # but it was added only in https://github.com/huggingface/transformers/pull/44881
-            processor_kwargs = processing_kwargs.pop("processor_kwargs", None) or {}
+        # If the user passes a chat that ends in an assistant message, we treat it as a prefill by default
+        # because very few models support multiple separate, consecutive assistant messages
+        if continue_final_message is None:
+            continue_final_message = chats[0].messages[-1]["role"] == "assistant"
 
+        # Processor kwargs are passed separately from jinja kwargs to chat template
+        # but it was added only in https://github.com/huggingface/transformers/pull/44881
+        processor_kwargs = dict(processing_kwargs.pop("processor_kwargs", None) or {})
+
+        if is_batched:
+            # Match pipeline batching semantics while letting the processor
+            # handle modality-specific padding and image-token alignment.
+            if "padding" in processing_kwargs or self.processor.tokenizer.__class__.__name__ == "MistralCommonBackend":
+                if processing_kwargs.get("padding") in (None, False, "do_not_pad"):
+                    processing_kwargs["padding"] = True
+            elif "padding" in processor_kwargs:
+                if processor_kwargs["padding"] in (None, False, "do_not_pad"):
+                    processor_kwargs["padding"] = True
+            else:
+                text_kwargs = dict(processor_kwargs.get("text_kwargs", {}))
+                if text_kwargs.get("padding") in (None, False, "do_not_pad"):
+                    text_kwargs["padding"] = True
+                processor_kwargs["text_kwargs"] = text_kwargs
+
+        chat_template_kwargs = {
+            "continue_final_message": continue_final_message,
+            "return_tensors": "pt",
+            "tokenize": True,
+            "return_dict": True,
+            "add_generation_prompt": not continue_final_message,
+            "processor_kwargs": processor_kwargs,
+            **processing_kwargs,
+        }
+
+        # Handle Mistral tokenizer which does not accept processing kwargs
+        if self.processor.tokenizer.__class__.__name__ == "MistralCommonBackend":
             chat_template_kwargs = {
-                "continue_final_message": continue_final_message,
-                "return_tensors": "pt",
-                "tokenize": True,
-                "return_dict": True,
-                "add_generation_prompt": not continue_final_message,
-                "processor_kwargs": processor_kwargs,
-                **processing_kwargs,
+                k: v
+                for k, v in chat_template_kwargs.items()
+                if k
+                in (
+                    "continue_final_message",
+                    "add_generation_prompt",
+                    "tokenize",
+                    "return_dict",
+                    "return_tensors",
+                    "padding",
+                    "truncation",
+                    "max_length",
+                )
             }
 
-            # Handle Mistral tokenizer which does not accept processing kwargs
-            if self.processor.tokenizer.__class__.__name__ == "MistralCommonBackend":
-                chat_template_kwargs = {
-                    k: v
-                    for k, v in chat_template_kwargs.items()
-                    if k
-                    in (
-                        "continue_final_message",
-                        "add_generation_prompt",
-                        "tokenize",
-                        "return_dict",
-                        "return_tensors",
-                        "padding",
-                        "truncation",
-                        "max_length",
-                    )
-                }
+        model_inputs = self.processor.apply_chat_template(
+            [chat.messages for chat in chats] if is_batched else inputs.messages,
+            **chat_template_kwargs,
+        ).to(dtype=self.dtype)
+        model_inputs["text"] = inputs
+        return model_inputs
 
-            model_inputs = self.processor.apply_chat_template(
-                inputs.messages,
-                **chat_template_kwargs,
-            ).to(dtype=self.dtype)
-            model_inputs["text"] = inputs
-            return model_inputs
+    def preprocess(self, inputs=None, timeout=None, continue_final_message=None, **processing_kwargs):
+        if isinstance(inputs, Chat):
+            return self._preprocess_chat(inputs, continue_final_message=continue_final_message, **processing_kwargs)
 
         # In case we only have text inputs
         if isinstance(inputs, (list, tuple, str)):
@@ -407,6 +442,86 @@ class ImageTextToTextPipeline(Pipeline):
         model_inputs["text"] = inputs_text
 
         return model_inputs
+
+    @staticmethod
+    def _identity(input_):
+        return input_
+
+    def _preprocess_batch(self, inputs, **preprocess_params):
+        def continuation_mode(input_):
+            if not isinstance(input_, Chat):
+                return None
+            continuation = preprocess_params.get("continue_final_message")
+            if continuation is None:
+                continuation = input_.messages[-1]["role"] == "assistant"
+            return continuation
+
+        batches = []
+        # Chat templates accept a single continuation mode for a batch.
+        # Group consecutive compatible inputs to preserve output ordering.
+        for mode, group in groupby(inputs, key=continuation_mode):
+            group = list(group)
+
+            if len(group) == 1:
+                model_inputs = self.preprocess(group[0], **preprocess_params)
+            elif mode is not None:
+                model_inputs = self._preprocess_chat(group, **preprocess_params)
+            else:
+                feature_extractor = (
+                    self.feature_extractor if self.feature_extractor is not None else self.image_processor
+                )
+                collate_fn = pad_collate_fn(self.tokenizer, feature_extractor)
+                model_inputs = collate_fn([self.preprocess(item, **preprocess_params) for item in group])
+
+            batches.append((model_inputs, len(group)))
+
+        return batches
+
+    def _forward_batches(self, batches, forward_params, postprocess_params):
+        for model_inputs, batch_size in batches:
+            # Use the standard pipeline unbatching logic for each group.
+            # A fresh iterator also handles groups smaller than batch_size.
+            outputs = PipelineIterator(
+                [model_inputs],
+                self.forward,
+                forward_params,
+                loader_batch_size=batch_size,
+            )
+            for output in outputs:
+                yield self.postprocess(output, **postprocess_params)
+
+    def get_iterator(self, inputs, num_workers, batch_size, preprocess_params, forward_params, postprocess_params):
+        if batch_size == 1 or (isinstance(inputs, list) and not any(isinstance(item, Chat) for item in inputs)):
+            return super().get_iterator(
+                inputs, num_workers, batch_size, preprocess_params, forward_params, postprocess_params
+            )
+
+        # Keep chats unprocessed until the DataLoader forms a batch.
+        if isinstance(inputs, Sized):
+            dataset = inputs
+        else:
+            if num_workers > 1:
+                logger.warning("Setting num_workers=1 for iterable pipeline inputs.")
+                num_workers = 1
+            dataset = PipelineIterator(inputs, self._identity, {})
+
+        os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
+        dataloader = DataLoader(
+            dataset,
+            num_workers=num_workers,
+            batch_size=batch_size,
+            collate_fn=partial(self._preprocess_batch, **preprocess_params),
+        )
+
+        return PipelineChunkIterator(
+            dataloader,
+            self._forward_batches,
+            {
+                "forward_params": forward_params,
+                "postprocess_params": postprocess_params,
+            },
+        )
 
     def _forward(self, model_inputs, generate_kwargs=None):
         generate_kwargs = {} if generate_kwargs is None else generate_kwargs

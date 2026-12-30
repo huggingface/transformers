@@ -112,22 +112,6 @@ class Glm5NextProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             {"do_sample_frames": False, "expected_dim": 0, "output_length": 24},
         ]
 
-    def test_model_input_names(self):
-        processor = self.get_processor()
-
-        text = self.prepare_text_inputs(modalities=["image", "video"])
-        image_input = self.prepare_images_inputs()
-        video_inputs = self.prepare_videos_inputs()
-        inputs_dict = {"text": text, "images": image_input, "videos": video_inputs}
-        inputs = processor(**inputs_dict, return_tensors="pt", do_sample_frames=False)
-
-        self.assertSetEqual(set(inputs.keys()), set(processor.model_input_names))
-
-    @parameterized.expand([(1, "pt")])
-    @unittest.skip("Mode requires metadata to be always passed by users")
-    def test_apply_chat_template_decoded_video(self, batch_size: int, return_tensors: str):
-        pass
-
     def get_glm5_processor(self):
         processor = self.get_processor()
         processor.chat_template = open(

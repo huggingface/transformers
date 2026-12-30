@@ -23,9 +23,9 @@ from ...cache_utils import Cache, DynamicCache
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
 from ...modeling_layers import (
+    ActivationCheckpointingLayer,
     GenericForSequenceClassification,
     GenericForTokenClassification,
-    GradientCheckpointingLayer,
 )
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
@@ -45,7 +45,12 @@ from ...vision_utils import (
 )
 from ..auto import AutoModel
 from ..gemma.modeling_gemma import GemmaRMSNorm
-from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
+from ..mamba.modeling_mamba import (
+    apply_mask_to_padding_states,
+    causal_conv1d_fn,
+    causal_conv1d_forward,
+    causal_conv1d_update,
+)
 from ..qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLVisionRotaryEmbedding
 from ..qwen2_vl.modeling_qwen2_vl import Qwen2VLModel
 from ..qwen3.modeling_qwen3 import Qwen3ForCausalLM
@@ -56,7 +61,6 @@ from ..qwen3_next.modeling_qwen3_next import (
     Qwen3NextMLP,
     Qwen3NextModel,
     Qwen3NextPreTrainedModel,
-    apply_mask_to_padding_states,
     torch_chunk_gated_delta_rule,
     torch_recurrent_gated_delta_rule,
 )
@@ -328,9 +332,6 @@ class Qwen3_5GatedDeltaNet(Qwen3NextGatedDeltaNet):
             all_outputs.append(chunked_attn_out)
             # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
             intermediate_recurrent_states = []
-            # Keep the state at the chunked/recurrent boundary to allow rolling back all sequential tokens
-            if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
-                intermediate_recurrent_states.append(chunked_last_recurrent_state)
             last_recurrent_state = chunked_last_recurrent_state
             for i in range(num_intermediate_recurrent_states):
                 local_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
@@ -387,7 +388,7 @@ class Qwen3_5RMSNorm(GemmaRMSNorm):
     pass
 
 
-class Qwen3_5DecoderLayer(GradientCheckpointingLayer):
+class Qwen3_5DecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Qwen3_5TextConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size

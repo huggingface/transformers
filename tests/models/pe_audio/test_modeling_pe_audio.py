@@ -22,13 +22,10 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -130,7 +127,7 @@ class PeAudioEncoderTester:
 
 
 @require_torch
-class PeAudioEncoderTest(ModelTesterMixin, unittest.TestCase):
+class PeAudioEncoderTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (PeAudioEncoder,)
     test_resize_embeddings = False
     _is_composite = True
@@ -277,7 +274,7 @@ class PeAudioModelTester:
 
 
 @require_torch
-class PeAudioModelTest(ModelTesterMixin, unittest.TestCase):
+class PeAudioModelTest(ModelTesterMixin, UnittestCompatMixin):
     # TODO: add PipelineTesterMixin
     all_model_classes = (PeAudioModel,)
     additional_model_inputs = ["input_values", "padding_mask"]

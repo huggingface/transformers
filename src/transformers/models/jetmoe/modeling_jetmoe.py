@@ -30,7 +30,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub
 from ...masking_utils import create_causal_mask
-from ...modeling_layers import GenericForSequenceClassification, GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer, GenericForSequenceClassification
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -499,7 +499,7 @@ class JetMoeAttention(nn.Module):
         return attn_output, attn_weights, router_logits
 
 
-class JetMoeDecoderLayer(GradientCheckpointingLayer):
+class JetMoeDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: JetMoeConfig, layer_idx: int | None = None):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -545,7 +545,7 @@ class JetMoeDecoderLayer(GradientCheckpointingLayer):
 class JetMoePreTrainedModel(PreTrainedModel):
     config: JetMoeConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = False
+    supports_activation_checkpointing = False
     _no_split_modules = ["JetMoeDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -747,13 +747,8 @@ class JetMoeForCausalLM(JetMoePreTrainedModel, GenerationMixin):
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
-        output_router_logits: bool | None = None,
         **kwargs,
     ) -> MoeCausalLMOutputWithPast:
-        output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.output_router_logits
-        )
-
         outputs: MoeModelOutputWithPast = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -761,7 +756,6 @@ class JetMoeForCausalLM(JetMoePreTrainedModel, GenerationMixin):
             cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
-            output_router_logits=output_router_logits,
             **kwargs,
         )
 
@@ -779,7 +773,7 @@ class JetMoeForCausalLM(JetMoePreTrainedModel, GenerationMixin):
             )
 
         aux_loss = None
-        if output_router_logits:
+        if outputs.router_logits is not None:
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.num_experts,

@@ -28,9 +28,10 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import ids_tensor
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -57,7 +58,7 @@ class LaraMiniModelTester(CausalLMModelTester):
 
 
 @require_torch
-class LaraMiniModelTest(CausalLMModelTest, unittest.TestCase):
+class LaraMiniModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = LaraMiniModelTester
 
     def _get_conv_state_shape(self, batch_size: int, config):

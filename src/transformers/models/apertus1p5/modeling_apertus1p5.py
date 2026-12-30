@@ -32,7 +32,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
@@ -342,7 +342,7 @@ class Apertus1p5PreTrainedModel(PreTrainedModel):
     config: Apertus1p5Config
     base_model_prefix = "model"
     input_modalities = ("image", "audio", "text")
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_flash_attn = True
     _supports_sdpa = True
     _can_compile_fullgraph = True
@@ -538,7 +538,7 @@ class Apertus1p5TextAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class Apertus1p5TextDecoderLayer(GradientCheckpointingLayer):
+class Apertus1p5TextDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Apertus1p5TextConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -585,7 +585,7 @@ class Apertus1p5TextDecoderLayer(GradientCheckpointingLayer):
 class Apertus1p5TextPreTrainedModel(PreTrainedModel):
     config: Apertus1p5TextConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["Apertus1p5TextDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True

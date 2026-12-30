@@ -25,6 +25,7 @@ from transformers.testing_utils import require_torch, slow, torch_device
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -110,7 +111,7 @@ class TimesFmModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class TimesFmModelTest(ModelTesterMixin, unittest.TestCase):
+class TimesFmModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = TimesFmModelTester
 
     all_model_classes = (TimesFmModelForPrediction,) if is_torch_available() else ()

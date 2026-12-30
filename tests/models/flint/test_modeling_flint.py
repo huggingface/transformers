@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -50,7 +51,7 @@ class FlintModelTester(CausalLMModelTester):
 
 
 @require_torch
-class FlintModelTest(CausalLMModelTest, unittest.TestCase):
+class FlintModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = FlintModelTester
     test_all_params_have_gradient = False
     model_split_percents = [0.5, 0.8, 0.9]

@@ -37,14 +37,11 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
 
 
@@ -336,6 +333,22 @@ class Qwen2_5_VLModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.Test
                     self.assertListEqual(positions[0, 0].tolist(), [0] + temporal_positions)
                     self.assertListEqual(positions[1:, 0].tolist(), [[0, 1, 1, 1, 1]] * 2)
                     self.assertListEqual(deltas.tolist(), [[max(temporal_positions) + 1 - 5]])
+
+    def test_text_after_video_follows_its_temporal_positions(self):
+        # A video spans more temporal than spatial positions here, so the text after it starts after the temporal ones
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config.vision_config.tokens_per_second = 2
+        model = Qwen2_5_VLModel(config).to(torch_device)
+        pad_token_id, video_token_id = config.text_config.pad_token_id, config.video_token_id
+        input_ids = torch.tensor([[pad_token_id] + [video_token_id] * 4 + [pad_token_id] * 2], device=torch_device)
+        mm_token_type_ids = torch.tensor([[0, 2, 2, 2, 2, 0, 0]], device=torch_device)
+        video_grid_thw = torch.tensor([[4, 1, 1]], device=torch_device)
+        positions, deltas = model.get_rope_index(
+            input_ids, mm_token_type_ids, video_grid_thw=video_grid_thw, second_per_grid_ts=[1.0]
+        )
+        self.assertListEqual(positions[0, 0].tolist(), [0, 1, 3, 5, 7, 8, 9])
+        self.assertListEqual(positions[1:, 0].tolist(), [[0, 1, 1, 1, 1, 8, 9]] * 2)
+        self.assertListEqual(deltas.tolist(), [[3]])
 
     def test_video_forward(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()

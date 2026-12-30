@@ -40,6 +40,7 @@ if is_torch_available():
     from transformers.models.mixtral.modeling_mixtral import load_balancing_loss_func
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class MixtralModelTester(CausalLMModelTester):
@@ -48,7 +49,7 @@ class MixtralModelTester(CausalLMModelTester):
 
 
 @require_torch
-class MixtralModelTest(CausalLMModelTest, unittest.TestCase):
+class MixtralModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = MixtralModelTester
 
     # TODO (ydshieh): Check this. See https://app.circleci.com/pipelines/github/huggingface/transformers/79245/workflows/9490ef58-79c2-410d-8f51-e3495156cf9c/jobs/1012146
@@ -169,6 +170,8 @@ class MixtralIntegrationTest(unittest.TestCase):
                 ("cuda", 7): torch.Tensor([[0.1640, 0.1621, 0.6093], [-0.8906, -0.1640, -0.6093], [0.1562, 0.1250, 0.7226]]).to(torch_device),
                 ("cuda", 8): torch.Tensor([[0.1631, 0.1621, 0.6094], [-0.8906, -0.1621, -0.6094], [0.1572, 0.1270, 0.7227]]).to(torch_device),
                 ("rocm", 9): torch.Tensor([[0.1641, 0.1621, 0.6094], [-0.8906, -0.1631, -0.6094], [0.1572, 0.1260, 0.7227]]).to(torch_device),
+                ("xpu", 5): torch.Tensor([[0.1660, 0.1611, 0.6094], [-0.8906, -0.1641, -0.6094], [0.1592, 0.1235, 0.7227]]).to(torch_device),
+                ("tpu", None): torch.Tensor([[0.1660, 0.1602, 0.6094], [-0.8906, -0.1621, -0.6094], [0.1572, 0.1270, 0.7227]]).to(torch_device),
             }
         )
         # fmt: on
@@ -206,6 +209,7 @@ class MixtralIntegrationTest(unittest.TestCase):
                 ("cuda", 7): [[0.2236, 0.5195, -0.3828], [0.8203, -0.2275, 0.6054], [0.2656, -0.7070, 0.2460]],
                 ("cuda", 8): [[0.2217, 0.5195, -0.3828], [0.8203, -0.2295, 0.6055], [0.2676, -0.7109, 0.2461]],
                 ("rocm", 9): [[0.2236, 0.5195, -0.3828], [0.8203, -0.2285, 0.6055], [0.2637, -0.7109, 0.2451]],
+                ("tpu", None): [[0.2197, 0.5234, -0.3809], [0.8203, -0.2295, 0.6055], [0.2656, -0.7070, 0.2461]],
             }
         )
         expected_left_unpadded = torch.tensor(EXPECTED_LOGITS_LEFT_UNPADDED.get_expectation(), device=torch_device)
@@ -216,6 +220,7 @@ class MixtralIntegrationTest(unittest.TestCase):
                 ("cuda", 7): [[0.2167, 0.1269, -0.1640], [-0.3496, 0.2988, -1.0312], [0.0688, 0.7929, 0.8007]],
                 ("cuda", 8): [[0.2178, 0.1260, -0.1621], [-0.3496, 0.2988, -1.0312], [0.0693, 0.7930, 0.8008]],
                 ("rocm", 9): [[0.2197, 0.1250, -0.1611], [-0.3516, 0.3008, -1.0312], [0.0684, 0.7930, 0.8008]],
+                ("tpu", None): [[0.2178, 0.1270, -0.1641], [-0.3516, 0.2988, -1.0312], [0.0703, 0.7891, 0.7969]],
             }
         )
         expected_right_unpadded = torch.tensor(EXPECTED_LOGITS_RIGHT_UNPADDED.get_expectation(), device=torch_device)

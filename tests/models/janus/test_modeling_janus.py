@@ -40,11 +40,13 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -276,10 +278,10 @@ class JanusVisionText2TextModelTest(ModelTesterMixin, GenerationTesterMixin, Pip
                         *get_values(MODEL_MAPPING_NAMES),
                         *get_values(MODEL_FOR_BACKBONE_MAPPING_NAMES),
                     ]
-                    or not model_class.supports_gradient_checkpointing
+                    or not model_class.supports_activation_checkpointing
                 ):
                     # TODO (ydshieh): use `skipTest` once pytest-dev/pytest-subtests/pull/169 is merged
-                    # self.skipTest(reason=f"`supports_gradient_checkpointing` is False for {model_class.__name__}.")
+                    # self.skipTest(reason=f"`supports_activation_checkpointing` is False for {model_class.__name__}.")
                     continue
 
                 config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
@@ -362,7 +364,7 @@ class JanusVQModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class JanusVQModelTest(ModelTesterMixin, unittest.TestCase):
+class JanusVQModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = JanusVQModelTester
 
     all_model_classes = (JanusVQVAE,) if is_torch_available() else ()

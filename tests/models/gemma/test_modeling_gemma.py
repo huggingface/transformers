@@ -44,6 +44,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -62,7 +63,7 @@ class GemmaModelTester(CausalLMModelTester):
 
 
 @require_torch
-class GemmaModelTest(CausalLMModelTest, unittest.TestCase):
+class GemmaModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = GemmaModelTester
 
     # used in `test_torch_compile_for_training`
@@ -308,6 +309,7 @@ class GemmaIntegrationTest(unittest.TestCase):
                 ("cuda", 8): ['Hello I am doing a project for my school and I am trying to make a small robot that can move around and I', 'Hi today I am going to show you how to make a very simple and easy to make a DIY 3'],
                 ("rocm", 9): ["Hello I am doing a project for my school and I am trying to get a servo to move a certain amount of degrees", "Hi today I am going to show you how to make a very simple and easy to make DIY light up sign",],
                 ("xpu", 5): ["Hello I am doing a project for my school and I am trying to make a game in which you have to get a", "Hi today I am going to show you how to make a very simple and easy to make a paper plane.",],
+                ("tpu", None): ['Hello I am doing a project for my school and I am trying to make a game that is a 2D side', 'Hi today I am going to show you how to make a very simple and easy to make a very simple and'],
             }
         )
         # fmt: on

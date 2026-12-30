@@ -15,8 +15,7 @@
 import unittest
 
 from transformers import Ovis2_5Processor
-from transformers.testing_utils import require_torch, require_torchcodec, require_torchvision, require_vision
-from transformers.utils import is_torchcodec_usable
+from transformers.testing_utils import require_torch, require_torchvision, require_vision
 
 from ...test_processing_common import ProcessorTesterMixin
 
@@ -32,11 +31,6 @@ class Ovis2_5ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     videos_text_kwargs_max_length = 2048
     videos_unstructured_max_length = 2048
 
-    def _test_apply_chat_template(self, modality, batch_size, return_tensors, input_name, processor_name, input_data):
-        if modality == "video" and isinstance(input_data[0], str) and not is_torchcodec_usable(decode="video"):
-            self.skipTest("Video URL decoding requires Torchcodec")
-        super()._test_apply_chat_template(modality, batch_size, return_tensors, input_name, processor_name, input_data)
-
     @property
     def video_sampling_expectations(self):
         # Each 240x320 fixture frame resizes to 416x544, yielding 26x34 patches.
@@ -48,7 +42,3 @@ class Ovis2_5ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             {"do_sample_frames": False, "expected_dim": 0, "output_length": 11 * 884},
             {"expected_dim": 0, "output_length": 8 * 884},
         ]
-
-    @require_torchcodec
-    def test_apply_chat_template_video_frame_sampling(self):
-        super().test_apply_chat_template_video_frame_sampling()

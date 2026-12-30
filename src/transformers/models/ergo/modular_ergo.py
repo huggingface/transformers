@@ -27,7 +27,7 @@ from ...configuration_utils import PreTrainedConfig
 from ...distributed.utils import is_dtensor
 from ...integrations import use_experts_implementation
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, RopeParameters, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -89,6 +89,24 @@ class ErgoConfig(PreTrainedConfig):
         "layers.*.mlp.experts.down_proj": "grouped_gemm",
         "layers.*.mlp.experts.post_expert_norm.weight": "grouped_gemm",
         "layers.*.mlp.experts": "ep_dispatch_experts",
+    }
+    # FSDP groups must separate the FP32 residual, norm and router weights from the BF16 projections.
+    base_model_fsdp_plan = {
+        "embed_tokens": "free_full_weight",
+        "layers.*.self_attn.q_norm": "free_full_weight",
+        "layers.*.self_attn.k_norm": "free_full_weight",
+        "layers.*.input_layernorm": "free_full_weight",
+        "layers.*.post_attention_layernorm": "free_full_weight",
+        "layers.*.pre_feedforward_layernorm": "free_full_weight",
+        "layers.*.post_feedforward_layernorm": "free_full_weight",
+        "layers.*.attention_residual_gate": "free_full_weight",
+        "layers.*.feedforward_residual_gate": "free_full_weight",
+        "layers.*.mlp.gate.linear": "free_full_weight",
+        "layers.*.mlp.experts.post_expert_norm": "free_full_weight",
+        "layers.*.mlp.shared_experts.norm": "free_full_weight",
+        "layers.*": "free_full_weight",
+        # The final norm is FP32, so it cannot share a keep_full_weight group with the BF16 lm_head.
+        "norm": "free_full_weight",
     }
     default_theta = 1_000_000.0
 
@@ -392,7 +410,7 @@ class ErgoResidualGate(nn.Module):
         return branch_gate * hidden_states + residual_gate * residual
 
 
-class ErgoDecoderLayer(GradientCheckpointingLayer):
+class ErgoDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: ErgoConfig, layer_idx: int):
         super().__init__()
         self.self_attn = ErgoAttention(config, layer_idx)
@@ -438,7 +456,7 @@ class ErgoDecoderLayer(GradientCheckpointingLayer):
 class ErgoPreTrainedModel(PreTrainedModel):
     config: ErgoConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["ErgoDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True

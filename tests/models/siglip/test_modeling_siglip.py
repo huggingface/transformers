@@ -33,17 +33,13 @@ from transformers.utils import (
     is_vision_available,
 )
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -163,7 +159,7 @@ class SiglipVisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class SiglipVisionModelTest(SiglipModelTesterMixin, unittest.TestCase):
+class SiglipVisionModelTest(SiglipModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as SIGLIP does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -328,7 +324,7 @@ class SiglipTextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class SiglipTextModelTest(SiglipModelTesterMixin, unittest.TestCase):
+class SiglipTextModelTest(SiglipModelTesterMixin, UnittestCompatMixin):
     model_tester_class = SiglipTextModelTester
 
     all_model_classes = (SiglipTextModel,) if is_torch_available() else ()
@@ -441,7 +437,7 @@ class SiglipModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class SiglipModelTest(SiglipModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class SiglipModelTest(SiglipModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = SiglipModelTester
 
     additional_model_inputs = ["pixel_values"]
@@ -557,7 +553,7 @@ class SiglipForImageClassificationModelTester(SiglipModelTester):
 
 
 @require_torch
-class SiglipForImageClassificationModelTest(SiglipModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class SiglipForImageClassificationModelTest(SiglipModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = SiglipForImageClassificationModelTester
 
     all_model_classes = (SiglipForImageClassification,) if is_torch_available() else ()
