@@ -433,8 +433,14 @@ class ResponseHandler(BaseHandler):
         if isinstance(inp, str):
             messages = [{"role": "user", "content": inp}]
         elif isinstance(inp, list):
-            if inp and "role" not in inp[0]:
-                # Flat content list (single-turn, e.g. input_text/input_image)
+            # Flat content list (single-turn, e.g. input_text/input_image). Items replayed from a previous response
+            # (reasoning, function_call, function_call_output) have no role either, so the type is checked too.
+            history_types = ("message", "reasoning", "function_call", "function_call_output")
+            is_content_list = bool(inp) and all(
+                isinstance(item, dict) and "role" not in item and "type" in item and item["type"] not in history_types
+                for item in inp
+            )
+            if is_content_list:
                 messages = [{"role": "user", "content": inp}]
             else:
                 messages = ResponseHandler._normalize_response_items(inp)
@@ -455,26 +461,30 @@ class ResponseHandler(BaseHandler):
 
         Input items may be a mix of:
             - Messages (``EasyInputMessageParam`` with ``role``, or ``type: "message"``).
-            - ``reasoning`` — buffered and attached as ``reasoning_content`` to the next assistant message.
+            - ``reasoning`` — buffered and attached as ``reasoning_content`` to the assistant turn that follows,
+              whether it starts with a message or a ``function_call``.
             - ``function_call`` — merged as ``tool_calls`` onto the preceding assistant message.
             - ``function_call_output`` — converted to ``role: "tool"`` messages.
         """
         messages = []
-        pending_reasoning: str | None = None
+        pending_reasoning = []
 
         for item in items:
+            if not isinstance(item, dict):
+                raise HTTPException(
+                    status_code=422, detail=f"Each input item must be an object, got {type(item).__name__}"
+                )
             item_type = item.get("type")
 
             if item_type == "reasoning":
-                pending_reasoning = "".join(c["text"] for c in item.get("content") or [])
+                # Items with only a summary or encrypted content have no text to give to the chat template
+                text = "".join(c["text"] for c in item.get("content") or [])
+                if text:
+                    pending_reasoning.append(text)
                 continue
 
             if "role" in item:
-                msg = {"role": item["role"], "content": item.get("content", "")}
-                if pending_reasoning is not None and item["role"] == "assistant":
-                    msg["reasoning_content"] = pending_reasoning
-                    pending_reasoning = None
-                messages.append(msg)
+                messages.append({"role": item["role"], "content": item.get("content", "")})
 
             elif item_type == "function_call":
                 tc = {
@@ -497,6 +507,14 @@ class ResponseHandler(BaseHandler):
 
             else:
                 raise HTTPException(status_code=422, detail=f"Unsupported input item type: {item_type!r}")
+
+            # Reasoning goes on the assistant turn it precedes, and is dropped if another turn comes first
+            if pending_reasoning and messages[-1]["role"] == "assistant":
+                # The turn already has reasoning when more of it comes between two of its tool calls
+                if "reasoning_content" in messages[-1]:
+                    pending_reasoning.insert(0, messages[-1]["reasoning_content"])
+                messages[-1]["reasoning_content"] = "\n\n".join(pending_reasoning)
+            pending_reasoning = []
 
         return messages
 
