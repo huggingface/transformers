@@ -175,7 +175,7 @@ outputs[0]["generated_text"]
 #  with a yellow center in the foreground. The flower is surrounded by red and white flowers with green stems
 ```
 
-If you prefer, you can also load the images separately and pass them to the pipeline like so:
+You can also load images as PIL objects and include them directly in the message's `content`. This example asks about two images in a single message.
 
 ```python
 import requests
@@ -197,13 +197,13 @@ messages = [
     {
         "role": "user",
         "content": [
-            {"type": "image"},
-            {"type": "image"},
+            {"type": "image", "image": images[0]},
+            {"type": "image", "image": images[1]},
             {"type": "text", "text": "What do you see in these images?"},
         ],
     }
 ]
-outputs = pipe(text=messages, images=images, max_new_tokens=50, return_full_text=False)
+outputs = pipe(text=messages, max_new_tokens=50, return_full_text=False)
 outputs[0]["generated_text"]
 " In the first image, there are two cats sitting on a plant. In the second image, there are flowers with a pinkish hue."
 ```
