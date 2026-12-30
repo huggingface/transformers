@@ -31,6 +31,7 @@ from transformers.core_model_loading import (
     Conv3dToLinear,
     ConversionOps,
     ErnieFuseAndSplitTextVisionExperts,
+    FuseWeightNorm,
     GroupWeightRename,
     LinearToConv3d,
     MergeModulelist,
@@ -285,6 +286,16 @@ class DummyRootMerged(PreTrainedModel):
         self.model = DummyTopModelMerged(add_extra_moe)
         if with_mlp:
             self.mlp = DummyMLP()
+        self.post_init()
+
+
+class DummyConvModel(PreTrainedModel):
+    config: PreTrainedConfig
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.conv = nn.Conv1d(4, 6, kernel_size=3)
+        self.conv_t = nn.ConvTranspose1d(6, 4, kernel_size=4, stride=2)
         self.post_init()
 
 
@@ -1285,6 +1296,27 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         model_state = model_fused.state_dict()
         torch.testing.assert_close(model_state["layers.0.self_attn.qkv_proj.weight"], qkv_weight)
 
+    def test_rope_permute_grouped_query_attention(self):
+        # 4 query heads and 2 key heads of size 4: each head is permuted on its own, so `k_proj` needs 2 heads, not 4
+        config = SimpleNamespace(num_attention_heads=4, num_key_value_heads=2, head_dim=4)
+        permute_op = PermuteForRope()
+        raw_q = torch.arange(16.0)[:, None].repeat(1, 3)
+        raw_k = torch.arange(8.0)[:, None].repeat(1, 3)
+
+        q = permute_op._permute_for_rope(raw_q, config)
+        k = permute_op._permute_for_rope(raw_k, config)
+        # interleaved (x0, y0, x1, y1) -> half-split (x0, x1, y0, y1) inside each head
+        self.assertEqual(q[:, 0].tolist(), [0, 2, 1, 3, 4, 6, 5, 7, 8, 10, 9, 11, 12, 14, 13, 15])
+        self.assertEqual(k[:, 0].tolist(), [0, 2, 1, 3, 4, 6, 5, 7])
+
+        reverse_op = permute_op.reverse_op
+        torch.testing.assert_close(reverse_op._permute_for_rope(q, config), raw_q)
+        torch.testing.assert_close(reverse_op._permute_for_rope(k, config), raw_k)
+
+        # without `head_dim` in the config, the head count is `num_attention_heads` as before
+        config = SimpleNamespace(num_attention_heads=4)
+        torch.testing.assert_close(permute_op._permute_for_rope(raw_q, config), q)
+
     def test_split_to_target_parameter_sizes(self):
         model = DummyModelWithNorm(PreTrainedConfig(), attention_shapes=((4, 2), (2, 2), (2, 2)))
         fused = torch.arange(16.0).reshape(8, 2)
@@ -1345,6 +1377,46 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         saved = revert_weight_conversion(model, model.state_dict())
         saved_qkv = {key: value for key, value in saved.items() if "qkv_proj" in key}
         self.assertTrue(compare_state_dicts(saved_qkv, state_dict))
+
+    def test_fuse_weight_norm(self):
+        # a checkpoint of weight-normalized convolutions: each weight is saved as its magnitude and direction
+        reference = DummyConvModel(PreTrainedConfig())
+        for name in ("conv", "conv_t"):
+            module = nn.utils.parametrizations.weight_norm(getattr(reference, name))
+            with torch.no_grad():
+                module.parametrizations.weight.original0.uniform_(0.5, 1.5)
+                module.parametrizations.weight.original1.normal_()
+        state_dict = {key: value.clone() for key, value in reference.state_dict().items()}
+        self.assertIn("conv.parametrizations.weight.original0", state_dict)
+
+        model = DummyConvModel(PreTrainedConfig())
+        weight_mapping = [
+            WeightConverter(
+                ["parametrizations.weight.original0", "parametrizations.weight.original1"],
+                "weight",
+                operations=[FuseWeightNorm()],
+            )
+        ]
+        loading_info, _ = convert_and_load_state_dict_in_model(
+            model, state_dict, LoadStateDictConfig(weight_mapping=weight_mapping)
+        )
+        self.assertEqual(loading_info.missing_keys, set())
+        self.assertEqual(loading_info.unexpected_keys, set())
+        self.assertEqual(loading_info.conversion_errors, {})
+        # the loaded weights are the ones the parametrization computes at every forward
+        for name in ("conv", "conv_t"):
+            torch.testing.assert_close(getattr(model, name).weight, getattr(reference, name).weight)
+            torch.testing.assert_close(getattr(model, name).bias, getattr(reference, name).bias)
+
+        # saving splits each weight again, as `weight_norm` does when it is applied to the loaded weights
+        expected = DummyConvModel(PreTrainedConfig())
+        expected.load_state_dict(model.state_dict())
+        for name in ("conv", "conv_t"):
+            nn.utils.parametrizations.weight_norm(getattr(expected, name))
+        reversed_state_dict = revert_weight_conversion(model, model.state_dict())
+        self.assertEqual(set(reversed_state_dict), set(state_dict))
+        for key, value in expected.state_dict().items():
+            torch.testing.assert_close(reversed_state_dict[key], value)
 
     def test_quantize_on_load_receives_the_checkpoint_dtype(self):
         # Casting to the int8 storage before quantizing would zero the weight

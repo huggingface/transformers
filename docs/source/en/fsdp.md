@@ -56,7 +56,7 @@ Transformers supports two ways to train with FSDP2.
 
 - [Shard with Accelerate](#shard-with-accelerate) through [`~TrainingArguments.fsdp_config`]. [`Trainer`] loads the full model, and Accelerate wraps it with FSDP2 when training starts.
 
-  Shard with Accelerate if you need to resume training from a checkpoint or use [context parallelism](#evaluate-with-context-parallelism). A model sharded at load time can't save its optimizer state, so you can't pick up a failed run where it left off. [`DistributedConfig`] doesn't support context parallelism.
+  Shard with Accelerate if you need [context parallelism](#evaluate-with-context-parallelism). [`DistributedConfig`] doesn't support context parallelism yet.
 
 ## Shard at load time
 
@@ -72,14 +72,13 @@ model = AutoModelForCausalLM.from_pretrained(
 
 args = TrainingArguments(
     output_dir="out",
-    save_only_model=True,
     ...,
 )
 trainer = Trainer(model=model, args=args, train_dataset=train_dataset)
 trainer.train()
 ```
 
-Don't set `fsdp` or `fsdp_config` in [`TrainingArguments`]. Transformers already sharded the model and handles its gradient reduction, so [`Trainer`] skips the Accelerate FSDP wrap. Set `save_only_model=True` or `save_strategy="no"`. Otherwise, [`Trainer`] raises an error when you create it, because a model sharded at load time can't save its optimizer state.
+Don't set `fsdp` or `fsdp_config` in [`TrainingArguments`]. Transformers already sharded the model and handles its gradient reduction, so [`Trainer`] skips the Accelerate FSDP wrap. Each rank saves its optimizer state to `rank{i}-of-{n}-optimizer.pt`, so a run can resume from a checkpoint like any other [`Trainer`] run. Resuming into a different number of ranks or a different [`DistributedConfig`] layout reloads the weights, but the optimizer starts from scratch.
 
 Launch the script with `torchrun`, one process per GPU.
 
@@ -241,6 +240,8 @@ TrainingArguments(
 Set context parallelism (CP) with FSDP2 through the `cp_size` field of Accelerate's [`~accelerate.ParallelismConfig`]. At launch, pass both `--use_parallelism_config` and `--parallelism_config_cp_size`. A non-empty `parallelism_config` in the Accelerate YAML also turns `use_parallelism_config` on. If you pass only `--parallelism_config_cp_size`, Accelerate ignores it and `cp_size` stays 1.
 
 Under FSDP2, CP shards the sequence across ranks so each GPU holds a slice of the context (`allgather` or `alltoall`). That differs from [Ulysses sequence parallelism](./deepspeed_alst), which runs through DeepSpeed ALST and uses `sp_size` on the same config. Pick CP or Ulysses SP. Don't set both `cp_size` and `sp_size` above 1.
+
+With CP enabled, pass a 2D `attention_mask` of shape `(batch_size, sequence_length)` or omit it. [`Trainer`] rejects other shapes, including plain causal 4D masks. CP discards attention masks inside the model and uses full causal attention, so it cannot preserve custom restrictions such as packed-sequence boundaries.
 
 [`~Trainer.evaluate`] uses the same context-parallel context as [`~Trainer.train`] through [`~Trainer.prediction_step`]. Each rank runs its sequence shard while that context is active. `eval_loss` is the correct loss (not multiplied by `cp_size`). Early stopping and `load_best_model_at_end` use that metric.
 

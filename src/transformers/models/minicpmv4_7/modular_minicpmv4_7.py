@@ -139,14 +139,14 @@ class MiniCPMV4_7Model(MiniCPMV4_6Model):
         """
         # `<slice>` comes first by convention: it is the only marker that has to be read on its own, to
         # tell a detail slice from the thumbnail that opens a new frame.
-        markers = (
+        structural_markers = (
             self.config.slice_start_id,
             self.config.slice_end_id,
             self.config.image_start_id,
             self.config.image_end_id,
-            self.config.newline_id,
         )
-        slice_start_id = markers[0]
+        gap_markers = (*structural_markers, self.config.newline_id)
+        slice_start_id = structural_markers[0]
 
         seq_len = len(input_ids)
         groups = []
@@ -166,7 +166,7 @@ class MiniCPMV4_7Model(MiniCPMV4_6Model):
                 open_slices = []
                 frame = (modality, crop[0], crop[1], open_slices)
                 gap = input_ids[previous_end_idx : crop[0] - 1]
-                adjacent = bool(groups) and all(token_id in markers for token_id in gap)
+                adjacent = bool(groups) and all(token_id in gap_markers for token_id in gap)
                 if adjacent:
                     groups[-1][1].append(frame)
                 else:
@@ -180,7 +180,9 @@ class MiniCPMV4_7Model(MiniCPMV4_6Model):
                     modality,
                     thumb_start_idx,
                     thumb_end_idx,
-                    self._frame_end_idx(slices[-1][1] if slices else thumb_end_idx, input_ids, markers, seq_len),
+                    self._frame_end_idx(
+                        slices[-1][1] if slices else thumb_end_idx, input_ids, structural_markers, seq_len
+                    ),
                     slices,
                 )
                 for modality, thumb_start_idx, thumb_end_idx, slices in frames

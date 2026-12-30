@@ -19,6 +19,7 @@ iterable datasets, early stopping, FP16/BF16 full eval memory, torch.compile, an
 
 import gc
 import tempfile
+from unittest.mock import patch
 
 import numpy as np
 
@@ -330,6 +331,21 @@ class TrainerBatchEvalMetricsTest(TestCasePlus, TrainerIntegrationCommon):
 
 @require_torch
 class TrainerFullEvalMemoryTest(TestCasePlus):
+    def test_full_eval_train_device_placement(self):
+        # With full eval, `train` moves the model itself, unless a distributed backend is in charge of placement.
+        for backend_flag, expected_moves in [(None, 1), ("is_fsdp_enabled", 0), ("is_deepspeed_enabled", 0)]:
+            with self.subTest(backend_flag=backend_flag), tempfile.TemporaryDirectory() as tmp_dir:
+                trainer = get_regression_trainer(fp16_full_eval=True, output_dir=tmp_dir)
+                self.assertFalse(trainer.place_model_on_device)
+                if backend_flag is not None:
+                    setattr(trainer, backend_flag, True)
+                with (
+                    patch.object(trainer, "_move_model_to_device") as move_model,
+                    patch.object(trainer, "_inner_training_loop"),
+                ):
+                    trainer.train()
+                self.assertEqual(move_model.call_count, expected_moves)
+
     @require_torch_fp16
     @require_torch_accelerator
     def test_fp16_full_eval(self):

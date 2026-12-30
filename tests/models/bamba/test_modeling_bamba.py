@@ -47,6 +47,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -269,7 +270,7 @@ class BambaModelTester(ModelTesterConfigMixin):
 
 @require_torch
 class BambaModelTest(
-    ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, TensorParallelTesterMixin, unittest.TestCase
+    ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, TensorParallelTesterMixin, UnittestCompatMixin
 ):
     model_tester_class = BambaModelTester
     all_model_classes = (BambaModel, BambaForCausalLM) if is_torch_available() else ()
@@ -534,6 +535,7 @@ class BambaModelIntegrationTest(unittest.TestCase):
                 ("cuda", 8): "<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are all having a good time.",
                 ("rocm", 9): "<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are doing well. I am here",
                 ("xpu", 3): "<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are all doing well. I am",
+                ("tpu", None): "<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are doing well. I am here",
             }
         )
         # fmt: on
@@ -582,6 +584,7 @@ class BambaModelIntegrationTest(unittest.TestCase):
                     "<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are all doing well. I am",
                     "!!!<|begin_of_text|>I am late! I need to get to work! I have to get to the",
                 ],
+                ("tpu", None): ["<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are doing well. I am here", "!!!<|begin_of_text|>I am late! I need to get to the airport! I need to get to"],
             }
         )
         # fmt: on

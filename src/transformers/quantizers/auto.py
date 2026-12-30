@@ -353,6 +353,10 @@ def get_hf_quantizer(config, quantization_config, device_map, weights_only, user
     pre_quantized = quantization_params_from_config is not None
     if pre_quantized and not AutoHfQuantizer.supports_quant_method(quantization_params_from_config):
         pre_quantized = False
+        # The weights are loaded unquantized: don't declare them quantized on save
+        for sub_config in (config, config.get_text_config(decoder=True)):
+            if hasattr(sub_config, "quantization_config"):
+                del sub_config.quantization_config
 
     if pre_quantized or quantization_config is not None:
         if pre_quantized:

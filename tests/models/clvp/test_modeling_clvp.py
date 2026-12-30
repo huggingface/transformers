@@ -158,7 +158,7 @@ class ClvpEncoderTester:
 
 
 @require_torch
-class ClvpEncoderTest(ModelTesterMixin, unittest.TestCase):
+class ClvpEncoderTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (ClvpEncoder,) if is_torch_available() else ()
 
     def setUp(self):
@@ -384,7 +384,7 @@ class ClvpModelForConditionalGenerationTester:
 
 @require_torch
 @require_numba
-class ClvpModelForConditionalGenerationTest(ModelTesterMixin, unittest.TestCase):
+class ClvpModelForConditionalGenerationTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (ClvpModelForConditionalGeneration,) if is_torch_available() else ()
     # Doesn't run generation tests. There are interface mismatches when using `generate` -- TODO @gante
     all_generative_model_classes = ()

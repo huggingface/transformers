@@ -36,6 +36,7 @@ from transformers.testing_utils import (
 )
 
 from ...alm_tester import ALMModelTest, ALMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_librosa_available():
@@ -75,7 +76,7 @@ class Qwen2AudioModelTester(ALMModelTester):
 
 
 @require_torch
-class Qwen2AudioForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class Qwen2AudioForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     """
     Model tester for `Qwen2AudioForConditionalGeneration`.
     """

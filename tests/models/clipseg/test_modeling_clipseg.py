@@ -121,7 +121,7 @@ class CLIPSegVisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class CLIPSegVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class CLIPSegVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as CLIPSeg does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -269,7 +269,7 @@ class CLIPSegTextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class CLIPSegTextModelTest(ModelTesterMixin, unittest.TestCase):
+class CLIPSegTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = CLIPSegTextModelTester
 
     all_model_classes = (CLIPSegTextModel,) if is_torch_available() else ()

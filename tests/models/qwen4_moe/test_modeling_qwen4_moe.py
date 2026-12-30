@@ -319,7 +319,7 @@ class Qwen4MoeVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Qwen4MoeVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
+class Qwen4MoeVisionText2TextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen4MoeVisionText2TextModelTester
     model_split_percents = [0.5, 0.8, 0.9]
     test_all_params_have_gradient = False

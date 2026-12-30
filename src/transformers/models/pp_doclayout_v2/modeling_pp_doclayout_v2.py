@@ -33,7 +33,7 @@ from ...backbone_utils import load_backbone
 from ...image_transforms import center_to_corners_format, corners_to_center_format
 from ...integrations import use_kernel_forward_from_hub
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -291,7 +291,7 @@ class PPDocLayoutV2ReadingOrderAttention(nn.Module):
         return attention_output
 
 
-class PPDocLayoutV2ReadingOrderLayer(GradientCheckpointingLayer):
+class PPDocLayoutV2ReadingOrderLayer(ActivationCheckpointingLayer):
     def __init__(self, config):
         super().__init__()
         self.chunk_size_feed_forward = config.chunk_size_feed_forward
@@ -385,9 +385,9 @@ class PPDocLayoutV2ReadingOrderEncoder(nn.Module):
         positions = positions.int()
         indices = positions.unsqueeze(-2) - positions.unsqueeze(-1)
         indices = indices.clamp_(-max_distance, max_distance).add_(max_distance)
-        # Since this is a simple indexing operation that is independent of the input,
-        # no need to track gradients for this operation
-        #
+        if self.config.train_relative_position_bias:
+            # The backward pass of an embedding lookup is much faster than the one of `index_select`
+            return F.embedding(indices, bias.weight[:, buckets].t()).permute(0, 3, 1, 2)
         # Without this no_grad context, training speed slows down significantly
         with torch.no_grad():
             table = bias.weight[:, buckets]
