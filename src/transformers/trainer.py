@@ -83,7 +83,7 @@ from .models.auto.modeling_auto import (
 )
 from .optimization import GreedyLR, get_scheduler
 from .processing_utils import ProcessorMixin
-from .tokenization_utils_base import BatchEncoding, PreTrainedTokenizerBase
+from .tokenization_utils_base import PreTrainedTokenizerBase
 from .trainer_callback import (
     CallbackHandler,
     DefaultFlowCallback,
@@ -1159,7 +1159,8 @@ class Trainer:
             )
             if lengths is None:
                 model_input_name = model_input_name if model_input_name is not None else "input_ids"
-                if not isinstance(train_dataset[0], (dict, BatchEncoding)) or model_input_name not in train_dataset[0]:
+                first_feature = train_dataset[0]
+                if not isinstance(first_feature, Mapping) or model_input_name not in first_feature:
                     raise ValueError(
                         "Can only automatically infer lengths for datasets whose items are dictionaries with an "
                         f"'{model_input_name}' key."
