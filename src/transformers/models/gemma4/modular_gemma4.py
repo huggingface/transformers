@@ -26,13 +26,11 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache, KVSharingDict
 from ...configuration_utils import PreTrainedConfig
 from ...masking_utils import (
-    _preprocess_mask_arguments,
     blockwise_overlay,
     create_bidirectional_mask,
     create_causal_mask,
     create_masks_for_generate,
     create_sliding_window_causal_mask,
-    maybe_pad_block_sequence_ids,
     sliding_window_overlay,
 )
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
@@ -114,25 +112,12 @@ def create_masks_for_vision_model(
     else:
         sliding_layer_idx = 0
 
-    # We need to manually pad the sequence IDs for the sliding mask
-    # as it's passed as an `or_mask_function` which bypasses internal padding.
-    early_exit, _, _, _, kv_length, _, kv_offset = _preprocess_mask_arguments(
-        **mask_kwargs,
-        layer_idx=sliding_layer_idx,
-    )
-    if early_exit:
-        padded_block_sequence_ids = block_sequence_ids
-    else:
-        padded_block_sequence_ids = maybe_pad_block_sequence_ids(
-            block_sequence_ids, attention_mask, kv_length, kv_offset
-        )
-
     # Sliding attention: AND(sliding_window, OR(causal, blockwise))
     # Pass blockwise as or_mask_function (applied as step 2 in create_causal_mask)
     # Pass sliding_window as and_mask_function (applied as step 3, after OR)
     sliding_mask = create_causal_mask(
         **mask_kwargs,
-        or_mask_function=blockwise_overlay(padded_block_sequence_ids),
+        or_mask_function=blockwise_overlay(block_sequence_ids),
         and_mask_function=sliding_window_overlay(config.sliding_window),
         layer_idx=sliding_layer_idx,
     )
@@ -2109,6 +2094,7 @@ class Gemma4Model(Gemma3nModel):
             # embed_tokens is sharded so we try to skip it
             if llm_input_ids is None:
                 pad_embedding = self.language_model.embed_tokens.weight[self.config.text_config.pad_token_id, :]
+                pad_embedding = pad_embedding * self.config.text_config.hidden_size**0.5
                 multimodal_mask = multimodal_mask.to(inputs_embeds.device)
                 llm_inputs_embeds = torch.where(
                     multimodal_mask[..., None], pad_embedding.view(1, 1, -1), inputs_embeds

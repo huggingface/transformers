@@ -30,10 +30,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -179,10 +181,8 @@ class EsmModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class EsmModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class EsmModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = EsmModelTester
-
-    test_mismatched_shapes = False
 
     all_model_classes = (
         (

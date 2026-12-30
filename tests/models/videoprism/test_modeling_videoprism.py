@@ -35,15 +35,12 @@ from transformers.utils import (
 )
 from transformers.utils.import_utils import is_torchvision_greater_or_equal
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -187,7 +184,7 @@ class VideoPrismVisionModelTester(ModelTesterConfigMixin):
 
 
 @require_vision
-class VideoPrismVisionModelTest(VideoPrismModelTest, unittest.TestCase):
+class VideoPrismVisionModelTest(VideoPrismModelTest, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as VideoPrismVisionModel does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -430,7 +427,7 @@ class VideoPrismTextModelTester(ModelTesterConfigMixin):
 
 
 @require_vision
-class VideoPrismTextModelTest(VideoPrismModelTest, unittest.TestCase):
+class VideoPrismTextModelTest(VideoPrismModelTest, UnittestCompatMixin):
     model_tester_class = VideoPrismTextModelTester
 
     all_model_classes = (VideoPrismTextModel,) if is_torch_available() else ()
@@ -523,7 +520,7 @@ class VideoPrismClipModelTester(ModelTesterConfigMixin):
 
 
 @require_vision
-class VideoPrismClipModelTest(VideoPrismModelTest, unittest.TestCase):
+class VideoPrismClipModelTest(VideoPrismModelTest, UnittestCompatMixin):
     model_tester_class = VideoPrismClipModelTester
 
     _is_composite = True
@@ -719,7 +716,7 @@ class VideoPrismForVideoClassificationModelTester(VideoPrismVisionModelTester):
 
 
 @require_vision
-class VideoPrismForVideoClassificationTest(VideoPrismModelTest, unittest.TestCase):
+class VideoPrismForVideoClassificationTest(VideoPrismModelTest, UnittestCompatMixin):
     model_tester_class = VideoPrismForVideoClassificationModelTester
 
     all_model_classes = (VideoPrismForVideoClassification,) if is_torch_available() else ()

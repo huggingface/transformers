@@ -41,6 +41,7 @@ if is_torch_available():
     )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class PersimmonModelTester(CausalLMModelTester):
@@ -49,7 +50,7 @@ class PersimmonModelTester(CausalLMModelTester):
 
 
 @require_torch
-class PersimmonModelTest(CausalLMModelTest, unittest.TestCase):
+class PersimmonModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = PersimmonModelTester
     pipeline_model_mapping = (
         {

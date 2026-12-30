@@ -21,9 +21,11 @@ import pytest
 import torch
 from datasets import load_dataset
 
+from tests._helpers import floats_tensor, ids_tensor
 from tests.model_tester_config import ModelTesterConfigMixin
 from tests.test_configuration_common import ConfigTester
-from tests.test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from tests.test_modeling_common import ModelTesterMixin
+from tests.unittest_compat import UnittestCompatMixin
 from transformers import (
     is_torch_available,
 )
@@ -170,7 +172,7 @@ class ColPaliForRetrievalModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class ColPaliForRetrievalModelTest(ModelTesterMixin, unittest.TestCase):
+class ColPaliForRetrievalModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Model tester for `ColPaliForRetrieval`.
     """

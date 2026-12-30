@@ -29,7 +29,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -270,7 +270,7 @@ class FalconH1RMSNorm(LlamaRMSNorm):
     pass
 
 
-class FalconH1DecoderLayer(GradientCheckpointingLayer):
+class FalconH1DecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: FalconH1Config, layer_idx: int):
         super().__init__()
         self.feed_forward = FalconH1MLP(config)
@@ -358,7 +358,7 @@ class FalconH1DecoderLayer(GradientCheckpointingLayer):
 class FalconH1PreTrainedModel(PreTrainedModel):
     config: FalconH1Config
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["FalconH1DecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -372,6 +372,8 @@ class FalconH1PreTrainedModel(PreTrainedModel):
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, FalconH1Mixer):
+            if module.dt_softplus_bias is not None:
+                init.zeros_(module.dt_softplus_bias)
             init.ones_(module.dt_bias)
             init.copy_(module.A_log, torch.log(torch.arange(1, module.num_heads + 1)))
             init.ones_(module.D)

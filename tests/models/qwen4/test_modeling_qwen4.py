@@ -14,13 +14,13 @@
 """Tests for the PyTorch Qwen4 model."""
 
 import copy
-import unittest
 
 from transformers import is_torch_available
 from transformers.testing_utils import require_torch, torch_device
 
+from ..._helpers import floats_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import floats_tensor
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -62,7 +62,7 @@ class Qwen4TextModelTester(CausalLMModelTester):
     }
 
 
-class Qwen4TextModelTest(CausalLMModelTest, unittest.TestCase):
+class Qwen4TextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen4TextModelTester
     # QSA indexer parameters are trained through a separate objective rather than the causal-LM loss.
     test_all_params_have_gradient = False
@@ -218,7 +218,7 @@ class Qwen4VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Qwen4VisionText2TextModelTest(VLMModelTest, unittest.TestCase):
+class Qwen4VisionText2TextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen4VisionText2TextModelTester
     model_split_percents = [0.5, 0.8, 0.9]
     test_all_params_have_gradient = False

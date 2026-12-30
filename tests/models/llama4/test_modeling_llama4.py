@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -78,7 +79,7 @@ class Llama4VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Llama4ForConditionalGenerationModelTest(VLMModelTest, unittest.TestCase):
+class Llama4ForConditionalGenerationModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Llama4VisionText2TextModelTester
 
     @unittest.skip(
@@ -159,18 +160,6 @@ class Llama4ForConditionalGenerationModelTest(VLMModelTest, unittest.TestCase):
             torch.testing.assert_close(yarn_freqs_cis_short, original_freqs_cis_short)
         with self.assertRaises(AssertionError):
             torch.testing.assert_close(yarn_freqs_cis_long, original_freqs_cis_long)
-
-    @unittest.skip("`PreTrainedModel.get_compiled_call` never compiles Llama 4, so generation does not auto-compile")
-    def test_generate_compilation_all_outputs(self):
-        pass
-
-    @unittest.skip("`PreTrainedModel.get_compiled_call` never compiles Llama 4, so generation does not auto-compile")
-    def test_generate_compile_model_forward_fullgraph(self):
-        pass
-
-    @unittest.skip("`PreTrainedModel.get_compiled_call` never compiles Llama 4, so generation does not auto-compile")
-    def test_static_cache_no_recompile_with_smaller_length(self):
-        pass
 
 
 @slow

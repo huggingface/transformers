@@ -36,11 +36,13 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -121,7 +123,7 @@ class PPOCRV6SmallRecModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class PPOCRV6SmallRecModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class PPOCRV6SmallRecModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = PPOCRV6SmallRecModelTester
 
     all_model_classes = (PPOCRV6SmallRecForTextRecognition,) if is_torch_available() else ()

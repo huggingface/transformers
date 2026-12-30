@@ -21,10 +21,12 @@ import pytest
 from transformers import RoFormerConfig, is_torch_available
 from transformers.testing_utils import require_torch, slow, torch_device
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -348,7 +350,7 @@ class RoFormerModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class RoFormerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class RoFormerModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = RoFormerModelTester
 
     all_model_classes = (

@@ -44,12 +44,17 @@ from ...test_expert_parallel_mixin import ExpertParallelTesterMixin
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
     import torch
 
-    from transformers import GraniteMoeHybridForCausalLM, GraniteMoeHybridModel
+    from transformers import (
+        GraniteMoeHybridForCausalLM,
+        GraniteMoeHybridForSequenceClassification,
+        GraniteMoeHybridModel,
+    )
 
 
 class GraniteMoeHybridModelTester(BambaModelTester):
@@ -61,15 +66,9 @@ class GraniteMoeHybridModelTester(BambaModelTester):
     small_config_overrides = {
         "use_cache": False,
         "shared_intermediate_size": 174,
-        "layer_types": ["linear_attention", "full_attention"],
-    }
-
-    def _update_layer_configs(self):
-        super()._update_layer_configs()
         # GraniteMoeHybrid uses layer_types instead of attn_layer_indices
-        self.layer_types = ["mamba"] * self.num_hidden_layers
-        for idx in self.attn_layer_indices:
-            self.layer_types[idx] = "attention"
+        "layer_types": ["attention", "mamba", "mamba", "mamba"],
+    }
 
     def get_config(self):
         return super().get_config(
@@ -85,13 +84,14 @@ class GraniteMoeHybridModelTest(
     PipelineTesterMixin,
     TensorParallelTesterMixin,
     ExpertParallelTesterMixin,
-    unittest.TestCase,
+    UnittestCompatMixin,
 ):
     model_tester_class = GraniteMoeHybridModelTester
     all_model_classes = (
         (
             GraniteMoeHybridModel,
             GraniteMoeHybridForCausalLM,
+            GraniteMoeHybridForSequenceClassification,
         )
         if is_torch_available()
         else ()
@@ -100,6 +100,7 @@ class GraniteMoeHybridModelTest(
         {
             "feature-extraction": GraniteMoeHybridModel,
             "text-generation": GraniteMoeHybridForCausalLM,
+            "text-classification": GraniteMoeHybridForSequenceClassification,
         }
         if is_torch_available()
         else {}
@@ -362,8 +363,8 @@ class GraniteMoeHybridModelTest(
 
 @require_torch_accelerator
 class GraniteMoeHybridIntegrationTest(unittest.TestCase):
-    @slow
     @parameterized.expand([("cpu",)])  # runners crash with `cuda`, prob they have mamba kernels installed
+    @slow
     def test_model_logits(self, device):
         input_ids = [31390, 631, 4162, 30, 322, 25342, 432, 1875, 43826, 10066, 688, 225]
 
@@ -395,8 +396,8 @@ class GraniteMoeHybridIntegrationTest(unittest.TestCase):
             )
         )
 
-    @slow
     @parameterized.expand([("cpu",)])
+    @slow
     def test_model_generation(self, device):
         EXPECTED_TEXT_COMPLETION = "Simply put, the theory of relativity states that 1) the laws of physics are the same in all inertial reference frames,"
         prompt = "Simply put, the theory of relativity states that "

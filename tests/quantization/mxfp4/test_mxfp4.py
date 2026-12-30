@@ -142,6 +142,25 @@ class Mxfp4QuantizerTest(unittest.TestCase):
             # CPU already supported MXFP4
             quantizer.validate_environment()
 
+    def test_quantizer_validation_cpu_hub_kernels_disabled(self):
+        """Test that pre-quantized models are dequantized on CPU when hub kernels are disabled"""
+        with (
+            _patch_no_accelerator(),
+            patch("transformers.quantizers.quantizer_mxfp4.is_triton_available", return_value=True),
+            patch("transformers.quantizers.quantizer_mxfp4.is_kernels_available", return_value=True),
+            patch.dict("os.environ", {"USE_HUB_KERNELS": "0"}),
+        ):
+            from transformers.quantizers.quantizer_mxfp4 import Mxfp4HfQuantizer
+
+            quantizer = Mxfp4HfQuantizer(Mxfp4Config())
+            quantizer.validate_environment()
+            self.assertTrue(quantizer.quantization_config.dequantize)
+
+            quantizer = Mxfp4HfQuantizer(Mxfp4Config())
+            quantizer.pre_quantized = False
+            with self.assertRaises(ValueError):
+                quantizer.validate_environment()
+
     @unittest.skipUnless(torch_device == "cuda", "test requires CUDA")
     def test_quantizer_validation_low_compute_capability(self):
         """Test quantizer validation with CUDA low compute capability"""
@@ -647,3 +666,42 @@ class Mxfp4ModelTest(unittest.TestCase):
 
         # we should at least have 3 times memory reduction in total for this model
         assert model_size[""] > quantized_model_size[""] * 3
+
+
+@require_torch
+@REQUIRE_TRITON_MXFP4
+@require_kernels
+@slow
+@unittest.skipUnless(
+    torch_device in ["cpu", "xpu"], "MXFP4 runs through the MegaBlocks hub kernel only on CPU and XPU"
+)
+class Mxfp4KernelsModelTest(unittest.TestCase):
+    model_name = "openai/gpt-oss-20b"
+    input_text = "Once upon a time"
+
+    def setUp(self):
+        gc.collect()
+        _empty_accelerator_cache()
+
+    def tearDown(self):
+        gc.collect()
+        _empty_accelerator_cache()
+
+    def test_quantized_mlp_uses_megablocks_kernel(self):
+        """On CPU and XPU, the quantized MLP keeps its MXFP4 experts and runs the megablocks hub kernel"""
+        from transformers.integrations import mxfp4
+        from transformers.integrations.mxfp4 import Mxfp4GptOssExperts, Mxfp4GptOssMLP
+
+        model = GptOssForCausalLM.from_pretrained(self.model_name, dtype=torch.bfloat16, device_map=torch_device)
+        self.assertIsNotNone(mxfp4.load_megablocks_kernel())
+        for layer in model.model.layers:
+            self.assertIsInstance(layer.mlp, Mxfp4GptOssMLP)
+            self.assertIsInstance(layer.mlp.experts, Mxfp4GptOssExperts)
+
+        tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+        encoded_input = tokenizer(self.input_text, return_tensors="pt").to(model.device)
+        with torch.no_grad():
+            output_sequences = model.generate(**encoded_input, max_new_tokens=10, do_sample=False)
+        generated_text = tokenizer.decode(output_sequences[0], skip_special_tokens=True)
+
+        self.assertIn(generated_text, Mxfp4ModelTest.EXPECTED_OUTPUTS)

@@ -34,7 +34,7 @@ from transformers.integrations.moe import (
     grouped_mm_experts_forward,
 )
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeExperts
-from transformers.testing_utils import require_torch, require_torch_gpu, torch_device
+from transformers.testing_utils import require_torch, require_torch_bf16, require_torch_gpu, torch_device
 
 
 def make_experts(num_experts, hidden, inter, is_expert_parallel):
@@ -156,6 +156,51 @@ class GroupedMmFallbackCompileTest(unittest.TestCase):
         for grad in compiled_results[2:]:
             self.assertTrue(torch.all(grad[1::2] == 0))
 
+    @require_torch_gpu
+    def test_forward_backward_reduce_overhead(self):
+        tensors = [self.hidden_states, self.experts.gate_up_proj, self.experts.down_proj]
+
+        def run(fn, top_k_index):
+            for tensor in tensors:
+                tensor.grad = None
+            output = fn(self.experts, self.hidden_states, top_k_index, self.top_k_weights)
+            output.square().sum().backward()
+            return [output.detach().clone()] + [tensor.grad.clone() for tensor in tensors]
+
+        routings = [self.top_k_index, self.top_k_index.flip(-1), (self.top_k_index + 1) % NUM_EXPERTS]
+        compiled = torch.compile(grouped_mm_experts_forward, mode="reduce-overhead")
+        for top_k_index in routings * 2:
+            expected = run(grouped_mm_experts_forward, top_k_index)
+            torch.testing.assert_close(run(compiled, top_k_index), expected, rtol=1e-4, atol=1e-4)
+
+    @require_torch_gpu
+    @require_torch_bf16
+    @unittest.skipUnless(hasattr(torch.Tag, "cudagraph_unsafe"), "needs torch.Tag.cudagraph_unsafe")
+    def test_forward_backward_reduce_overhead_bf16(self):
+        # In bf16, compiled `grouped_mm` calls torch's op, which syncs with the host on GPUs without a native kernel
+        torch._dynamo.reset()
+        experts = make_experts(num_experts=NUM_EXPERTS, hidden=8, inter=16, is_expert_parallel=False)
+        experts.gate_up_proj = experts.gate_up_proj.to(torch.bfloat16).requires_grad_()
+        experts.down_proj = experts.down_proj.to(torch.bfloat16).requires_grad_()
+        hidden_states = self.hidden_states.detach().to(torch.bfloat16).requires_grad_()
+        top_k_weights = self.top_k_weights.to(torch.bfloat16)
+        tensors = [hidden_states, experts.gate_up_proj, experts.down_proj]
+
+        def run(fn, top_k_index):
+            for tensor in tensors:
+                tensor.grad = None
+            output = fn(experts, hidden_states, top_k_index, top_k_weights)
+            output.float().square().sum().backward()
+            return [output.detach().clone()] + [tensor.grad.clone() for tensor in tensors]
+
+        routings = [self.top_k_index, self.top_k_index.flip(-1), (self.top_k_index + 1) % NUM_EXPERTS]
+        # Compiled in bf16, the results differ from eager by rounding, but CUDA graphs must not change them
+        compiled = torch.compile(grouped_mm_experts_forward)
+        with_graphs = torch.compile(grouped_mm_experts_forward, mode="reduce-overhead")
+        for top_k_index in routings * 2:
+            expected = run(compiled, top_k_index)
+            torch.testing.assert_close(run(with_graphs, top_k_index), expected)
+
 
 @require_torch
 class AutoExpertsTest(unittest.TestCase):
@@ -196,6 +241,18 @@ class AutoExpertsTest(unittest.TestCase):
         # gradients, only `batched_mm` can run
         with patch("transformers.integrations.moe.is_cuda_stream_capturing", return_value=True):
             self.assertEqual(self.best("cuda", num_tokens=4, dtype=torch.float32), "batched_mm")
+
+    def test_missing_memory_properties_runs_grouped_mm(self):
+        # torch < 2.10 exposes neither the memory clock nor the bus width
+        for device_type in ("cuda", "rocm"):
+            with (
+                self.subTest(device_type=device_type),
+                patch("transformers.integrations.moe.get_device_type", return_value=device_type),
+                patch("torch.cuda.get_device_properties", return_value=types.SimpleNamespace()),
+                patch("torch.cuda.get_device_capability", return_value=(9, 0)),
+                torch.no_grad(),
+            ):
+                self.assertEqual(self.best("meta", num_tokens=1), "grouped_mm")
 
     def test_xpu_decode_runs_batched_mm(self):
         # XPU reports its memory clock in MHz: read as kHz, the bandwidth would be 1000x too low to ever copy experts

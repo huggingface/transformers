@@ -251,9 +251,6 @@ class DeepseekVLHybridImageProcessor(TorchvisionBackend):
             tensor_type=return_tensors,
         )
 
-    def postprocess(self) -> "torch.Tensor":
-        raise AttributeError("Not needed for DeepseekVLHybrid")
-
     def _standardize_kwargs(
         self,
         size: int | Iterable[int] | dict[str, int] | SizeDict | None = None,

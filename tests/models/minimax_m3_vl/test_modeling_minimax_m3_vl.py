@@ -36,8 +36,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
 from ...test_image_processing_common import load_coco_image, load_test_image
-from ...test_modeling_common import floats_tensor
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -136,7 +137,7 @@ class MiniMaxM3VLVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class MiniMaxM3VLModelTest(VLMModelTest, unittest.TestCase):
+class MiniMaxM3VLModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = MiniMaxM3VLVisionText2TextModelTester
 
     # The vision tower packs every image's (and video frame's) patches into a single sequence

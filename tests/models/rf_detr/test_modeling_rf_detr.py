@@ -30,10 +30,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
 from ...test_backbone_common import BackboneTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -123,7 +125,6 @@ class RfDetrModelTester:
                 labels.append(target)
 
         config = self.get_config()
-        config.num_labels = self.num_labels
         return config, pixel_values, pixel_mask, labels
 
     def get_config(self):
@@ -161,7 +162,7 @@ class RfDetrModelTester:
             activation_dropout=self.activation_dropout,
             attention_dropout=self.attention_dropout,
             attn_implementation=self.attn_implementation,
-            _attn_implementation=self.attn_implementation,
+            num_labels=self.num_labels,
         )
 
     def prepare_config_and_inputs_for_common(self):
@@ -198,7 +199,7 @@ class RfDetrModelTester:
 
 
 @require_torch
-class RfDetrModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class RfDetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (RfDetrModel, RfDetrForObjectDetection, RfDetrForInstanceSegmentation) if is_torch_available() else ()
     )
@@ -469,6 +470,7 @@ class RfDetrModelIntegrationTest(unittest.TestCase):
                 ("cuda", (8, 0)): [17, 17, 75, 75, 63],
                 ("xpu", None): [17, 17, 75, 75, 63],
                 ("cpu", None): [17, 17, 75, 75, 63],
+                ("tpu", None): [17, 17, 75, 75, 63],
             }
         )
         score_expectations = Expectations(
@@ -476,6 +478,7 @@ class RfDetrModelIntegrationTest(unittest.TestCase):
                 ("cuda", (8, 0)): [0.960207, 0.934029, 0.896868, 0.718928, 0.707891],
                 ("xpu", None): [0.960207, 0.934029, 0.896868, 0.718928, 0.707891],
                 ("cpu", None): [0.960285, 0.934246, 0.896883, 0.718877, 0.707271],
+                ("tpu", None): [0.960207, 0.934029, 0.896868, 0.718928, 0.707891],
             }
         )
         box_expectations = Expectations(
@@ -483,6 +486,7 @@ class RfDetrModelIntegrationTest(unittest.TestCase):
                 ("cuda", (8, 0)): [7.24499, 54.62048, 318.17670, 472.14398],
                 ("xpu", None): [7.24499, 54.62048, 318.17670, 472.14398],
                 ("cpu", None): [7.24640, 54.62370, 318.17166, 472.14819],
+                ("tpu", None): [7.24499, 54.62048, 318.17670, 472.14398],
             }
         )
         expected_labels = torch.tensor(label_expectations.get_expectation(), device=torch_device)
@@ -530,6 +534,7 @@ class RfDetrModelIntegrationTest(unittest.TestCase):
                 ("cuda", (8, 0)): [17, 17, 75, 75, 63],
                 ("xpu", None): [17, 17, 75, 75, 63],
                 ("cpu", None): [17, 17, 75, 75, 63],
+                ("tpu", None): [17, 17, 75, 75, 63],
             }
         )
         od_score_expectations = Expectations(
@@ -537,6 +542,7 @@ class RfDetrModelIntegrationTest(unittest.TestCase):
                 ("cuda", (8, 0)): [0.944035, 0.910815, 0.907229, 0.819838, 0.405123],
                 ("xpu", None): [0.944035, 0.910815, 0.907229, 0.819838, 0.405123],
                 ("cpu", None): [0.944035, 0.910815, 0.907229, 0.819837, 0.405120],
+                ("tpu", None): [0.944035, 0.910815, 0.907229, 0.819838, 0.405123],
             }
         )
         od_box_expectations = Expectations(
@@ -544,6 +550,7 @@ class RfDetrModelIntegrationTest(unittest.TestCase):
                 ("cuda", (8, 0)): [9.45281, 53.83556, 318.41138, 471.58243],
                 ("xpu", None): [9.45281, 53.83556, 318.41138, 471.58243],
                 ("cpu", None): [9.45285, 53.83560, 318.41138, 471.58237],
+                ("tpu", None): [9.45281, 53.83556, 318.41138, 471.58243],
             }
         )
         expected_od_labels = torch.tensor(od_label_expectations.get_expectation(), device=torch_device)
@@ -568,6 +575,7 @@ class RfDetrModelIntegrationTest(unittest.TestCase):
                 ("cuda", (8, 0)): [17, 17, 75, 75],
                 ("xpu", None): [17, 17, 75, 75],
                 ("cpu", None): [17, 17, 75, 75],
+                ("tpu", None): [17, 17, 75, 75],
             }
         )
         instance_score_expectations = Expectations(
@@ -575,6 +583,7 @@ class RfDetrModelIntegrationTest(unittest.TestCase):
                 ("cuda", (8, 0)): [0.944035, 0.910815, 0.907229, 0.819838],
                 ("xpu", None): [0.944035, 0.910815, 0.907229, 0.819838],
                 ("cpu", None): [0.944035, 0.910815, 0.907229, 0.819837],
+                ("tpu", None): [0.944035, 0.910815, 0.907229, 0.819838],
             }
         )
         expected_instance_labels = torch.tensor(instance_label_expectations.get_expectation(), device=torch_device)
@@ -596,6 +605,7 @@ class RfDetrModelIntegrationTest(unittest.TestCase):
                 ("cuda", (8, 0)): [-13.01990, -13.06471, -13.93228, -13.86109, -13.67009],
                 ("xpu", None): [-13.01990, -13.06471, -13.93228, -13.86109, -13.67009],
                 ("cpu", None): [-13.01991, -13.06470, -13.93225, -13.86107, -13.67006],
+                ("tpu", None): [-13.01990, -13.06471, -13.93228, -13.86109, -13.67009],
             }
         )
 
@@ -607,6 +617,7 @@ class RfDetrModelIntegrationTest(unittest.TestCase):
                 ("cuda", (8, 0)): [51784, 60323, 4187, 2177],
                 ("xpu", None): [51784, 60323, 4187, 2177],
                 ("cpu", None): [51784, 60323, 4187, 2177],
+                ("tpu", None): [51784, 60323, 4187, 2177],
             }
         )
 

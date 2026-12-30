@@ -70,7 +70,7 @@ Install the library that the method depends on before loading the checkpoint. Ea
 
 ### GGUF checkpoints
 
-A GGUF checkpoint is a single file that holds the weights, config, and tokenizer, and it has no `config.json` for `from_pretrained` to read. Name the file with `gguf_file`.
+A GGUF checkpoint holds the weights, config, and tokenizer without a separate `config.json`. Name the file with `gguf_file`. For a sharded checkpoint, pass the first shard's filename.
 
 ```py
 from transformers import AutoModelForCausalLM

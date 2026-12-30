@@ -21,12 +21,14 @@ from transformers.testing_utils import (
     require_deterministic_for_xpu,
     require_torch,
     require_torch_accelerator,
+    skip_tpu,
     slow,
     torch_device,
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -62,7 +64,7 @@ class CwmModelTester(CausalLMModelTester):
 
 
 @require_torch
-class CwmModelTest(CausalLMModelTest, unittest.TestCase):
+class CwmModelTest(CausalLMModelTest, UnittestCompatMixin):
     all_model_classes = (
         (
             CwmModel,
@@ -87,6 +89,7 @@ class CwmModelTest(CausalLMModelTest, unittest.TestCase):
 
 
 @require_torch_accelerator
+@skip_tpu("checkpoint is too big for the runner")
 @slow
 class CwmIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     @classmethod

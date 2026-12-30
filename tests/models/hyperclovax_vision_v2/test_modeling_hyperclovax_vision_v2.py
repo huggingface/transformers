@@ -25,9 +25,10 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import floats_tensor, ids_tensor
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -76,7 +77,7 @@ class HCXVisionV2VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class HyperCLOVAXVisionV2ModelTest(VLMModelTest, unittest.TestCase):
+class HyperCLOVAXVisionV2ModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = HCXVisionV2VisionText2TextModelTester
 
     test_cpu_offload = False

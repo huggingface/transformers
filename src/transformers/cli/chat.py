@@ -419,12 +419,9 @@ class Chat:
         elif user_input == "!help":
             interface.print_help()
 
-        elif user_input.startswith("!save") and len(user_input.split()) <= 2:
-            split_input = user_input.split()
-            filename = (
-                split_input[1]
-                if len(split_input) == 2
-                else os.path.join(self.save_folder, self.model_id, f"chat_{time.strftime('%Y-%m-%d_%H-%M-%S')}.json")
+        elif match := re.fullmatch(r"!save(?:\s+(\S+))?\s*", user_input):
+            filename = match[1] or os.path.join(
+                self.save_folder, self.model_id, f"chat_{time.strftime('%Y-%m-%d_%H-%M-%S')}.json"
             )
             save_chat(filename=filename, chat=chat, settings=self.settings)
             interface.print_color(text=f"Chat saved to {filename}!", color="green")
@@ -507,14 +504,9 @@ class Chat:
                         interface.print_help()
                         continue
 
-                    elif user_input.startswith("!save") and len(user_input.split()) <= 2:
-                        split_input = user_input.split()
-                        filename = (
-                            split_input[1]
-                            if len(split_input) == 2
-                            else os.path.join(
-                                self.save_folder, self.model_id, f"chat_{time.strftime('%Y-%m-%d_%H-%M-%S')}.json"
-                            )
+                    elif match := re.fullmatch(r"!save(?:\s+(\S+))?\s*", user_input):
+                        filename = match[1] or os.path.join(
+                            self.save_folder, self.model_id, f"chat_{time.strftime('%Y-%m-%d_%H-%M-%S')}.json"
                         )
                         save_chat(filename=filename, chat=chat, settings=self.settings)
                         interface.print_color(text=f"Chat saved to {filename}!", color="green")
@@ -551,6 +543,7 @@ class Chat:
                         else:
                             example_error = f"Example {example_name} not found in list of available examples: {list(self.examples.keys())}."
                             interface.print_color(text=example_error, color="red")
+                            continue
 
                     elif user_input == "!status":
                         interface.print_status(config=config)
