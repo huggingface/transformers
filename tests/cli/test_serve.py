@@ -813,9 +813,52 @@ class TestGetEngine(unittest.TestCase):
                 pass
             await asyncio.sleep(0.5)
 
-        with patch.object(EngineClient, "start_process", return_value=(process, MagicMock(), [queue.Queue()])):
+        with (
+            patch.object(
+                EngineClient, "_spawn_process", return_value=(process, MagicMock(), [queue.Queue()], MagicMock())
+            ),
+            patch.object(EngineClient, "_wait_until_loaded", return_value=None),
+        ):
             asyncio.run(load_then_wait())
         process.terminate.assert_called_once()
+
+    def test_shutdown_terminates_process_that_is_still_loading(self):
+        """`/reset` and lifespan shutdown must kill a process whose weights have not finished loading."""
+        process = MagicMock()
+        process.is_alive.return_value = True
+        entered_wait = threading.Event()
+        release_wait = threading.Event()
+
+        def spawn(*args, **kwargs):
+            return process, MagicMock(), [queue.Queue()], MagicMock()
+
+        def wait(*args, **kwargs):
+            entered_wait.set()
+            if not release_wait.wait(timeout=5):
+                raise TimeoutError("load wait was not aborted")
+            raise RuntimeError("The model's process stopped while loading the model.")
+
+        async def collect(stream):
+            return [event async for event in stream]
+
+        async def run():
+            mm = ModelManager(MagicMock(**{"load_config.return_value": (None, None)}))
+            with (
+                patch.object(EngineClient, "_spawn_process", side_effect=spawn),
+                patch.object(EngineClient, "_wait_until_loaded", side_effect=wait),
+            ):
+                task = asyncio.create_task(collect(mm.load_model_streaming("org/model")))
+                await asyncio.to_thread(entered_wait.wait, 2)
+                self.assertTrue(entered_wait.is_set())
+                mm.shutdown()
+                process.terminate.assert_called()
+                release_wait.set()
+                await task
+
+        try:
+            asyncio.run(run())
+        finally:
+            release_wait.set()
 
 
 class TestModelLoader(unittest.TestCase):

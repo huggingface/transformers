@@ -142,20 +142,35 @@ class EngineClient:
             self._start_reading_results()
 
     def start(self, on_progress: Callable[[dict], None] | None = None) -> None:
-        """Starts the model's process if it isn't running, and waits for the model to load."""
+        """Starts the model's process if it isn't running, and waits for the model to load.
+
+        The process handle is stored before waiting for weights, so `shutdown` (and `/reset`) can terminate a load
+        that is still in progress. The load wait does not hold `_lock`.
+        """
         with self._lock:
             if self.process_running:
                 return
             if self.is_dead:
                 raise EngineDeadError(self.fatal_error)
-            process, requests, results = self.start_process(
+            process, requests, results, reader = self._spawn_process(
                 self.model_id, self.loader, self.generation_state, on_progress=on_progress
             )
             self.requests_queue, self.results_queue = requests, results[0]
             self.managed_process = process
+        try:
+            try:
+                self._wait_until_loaded(reader, process, on_progress)
+            finally:
+                reader.close()
+            if self.managed_process is not process:
+                raise RuntimeError("The model's process stopped while loading the model.")
             self._start_reading_results()
             if self._loop is not None:  # its idle timer starts now, for a model no request comes to
                 self._loop.call_soon_threadsafe(self._schedule_idle_shutdown)
+        except BaseException:
+            if self.managed_process is process:
+                self.shutdown("The model's process stopped while loading the model.")
+            raise
 
     async def load(self, on_progress: Callable[[dict], None] | None = None) -> None:
         """`start`, from the event loop, which then runs its idle timer."""
@@ -356,15 +371,15 @@ class EngineClient:
         return self.externally_managed or self.managed_process is not None
 
     @staticmethod
-    def start_process(
+    def _spawn_process(
         model: str,
         loader: "ModelLoader",
         generation_state: "GenerationState",
         api_servers: int = 1,
         on_progress: Callable[[dict], None] | None = None,
-    ) -> tuple[multiprocessing.process.BaseProcess, Any, list]:
-        """Starts a model's process, and waits for the model to load. Returns the process, its requests queue, and its
-        results queues (one per API server)."""
+    ) -> tuple[multiprocessing.process.BaseProcess, Any, list, Any]:
+        """Starts a model's process. Returns the process, its requests queue, its results queues, and the pipe that
+        receives load progress. The caller waits with `_wait_until_loaded` and closes the pipe."""
         load = partial(loader.load_model_and_processor, canonical_model_id(model))
         context = multiprocessing.get_context("spawn")
         requests, results = context.Queue(), [context.Queue() for _ in range(api_servers)]
@@ -388,6 +403,13 @@ class EngineClient:
         )
         process.start()
         writer.close()
+        return process, requests, results, reader
+
+    @staticmethod
+    def _wait_until_loaded(
+        reader, process: multiprocessing.process.BaseProcess, on_progress: Callable[[dict], None] | None = None
+    ) -> None:
+        """Blocks until the model's process finishes loading, or raises if it stops or sends an error."""
         try:
             message = reader.recv()
             while isinstance(message, dict):
@@ -399,6 +421,32 @@ class EngineClient:
         if message is not None:
             process.join(60)
             raise message
+
+    @staticmethod
+    def start_process(
+        model: str,
+        loader: "ModelLoader",
+        generation_state: "GenerationState",
+        api_servers: int = 1,
+        on_progress: Callable[[dict], None] | None = None,
+    ) -> tuple[multiprocessing.process.BaseProcess, Any, list]:
+        """Starts a model's process, and waits for the model to load. Returns the process, its requests queue, and its
+        results queues (one per API server)."""
+        process, requests, results, reader = EngineClient._spawn_process(
+            model, loader, generation_state, api_servers=api_servers, on_progress=on_progress
+        )
+        try:
+            EngineClient._wait_until_loaded(reader, process, on_progress)
+        except BaseException:
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+                if process.is_alive():
+                    process.kill()
+                    process.join()
+            raise
+        finally:
+            reader.close()
         return process, requests, results
 
     @staticmethod
