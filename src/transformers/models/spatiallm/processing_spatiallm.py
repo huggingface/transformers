@@ -150,11 +150,11 @@ class SpatialLMProcessor(ProcessorMixin):
         """
         text = [text] if isinstance(text, str) else text
         origins = np.zeros((len(text), 3)) if origins is None else origins
+        # For example `wall_1=Wall(0,40,80,1280,40,80,100,0)` or `door_0=Door(wall_1,40,80,120,50,100)`
+        pattern = r"^((wall|door|window|bbox)_\d+)=(?:Wall\(|(?:Door|Window|Bbox)\(([^,()]+), *)(\d+(?:, *\d+)*)\)"
         layouts = []
         for sample, origin in zip(text, origins, strict=True):
             layout, walls = [], set()
-            # For example `door_0=Door(wall_1,40,80,120,50,100)`: the first parameter of a wall is not a name
-            pattern = r"^((wall|door|window|bbox)_\d+)=\w+\((?:([^\d,()][^,()]*),)?(\d+(?:, *\d+)*)\)\s*$"
             for element_id, element_type, name, values in re.findall(pattern, sample, flags=re.MULTILINE):
                 parameters, values = LAYOUT_PARAMETERS[element_type], values.split(",")
                 if len(values) != len(parameters) or (element_type in ("door", "window") and name not in walls):

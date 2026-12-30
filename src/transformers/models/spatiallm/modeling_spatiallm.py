@@ -411,10 +411,8 @@ class SpatialLMPointModel(SpatialLMPreTrainedModel):
     base_model_prefix = "point_tower"
     # The encoder runs in full precision, which the kernels of flash attention do not take
     _supports_flash_attn = False
-    _can_record_outputs = {
-        "hidden_states": SpatialLMPointLayer,
-        "attentions": SpatialLMPointAttention,
-    }
+    # Without the attention maps, as the patches that they belong to are not returned
+    _can_record_outputs = {"hidden_states": SpatialLMPointLayer}
 
     def __init__(self, config: SpatialLMPointConfig):
         super().__init__(config)
@@ -425,6 +423,17 @@ class SpatialLMPointModel(SpatialLMPreTrainedModel):
 
     @merge_with_config_defaults
     @capture_outputs
+    def encode(
+        self, point_values: torch.FloatTensor, coordinates: torch.LongTensor, **kwargs: Unpack[TransformersKwargs]
+    ) -> BaseModelOutputWithPooling:
+        """Encode a single point cloud."""
+        is_point = coordinates[:, 0] >= 0
+        hidden_states, coordinates = self.embeddings(point_values[is_point]), coordinates[is_point]
+        for stage in self.stages:
+            hidden_states, coordinates = stage(hidden_states, coordinates, **kwargs)
+        return BaseModelOutputWithPooling(last_hidden_state=self.fourier_embeddings(hidden_states, coordinates))
+
+    @can_return_tuple
     @auto_docstring(custom_args=POINT_CLOUD_ARGS)
     def forward(
         self,
@@ -432,18 +441,17 @@ class SpatialLMPointModel(SpatialLMPreTrainedModel):
         point_coordinates: torch.LongTensor,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
-        point_features = []
-        # Like in the original implementation, the point clouds are encoded one at a time. The recorded hidden states
-        # and attentions follow the same order: all the layers of the first point cloud, then the ones of the second
-        for values, coordinates in zip(point_values, point_coordinates):
-            is_point = coordinates[:, 0] >= 0
-            hidden_states, coordinates = self.embeddings(values[is_point]), coordinates[is_point]
-            for stage in self.stages:
-                hidden_states, coordinates = stage(hidden_states, coordinates, **kwargs)
-            point_features.append(self.fourier_embeddings(hidden_states, coordinates))
-
-        # The number of output voxels depends on the point cloud: the ones of the whole batch are concatenated
-        return BaseModelOutputWithPooling(last_hidden_state=torch.cat(point_features))
+        # Like in the original implementation, the point clouds are encoded one at a time
+        outputs = [self.encode(*cloud, return_dict=True, **kwargs) for cloud in zip(point_values, point_coordinates)]
+        # The number of voxels depends on the point cloud: the ones of the whole batch are concatenated
+        hidden_states = tuple(
+            None if states[0] is None else torch.cat(states)
+            for states in zip(*(output.hidden_states or () for output in outputs))
+        )
+        return BaseModelOutputWithPooling(
+            last_hidden_state=torch.cat([output.last_hidden_state for output in outputs]),
+            hidden_states=hidden_states or None,
+        )
 
 
 class SpatialLMMultiModalProjector(nn.Module):

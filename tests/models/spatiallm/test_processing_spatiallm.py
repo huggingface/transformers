@@ -120,11 +120,12 @@ class SpatialLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def test_post_process_layout(self):
         text = (
             "wall_0=Wall(0,40,80,1280,40,80,100,0)\n"
-            "door_0=Door(wall_0,40,80,120,50,100)\n"
+            "door_0=Door(wall_0, 40, 80, 120, 50, 100)\n"
             "door_1=Door(wall_7,40,80,120,50,100)\n"  # there is no such wall
-            "bbox_0=Bbox(dining_table,40,80,120,640,64,128,192)\n"
-            "wall_4=Wall(0,40,80,1280,40,80,100,0)junk\n"
-            "bbox_1=Bbox(chair,40,80"
+            "wall_1=Wall(wall_0,0,40,80,1280,40,80,100,0)\n"  # walls do not have a name
+            "bbox_1=Bbox(40,80,120,640,64,128,192)\n"  # the class is missing
+            "bbox_2=Bbox(chair,40,80,120,640,64,128,19\n"  # incomplete
+            "bbox_0=Bbox(3d_printer,40,80,120,640,64,128,192)<|im_end|>"
         )
         (layout,) = self.get_processor().post_process_layout(text, origins=[[1.0, 2.0, 3.0]])
 
@@ -143,7 +144,7 @@ class SpatialLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             {
                 "type": "bbox",
                 "id": "bbox_0",
-                "class": "dining_table",
+                "class": "3d_printer",
                 **{"position_x": 2.0, "position_y": 4.0, "position_z": 6.0, "angle_z": 0.0},
                 **{"scale_x": 1.0, "scale_y": 2.0, "scale_z": 3.0},
             },

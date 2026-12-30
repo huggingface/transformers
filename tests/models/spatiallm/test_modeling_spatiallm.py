@@ -154,6 +154,21 @@ class SpatialLMModelTest(MultiModalModelTest, UnittestCompatMixin):
         )
         torch.testing.assert_close(features[::9, :3], EXPECTED_FEATURES, rtol=1e-4, atol=1e-4)
 
+    def test_encoder_hidden_states(self):
+        """Each layer has one tensor for the whole batch, with the same values as for the point clouds on their own."""
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = SpatialLMPointModel(config.point_config).to(torch_device).eval()
+        point_values, point_coordinates = inputs_dict["point_values"], inputs_dict["point_coordinates"]
+        with torch.no_grad():
+            hidden_states = model(point_values, point_coordinates, output_hidden_states=True).hidden_states
+            last_hidden_state = model(point_values, point_coordinates, output_hidden_states=[-1]).hidden_states[-1]
+            single_hidden_states = [
+                model(values[None], coordinates[None], output_hidden_states=True).hidden_states
+                for values, coordinates in zip(point_values, point_coordinates)
+            ]
+        torch.testing.assert_close(hidden_states, tuple(map(torch.cat, zip(*single_hidden_states))))
+        torch.testing.assert_close(last_hidden_state, hidden_states[-1])
+
     def test_encoder_in_full_precision(self):
         """Like in the original implementation, the encoder stays in full precision when the model is loaded in half."""
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
@@ -203,8 +218,8 @@ class SpatialLMConfigTest(unittest.TestCase):
 @slow
 @require_torch
 class SpatialLMIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
-    def check_generation(self, checkpoint, system_messages, expected_text):
-        """Detect the layouts of a room and of half of it in the same batch, and compare the one of the room."""
+    def check_generation(self, checkpoint, system_messages, expected_texts):
+        """Detect the layouts of a room and of half of it in the same batch."""
         path = hf_hub_download("manycore-research/SpatialLM-Testset", "pcd/scene0000_00.ply", repo_type="dataset")
         with open(path, "rb") as file:
             header, data = file.read().split(b"end_header\n", maxsplit=1)
@@ -235,18 +250,25 @@ class SpatialLMIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             processor_kwargs={"point_clouds": [room, half]},
         ).to(torch_device)
         model = AutoModelForMultimodalLM.from_pretrained(checkpoint, dtype=torch.float32, device_map=torch_device)
-        self.assertEqual((inputs["input_ids"][0] == model.config.point_token_id).sum(), 320)
+        self.assertEqual((inputs["input_ids"] == model.config.point_token_id).sum(1).tolist(), [320, 253])
 
         output = model.generate(**inputs, max_new_tokens=100, do_sample=False)
-        text = processor.decode(output[0, inputs["input_ids"].shape[1] :], skip_special_tokens=True)
-        self.assertTrue(text.startswith(expected_text), text)
+        texts = processor.batch_decode(output[:, inputs["input_ids"].shape[1] :], skip_special_tokens=True)
+        for text, expected_text in zip(texts, expected_texts):
+            self.assertTrue(text.startswith(expected_text), text)
 
     # The expected texts come from the original implementation, without its random shuffling of the curves
     def test_generate_qwen(self):
-        EXPECTED_TEXT = "wall_0=Wall(2,4,2,132,4,2,133,0)\nwall_1=Wall(2,4,2,2,201,2,133,0)\nwall_2=Wall(132,4,2,132,150,2,133,0)\n"
+        EXPECTED_TEXTS = [
+            "wall_0=Wall(2,4,2,132,4,2,133,0)\nwall_1=Wall(2,4,2,2,201,2,133,0)\nwall_2=Wall(132,4,2,132,150,2,133,0)\n",
+            "wall_0=Wall(2,4,2,126,4,2,132,0)\nwall_1=Wall(2,4,2,2,201,2,132,0)\nwall_2=Wall(126,4,2,126,169,2,132,0)\n",
+        ]
         system_message = {"role": "system", "content": "You are a helpful assistant."}
-        self.check_generation("manycore-research/SpatialLM1.1-Qwen-0.5B", [system_message], EXPECTED_TEXT)
+        self.check_generation("manycore-research/SpatialLM1.1-Qwen-0.5B", [system_message], EXPECTED_TEXTS)
 
     def test_generate_llama(self):
-        EXPECTED_TEXT = "wall_0=Wall(0,3,3,132,3,3,131,0)\nwall_1=Wall(0,3,3,0,201,3,131,0)\nwall_2=Wall(132,3,3,132,201,3,131,0)\n"
-        self.check_generation("manycore-research/SpatialLM1.1-Llama-1B", [], EXPECTED_TEXT)
+        EXPECTED_TEXTS = [
+            "wall_0=Wall(0,3,3,132,3,3,131,0)\nwall_1=Wall(0,3,3,0,201,3,131,0)\nwall_2=Wall(132,3,3,132,201,3,131,0)\n",
+            "wall_0=Wall(0,4,3,130,4,3,131,0)\nwall_1=Wall(0,4,3,0,201,3,131,0)\nwall_2=Wall(130,4,3,130,201,3,131,0)\n",
+        ]
+        self.check_generation("manycore-research/SpatialLM1.1-Llama-1B", [], EXPECTED_TEXTS)
