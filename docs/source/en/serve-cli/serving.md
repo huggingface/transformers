@@ -2337,6 +2337,16 @@ The API server is the process that handles HTTP, renders and tokenizes prompts, 
 transformers serve Qwen/Qwen2.5-0.5B-Instruct --continuous-batching --api-server-count 2
 ```
 
+## Tensor parallelism
+
+`--tensor-parallel-size` splits each model over that many GPUs with [tensor parallelism](../tensor_parallelism), one process per GPU. The processes use the first GPUs that are visible: choose them with `CUDA_VISIBLE_DEVICES` (`--device` is ignored). If one of them stops, the server stops.
+
+```sh
+transformers serve Qwen/Qwen3-8B --continuous-batching --tensor-parallel-size 2
+```
+
+With `--continuous-batching`, a request's `seed` is ignored with tensor parallelism: set `--default-seed` on the server instead.
+
 ## Port forwarding
 
 Port forwarding lets you serve models from a remote server. Make sure you have SSH access to the server, then run this command on your local machine.

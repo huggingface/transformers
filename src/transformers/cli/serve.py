@@ -53,6 +53,10 @@ class Serve:
             bool,
             typer.Option(help="Enable continuous batching with paged attention. Configure with --cb-* flags."),
         ] = False,
+        tensor_parallel_size: Annotated[
+            int,
+            typer.Option(min=1, help="GPUs to split each model over (tensor parallelism), with a process on each."),
+        ] = 1,
         attn_implementation: Annotated[
             str | None, typer.Option(help="Attention implementation (e.g. flash_attention_2).")
         ] = None,
@@ -187,6 +191,7 @@ class Serve:
             attn_implementation=attn_implementation,
             quantization=quantization,
             continuous_batching=continuous_batching,
+            tensor_parallel_size=tensor_parallel_size,
         )
 
         self.chat_template_kwargs = self.parse_chat_template_kwargs(chat_template_kwargs, reasoning)
@@ -314,7 +319,7 @@ class Serve:
             signal.signal(stop_signal, lambda *_: sys.exit(0))
 
         socket = uvicorn.Config(app=None, host=self.host, port=self.port).bind_socket()
-        model_process, requests, results = EngineClient.start_process(
+        model_processes, requests, results = EngineClient.start_process(
             self.force_model, self.loader, self.generation_state, api_servers=count
         )
         spawn = multiprocessing.get_context("spawn")
@@ -326,7 +331,7 @@ class Serve:
             )
             for index in range(count)
         ]
-        processes = [model_process, *servers]
+        processes = [*model_processes, *servers]
         for server in servers:
             server.start()
         try:
