@@ -551,7 +551,6 @@ def sdpa_mask(
 
     # Actual mask creation
     # Option 1: Fast non-vmap mask creation (default)
-    use_vmap = False
     if not use_vmap:
         # Apply mask function element-wise through broadcasting
         attention_mask = mask_function(*_non_vmap_expansion_sdpa(batch_arange, head_arange, q_arange, kv_arange))
