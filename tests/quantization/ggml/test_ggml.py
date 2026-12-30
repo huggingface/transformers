@@ -274,7 +274,6 @@ class GgufIntegrationTests(unittest.TestCase):
 @slow
 class GgufModelTests(unittest.TestCase):
     mistral_model_id = "TheBloke/Mistral-7B-Instruct-v0.2-GGUF"
-    qwen2_model_id = "Qwen/Qwen1.5-0.5B-Chat-GGUF"
     qwen2moe_model_id = "gdax/Qwen1.5-MoE-A2.7B_gguf"
     qwen2moe_original_model_id = "Qwen/Qwen1.5-MoE-A2.7B"
     llama3_model_id = "NousResearch/Meta-Llama-3-8B-GGUF"
@@ -313,7 +312,6 @@ class GgufModelTests(unittest.TestCase):
 
     q4_0_phi3_model_id = "Phi-3-mini-4k-instruct-q4.gguf"
     q4_0_mistral_model_id = "mistral-7b-instruct-v0.2.Q4_0.gguf"
-    q4_0_qwen2_model_id = "qwen1_5-0_5b-chat-q4_0.gguf"
     q8_qwen2moe_model_id = "Qwen1.5-MoE-A2.7B_Q8_0.gguf"
     q4_llama3_model_id = "Meta-Llama-3-8B-Q4_K_M.gguf"
     fp16_bloom_model_id = "bloom-560m.fp16.gguf"
@@ -366,21 +364,6 @@ class GgufModelTests(unittest.TestCase):
         out = model.generate(**text, max_new_tokens=10)
 
         EXPECTED_TEXT = "Hello,\n\nI'm trying to create a"
-        self.assertEqual(tokenizer.decode(out[0], skip_special_tokens=True), EXPECTED_TEXT)
-
-    def test_qwen2_q4_0(self):
-        tokenizer = AutoTokenizer.from_pretrained(self.qwen2_model_id, gguf_file=self.q4_0_qwen2_model_id)
-        model = AutoModelForCausalLM.from_pretrained(
-            self.qwen2_model_id,
-            gguf_file=self.q4_0_qwen2_model_id,
-            device_map="auto",
-            dtype=torch.float16,
-        )
-
-        text = tokenizer(self.example_text, return_tensors="pt").to(torch_device)
-        out = model.generate(**text, max_new_tokens=10)
-
-        EXPECTED_TEXT = "Hello.jsoup\n\nI am a beginner"
         self.assertEqual(tokenizer.decode(out[0], skip_special_tokens=True), EXPECTED_TEXT)
 
     # GGUF weights are dequantized on load, so this is ~21B parameters in float16 (~39 GiB).

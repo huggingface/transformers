@@ -36,7 +36,7 @@ from ...integrations import use_experts_implementation, use_kernel_forward_from_
 from ...integrations.latent_attention import conditional_kv_expansion
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import prepare_fa_kwargs_from_position_ids
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeCausalLMOutputWithPast,
@@ -710,7 +710,7 @@ class GlmLoopMoE(nn.Module):
         return hidden_states
 
 
-class GlmLoopDecoderLayer(GradientCheckpointingLayer):
+class GlmLoopDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: GlmLoopConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -758,7 +758,7 @@ class GlmLoopDampGate(nn.Linear):
 class GlmLoopPreTrainedModel(PreTrainedModel):
     config: GlmLoopConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["GlmLoopDecoderLayer", "GlmLoopVisionBlock", "GlmLoopVisionPatchMerger"]
     _supports_flash_attn = False  # flash-mla kernels need a bit more work in the way we enable them!
     _supports_sdpa = True
@@ -1182,7 +1182,7 @@ class GlmLoopVisionAttention(nn.Module):
         return attn_output
 
 
-class GlmLoopVisionBlock(GradientCheckpointingLayer):
+class GlmLoopVisionBlock(ActivationCheckpointingLayer):
     def __init__(self, config) -> None:
         super().__init__()
         self.norm1 = GlmLoopRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1247,7 +1247,7 @@ class GlmLoopVisionPreTrainedModel(PreTrainedModel):
     config: GlmLoopVisionConfig
     base_model_prefix = "visual"
     input_modalities = ("image", "video")
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["GlmLoopVisionBlock", "GlmLoopVisionPatchMerger"]
     _supports_flash_attn = True
     _supports_sdpa = True

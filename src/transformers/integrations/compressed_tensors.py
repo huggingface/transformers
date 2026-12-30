@@ -126,11 +126,13 @@ class CompressedTensorsDequantize(ConversionOps):
         compressor = BaseCompressor.get_value_from_registry(format)
 
         class DummyModule(nn.Module):
-            def __init__(self, weight, scale, shape):
+            def __init__(self, weight, scale, shape, zero_point=None):
                 super().__init__()
                 self.weight_packed = nn.Parameter(weight, requires_grad=False)
                 self.weight_scale = nn.Parameter(scale, requires_grad=False)
                 self.weight_shape = nn.Parameter(shape, requires_grad=False)
+                if zero_point is not None:
+                    self.weight_zero_point = nn.Parameter(zero_point, requires_grad=False)
 
         # `pack_factor` low-bit weights are packed per int32 along the packed dim.
         # Used only as a fallback for `weight_shape` (see below): rebuilding the
@@ -146,6 +148,7 @@ class CompressedTensorsDequantize(ConversionOps):
             quantized = value
             scales = input_dict[key.replace("weight_packed", "weight_scale")]
             shapes = input_dict.get(key.replace("weight_packed", "weight_shape"))
+            zero_points = input_dict.get(key.replace("weight_packed", "weight_zero_point"))
 
             # Pre-allocate the stacked output buffer to reduce cuda mem fragmentation
             # Without pre-allocation the loop accumulates N tensors per expert and next
@@ -161,7 +164,8 @@ class CompressedTensorsDequantize(ConversionOps):
                     shape = stored_shape
                 else:
                     shape = torch.tensor([quant.shape[0], quant.shape[1] * pack_factor])
-                module = DummyModule(quant, scale, shape)
+                zero_point = zero_points[i] if zero_points is not None else None
+                module = DummyModule(quant, scale, shape, zero_point)
                 module.quantization_scheme = quantization_scheme
                 compressor.decompress_module(module)
 
