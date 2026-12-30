@@ -953,7 +953,8 @@ class GenerateRunner:
             kwargs = {
                 **model_inputs,
                 **{name: value for name, value in generation_kwargs.items() if value is not None},
-                "tokenizer": processor,
+                # `generate` needs the tokenizer itself for stop strings, which a multimodal processor wraps
+                "tokenizer": getattr(processor, "tokenizer", processor),
                 "streamer": streamer,
             }
             if streamer is None:
