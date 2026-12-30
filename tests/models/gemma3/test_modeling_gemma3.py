@@ -59,7 +59,10 @@ if is_torch_available():
         Gemma3TextModel,
     )
     from transformers.cache_utils import StaticCache
-    from transformers.models.gemma3.modeling_gemma3 import create_masks_for_vision_model
+    from transformers.models.gemma3.modeling_gemma3 import (
+        create_masks_for_vision_model,
+        get_block_sequence_ids_for_mask,
+    )
 
 
 class Gemma3TextModelTester(CausalLMModelTester):
@@ -406,6 +409,41 @@ class Gemma3Vision2TextModelTest(VLMModelTest, UnittestCompatMixin):
         # Verify that causal masking still applies correctly to text
         # Token 11 (image) looking ahead at Token 12 (text) -> MASKED
         self.assertLess(full_mask[0, 0, 11, 12].item(), -1000)
+
+    def test_packed_attention_mask_composition(self):
+        config = self.model_tester.get_config()
+        config.text_config._attn_implementation = "eager"
+        sliding_window = 4
+        config.text_config.sliding_window = sliding_window
+
+        # Two packed sequences in one row, with positions restarting at 0 for the second one:
+        # A = 5 text + 7 image + 1 text, B = 4 image + 2 text + 2 image + 5 text
+        token_type_ids = torch.tensor([[0] * 5 + [1] * 7 + [0] + [1] * 4 + [0] * 2 + [1] * 2 + [0] * 5])
+        block_sequence_ids = get_block_sequence_ids_for_mask(token_type_ids)
+        position_ids = torch.cat([torch.arange(13), torch.arange(13)]).unsqueeze(0)
+        inputs_embeds = torch.randn(1, 26, config.text_config.hidden_size)
+
+        sliding_mask = create_masks_for_vision_model(
+            config=config.text_config,
+            inputs_embeds=inputs_embeds,
+            attention_mask=None,
+            cache=None,
+            position_ids=position_ids,
+            block_sequence_ids=block_sequence_ids,
+        )["sliding_attention"]
+
+        expected_mask = torch.zeros((26, 26), dtype=torch.bool)
+        for q_idx in range(26):
+            for kv_idx in range(26):
+                same_sequence = (q_idx < 13) == (kv_idx < 13)
+                q_pos, kv_pos = position_ids[0, q_idx].item(), position_ids[0, kv_idx].item()
+                in_sliding_window = kv_pos > q_pos - sliding_window
+                causal = kv_pos <= q_pos
+                q_block, kv_block = block_sequence_ids[0, q_idx].item(), block_sequence_ids[0, kv_idx].item()
+                same_image_block = q_block == kv_block and q_block >= 0
+                expected_mask[q_idx, kv_idx] = same_sequence and in_sliding_window and (causal or same_image_block)
+
+        self.assertTrue(torch.equal(sliding_mask[0, 0] == 0, expected_mask))
 
     @parameterized.expand([(["sliding_attention", "full_attention"],), (["full_attention", "sliding_attention"],)])
     def test_vision_mask_with_cache_beyond_sliding_window(self, layer_types: list[str]):

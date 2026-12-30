@@ -34,7 +34,6 @@ from ...configuration_utils import PreTrainedConfig
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation
 from ...masking_utils import (
-    blockwise_overlay,
     create_bidirectional_mask,
     create_causal_mask,
     create_masks_for_generate,
@@ -2167,11 +2166,9 @@ def create_masks_for_vision_model(
         sliding_layer_idx = 0
 
     # Sliding attention: AND(sliding_window, OR(causal, blockwise))
-    # Pass blockwise as or_mask_function (applied as step 2 in create_causal_mask)
-    # Pass sliding_window as and_mask_function (applied as step 3, after OR)
     sliding_mask = create_causal_mask(
         **mask_kwargs,
-        or_mask_function=blockwise_overlay(block_sequence_ids),
+        block_sequence_ids=block_sequence_ids,
         and_mask_function=sliding_window_overlay(config.sliding_window),
         layer_idx=sliding_layer_idx,
     )

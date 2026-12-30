@@ -1031,10 +1031,6 @@ def create_causal_mask(
         mask_factory_function = or_masks(mask_factory_function, or_mask_function)
         allow_is_causal_skip = False
         use_vmap = True
-    if and_mask_function is not None:
-        mask_factory_function = and_masks(mask_factory_function, and_mask_function)
-        allow_is_causal_skip = False
-        use_vmap = True
 
     # If we detected packing format or blockwise overlay
     if packed_sequence_mask is not None:
@@ -1044,8 +1040,17 @@ def create_causal_mask(
         )
         allow_is_causal_skip = False
     if block_sequence_ids is not None:
+        # `block_sequence_ids` is indexed by token position, so it is applied after the packed remapping
         mask_factory_function = or_masks(mask_factory_function, blockwise_overlay(block_sequence_ids))
         allow_is_causal_skip = False
+    if and_mask_function is not None:
+        # `and_mask_function` uses per-sequence positions, like the causal part, and is applied after the blockwise overlay
+        and_mask = and_mask_function
+        if packed_sequence_mask is not None:
+            and_mask = remap_positions_for_packed_sequence(and_mask, position_ids.expand(batch_size, -1))
+        mask_factory_function = and_masks(mask_factory_function, and_mask)
+        allow_is_causal_skip = False
+        use_vmap = True
     if packed_sequence_mask is not None:
         mask_factory_function = and_masks(mask_factory_function, packed_sequence_mask_function(packed_sequence_mask))
 
