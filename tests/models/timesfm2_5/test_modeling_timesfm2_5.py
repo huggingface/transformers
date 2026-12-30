@@ -45,6 +45,7 @@ class TimesFm2_5ModelTester:
         num_heads: int = 2,
         rms_norm_eps: float = 1e-6,
         quantiles: list[float] = [0.1, 0.5, 0.9],
+        decode_index: int = 2,
         output_quantile_len: int = 16,
         is_training: bool = True,
         batch_size: int = 2,
@@ -54,6 +55,7 @@ class TimesFm2_5ModelTester:
         self.context_length = context_length
         self.horizon_length = horizon_length
         self.quantiles = quantiles
+        self.decode_index = decode_index
         self.output_quantile_len = output_quantile_len
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
@@ -73,6 +75,7 @@ class TimesFm2_5ModelTester:
             context_length=self.context_length,
             horizon_length=self.horizon_length,
             quantiles=self.quantiles,
+            decode_index=self.decode_index,
             output_quantile_len=self.output_quantile_len,
             hidden_size=self.hidden_size,
             intermediate_size=self.intermediate_size,
@@ -127,8 +130,6 @@ class TimesFm2_5ModelTest(ModelTesterMixin, unittest.TestCase):
         # `1..N-1`; selecting them with `i != decode_index` shifted the lower half down one level and
         # trained the point-forecast head as `q=0.1` (#50612).
         config, _ = self.model_tester.prepare_config_and_inputs()
-        config.quantiles = [0.1, 0.5, 0.9]
-        config.decode_index = 2
         model = TimesFm2_5ModelForPrediction(config)
         model.to(torch_device)
         model.eval()
@@ -146,7 +147,7 @@ class TimesFm2_5ModelTest(ModelTesterMixin, unittest.TestCase):
             outputs = model(past_values=past_values, future_values=future_values, return_dict=True)
 
         predictions = outputs.full_predictions
-        expected = torch.nn.functional.mse_loss(predictions[..., config.decode_index], future_values)
+        expected = torch.nn.functional.mse_loss(predictions[..., 0], future_values)
         pinball = []
         for channel, quantile in enumerate(config.quantiles, start=1):
             errors = future_values - predictions[..., channel]

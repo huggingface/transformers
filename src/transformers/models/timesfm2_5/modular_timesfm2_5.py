@@ -131,8 +131,8 @@ class TimesFm2_5OutputForPrediction(TimesFmOutputForPrediction):
     mean_predictions (`torch.Tensor` of shape `(batch_size, horizon_length)`):
         Deterministic forecasts after denormalization.
     full_predictions (`torch.Tensor` of shape `(batch_size, horizon_length, num_quantiles)`):
-        Denormalized forecasts with an extra leading channel at index 0, followed by the quantile forecasts
-        in `config.quantiles` order. `num_quantiles = len(config.quantiles) + 1`.
+        Denormalized forecasts. Channel 0 is the point-head output, followed by the quantile forecasts in
+        `config.quantiles` order. `num_quantiles = len(config.quantiles) + 1`.
     loss (`torch.Tensor` of shape `(1,)`, *optional*, returned when `future_values` is provided):
         Training loss combining MSE and quantile losses when targets are supplied.
     """
@@ -634,8 +634,8 @@ class TimesFm2_5ModelForPrediction(TimesFmModelForPrediction):
             # full_forecast is already in normalized space (before denormalization).
             normalized_preds = full_forecast[:, :target_len]
             normalized_targets = self.model._revin(future_values, mu_global, sigma_global, reverse=False)
-            loss = F.mse_loss(normalized_preds[..., decode_index], normalized_targets)
-            # Channel 0 is the point forecast. The remaining channels follow `config.quantiles` in order.
+            # As in TimesFM v1: MSE on the point head (channel 0), quantile loss on channels 1..N-1.
+            loss = F.mse_loss(normalized_preds[..., 0], normalized_targets)
             if self.config.quantiles:
                 loss = loss + self._quantile_loss(normalized_preds[..., 1:], normalized_targets)
 
