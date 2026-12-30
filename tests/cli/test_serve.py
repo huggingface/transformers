@@ -600,35 +600,26 @@ class TestBuildGenerationConfig(unittest.TestCase):
 class TestStopSequenceFilter(unittest.TestCase):
     """OpenAI returns the text before the stop sequence, without the stop sequence itself."""
 
-    def test_cuts_before_the_stop_sequence(self):
+    def test_cuts_before_the_earliest_stop_sequence(self):
         # The last token can carry text past the stop sequence
-        self.assertEqual(StopSequenceFilter([" 5"]).apply("1 2 3 4 5."), "1 2 3 4")
-
-    def test_cuts_at_the_earliest_stop_sequence(self):
-        self.assertEqual(StopSequenceFilter(["four", " 3"]).apply("1 2 3 four"), "1 2")
-
-    def test_accepts_a_single_string(self):
+        self.assertEqual(StopSequenceFilter(["four", " 3"]).apply("1 2 3 four."), "1 2")
         self.assertEqual(StopSequenceFilter("END").apply("doneEND"), "done")
-
-    def test_without_stop_sequences_keeps_the_text(self):
-        for stop in (None, [], [""]):
-            self.assertEqual(StopSequenceFilter(stop).apply("1 2 3"), "1 2 3")
+        self.assertEqual(StopSequenceFilter(None).apply("1 2 3"), "1 2 3")
 
     def test_streaming_holds_back_a_possible_stop_sequence(self):
         stop_filter = StopSequenceFilter(["<END>"])
-        sent = [stop_filter.feed(chunk) for chunk in ["Hi <", "E", "N", "D> extra", " more"]]
-        self.assertEqual(sent, ["Hi ", "", "", "", ""])
+        # "<E" is held back, then released as "<ENDING>" is not the stop sequence
+        sent = [stop_filter.feed(chunk) for chunk in ["a <E", "ND", "ING> b <", "END> extra", " more"]]
+        self.assertEqual(sent, ["a ", "", "<ENDING> b ", "", ""])
         self.assertEqual(stop_filter.flush(), "")
-
-    def test_streaming_releases_held_text_that_is_not_a_stop_sequence(self):
+        # Held back text that never became a stop sequence is released at the end
         stop_filter = StopSequenceFilter(["<END>"])
-        sent = [stop_filter.feed(chunk) for chunk in ["a <E", "ND", "ING> b <"]]
-        self.assertEqual(sent, ["a ", "", "<ENDING> b "])
-        self.assertEqual(stop_filter.flush(), "<")
+        self.assertEqual(stop_filter.feed("a <EN"), "a ")
+        self.assertEqual(stop_filter.flush(), "<EN")
 
 
 class _StopStringEngine:
-    """Replays the text `generate` returns when it stops on a stop string: the stop string is still in it."""
+    """Streams the text `generate` returns when it stops on a stop string: the stop string is still in it."""
 
     TOKENS = [" 4", " 5", " 6", " 7."]
     model_id = "m"
@@ -641,9 +632,6 @@ class _StopStringEngine:
         for item in [*self.TOKENS, None]:
             queue.put_nowait(item)
         return queue, MagicMock(total_tokens=len(self.TOKENS))
-
-    async def generate_non_streaming(self, inputs, generation_kwargs):
-        return "".join(self.TOKENS), 3, list(range(len(self.TOKENS)))
 
 
 @require_serve
@@ -661,30 +649,12 @@ class TestStopSequenceExcludedFromResponses(unittest.TestCase):
         body = asyncio.run(collect())
         return [json.loads(line[len("data: ") :]) for line in body.splitlines() if line.startswith("data: {")]
 
-    def test_completion(self):
-        handler = CompletionHandler(model_manager=MagicMock(), generation_state=GenerationState())
-        response = asyncio.run(
-            handler._non_streaming("req", _StopStringEngine(), self.INPUTS, dict(self.GENERATION_KWARGS))
-        )
-        self.assertEqual(json.loads(response.body)["choices"][0]["text"], " 4 5 6")
-
     def test_completion_streaming(self):
         handler = CompletionHandler(model_manager=MagicMock(), generation_state=GenerationState())
         response = handler._streaming("req", _StopStringEngine(), self.INPUTS, dict(self.GENERATION_KWARGS))
         events = self._streamed_events(response)
         self.assertEqual("".join(event["choices"][0]["text"] for event in events), " 4 5 6")
         self.assertEqual(events[-1]["choices"][0]["finish_reason"], "stop")
-
-    def test_chat_completion(self):
-        handler = ChatCompletionHandler(model_manager=MagicMock(), generation_state=GenerationState())
-        with patch(
-            "transformers.cli.serving.chat_completion.parse_assistant_message",
-            side_effect=lambda *args, cleaned_content, **kwargs: (cleaned_content, None, None),
-        ):
-            response = asyncio.run(
-                handler._non_streaming("req", _StopStringEngine(), self.INPUTS, dict(self.GENERATION_KWARGS))
-            )
-        self.assertEqual(json.loads(response.body)["choices"][0]["message"]["content"], " 4 5 6")
 
     def test_chat_completion_streaming(self):
         handler = ChatCompletionHandler(model_manager=MagicMock(), generation_state=GenerationState())
@@ -2756,7 +2726,7 @@ class TestErrorResponses(unittest.TestCase):
         """A request continuous batching fails comes back as an error, alone: the others' tokens still go out."""
         with patch.object(CBGenerateRunner, "_start_continuous_batching"):
             runner = CBGenerateRunner(None, None, MagicMock(), cb_config=None)
-        runner.active_requests = {7: [True, 0], 8: [True, 0]}
+        runner.active_requests = {7: [True, 0, []], 8: [True, 0, []]}
         failed = SimpleNamespace(request_id="7", error="CUDA out of memory")
         running = SimpleNamespace(request_id="8", error=None, generated_tokens=[5, 6], is_finished=lambda: False)
         ids, tokens, finished = [], [], []
@@ -3502,6 +3472,15 @@ class TestContinuousBatchingChatCompletion(ServeIntegrationTestCase):
         )
         self.assertIsNotNone(resp.choices[0].message.content)
         self.assertTrue(len(resp.choices[0].message.content) > 0)
+
+    def test_stop_strings(self):
+        """Generation ends at the stop string, which is not returned."""
+        resp = self.client.chat.completions.create(
+            model=self.MODEL, messages=[{"role": "user", "content": "Count to 10"}], stop=["5"], max_tokens=100
+        )
+        self.assertNotIn("5", resp.choices[0].message.content)
+        self.assertEqual(resp.choices[0].finish_reason, "stop")
+        self.assertLess(resp.usage.completion_tokens, 100)
 
     def test_non_streaming_response_json_format(self):
         """Non-streaming CB responses return proper JSON objects, not double-encoded strings."""

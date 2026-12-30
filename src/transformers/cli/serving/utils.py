@@ -583,18 +583,19 @@ class StopSequenceFilter:
         if not self._stop_strings:
             return text
         self._held += text
-        matches = [index for stop in self._stop_strings if (index := self._held.find(stop)) != -1]
-        if matches:
+        found = [self._held.find(stop) for stop in self._stop_strings if stop in self._held]
+        if found:
             self._stopped = True
-            text, self._held = self._held[: min(matches)], ""
+            text, self._held = self._held[: min(found)], ""
             return text
-        # Hold back the longest tail that a stop sequence starts with
-        held = max(
-            (n for stop in self._stop_strings for n in range(1, len(stop)) if self._held.endswith(stop[:n])),
-            default=0,
-        )
-        text = self._held[: len(self._held) - held]
-        self._held = self._held[len(self._held) - held :]
+        # Hold back the longest end of the text that could be the start of a stop sequence
+        held = 0
+        for stop in self._stop_strings:
+            for size in range(1, len(stop)):
+                if self._held.endswith(stop[:size]):
+                    held = max(held, size)
+        sent = len(self._held) - held
+        text, self._held = self._held[:sent], self._held[sent:]
         return text
 
     def flush(self) -> str:
@@ -1087,8 +1088,8 @@ class CBGenerateRunner(GenerateRunner):
     """
     A `GenerateRunner` that generates text with continuous batching: each request joins the running batch as it
     arrives, and leaves it once it ends. The batching manager starts with the runner, with the model's generation
-    config. Each request has its own ``max_new_tokens`` and end of sequence tokens, and its own temperature, top-k and
-    top-p when the model's config sets them. The other settings are the model's.
+    config. Each request has its own ``max_new_tokens``, end of sequence tokens and stop strings, and its own
+    temperature, top-k and top-p when the model's config sets them. The other settings are the model's.
     """
 
     def __init__(
@@ -1118,10 +1119,18 @@ class CBGenerateRunner(GenerateRunner):
                 f"The prompt has {num_prompt_tokens} tokens, but the KV cache holds at most "
                 f"{cache.max_single_request_tokens} tokens for a single request, prompt and answer."
             )
+        # The batching manager takes no stop strings: the runner ends the request once its text has one (see
+        # `_collect_output`), so it needs the tokens as they come
+        stop_strings = generation_kwargs.get("stop_strings") or []
+        if isinstance(stop_strings, str):
+            stop_strings = [stop_strings]
         with self.lock:
-            self.active_requests[request_id] = [stream, 0]
+            self.active_requests[request_id] = [stream, 0, stop_strings]
         self.count_tokens(prompt=num_prompt_tokens)
-        self.manager.add_request(inputs["input_ids"], request_id=str(request_id), streaming=stream, **batching_kwargs)
+        streaming = stream or len(stop_strings) > 0
+        self.manager.add_request(
+            inputs["input_ids"], request_id=str(request_id), streaming=streaming, **batching_kwargs
+        )
 
     def cancel(self, request_id: int) -> None:
         with self.lock:
@@ -1216,7 +1225,7 @@ class CBGenerateRunner(GenerateRunner):
             entry = self.active_requests.get(request_id)
             if entry is None:  # cancelled
                 return
-            stream, sent = entry
+            stream, sent, stop_strings = entry
             if output.error is not None:
                 del self.active_requests[request_id]
                 error = RuntimeError(f"Continuous batching failed for the request: {output.error}")
@@ -1228,7 +1237,13 @@ class CBGenerateRunner(GenerateRunner):
                 ids.extend([request_id] * (len(generated) - sent))
                 tokens.extend(generated[sent:])
             entry[1] = len(generated)
-            if output.is_finished():
+            ended = output.is_finished()
+            if stop_strings and not ended:
+                text = self.processor.decode(generated, skip_special_tokens=True)
+                if any(stop in text for stop in stop_strings):
+                    self.manager.cancel_request(str(request_id))
+                    ended = True
+            if ended:
                 del self.active_requests[request_id]
                 finished.append((request_id, None if stream else list(generated)))
 

@@ -165,8 +165,9 @@ class ChatCompletionHandler(BaseHandler):
                     sse_parts: list[str] = []
                     for item in new_outputs:
                         if item is None:
-                            if content := stop_filter.flush():
-                                text = json.dumps(content, ensure_ascii=False)
+                            held = stop_filter.flush()
+                            if held:
+                                text = json.dumps(held, ensure_ascii=False)
                                 sse_parts.append(content_template.format(content=text))
                             done = True
                             break
@@ -195,9 +196,11 @@ class ChatCompletionHandler(BaseHandler):
                         elif isinstance(item, ReasoningText):
                             text = json.dumps(item, ensure_ascii=False)
                             sse_parts.append(reasoning_template.format(reasoning_content=text))
-                        elif content := stop_filter.feed(item):
-                            text = json.dumps(content, ensure_ascii=False)
-                            sse_parts.append(content_template.format(content=text))
+                        else:
+                            content = stop_filter.feed(item)
+                            if content:
+                                text = json.dumps(content, ensure_ascii=False)
+                                sse_parts.append(content_template.format(content=text))
 
                     if sse_parts:
                         yield "".join(sse_parts)

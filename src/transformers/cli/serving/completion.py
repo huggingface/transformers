@@ -129,8 +129,9 @@ class CompletionHandler(BaseHandler):
                     sse_parts: list[str] = []
                     for text in new_outputs:
                         if text is None:
-                            if tail := stop_filter.flush():
-                                sse_parts.append(text_template.format(text=json.dumps(tail, ensure_ascii=False)))
+                            held = stop_filter.flush()
+                            if held:
+                                sse_parts.append(text_template.format(text=json.dumps(held, ensure_ascii=False)))
                             done = True
                             break
                         if isinstance(text, _StreamError):
@@ -138,7 +139,8 @@ class CompletionHandler(BaseHandler):
                             yield "".join(sse_parts)
                             return
 
-                        if text := stop_filter.feed(text):
+                        text = stop_filter.feed(text)
+                        if text:
                             sse_parts.append(text_template.format(text=json.dumps(text, ensure_ascii=False)))
 
                     if sse_parts:
