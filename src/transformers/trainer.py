@@ -83,7 +83,7 @@ from .models.auto.modeling_auto import (
 )
 from .optimization import GreedyLR, get_scheduler
 from .processing_utils import ProcessorMixin
-from .tokenization_utils_base import BatchEncoding, PreTrainedTokenizerBase
+from .tokenization_utils_base import PreTrainedTokenizerBase
 from .trainer_callback import (
     CallbackHandler,
     DefaultFlowCallback,
@@ -174,6 +174,7 @@ from .utils import (
     is_accelerate_available,
     is_datasets_available,
     is_in_notebook,
+    is_ipython_available,
     is_peft_available,
     is_sagemaker_dp_enabled,
     is_sagemaker_mp_enabled,
@@ -191,7 +192,7 @@ from .utils.quantization_config import QuantizationMethod
 DEFAULT_CALLBACKS = [DefaultFlowCallback]
 DEFAULT_PROGRESS_CALLBACK = ProgressCallback
 
-if is_in_notebook():
+if is_in_notebook() and is_ipython_available():
     from .utils.notebook import NotebookProgressCallback
 
     DEFAULT_PROGRESS_CALLBACK = NotebookProgressCallback
@@ -1159,7 +1160,8 @@ class Trainer:
             )
             if lengths is None:
                 model_input_name = model_input_name if model_input_name is not None else "input_ids"
-                if not isinstance(train_dataset[0], (dict, BatchEncoding)) or model_input_name not in train_dataset[0]:
+                first_feature = train_dataset[0]
+                if not isinstance(first_feature, Mapping) or model_input_name not in first_feature:
                     raise ValueError(
                         "Can only automatically infer lengths for datasets whose items are dictionaries with an "
                         f"'{model_input_name}' key."
@@ -1738,6 +1740,10 @@ class Trainer:
             self._evaluate(trial, ignore_keys_for_eval, skip_scheduler=True)
 
         for epoch in range(epochs_trained, num_train_epochs):
+            # When resuming from a checkpoint of a finished run, there may be no step left to train
+            if self.state.global_step >= max_steps:
+                break
+
             self.control = self.callback_handler.on_epoch_begin(self.args, self.state, self.control)
             self._run_epoch(
                 model=model,

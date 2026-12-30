@@ -28,6 +28,7 @@ import torch
 from torch import nn
 
 from transformers import (
+    BatchFeature,
     GPT2Config,
     GPT2LMHeadModel,
     Trainer,
@@ -915,6 +916,16 @@ class TrainerSamplerTest(unittest.TestCase):
         # formula used per_device directly and returned 8, dropping the n_gpu factor.
         sampler = Trainer._get_train_sampler(build(per_device_train_batch_size=4, n_gpu=4, world_size=1))
         self.assertEqual(sampler.effective_batch_size, 32)
+
+    def test_batch_rebalance_with_batch_feature(self):
+        lengths = [2, 5, 3, 4]
+        dataset = [BatchFeature({"input_ids": [1] * n}) for n in lengths]
+        args = TrainingArguments(train_sampling_strategy="batch_rebalance", report_to="none")
+        trainer = Trainer(model=RegressionModel(), args=args, train_dataset=dataset)
+
+        self.assertEqual(trainer._get_train_sampler().lengths, lengths)
+        with self.assertRaisesRegex(ValueError, "input_ids"):
+            trainer._get_train_sampler([BatchFeature({"other": [1]})])
 
     def test_batch_rebalance_order_follows_seed(self):
         dataset = [{"input_ids": [0] * (5 + i % 7)} for i in range(64)]
