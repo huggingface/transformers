@@ -41,6 +41,7 @@ from transformers.testing_utils import (
 
 from ..._helpers import floats_tensor
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -126,7 +127,7 @@ class Cosmos3OmniVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Cosmos3OmniModelTest(VLMModelTest, unittest.TestCase):
+class Cosmos3OmniModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Cosmos3OmniVisionText2TextModelTester
 
     @pytest.mark.xfail(reason="This architecture seems to not compute gradients for some layer.")

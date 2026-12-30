@@ -15,12 +15,13 @@ import importlib
 import inspect
 import os
 from collections.abc import Callable
-from functools import partial
+from functools import lru_cache, partial
 from typing import TypedDict
 
 import torch
 import torch.nn.functional as F
 
+from .configuration_utils import PreTrainedConfig
 from .utils import (
     is_flash_attn_2_available,
     is_flash_attn_3_available,
@@ -33,7 +34,8 @@ from .utils import (
     is_torch_xpu_available,
     logging,
 )
-from .utils.import_utils import _package_distribution_mapping, is_tracing
+from .utils.generic import is_flash_attention_requested
+from .utils.import_utils import _make_compile_constant, _package_distribution_mapping, is_tracing
 
 
 logger = logging.get_logger(__name__)
@@ -58,6 +60,60 @@ def is_flash_attn_available(kernels_fallback_ok=False):
         or is_torch_npu_available()
         or is_torch_xpu_available()
     )
+
+
+@lru_cache
+@_make_compile_constant
+def flash_supports_head_dims(attn_implementation: str, head_dim: int, v_head_dim: int) -> bool:
+    """Returns True if the flash version takes these query and value head dims on the current hardware, mirroring the
+    head dim checks of its kernels in half precision."""
+    same_head_dims = head_dim == v_head_dim
+    major = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
+    # FA3 and FA4 need multiples of 8, FA2 pads to them
+    multiple_of_8 = head_dim % 8 == 0 and v_head_dim % 8 == 0
+
+    if is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=3):
+        if same_head_dims:
+            return multiple_of_8 and head_dim <= 256
+        is_deepseek_shape = 128 < head_dim <= 192 and 96 < v_head_dim <= 128
+        is_latent_shape = head_dim <= 64 and v_head_dim <= 512
+        return multiple_of_8 and major == 9 and (is_deepseek_shape or is_latent_shape)
+
+    if is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=4):
+        if major == 9:
+            return multiple_of_8 and head_dim <= 256 and v_head_dim <= 256
+        if major in (10, 11):
+            is_standard_shape = head_dim <= 128 and v_head_dim <= 128
+            is_dedicated_shape = (head_dim, v_head_dim) in ((192, 128), (256, 256))
+            return multiple_of_8 and (is_standard_shape or is_dedicated_shape)
+
+    # FA2, and FA4 on the GPUs it does not check
+    return same_head_dims and head_dim <= 256
+
+
+def find_head_dims_unsupported_by_flash(attn_implementation: str, config: PreTrainedConfig) -> set[tuple[int, int]]:
+    """Returns the (query, value) head dims of the layers of the given config that the flash implementation cannot run.
+    Like `flash_attention_forward`, the value head dim may be padded up to the query one if the kernel does not take it.
+    """
+    unsupported_head_dims = set()
+    for layer_config in config.per_layer_config if config.is_heterogeneous else [config]:
+        hidden_size = getattr(layer_config, "hidden_size", None)
+        num_attention_heads = getattr(layer_config, "num_attention_heads", None)
+        # MLA layers fall back to their expanded latents when they cannot attend to the latents
+        if getattr(layer_config, "kv_lora_rank", None) is not None:
+            head_dim = layer_config.qk_nope_head_dim + layer_config.qk_rope_head_dim
+        elif getattr(layer_config, "head_dim", None) is not None:
+            head_dim = layer_config.head_dim
+        elif isinstance(hidden_size, int) and isinstance(num_attention_heads, int):
+            head_dim = hidden_size // num_attention_heads
+        else:  # no head dim to check, e.g. on a convolutional config
+            continue
+        v_head_dim = getattr(layer_config, "v_head_dim", None) or head_dim
+        runs_as_is = flash_supports_head_dims(attn_implementation, head_dim, v_head_dim)
+        runs_padded = head_dim > v_head_dim and flash_supports_head_dims(attn_implementation, head_dim, head_dim)
+        if not (runs_as_is or runs_padded):
+            unsupported_head_dims.add((head_dim, v_head_dim))
+    return unsupported_head_dims
 
 
 # Mapping from flash attention implementations to their kernel fallback repositories.

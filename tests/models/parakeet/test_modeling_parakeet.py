@@ -24,6 +24,7 @@ from transformers.testing_utils import cleanup, require_torch, require_torchaudi
 from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_datasets_available():
@@ -408,7 +409,7 @@ class ParakeetForCTCModelTester:
 
 
 @require_torch
-class ParakeetForCTCModelTest(ModelTesterMixin, unittest.TestCase):
+class ParakeetForCTCModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (ParakeetForCTC,) if is_torch_available() else ()
     all_generative_model_classes = ()  # ParakeetForCTC has a custom genereate method
     pipeline_model_mapping = (
@@ -621,7 +622,7 @@ class ParakeetForTDTModelTester:
 
 
 @require_torch
-class ParakeetForTDTModelTest(ModelTesterMixin, unittest.TestCase):
+class ParakeetForTDTModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (ParakeetForTDT,) if is_torch_available() else ()
     pipeline_model_mapping = (
         {

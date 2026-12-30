@@ -23,7 +23,7 @@ from ... import initialization as init
 from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...image_utils import IMAGENET_STANDARD_MEAN, IMAGENET_STANDARD_STD, PILImageResampling
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPooling, MultimodalBaseModelOutputWithPast
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack, VideosKwargs
@@ -362,7 +362,7 @@ class Ovis2_5VisionAttention(VideoLlama3VisionAttention):
     pass
 
 
-class Ovis2_5VisionEncoderLayer(VideoLlama3VisionEncoderLayer, GradientCheckpointingLayer):
+class Ovis2_5VisionEncoderLayer(VideoLlama3VisionEncoderLayer, ActivationCheckpointingLayer):
     pass
 
 
@@ -610,6 +610,7 @@ class Ovis2_5Model(PerceptionLMModel):
                 boundary_mask = (inputs_embeds == boundary_embedding).all(dim=-1)
             else:
                 boundary_mask = input_ids == boundary_token_id
+            boundary_mask = boundary_mask.to(inputs_embeds.device)
             num_boundary_tokens = boundary_mask.sum()
             torch_compilable_check(
                 num_boundary_tokens == num_visual_inputs,

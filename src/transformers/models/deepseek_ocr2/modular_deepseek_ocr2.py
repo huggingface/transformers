@@ -58,7 +58,7 @@ from ..got_ocr2.image_processing_got_ocr2 import (
     get_optimal_tiled_canvas,
 )
 from ..got_ocr2.image_processing_pil_got_ocr2 import GotOcr2ImageProcessorPil
-from ..llama.modeling_llama import LlamaAttention, LlamaRotaryEmbedding
+from ..llama.modeling_llama import LlamaAttention, LlamaRMSNorm, LlamaRotaryEmbedding
 from ..llava_next.modeling_llava_next import (
     LlavaNextForConditionalGeneration,
     LlavaNextModel,
@@ -70,7 +70,6 @@ from ..qwen2.modeling_qwen2 import (
     Qwen2DecoderLayer,
     Qwen2MLP,
     Qwen2Model,
-    Qwen2RMSNorm,
     Qwen2RotaryEmbedding,
 )
 from ..sam.configuration_sam import SamVisionConfig
@@ -781,7 +780,7 @@ class DeepseekOcr2VisionMLP(Qwen2MLP):
     pass
 
 
-class DeepseekOcr2VisionRMSNorm(Qwen2RMSNorm):
+class DeepseekOcr2VisionRMSNorm(LlamaRMSNorm):
     pass
 
 

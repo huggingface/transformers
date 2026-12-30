@@ -234,6 +234,12 @@ class MPNetModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin)
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_mpnet_for_question_answering(*config_and_inputs)
 
+    @unittest.skip(
+        reason="MPNet always adds the relative position bias as a float attention mask, so SDPA can't dispatch to the flash-attention backend."
+    )
+    def test_sdpa_can_dispatch_on_flash(self):
+        pass
+
 
 @require_torch
 class MPNetModelIntegrationTest(unittest.TestCase):

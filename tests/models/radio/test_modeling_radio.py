@@ -24,6 +24,7 @@ from transformers.utils import is_torch_available
 from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -185,7 +186,7 @@ class RadioModelTester:
 
 
 @require_torch
-class RadioModelTest(ModelTesterMixin, unittest.TestCase):
+class RadioModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as RadioModel
     does not use input_ids, inputs_embeds, or attention_mask.
@@ -280,13 +281,6 @@ class RadioModelTest(ModelTesterMixin, unittest.TestCase):
         "checkpoints; the image-only RadioModel has no matching key, so the reverse-mapping check does not apply."
     )
     def test_reverse_loading_mapping(self):
-        pass
-
-    @unittest.skip(
-        reason="RadioModel has no classification head, so the test body is a no-op; its `_config_zero_init` helper "
-        "also sets the `_std`-suffixed `norm_std` config field to a scalar, which the strict RadioConfig rejects."
-    )
-    def test_can_load_ignoring_mismatched_shapes(self):
         pass
 
     @slow

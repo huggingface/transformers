@@ -139,7 +139,7 @@ class Sam3VisionModelTester:
 
 
 @require_torch
-class Sam3VisionModelTest(ModelTesterMixin, unittest.TestCase):
+class Sam3VisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Tests for SAM3 Vision Model (ViT backbone + FPN neck).
     """

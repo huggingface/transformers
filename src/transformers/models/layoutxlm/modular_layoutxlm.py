@@ -70,7 +70,8 @@ class LayoutXLMConfig(LayoutLMv2Config):
     >>> configuration = model.config
     ```"""
 
-    pass
+    # LayoutXLM has no model of its own, so the LayoutLMv2 training option does not apply
+    train_relative_position_bias = AttributeError()
 
 
 __all__ = ["LayoutXLMConfig"]

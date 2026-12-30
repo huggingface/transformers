@@ -43,6 +43,7 @@ from .integrations.deepspeed import is_deepspeed_zero3_enabled
 from .utils import (
     is_sagemaker_mp_enabled,
     is_torch_available,
+    is_torch_distributed_available,
     is_torch_xla_available,
     is_training_run_on_sagemaker,
     logging,
@@ -57,6 +58,9 @@ if is_torch_xla_available():
 
 if is_torch_available():
     from torch.optim.lr_scheduler import LRScheduler
+
+if is_torch_distributed_available():
+    from torch.distributed.tensor.placement_types import _StridedShard
 
 
 logger = logging.get_logger(__name__)
@@ -234,51 +238,6 @@ def nested_gather(tensors, parallel_mode, name=None):
     return tensors
 
 
-def is_attention_mask_causal(attention_mask):
-    """
-    Check if an attention mask is causal (compatible with causal attention).
-
-    Context parallelism only supports causal attention patterns. This function
-    checks if the provided attention mask is compatible.
-
-    Args:
-        attention_mask (`torch.Tensor`): The attention mask to check.
-
-    Returns:
-        `bool`: True if the mask is causal or compatible with causal attention.
-    """
-    if attention_mask is None:
-        return True  # No mask is considered causal (model uses default causal masking)
-
-    # Handle different mask dimensions
-    if attention_mask.dim() == 2:
-        # (batch_size, seq_len) - standard padding mask, compatible with causal attention
-        return True
-    elif attention_mask.dim() in [3, 4]:
-        # (batch_size, seq_len, seq_len) or (batch_size, num_heads, seq_len, seq_len)
-        # Check if it's lower triangular (causal)
-        seq_len = attention_mask.shape[-1]
-        if seq_len <= 1:
-            return True  # Single token or empty is always causal
-
-        # Take first batch and head (if 4D) for checking pattern
-        if attention_mask.dim() == 4:
-            mask = attention_mask[0, 0]  # First batch, first head
-        else:
-            mask = attention_mask[0]  # First batch
-
-        # Check if upper triangular part is masked (should be 0 or very negative for causal)
-        upper_triangular = torch.triu(mask, diagonal=1)
-
-        # For causal masks, upper triangular should be 0 or very negative (like -inf)
-        # Use a reasonable threshold to handle float precision issues
-        is_causal = torch.all(upper_triangular <= 1e-6) or torch.all(upper_triangular < -1e4)
-        return is_causal.item() if isinstance(is_causal, torch.Tensor) else is_causal
-
-    # For unknown dimensions, be conservative and reject
-    return False
-
-
 def distributed_broadcast_scalars(
     scalars: list[int | float],
     num_total_examples: int | None = None,
@@ -435,6 +394,8 @@ def nested_truncate(tensors, limit):
 class LabelSmoother:
     """
     Adds label-smoothing on a pre-computed output from a Transformers model.
+    Supports both single-label (multi-class) and multi-label classification.
+    For multi-label targets, applies mass-preserving label smoothing.
 
     Args:
         epsilon (`float`, *optional*, defaults to 0.1):
@@ -451,6 +412,27 @@ class LabelSmoother:
         if shift_labels:
             logits = logits[..., :-1, :].contiguous()
             labels = labels[..., 1:].contiguous()
+
+        if labels.dim() == logits.dim() and labels.shape[-1] == logits.shape[-1]:
+            labels_float = labels.to(dtype=logits.dtype)
+            valid_mask = labels.ne(self.ignore_index)
+            clean_labels = torch.where(valid_mask, labels_float, torch.zeros_like(labels_float))
+
+            active_mass = clean_labels.sum(dim=-1, keepdim=True)
+            num_classes = valid_mask.sum(dim=-1, keepdim=True).clamp(min=1)
+            smoothed_labels = clean_labels * (1.0 - self.epsilon) + (self.epsilon * active_mass) / num_classes
+
+            logits_clean = torch.where(valid_mask, logits, torch.zeros_like(logits))
+            loss = nn.functional.binary_cross_entropy_with_logits(logits_clean, smoothed_labels, reduction="none")
+
+            if num_items_in_batch is None:
+                denominator = valid_mask.sum().clamp(min=1)
+            elif torch.is_tensor(num_items_in_batch):
+                denominator = num_items_in_batch.to(loss.device)
+            else:
+                denominator = num_items_in_batch
+            # sum in fp32: with fp16 logits the sum over all labels overflows to inf
+            return loss.masked_fill(~valid_mask, 0.0).sum(dtype=torch.float32) / denominator
 
         log_probs = -nn.functional.log_softmax(logits, dim=-1)
         if labels.dim() == log_probs.dim() - 1:
@@ -1404,7 +1386,7 @@ if is_sagemaker_mp_enabled():
     def smp_forward_backward(model, inputs, gradient_accumulation_steps=1):
         outputs = model(**inputs)
         loss = outputs["loss"] if isinstance(outputs, dict) else outputs[0]
-        loss /= gradient_accumulation_steps
+        loss = loss / gradient_accumulation_steps
         model.backward(loss)
         return loss
 
@@ -1651,5 +1633,8 @@ def safe_globals():
     # numpy >1.25 defines numpy.dtypes.UInt32DType, but below works for
     # all versions of numpy
     allowlist += [type(np.dtype(np.uint32))]
+    # Optimizer moments of a 2-D-sharded model carry `_StridedShard` placements.
+    if is_torch_distributed_available():
+        allowlist += [_StridedShard]
 
     return torch.serialization.safe_globals(allowlist)

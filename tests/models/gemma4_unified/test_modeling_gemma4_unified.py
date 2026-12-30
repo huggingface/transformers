@@ -224,7 +224,7 @@ class Gemma4UnifiedAudio2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Gemma4UnifiedAudio2TextModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class Gemma4UnifiedAudio2TextModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = Gemma4UnifiedAudio2TextModelTester
 
     all_model_classes = (Gemma4UnifiedModel, Gemma4UnifiedForConditionalGeneration) if is_torch_available() else ()
@@ -379,7 +379,7 @@ class Gemma4UnifiedVision2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Gemma4UnifiedVision2TextModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class Gemma4UnifiedVision2TextModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = Gemma4UnifiedVision2TextModelTester
 
     all_model_classes = (Gemma4UnifiedModel, Gemma4UnifiedForConditionalGeneration) if is_torch_available() else ()

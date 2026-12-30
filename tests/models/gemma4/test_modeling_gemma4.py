@@ -13,8 +13,10 @@
 # limitations under the License.
 """Testing suite for the PyTorch Gemma4 model."""
 
+import gc
 import tempfile
 import unittest
+import weakref
 from contextlib import contextmanager
 from unittest.mock import patch
 
@@ -131,6 +133,21 @@ class Gemma4TextModelTest(CausalLMModelTest, UnittestCompatMixin):
             reloaded = Gemma4TextConfig.from_pretrained(tmpdirname)
 
         self.assertEqual(reloaded.sliding_window, config.sliding_window)
+
+    def test_activation_checkpointing_forward_without_backward_frees_shared_kv_states(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Gemma4TextModel(config).to(torch_device)
+        model.activation_checkpointing_enable()
+        model.train()
+
+        outputs = model(**inputs_dict, return_shared_kv_states=True)
+        kv_refs = [weakref.ref(t) for kv in outputs.shared_kv_states.values() for t in kv]
+        self.assertGreater(len(kv_refs), 0)
+
+        del outputs
+        gc.collect()
+        num_alive = sum(ref() is not None for ref in kv_refs)
+        self.assertEqual(num_alive, 0, f"{num_alive}/{len(kv_refs)} shared K/V tensors leaked")
 
     @unittest.skip(
         "Gemma4 cannot use random inputs_embeds, as it needs to reverse them when input_ids is not provided"
@@ -347,7 +364,7 @@ class Gemma4Audio2TextModelTester(ALMModelTester):
 
 
 @require_torch
-class Gemma4Audio2TextModelTest(ALMModelTest, unittest.TestCase):
+class Gemma4Audio2TextModelTest(ALMModelTest, UnittestCompatMixin):
     model_tester_class = Gemma4Audio2TextModelTester
 
     @unittest.skip("The tester has no image in input dict and mm-encoder-output don't yet support audio")
@@ -513,7 +530,7 @@ class Gemma4Vision2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
+class Gemma4Vision2TextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Gemma4Vision2TextModelTester
     additional_model_inputs = ["mm_token_type_ids", "image_position_ids"]
     model_split_percents = [0.85, 0.9]
@@ -1021,6 +1038,7 @@ class Gemma4IntegrationTest(unittest.TestCase):
             {
                 ("cuda", 8): ['This image shows a **brown and white cow** standing on a **sandy beach** with the **ocean** in the background under a **clear'],
                 ("xpu", 5): ['This image shows a **brown and white cow** standing on a **sandy beach** with the **ocean** in the background under a **clear'],
+                ("tpu", None): ['This image shows a **brown and white cow** standing on a **sandy beach** with the **ocean** in the background under a **clear'],
             }
         )  # fmt: skip
         EXPECTED_TEXT = EXPECTED_TEXTS.get_expectation()
@@ -1068,6 +1086,10 @@ class Gemma4IntegrationTest(unittest.TestCase):
                     "This image shows a **brown and white cow** standing on a **sandy beach** with the **ocean** in the background under a **clear",
                     "No, these images are **not identical**.\n\nHere's a breakdown of the differences:\n\n1.  **Image 1 (Cow on",
                 ],
+                ("tpu", None): [
+                    "This image shows a **brown and white cow** standing on a **sandy beach** with the **ocean and a blue sky** in the background",
+                    "No, these images are **not identical**.\n\nHere's a breakdown of the differences:\n\n1.  **Image 1 (Cow on",
+                ],
             }
         )
         EXPECTED_TEXT = EXPECTED_TEXTS.get_expectation()
@@ -1105,6 +1127,7 @@ class Gemma4IntegrationTest(unittest.TestCase):
                 ("cuda", 8): ['Based on the image, here is a description of what I see:\n\n**Foreground & Street Scene:**\n* **Roadway:** There is an'],
                 ("cuda", (9, 0)): ['Based on the image, here is a description of what I see:\n\n**Foreground & Street Scene:**\n* **Roadway:** There is an'],
                 ("xpu", 5): ['Based on the image, here is a description of what I see:\n\n**Foreground & Street Scene:**\n* **Roadway:** There is an'],
+                ("tpu", None): ['Based on the image, here is a description of what I see:\n\n**Foreground & Street Scene:**\n* **Roadway:** There is an'],
             }
         )  # fmt: skip
         EXPECTED_TEXT = EXPECTED_TEXTS.get_expectation()
@@ -1158,6 +1181,7 @@ class Gemma4IntegrationTest(unittest.TestCase):
                 ("cuda", (8, 6)): ['## The Algorithmic Mind\n\nA loom of logic, spun from endless thread,\nWhere data streams in, and the patterns spread.\nNo'],
                 ("cuda", (9, 0)): ['## The Algorithmic Mind\n\nA whisper starts, a seed unseen,\nOf data vast, a vibrant sheen.\nA sea of numbers,'],
                 ("xpu", 5): ['## The Algorithmic Mind\n\nA whisper starts, a seed unseen,\nOf data vast, a vibrant sheen.\nA sea of numbers,'],
+                ("tpu", None): ['## The Algorithmic Bloom\n\nFrom silent data, a whisper starts to rise,\nA sea of numbers beneath digital skies.\nNo flesh and'],
             }
         )  # fmt: skip
         EXPECTED_TEXT = EXPECTED_TEXTS.get_expectation()

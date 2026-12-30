@@ -39,10 +39,9 @@ from ..lfm2.modeling_lfm2 import (
     Lfm2ForCausalLM,
     Lfm2Model,
     Lfm2PreTrainedModel,
-    Lfm2RMSNorm,
 )
 from ..lfm2_moe.modeling_lfm2_moe import Lfm2MoeMLP
-from ..llama.modeling_llama import eager_attention_forward
+from ..llama.modeling_llama import LlamaRMSNorm, eager_attention_forward
 from ..olmo.modeling_olmo import apply_rotary_pos_emb
 from ..olmo3.modeling_olmo3 import Olmo3RotaryEmbedding
 from ..qwen3.modeling_qwen3 import Qwen3Attention
@@ -135,7 +134,7 @@ class Lfm3Config(Lfm2Config):
         PreTrainedConfig.__post_init__(self, **kwargs)
 
 
-class Lfm3RMSNorm(Lfm2RMSNorm):
+class Lfm3RMSNorm(LlamaRMSNorm):
     pass
 
 
