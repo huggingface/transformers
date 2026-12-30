@@ -97,6 +97,17 @@ class TorchAoTestBase:
     model_name = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
     moe_model_name = "hf-internal-testing/tiny-random-MixtralForCausalLM"
     moe_expected_output = "What are we having for dinner?刷 he"
+    int4_expected_output = Expectations(
+        {
+            ("cuda", None): (
+                "What are we having for dinner?\n\nHost: \"We're having a"
+                if is_torchao_available("0.18.0")
+                else "What are we having for dinner?\nRed, white, and green beans,"
+            ),
+            ("xpu", None): "What are we having for dinner?\n\nJessica: (smiling)",
+            ("xpu", 5): "What are we having for dinner?\n\n[Scene 2]\n\n[",
+        }
+    )
     device = None  # must be set by subclass
 
     def tearDown(self):
@@ -125,16 +136,9 @@ class TorchAoTestBase:
         input_ids = tokenizer(self.input_text, return_tensors="pt").to(self.device)
 
         output = quantized_model.generate(**input_ids, max_new_tokens=10)
-        # fmt: off
-        EXPECTED_OUTPUT = Expectations(
-            {
-                ("cuda", None): "What are we having for dinner?\nRed, white, and green beans,",
-                ("xpu", None): "What are we having for dinner?\n\nJessica: (smiling)",
-                ("xpu", 5): "What are we having for dinner?\n\n[Scene 2]\n\n[",
-            }
+        self.assertEqual(
+            tokenizer.decode(output[0], skip_special_tokens=True), self.int4_expected_output.get_expectation()
         )
-        # fmt: on
-        self.assertEqual(tokenizer.decode(output[0], skip_special_tokens=True), EXPECTED_OUTPUT.get_expectation())
 
     def test_int8_dynamic_activation_int8_weight_quant(self):
         """
@@ -639,16 +643,9 @@ class TorchAoAcceleratorTest(TorchAoTestBase, unittest.TestCase):
         input_ids = tokenizer(self.input_text, return_tensors="pt").to(self.device)
 
         output = quantized_model.generate(**input_ids, max_new_tokens=10)
-        # fmt: off
-        EXPECTED_OUTPUT = Expectations(
-            {
-                ("cuda", None): "What are we having for dinner?\nRed, white, and green beans,",
-                ("xpu", None): "What are we having for dinner?\n\nJessica: (smiling)",
-                ("xpu", 5): "What are we having for dinner?\n\n[Scene 2]\n\n[",
-            }
+        self.assertEqual(
+            tokenizer.decode(output[0], skip_special_tokens=True), self.int4_expected_output.get_expectation()
         )
-        # fmt: on
-        self.assertEqual(tokenizer.decode(output[0], skip_special_tokens=True), EXPECTED_OUTPUT.get_expectation())
 
     @require_torch_multi_accelerator
     def test_int4wo_quant_multi_accelerator(self):
@@ -674,14 +671,9 @@ class TorchAoAcceleratorTest(TorchAoTestBase, unittest.TestCase):
         input_ids = tokenizer(self.input_text, return_tensors="pt").to(self.device)
 
         output = quantized_model.generate(**input_ids, max_new_tokens=10)
-        EXPECTED_OUTPUT = Expectations(
-            {
-                ("cuda", None): "What are we having for dinner?\nRed, white, and green beans,",
-                ("xpu", None): "What are we having for dinner?\n\nJessica: (smiling)",
-                ("xpu", 5): "What are we having for dinner?\n\n[Scene 2]\n\n[",
-            }
+        self.assertEqual(
+            tokenizer.decode(output[0], skip_special_tokens=True), self.int4_expected_output.get_expectation()
         )
-        self.assertEqual(tokenizer.decode(output[0], skip_special_tokens=True), EXPECTED_OUTPUT.get_expectation())
 
 
 @slow
@@ -702,7 +694,7 @@ class TorchAoSerializationTest(unittest.TestCase):
             ("Int8DynamicActivationInt8WeightConfig", Int8DynamicActivationInt8WeightConfig(version=2), ALL_DEVICES_COMMON),
             ("Float8DynamicActivationFloat8WeightConfig", Float8DynamicActivationFloat8WeightConfig(), Expectations({("cuda", None): COMMON_OUTPUT, ("xpu", None): "What are we having for dinner?\n\nJess: (smiling) I", ("xpu", 5): COMMON_OUTPUT})),
             ("Float8WeightOnlyConfig", Float8WeightOnlyConfig(), Expectations({("cuda", None): COMMON_OUTPUT, ("xpu", None): COMMON_OUTPUT})),
-            ("Int4WeightOnlyConfig", Int4WeightOnlyConfig(int4_packing_format="plain_int32" if torch_device == "xpu" else "tile_packed_to_4d"), Expectations({("cuda", None): "What are we having for dinner?\nRed, white, and green beans,", ("xpu", None): COMMON_OUTPUT, ("xpu", 5): "What are we having for dinner?\n\n[Scene 2]\n\n["})),
+            ("Int4WeightOnlyConfig", Int4WeightOnlyConfig(int4_packing_format="plain_int32" if torch_device == "xpu" else "tile_packed_to_4d"), TorchAoTestBase.int4_expected_output),
             ("Int8DynamicActivationIntxWeightConfig", Int8DynamicActivationIntxWeightConfig(), Expectations({("cpu", None): COMMON_OUTPUT, ("cuda", 9): COMMON_OUTPUT, ("cuda", 8): "What are we having for dinner?\n\nJEN: (smiling) I", ("xpu", None): COMMON_OUTPUT})),
             ("IntxWeightOnlyConfig", IntxWeightOnlyConfig(), ALL_DEVICES_COMMON),
             ("NVFP4DynamicActivationNVFP4WeightConfig", NVFP4DynamicActivationNVFP4WeightConfig(), Expectations({("cuda", None): "What are we having for dinner?\n\n10. Avoid using \"I"})),
