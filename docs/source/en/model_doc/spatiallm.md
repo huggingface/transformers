@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was published in HF papers on 2025-06-09 and contributed to Hugging Face Transformers on 2026-12-23.*
+*This model was published in HF papers on 2025-06-09 and contributed to Hugging Face Transformers on 2026-12-30.*
 
 # SpatialLM
 
@@ -37,12 +37,11 @@ The original SpatialLM1.1 checkpoints, [SpatialLM1.1-Qwen-0.5B](https://huggingf
 - The point cloud must be in meters, with the `z` axis pointing up and the walls roughly aligned with the `x` and `y` axes. The model supports scenes of up to 32 meters.
 - The original implementation removes the noise of the scan before using the model, for example with `voxel_down_sample(0.025)` and `remove_statistical_outlier(15, std_ratio=2.0)` from Open3D. This step is not part of [`SpatialLMProcessor`].
 - The prompt must contain the definition of the elements that the model writes, as in the example below. Replace the task by `Detect walls, doors, windows.` or `Detect boxes.` to detect fewer elements, or replace `boxes` by categories such as `bed, chair`.
-- [`AutoProcessor`] can't be used with the original checkpoints, because they don't have the configuration of a processor. Create a [`SpatialLMProcessor`] as in the example below. Once it is saved with [`~ProcessorMixin.save_pretrained`], [`AutoProcessor`] can load it.
-- The chat template of the checkpoints only supports messages whose content is a string.
-- The number of tokens of a point cloud depends on its size. [`SpatialLMProcessor`] repeats the `<|point_pad|>` token as many times as needed. Each prompt can only have one point cloud, but the prompts of a batch can have different ones.
+- The original checkpoints don't have the configuration of a processor, so [`AutoProcessor`] can't load it. Pass the feature extractor to [`SpatialLMProcessor`] as in the example below. Once the processor is saved with [`~ProcessorMixin.save_pretrained`], [`AutoProcessor`] can load it.
+- [`SpatialLMProcessor`] repeats the `<|point_pad|>` token as many times as the point cloud needs. Each prompt can only have one point cloud, but the prompts of a batch can have different ones. To generate from a batch, load the processor with `padding_side="left"`.
 - For training, set the labels of the `<|point_pad|>` and padding tokens to `-100`, so that the loss ignores them.
-- The encoder is loaded in full precision, whatever the `dtype` of the language model. It does not support flash attention, which only takes half precision.
-- The Qwen checkpoint is used with the system message of the example below, and the Llama checkpoint without a system message. The chat template of the Llama checkpoint already adds the `<|begin_of_text|>` token. Tokenize with [`~ProcessorMixin.apply_chat_template`] as in the example, because tokenizing the formatted text separately adds it a second time.
+- Use the system message of the example below with the Qwen checkpoint, and no system message with the Llama checkpoint.
+- The encoder is loaded in full precision, whatever the `dtype` of the language model.
 - During training, the space-filling curves that order the points are shuffled in each stage of the encoder. The original implementation also shuffles them during inference, which makes its outputs random even with greedy decoding.
 
 ## Usage example
@@ -50,20 +49,11 @@ The original SpatialLM1.1 checkpoints, [SpatialLM1.1-Qwen-0.5B](https://huggingf
 ```python
 import numpy as np
 from huggingface_hub import hf_hub_download
-from transformers import (
-    AutoModelForMultimodalLM,
-    AutoTokenizer,
-    SpatialLMFeatureExtractor,
-    SpatialLMProcessor,
-)
+from transformers import AutoModelForMultimodalLM, SpatialLMFeatureExtractor, SpatialLMProcessor
 
 
 checkpoint = "manycore-research/SpatialLM1.1-Qwen-0.5B"
-# The checkpoint does not have the configuration of a processor
-processor = SpatialLMProcessor(
-    feature_extractor=SpatialLMFeatureExtractor(),
-    tokenizer=AutoTokenizer.from_pretrained(checkpoint, padding_side="left"),
-)
+processor = SpatialLMProcessor.from_pretrained(checkpoint, feature_extractor=SpatialLMFeatureExtractor())
 model = AutoModelForMultimodalLM.from_pretrained(checkpoint, device_map="auto")
 
 # Array of shape `(num_points, 6)`: `xyz` position in meters, and `rgb` color between 0 and 255
@@ -182,4 +172,3 @@ print(layout)
 
 [[autodoc]] SpatialLMForConditionalGeneration
     - forward
-    - get_point_features

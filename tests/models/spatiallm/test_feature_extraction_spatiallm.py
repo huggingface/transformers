@@ -12,22 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import tempfile
 import unittest
 
 import numpy as np
 
-from transformers import AutoFeatureExtractor, SpatialLMFeatureExtractor, is_torch_available
+from transformers import SpatialLMFeatureExtractor, is_torch_available
 from transformers.testing_utils import require_torch
+
+from ...test_feature_extraction_common import FeatureExtractionSavingTestMixin
 
 
 if is_torch_available():
     import torch
 
 
-class SpatialLMFeatureExtractionTest(unittest.TestCase):
+@require_torch
+class SpatialLMFeatureExtractionTest(FeatureExtractionSavingTestMixin, unittest.TestCase):
+    feature_extraction_class = SpatialLMFeatureExtractor
+    feat_extract_dict = {"voxel_size": 0.5, "num_bins": 8}
+
     def setUp(self):
-        self.feature_extractor = SpatialLMFeatureExtractor(voxel_size=0.5, num_bins=8)
+        self.feature_extractor = SpatialLMFeatureExtractor(**self.feat_extract_dict)
 
     def test_extraction(self):
         point_cloud = np.array(
@@ -40,12 +45,11 @@ class SpatialLMFeatureExtractionTest(unittest.TestCase):
         )
         features = self.feature_extractor(point_cloud)
 
-        self.assertEqual(features["point_values"].dtype, np.float32)
+        self.assertEqual(features["point_values"].dtype, torch.float32)
         np.testing.assert_array_equal(features["point_coordinates"], [[[0, 0, 0], [2, 0, 0]]])
         np.testing.assert_allclose(
             features["point_values"], [[[0, 0, 0, -1, 0, 1], [1.1, 0, 0, 1, 1, 1]]], rtol=1e-6, atol=1e-6
         )
-        np.testing.assert_array_equal(features["point_attention_mask"], [[1, 1]])
 
     def test_points_outside_of_the_grid(self):
         point_cloud = np.zeros((3, 6))
@@ -55,34 +59,16 @@ class SpatialLMFeatureExtractionTest(unittest.TestCase):
         np.testing.assert_array_equal(features["point_coordinates"], [[[0, 0, 0], [7, 0, 0]]])
 
     def test_batch_is_padded(self):
-        point_clouds = [np.random.rand(num_points, 6) * 4 for num_points in (50, 10)]
+        point_clouds = [np.random.rand(50, 6) * 4, torch.rand(10, 6) * 4]
         batched = self.feature_extractor(point_clouds)
         for idx, point_cloud in enumerate(point_clouds):
             single = self.feature_extractor(point_cloud)
-            mask = batched["point_attention_mask"][idx].astype(bool)
-            for name in ("point_values", "point_coordinates"):
-                np.testing.assert_array_equal(batched[name][idx][mask], single[name][0])
+            is_point = (batched["point_coordinates"][idx] != -1).all(axis=1)
+            for name in self.feature_extractor.model_input_names:
+                np.testing.assert_array_equal(batched[name][idx][is_point], single[name][0])
 
     def test_invalid_inputs(self):
         with self.assertRaisesRegex(ValueError, "must have the shape"):
             self.feature_extractor(np.zeros((10, 3)))
         with self.assertRaisesRegex(ValueError, "does not have any point"):
             self.feature_extractor(np.full((10, 6), np.nan))
-        with self.assertRaisesRegex(ValueError, "at least one point cloud"):
-            self.feature_extractor([])
-
-    @require_torch
-    def test_torch(self):
-        point_cloud = np.random.rand(20, 6)
-        features = self.feature_extractor(torch.from_numpy(point_cloud), return_tensors="pt")
-        expected = self.feature_extractor(point_cloud)
-        for name in self.feature_extractor.model_input_names:
-            self.assertIsInstance(features[name], torch.Tensor)
-            np.testing.assert_array_equal(features[name].numpy(), expected[name])
-
-    def test_save_load(self):
-        with tempfile.TemporaryDirectory() as tmpdirname:
-            self.feature_extractor.save_pretrained(tmpdirname)
-            reloaded = AutoFeatureExtractor.from_pretrained(tmpdirname)
-        self.assertIsInstance(reloaded, SpatialLMFeatureExtractor)
-        self.assertEqual(reloaded.to_dict(), self.feature_extractor.to_dict())

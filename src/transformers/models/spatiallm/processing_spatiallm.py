@@ -18,33 +18,24 @@ import re
 import numpy as np
 
 from ...feature_extraction_utils import BatchFeature
-from ...processing_utils import ProcessingKwargs, ProcessorMixin, Unpack
+from ...processing_utils import _UNMARKED, ProcessingKwargs, ProcessorMixin, Unpack
 from ...tokenization_utils_base import TextInput
 from ...utils import auto_docstring
 
 
-# Size, in meters or radians, that the `num_bins` values of the model cover for each kind of parameter
-POSITION_RANGE = (0.0, 32.0)
-LENGTH_RANGE = (0.0, 25.6)
-SCALE_RANGE = (0.0, 20.0)
-ANGLE_RANGE = (-6.2832, 6.2832)
+# Range of each kind of parameter, in meters or radians, that the model divides in `num_bins` values
+POSITION, LENGTH, SCALE, ANGLE = (0.0, 32.0), (0.0, 25.6), (0.0, 20.0), (-6.2832, 6.2832)
 
-POSITION = {"position_x": POSITION_RANGE, "position_y": POSITION_RANGE, "position_z": POSITION_RANGE}
 LAYOUT_PARAMETERS = {
-    "wall": {
-        **dict.fromkeys(("ax", "ay", "az", "bx", "by", "bz"), POSITION_RANGE),
-        "height": LENGTH_RANGE,
-        "thickness": LENGTH_RANGE,
-    },
-    "door": {"wall_id": None, **POSITION, "width": LENGTH_RANGE, "height": LENGTH_RANGE},
-    "window": {"wall_id": None, **POSITION, "width": LENGTH_RANGE, "height": LENGTH_RANGE},
+    "wall": {**dict.fromkeys(["ax", "ay", "az", "bx", "by", "bz"], POSITION), "height": LENGTH, "thickness": LENGTH},
+    "door": {**dict.fromkeys(["position_x", "position_y", "position_z"], POSITION), "width": LENGTH, "height": LENGTH},
     "bbox": {
-        "class": None,
-        **POSITION,
-        "angle_z": ANGLE_RANGE,
-        **dict.fromkeys(("scale_x", "scale_y", "scale_z"), SCALE_RANGE),
+        **dict.fromkeys(["position_x", "position_y", "position_z"], POSITION),
+        "angle_z": ANGLE,
+        **dict.fromkeys(["scale_x", "scale_y", "scale_z"], SCALE),
     },
 }
+LAYOUT_PARAMETERS["window"] = LAYOUT_PARAMETERS["door"]
 
 
 @auto_docstring
@@ -82,87 +73,69 @@ class SpatialLMProcessor(ProcessorMixin):
         r"""
         point_clouds (`np.ndarray`, `torch.Tensor`, `list[np.ndarray]` or `list[torch.Tensor]`, *optional*):
             Point cloud, or list of point clouds, of shape `(num_points, 6)`. The columns are the `xyz` position in
-            meters, and the `rgb` color between 0 and 255. Each of them replaces a `point_token`, which can only be once in
-            each text.
+            meters, and the `rgb` color between 0 and 255. Each of them replaces a `point_token`, which can only be
+            once in each text.
 
         Returns:
-            [`BatchFeature`]: The tokenized text, with the fields `input_ids` and `attention_mask`, and the prepared point
-            clouds, with the fields `point_values`, `point_coordinates` and `point_attention_mask`.
+            [`BatchFeature`]: The tokenized text, with the fields `input_ids` and `attention_mask`, and the prepared
+            point clouds, with the fields `point_values` and `point_coordinates`.
         """
         if text is None and point_clouds is None:
             raise ValueError("You need to specify at least one of `text` and `point_clouds`.")
 
         text_kwargs = self._merge_kwargs(tokenizer_init_kwargs=self.tokenizer.init_kwargs, **kwargs)["text_kwargs"]
-        return_tensors = text_kwargs.pop("return_tensors", None)
-        return_offsets = text_kwargs.pop("return_text_replacement_offsets", False)
-        if text_kwargs.pop("return_mm_token_type_ids", False):
-            raise ValueError(
-                "`return_mm_token_type_ids` is not supported, as there is no token type for point clouds."
-            )
 
         num_point_tokens, point_inputs = [], {}
         if point_clouds is not None and len(point_clouds) > 0:
             point_inputs = self.feature_extractor(point_clouds)
-            for coordinates, mask in zip(point_inputs["point_coordinates"], point_inputs["point_attention_mask"]):
+            for coordinates in point_inputs["point_coordinates"]:
                 # The encoder outputs a hidden state per occupied voxel of its last, coarser, grid
-                voxels = np.unique(coordinates[mask.astype(bool)] // self.downsampling_ratio, axis=0)
-                num_point_tokens.append(len(voxels))
+                voxels = coordinates[coordinates[:, 0] >= 0] // self.downsampling_ratio
+                num_point_tokens.append(len(voxels.unique(dim=0)))
 
         text_inputs = {}
         if text is not None:
-            text = [text] if isinstance(text, str) else list(text)
-            num_placeholders = sum(sample.count(self.point_token) for sample in text)
-            if num_placeholders != len(num_point_tokens):
-                raise ValueError(
-                    f"The text has {num_placeholders} {self.point_token} tokens, but {len(num_point_tokens)} point clouds "
-                    "were passed. There must be one token per point cloud."
-                )
-            if any(sample.count(self.point_token) > 1 for sample in text):
-                raise ValueError("Each text can only have one point cloud.")
-            text, replacement_offsets = self._expand_point_tokens(text, num_point_tokens)
-            text_inputs = self.tokenizer(text, **text_kwargs)
+            text, replacement_offsets = self._expand_point_tokens(
+                [text] if isinstance(text, str) else text, num_point_tokens
+            )
+            text_inputs = super().__call__(text=text, **kwargs)
             self._check_special_mm_tokens(text, text_inputs, modalities=["point"])
-            if return_offsets:
+            if "text_replacement_offsets" in text_inputs:
                 text_inputs["text_replacement_offsets"] = replacement_offsets
 
         return BatchFeature(
             {**text_inputs, **point_inputs},
-            tensor_type=return_tensors,
+            tensor_type=text_kwargs.get("return_tensors"),
             skip_tensor_conversion=self.skip_tensor_conversion,
         )
 
     def _expand_point_tokens(self, text: list[str], num_point_tokens: list[int]) -> tuple[list[str], list[list[dict]]]:
-        """Repeat each point token, and return where they were and are, like `get_text_with_replacements`."""
-        counts = iter(num_point_tokens)
-        expanded_text, batch_offsets = [], []
-        for sample in text:
-            offsets, gained = [], 0
-            for match in re.finditer(re.escape(self.point_token), sample):
-                replacement = match.group() * next(counts)
-                new_start = match.start() + gained
-                gained += len(replacement) - len(match.group())
-                offsets.append(
-                    {
-                        "type": "point",
-                        "span": match.span(),
-                        "new_span": (new_start, new_start + len(replacement)),
-                        "text": match.group(),
-                        "replacement": replacement,
-                    }
-                )
-            for offset in reversed(offsets):
-                start, end = offset["span"]
-                sample = sample[:start] + offset["replacement"] + sample[end:]
-            expanded_text.append(sample)
-            batch_offsets.append(offsets)
-        return expanded_text, batch_offsets
+        """Repeat the point token of each text, and return its positions like `get_text_with_replacements`."""
+        parts = [re.split(_UNMARKED + re.escape(self.point_token), sample) for sample in text]
+        num_placeholders = [len(sample) - 1 for sample in parts]
+        if sum(num_placeholders) != len(num_point_tokens) or max(num_placeholders) > 1:
+            raise ValueError(
+                f"There must be one {self.point_token} token per point cloud, and at most one in each text. Got "
+                f"{len(num_point_tokens)} point clouds, and texts with {num_placeholders} tokens."
+            )
+
+        counts, expanded_text, offsets = iter(num_point_tokens), [], []
+        for before, *after in parts:
+            token = self.point_token if after else ""
+            replacement = token * next(counts) if after else ""
+            expanded_text.append(before + replacement + "".join(after))
+            span, new_span = [(len(before), len(before) + len(value)) for value in (token, replacement)]
+            offset = {"type": "point", "span": span, "new_span": new_span, "text": token, "replacement": replacement}
+            offsets.append([offset] if after else [])
+        return expanded_text, offsets
 
     def post_process_layout(
         self, text: str | list[str], origins: np.ndarray | list | None = None
     ) -> list[list[dict[str, str | float]]]:
         """
         Convert the generated text to walls, doors, windows and boxes in meters and radians. Lines that are not valid,
-        such as an incomplete last line, are skipped, as well as doors and windows whose wall was not written before them.
+        such as an incomplete last line, are skipped, as well as doors and windows whose wall was not written before
+        them.
 
         Args:
             text (`str` or `list[str]`):
@@ -172,45 +145,30 @@ class SpatialLMProcessor(ProcessorMixin):
                 coordinate system of the point clouds. By default, positions are relative to this corner.
 
         Returns:
-            `list[list[dict]]`: For each text, a list of elements. Each element has a `type`, an `id`, and the parameters
-            of the element.
+            `list[list[dict]]`: For each text, a list of elements. Each element has a `type`, an `id`, and the
+            parameters of the element.
         """
         text = [text] if isinstance(text, str) else text
-        origins = np.zeros((len(text), 3)) if origins is None else np.asarray(origins, dtype=float).reshape(-1, 3)
-        if len(origins) != len(text):
-            raise ValueError(f"Got {len(text)} texts but {len(origins)} origins.")
-
-        num_bins = self.feature_extractor.num_bins
+        origins = np.zeros((len(text), 3)) if origins is None else origins
         layouts = []
-        for sample, origin in zip(text, origins):
-            layout, wall_ids = [], set()
-            for match in re.finditer(
-                r"^(wall|door|window|bbox)_(\d+)=(\w+)\(([^()\n]*)\)\s*$", sample, flags=re.MULTILINE
-            ):
-                element_type, element_id, class_name, values = match.groups()
-                if class_name != element_type.capitalize():
-                    continue
+        for sample, origin in zip(text, origins, strict=True):
+            layout, walls = [], set()
+            # For example `door_0=Door(wall_1,40,80,120,50,100)`: the first parameter of a wall is not a name
+            pattern = r"^((wall|door|window|bbox)_\d+)=\w+\((?:([^\d,()][^,()]*),)?(\d+(?:, *\d+)*)\)\s*$"
+            for element_id, element_type, name, values in re.findall(pattern, sample, flags=re.MULTILINE):
                 parameters, values = LAYOUT_PARAMETERS[element_type], values.split(",")
-                if len(values) != len(parameters):
+                if len(values) != len(parameters) or (element_type in ("door", "window") and name not in walls):
                     continue
-
-                element = {"type": element_type, "id": f"{element_type}_{element_id}"}
-                for (name, value_range), value in zip(parameters.items(), values):
-                    if value_range is None:
-                        element[name] = value.strip()
-                    elif value.strip().isdecimal() and int(value) <= num_bins:
-                        low, high = value_range
-                        element[name] = int(value) / num_bins * (high - low) + low
-                        if value_range is POSITION_RANGE:
-                            element[name] += float(origin["xyz".index(name[-1])])
-                    else:
-                        break
+                element = {"type": element_type, "id": element_id}
+                if element_type == "wall":
+                    walls.add(element_id)
                 else:
-                    if element_type == "wall":
-                        wall_ids.add(element["id"])
-                    elif "wall_id" in element and element["wall_id"] not in wall_ids:
-                        continue
-                    layout.append(element)
+                    element["class" if element_type == "bbox" else "wall_id"] = name
+                for (parameter, (low, high)), value in zip(parameters.items(), values):
+                    element[parameter] = int(value) / self.feature_extractor.num_bins * (high - low) + low
+                    if parameters[parameter] is POSITION:
+                        element[parameter] += float(origin["xyz".index(parameter[-1])])
+                layout.append(element)
             layouts.append(layout)
         return layouts
 

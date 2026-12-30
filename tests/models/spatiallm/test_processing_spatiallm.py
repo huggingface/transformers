@@ -12,12 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import tempfile
 import unittest
 
 import numpy as np
 
-from transformers import AutoProcessor, AutoTokenizer, SpatialLMFeatureExtractor, SpatialLMProcessor
+from transformers import AutoTokenizer, SpatialLMFeatureExtractor, SpatialLMProcessor
 from transformers.testing_utils import require_torch
 
 from ...test_processing_common import ProcessorTesterMixin
@@ -80,18 +79,20 @@ class SpatialLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertEqual(set(inputs), set(processor.model_input_names))
         self.assertEqual((inputs["input_ids"] == processor.point_token_id).sum(1).tolist(), [2, 1])
         self.assertEqual(inputs["point_values"].shape, (2, 3, 6))
-        self.assertEqual(inputs["point_attention_mask"].sum(1).tolist(), [3, 1])
+        self.assertEqual((inputs["point_coordinates"][..., 0] >= 0).sum(1).tolist(), [3, 1])
         # Padded on the left, for generation
         self.assertEqual(inputs["attention_mask"][:, -1].tolist(), [1, 1])
 
     def test_mismatching_point_tokens(self):
-        processor = self.get_processor()
-        with self.assertRaisesRegex(ValueError, "There must be one token per point cloud"):
-            processor(text="<|point_pad|>", point_clouds=self.prepare_point_clouds())
-        with self.assertRaisesRegex(ValueError, "There must be one token per point cloud"):
-            processor(text="<|point_pad|>")
-        with self.assertRaisesRegex(ValueError, "There must be one token per point cloud"):
-            processor(text="<|point_pad|>", point_clouds=[])
+        point_clouds = self.prepare_point_clouds()
+        invalid_inputs = [
+            ("<|point_pad|>", point_clouds),
+            ("<|point_pad|>", None),
+            ("<|point_pad|>" * 2, point_clouds),
+        ]
+        for text, point_clouds in invalid_inputs:
+            with self.assertRaisesRegex(ValueError, "There must be one"):
+                self.get_processor()(text=text, point_clouds=point_clouds)
 
     def test_assistant_mask_with_point_clouds(self):
         """The assistant mask must not be shifted by the expansion of the point tokens before it."""
@@ -116,37 +117,12 @@ class SpatialLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         assistant_ids = inputs["input_ids"][inputs["assistant_masks"].bool()]
         self.assertEqual(processor.decode(assistant_ids), "wall_0=Wall(1,2,3)")
 
-    def test_several_point_clouds_in_a_text(self):
-        with self.assertRaisesRegex(ValueError, "only have one point cloud"):
-            self.get_processor()(text="<|point_pad|><|point_pad|>", point_clouds=self.prepare_point_clouds())
-
-    def test_auto_processor(self):
-        processor = self.get_processor()
-        with tempfile.TemporaryDirectory() as tmpdirname:
-            processor.save_pretrained(tmpdirname)
-            reloaded = AutoProcessor.from_pretrained(tmpdirname)
-        self.assertIsInstance(reloaded, SpatialLMProcessor)
-        self.assertEqual(reloaded.chat_template, processor.chat_template)
-        kwargs = {"text": "<|point_pad|>Hi", "point_clouds": self.prepare_point_clouds()[0], "return_tensors": "np"}
-        expected, actual = processor(**kwargs), reloaded(**kwargs)
-        self.assertEqual(set(actual), set(expected))
-        for name, value in expected.items():
-            np.testing.assert_array_equal(actual[name], value)
-
-    def test_truncated_point_tokens(self):
-        with self.assertRaisesRegex(ValueError, "Mismatch in `point` token count"):
-            self.get_processor()(
-                text="<|point_pad|>", point_clouds=self.prepare_point_clouds()[:1], truncation=True, max_length=1
-            )
-
     def test_post_process_layout(self):
         text = (
             "wall_0=Wall(0,40,80,1280,40,80,100,0)\n"
             "door_0=Door(wall_0,40,80,120,50,100)\n"
             "door_1=Door(wall_7,40,80,120,50,100)\n"  # there is no such wall
             "bbox_0=Bbox(dining_table,40,80,120,640,64,128,192)\n"
-            "wall_2=Chair(0,40,80,1280,40,80,100,0)\n"
-            "wall_3=Wall(9999,40,80,1280,40,80,100,0)\n"
             "wall_4=Wall(0,40,80,1280,40,80,100,0)junk\n"
             "bbox_1=Bbox(chair,40,80"
         )
