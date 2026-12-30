@@ -1546,7 +1546,7 @@ class Deimv2Decoder(Deimv2PreTrainedModel):
                 intermediate_predicted_corners += (pred_corners,)
 
         # Keep batch_size as first dimension
-        intermediate = torch.stack(intermediate)
+        intermediate = torch.stack(intermediate, dim=1)
         if self.class_embed is not None and self.bbox_embed is not None:
             intermediate_logits = torch.stack(intermediate_logits, dim=1)
             intermediate_predicted_corners = torch.stack(intermediate_predicted_corners, dim=1)
