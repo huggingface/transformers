@@ -27,7 +27,7 @@ from transformers import AutoModelForCausalLM, KernelConfig
 
 kernel_config = KernelConfig(
     kernel_mapping={
-        "RMSNorm": "kernels-community/liger-kernels:LigerRMSNorm",
+        "RMSNorm": ("kernels-community/liger-kernels:LigerRMSNorm", {"version": 4}),
     }
 )
 model = AutoModelForCausalLM.from_pretrained(

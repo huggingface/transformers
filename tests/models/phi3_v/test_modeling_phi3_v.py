@@ -32,6 +32,7 @@ from transformers.testing_utils import (
 from ..._helpers import floats_tensor
 from ...test_image_processing_common import load_test_image
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -58,7 +59,7 @@ class Phi3VVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Phi3VForConditionalGenerationModelTest(VLMModelTest, unittest.TestCase):
+class Phi3VForConditionalGenerationModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Phi3VVisionText2TextModelTester
     skip_test_image_features_output_shape = True
     # The vision tower's post_layernorm is not used

@@ -277,6 +277,7 @@ class AyaVisionIntegrationTest(unittest.TestCase):
                 # 4-bit
                 ("cuda", 7): [0.0274, 0.0870, 0.9585, 2.4492, 0.5122],
                 ("cuda", 8): [0.4219, 0.1578, 0.8120, 2.1465, 0.5576],
+                ("tpu", None): [0.4219, 0.1578, 0.8120, 2.1465, 0.5576],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), dtype=torch.float16)
@@ -318,6 +319,7 @@ class AyaVisionIntegrationTest(unittest.TestCase):
                 # 4-bit
                 ("cuda", 7): "Sure, here's a haiku for you:\n\nMorning dew sparkles,\nPetals unfold in sunlight,\n",
                 ("cuda", 8): "Whispers on the breeze,\nLeaves dance under moonlit sky,\nNature's quiet song.",
+                ("tpu", None): "Whispers on the breeze,\nLeaves dance under moonlit sky,\nNature's quiet song.",
             }
         )  # fmt: skip
         expected_output = expected_outputs.get_expectation()
@@ -360,6 +362,7 @@ class AyaVisionIntegrationTest(unittest.TestCase):
                 # 4-bit
                 ("cuda", 7): 'The image depicts two cats comfortably resting on a pink blanket spread across a sofa. The cats,',
                 ("cuda", 8): 'The image depicts a cozy scene of two cats resting on a bright pink blanket spread across a red',
+                ("tpu", None): 'The image depicts a cozy scene of two cats resting on a bright pink blanket spread across a red',
             }
         )  # fmt: skip
         expected_output = expected_outputs.get_expectation()
@@ -432,6 +435,7 @@ class AyaVisionIntegrationTest(unittest.TestCase):
                 # 4-bit
                 ("cuda", 7): 'This vibrant image captures a bustling street scene in a multicultural urban area, featuring a traditional Chinese gate adorned with intricate red and',
                 ("cuda", 8): 'This image captures a vibrant street scene in a bustling urban area, likely in an Asian city. The focal point is a',
+                ("tpu", None): 'This image captures a vibrant street scene in a bustling urban area, likely in an Asian city. The focal point is a',
             }
         )  # fmt: skip
         expected_output = expected_outputs.get_expectation()

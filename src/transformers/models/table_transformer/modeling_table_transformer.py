@@ -23,7 +23,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...backbone_utils import load_backbone
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithCrossAttentions, Seq2SeqModelOutput
 from ...modeling_utils import PreTrainedModel
 from ...utils import (
@@ -530,7 +530,7 @@ class TableTransformerEncoderLayer(nn.Module):
         return outputs
 
 
-class TableTransformerDecoderLayer(GradientCheckpointingLayer):
+class TableTransformerDecoderLayer(ActivationCheckpointingLayer):
     # TODO: use modular - Copied from transformers.models.detr.modeling_detr.DetrDecoderLayer.__init__ with Detr->TableTransformer
     def __init__(self, config: TableTransformerConfig):
         super().__init__()
@@ -675,7 +675,6 @@ class TableTransformerEncoder(TableTransformerPreTrainedModel):
     def __init__(self, config: TableTransformerConfig):
         super().__init__(config)
 
-        self.dropout = config.dropout
         self.layerdrop = config.encoder_layerdrop
 
         self.layers = nn.ModuleList([TableTransformerEncoderLayer(config) for _ in range(config.encoder_layers)])
@@ -727,7 +726,6 @@ class TableTransformerEncoder(TableTransformerPreTrainedModel):
         return_dict = return_dict if return_dict is not None else self.config.return_dict
 
         hidden_states = inputs_embeds
-        hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
 
         # expand attention_mask
         if attention_mask is not None:

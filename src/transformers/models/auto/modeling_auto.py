@@ -696,9 +696,16 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("yue2_acoustic_tokenizer_decoder", "YuE2AcousticTokenizerDecoderModel"),
         ("yue2_acoustic_tokenizer_encoder", "YuE2AcousticTokenizerEncoderModel"),
         ("yue2_vae", "YuE2AcousticTokenizerModel"),
+        ("zac", "ZacModel"),
+        ("zac_decoder", "ZacDecoderModel"),
+        ("zac_encoder", "ZacEncoderModel"),
         ("zamba", "ZambaModel"),
         ("zamba2", "Zamba2Model"),
         ("zaya", "ZayaModel"),
+        ("zonos3_mini", "Zonos3MiniModel"),
+        ("zonos3_mini_speaker_encoder", "Zonos3MiniSpeakerEncoderModel"),
+        ("zonos3_small", "Zonos3SmallModel"),
+        ("zonos3_small_audio_encoder", "Zonos3SmallAudioEncoder"),
     ]
 )
 
@@ -1617,6 +1624,10 @@ MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES = OrderedDict(
         ("gpt_neox", "GPTNeoXForSequenceClassification"),
         ("gpt_oss", "GptOssForSequenceClassification"),
         ("gptj", "GPTJForSequenceClassification"),
+        ("granite", "GraniteForSequenceClassification"),
+        ("granitemoe", "GraniteMoeForSequenceClassification"),
+        ("granitemoehybrid", "GraniteMoeHybridForSequenceClassification"),
+        ("granitemoeshared", "GraniteMoeSharedForSequenceClassification"),
         ("gte", "GteForSequenceClassification"),
         ("helium", "HeliumForSequenceClassification"),
         ("hunyuan_v1_dense", "HunYuanDenseV1ForSequenceClassification"),
@@ -2074,6 +2085,8 @@ MODEL_FOR_TEXT_TO_WAVEFORM_MAPPING_NAMES = OrderedDict(
         ("seamless_m4t_v2", "SeamlessM4Tv2ForTextToSpeech"),
         ("vibevoice", "VibeVoiceForConditionalGeneration"),
         ("vits", "VitsModel"),
+        ("zonos3_mini", "Zonos3MiniForConditionalGeneration"),
+        ("zonos3_small", "Zonos3SmallForConditionalGeneration"),
     ]
 )
 
@@ -2238,6 +2251,7 @@ MODEL_FOR_AUDIO_TOKENIZATION_NAMES = OrderedDict(
         ("wavtokenizer", "WavTokenizerModel"),
         ("xcodec2", "Xcodec2Model"),
         ("yue2_vae", "YuE2AcousticTokenizerModel"),
+        ("zac", "ZacModel"),
     ]
 )
 

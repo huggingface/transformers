@@ -475,6 +475,7 @@ class FalconMambaIntegrationTests(unittest.TestCase):
                     "xpu",
                     5,
                 ): "Hello today I am going to talk about the “Theory of Relativity” by Albert Einstein.\n",
+                ("tpu", None): "Hello today I am going to talk about the “Theory of Relativity” by Albert Einstein.\n",
             }
         )
         EXPECTED_OUTPUT = EXPECTED_OUTPUTS.get_expectation()
@@ -507,6 +508,10 @@ class FalconMambaIntegrationTests(unittest.TestCase):
                     "Hello my name is Younes and today I will be talking about the importance of the internet in our lives.\nThe internet is a global",
                 ],
                 ("cuda", 9): [
+                    "Hello today I am going to talk about the “Theory of Relativity” by Albert Einstein.\n",
+                    "Hello my name is Younes and today I will be talking about the importance of the internet in our lives.\nThe internet is a global",
+                ],
+                ("tpu", None): [
                     "Hello today I am going to talk about the “Theory of Relativity” by Albert Einstein.\n",
                     "Hello my name is Younes and today I will be talking about the importance of the internet in our lives.\nThe internet is a global",
                 ],
@@ -546,7 +551,11 @@ class FalconMambaIntegrationTests(unittest.TestCase):
                 ("cuda", 9): [
                     ' I am going to talk about the “Theory of Relativity” by Albert Einstein.\n',
                     ' I will be talking about the importance of the internet in our lives.\nThe internet is a global'
-                ]
+                ],
+                ("tpu", None): [
+                    ' I am going to talk about the “Theory of Relativity” by Albert Einstein.\n',
+                    ' I will be talking about the importance of the internet in our lives.\nThe internet is a global'
+                ],
             }
         )  # fmt: skip
         EXPECTED_OUTPUT = EXPECTED_OUTPUTS.get_expectation()

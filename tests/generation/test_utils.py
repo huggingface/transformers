@@ -126,6 +126,7 @@ if is_torch_available():
         AssistedCandidateGeneratorDifferentTokenizers,
         DFlashTokenCandidateGenerator,
     )
+    from transformers.generation.logits_process import TemperatureLogitsWarper
     from transformers.generation.utils import ALL_CACHE_NAMES, DeferredStopCheck, _speculative_sampling
     from transformers.modeling_layers import MtpModel
 
@@ -1241,8 +1242,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             for i in range(len(outputs_from_rand_embeds.scores)):
                 self.assertFalse(torch.allclose(outputs_from_embeds.scores[i], outputs_from_rand_embeds.scores[i]))
 
-    @pytest.mark.generate
     @parameterized.expand([("greedy", 1), ("beam search", 2)])
+    @pytest.mark.generate
     def test_generate_from_inputs_embeds(self, _, num_beams):
         """Tests that we can generate from `inputs_embeds` instead of `input_ids` in LLMs, VLMs, etc"""
         # When supported, tests that the decoder model can generate from `inputs_embeds` instead of `input_ids`
@@ -3933,7 +3934,7 @@ class GenerationIntegrationTests(unittest.TestCase):
         with CaptureLogger(logger) as cl:
             bart_model.generate(input_ids, stopping_criteria=stopping_criteria)
         self.assertTrue(
-            "custom stopping criteria of type <class 'transformers.generation.stopping_criteria.MaxLengthCriteria'> has been passed to `.generate()`, but it was also created in `.generate()`, given its parameterization"
+            "custom stopping criteria of type MaxLengthCriteria has been passed to `.generate()`, but it was also created in `.generate()`, given its parameterization"
             in cl.out
         )
 
@@ -3941,7 +3942,7 @@ class GenerationIntegrationTests(unittest.TestCase):
         with CaptureLogger(logger) as cl:
             bart_model.generate(input_ids, stopping_criteria=stopping_criteria, max_length=32)
         self.assertTrue(
-            "custom stopping criteria of type <class 'transformers.generation.stopping_criteria.MaxLengthCriteria'> has been passed to `.generate()`, but it was also created in `.generate()`, given its parameterization"
+            "custom stopping criteria of type MaxLengthCriteria has been passed to `.generate()`, but it was also created in `.generate()`, given its parameterization"
             in cl.out
         )
 
@@ -4377,6 +4378,52 @@ class GenerationIntegrationTests(unittest.TestCase):
             model.generation_config.max_length = 10
             model.generate(input_ids)
             self.assertEqual(len(warning_list), 0)
+
+    def test_no_length_conflict_warning_from_model_defaults(self):
+        model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
+        model.generation_config.max_length = 100
+        model.generation_config.min_length = 40
+        input_ids = torch.tensor([[1, 2, 3]], device=torch_device)
+        input_length = input_ids.shape[1]
+
+        logger = logging.get_logger("transformers.generation.utils")
+
+        # Lengths set only in the model's generation config don't conflict with the user's `max/min_new_tokens`
+        with CaptureLogger(logger) as cl:
+            out_1 = model.generate(
+                input_ids, max_new_tokens=5, min_new_tokens=2, eos_token_id=None, forced_eos_token_id=None
+            )
+            out_2 = model.generate(
+                input_ids,
+                generation_config=GenerationConfig(max_new_tokens=5, min_new_tokens=2),
+                eos_token_id=None,
+                forced_eos_token_id=None,
+            )
+        self.assertNotIn("Both `max_new_tokens` (=5) and `max_length`", cl.out)
+        self.assertNotIn("Both `min_new_tokens` (=2) and `min_length`", cl.out)
+        self.assertTrue(2 <= out_1.shape[-1] - input_length <= 5)
+        self.assertTrue(2 <= out_2.shape[-1] - input_length <= 5)
+
+        # Lengths set by the user do, even if they equal the model's
+        for max_length, min_length in [(50, 20), (100, 40)]:
+            with CaptureLogger(logger) as cl:
+                out_conflict = model.generate(
+                    input_ids, max_new_tokens=5, max_length=max_length, min_new_tokens=2, min_length=min_length
+                )
+            self.assertIn(f"Both `max_new_tokens` (=5) and `max_length`(={max_length})", cl.out)
+            self.assertIn(f"Both `min_new_tokens` (=2) and `min_length`(={min_length})", cl.out)
+            self.assertTrue(2 <= out_conflict.shape[-1] - input_length <= 5)
+
+        # Same when the model sets `max/min_new_tokens` and the user sets `max/min_length`
+        model.generation_config.max_length = None
+        model.generation_config.min_length = None
+        model.generation_config.max_new_tokens = 5
+        model.generation_config.min_new_tokens = 2
+        with CaptureLogger(logger) as cl:
+            out_3 = model.generate(input_ids, max_length=50, min_length=20)
+        self.assertIn("Both `max_new_tokens` (=5) and `max_length`(=50)", cl.out)
+        self.assertIn("Both `min_new_tokens` (=2) and `min_length`(=20)", cl.out)
+        self.assertTrue(2 <= out_3.shape[-1] - input_length <= 5)
 
     def test_length_warning_assisted_generation(self):
         model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
@@ -5365,7 +5412,7 @@ class GenerationIntegrationTests(unittest.TestCase):
         with CaptureLogger(logger) as cl:
             bart_model.generate(input_ids, logits_processor=logits_processor, min_length=10)
         self.assertTrue(
-            "custom logits processor of type <class 'transformers.generation.logits_process.MinLengthLogitsProcessor'> has been passed to `.generate()`, but it was also created in `.generate()"
+            "custom logits processor of type MinLengthLogitsProcessor has been passed to `.generate()`, but it was also created in `.generate()"
             in cl.out
         )
 
@@ -6023,7 +6070,6 @@ class GenerationIntegrationTests(unittest.TestCase):
                 torch.testing.assert_close(cache1.layers[idx].keys, cache2.layers[idx].keys)
                 torch.testing.assert_close(cache1.layers[idx].values, cache2.layers[idx].values)
 
-    @pytest.mark.generate
     @parameterized.expand(
         [
             ("transformers-community/dola", {"dola_layers": "low"}),
@@ -6044,6 +6090,7 @@ class GenerationIntegrationTests(unittest.TestCase):
             ),
         ]
     )
+    @pytest.mark.generate
     def test_hub_gen_strategies(self, custom_generate, extra_kwargs):
         model = AutoModelForCausalLM.from_pretrained(
             "hf-internal-testing/tiny-random-MistralForCausalLM",
@@ -6293,6 +6340,41 @@ class GenerationIntegrationTests(unittest.TestCase):
         self.assertIs(type(output), type(baseline))
         output = model.generate(prompt, **kwargs)
         self.assertIs(type(output), type(baseline))
+
+    def test_generate_does_not_duplicate_processors(self):
+        """With `do_sample=True` and user-provided `logits_processors`, `generate` must never duplicate the processors
+        it recreates from the generation_config."""
+        config = LlamaConfig(vocab_size=32, hidden_size=32, intermediate_size=32, num_hidden_layers=1)
+        model = LlamaForCausalLM(config)
+
+        # Keep everything default except temperature to only create TemperatureLogitsWarper automatically
+        generation_config = GenerationConfig(do_sample=True, temperature=0.8)
+        user_provided_processors = LogitsProcessorList([TemperatureLogitsWarper(0.8)])
+
+        logger = logging.get_logger("transformers.generation.utils")
+        with CaptureLogger(logger) as cl:
+            created_processors = model._get_logits_processor(
+                generation_config, logits_processor=user_provided_processors
+            )
+        # It must not have been duplicated, and must be the same object without warning
+        self.assertEqual(len(created_processors), 1)
+        self.assertIs(created_processors[0], user_provided_processors[0])
+        # No warnings
+        self.assertEqual(len(cl.out), 0)
+
+        # Now, if we provided the same processor, but with a different temperature than the generation_config, it must
+        # still be used but with a warning
+        new_temperature_processors = LogitsProcessorList([TemperatureLogitsWarper(0.9)])
+        with CaptureLogger(logger) as cl:
+            created_processors = model._get_logits_processor(
+                generation_config, logits_processor=new_temperature_processors
+            )
+        self.assertEqual(len(created_processors), 1)
+        self.assertIs(created_processors[0], new_temperature_processors[0])
+        # The warning about the different temperatures must have triggered
+        self.assertTrue(
+            "A custom logits processor of type TemperatureLogitsWarper has been passed to `.generate()`, but" in cl.out
+        )
 
 
 @require_torch

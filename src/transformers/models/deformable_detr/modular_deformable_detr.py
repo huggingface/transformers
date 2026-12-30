@@ -765,7 +765,7 @@ class DeformableDetrPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     main_input_name = "pixel_values"
     input_modalities = ("image",)
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = [
         r"DeformableDetrConvEncoder",
         r"DeformableDetrEncoderLayer",
@@ -862,7 +862,6 @@ class DeformableDetrEncoder(DetrEncoder):
                 Ratio of valid area in each feature level.
         """
         hidden_states = inputs_embeds
-        hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
 
         spatial_shapes_tuple = tuple(spatial_shapes_list)
         reference_points = self.get_reference_points(spatial_shapes_tuple, valid_ratios, device=inputs_embeds.device)

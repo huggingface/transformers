@@ -32,7 +32,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...backbone_utils import load_backbone
 from ...integrations import use_kernel_forward_from_hub
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithCrossAttentions
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -652,7 +652,7 @@ class DeformableDetrMLP(nn.Module):
         return hidden_states
 
 
-class DeformableDetrEncoderLayer(GradientCheckpointingLayer):
+class DeformableDetrEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: DeformableDetrConfig):
         super().__init__()
         self.hidden_size = config.d_model
@@ -722,7 +722,7 @@ class DeformableDetrEncoderLayer(GradientCheckpointingLayer):
         return hidden_states
 
 
-class DeformableDetrDecoderLayer(GradientCheckpointingLayer):
+class DeformableDetrDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: DeformableDetrConfig):
         super().__init__()
         self.hidden_size = config.d_model
@@ -823,7 +823,7 @@ class DeformableDetrPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     main_input_name = "pixel_values"
     input_modalities = ("image",)
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = [
         r"DeformableDetrConvEncoder",
         r"DeformableDetrEncoderLayer",
@@ -891,7 +891,6 @@ class DeformableDetrEncoder(DeformableDetrPreTrainedModel):
     def __init__(self, config: DeformableDetrConfig):
         super().__init__(config)
 
-        self.dropout = config.dropout
         self.layers = nn.ModuleList([DeformableDetrEncoderLayer(config) for _ in range(config.encoder_layers)])
 
         # Initialize weights and apply final processing
@@ -929,7 +928,6 @@ class DeformableDetrEncoder(DeformableDetrPreTrainedModel):
                 Ratio of valid area in each feature level.
         """
         hidden_states = inputs_embeds
-        hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
 
         spatial_shapes_tuple = tuple(spatial_shapes_list)
         reference_points = self.get_reference_points(spatial_shapes_tuple, valid_ratios, device=inputs_embeds.device)

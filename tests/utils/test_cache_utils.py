@@ -45,6 +45,7 @@ from transformers.utils import (
     is_hqq_available,
     is_kernels_available,
     is_optimum_quanto_available,
+    is_torch_flex_attn_available,
     is_torch_greater_or_equal,
 )
 
@@ -57,7 +58,6 @@ if is_torch_available():
         AutoTokenizer,
         Cache,
         CLIPVisionConfig,
-        CompileConfig,
         CTRLConfig,
         CTRLLMHeadModel,
         DynamicCache,
@@ -100,6 +100,7 @@ if is_torch_available():
         LinearAttentionAndStaticFullAttentionLayer,
         LinearAttentionAndStaticSlidingWindowAttentionLayer,
         LinearAttentionLayer,
+        QuantizedLayer,
         QuantoQuantizedLayer,
         StaticCompressedLayer,
         StaticLayer,
@@ -252,6 +253,61 @@ class CacheTest(unittest.TestCase):
             torch.testing.assert_close(keys, expected, rtol=0, atol=atol)
             torch.testing.assert_close(values, expected, rtol=0, atol=atol)
 
+    @parameterized.expand(["quanto", "fp8", "residual_mock"])
+    def test_quantized_cache_batch_repeat_and_select(self, backend):
+        if backend == "quanto":
+            if not is_optimum_quanto_available():
+                self.skipTest("Quanto is not available")
+            layer = QuantoQuantizedLayer(nbits=4, q_group_size=16, residual_length=4)
+        elif backend == "fp8":
+            layer = Fp8QuantizedLayer()
+        else:
+
+            class IdentityQuantizedLayer(QuantizedLayer):
+                def _quantize(self, tensor, axis):
+                    return tensor.clone()
+
+                def _dequantize(self, tensor):
+                    return tensor
+
+            layer = IdentityQuantizedLayer(residual_length=4)
+
+        cache = Cache(layers=[layer])
+        atol = 1e-2 if backend == "quanto" else 0
+
+        def check_update(rows, seq_len):
+            total_length = cache.get_seq_length() + seq_len
+            states = torch.tensor(rows, dtype=torch.float32).view(-1, 1, 1, 1)
+            inputs = states.expand(-1, 2, seq_len, 8).clone()
+            keys, values = cache.update(inputs, -inputs, 0)
+            expected = states.expand(-1, 2, total_length, 8)
+            torch.testing.assert_close(keys, expected, rtol=0, atol=atol)
+            torch.testing.assert_close(values, -expected, rtol=0, atol=atol)
+            self.assertEqual(cache.get_seq_length(), total_length)
+
+        check_update([1, 2], 5)
+        for indices in (torch.tensor([True]), torch.tensor([0.9])):
+            with self.assertRaises(IndexError):
+                cache.batch_select_indices(indices)
+
+        # Repeat with empty residuals, then select with non-empty residuals.
+        cache.batch_repeat_interleave(2)
+        check_update([1, 1, 2, 2], 1)
+        cache.batch_select_indices((0, 2, -1))
+        check_update([1, 2, 2], 1)
+
+        # Cross a residual flush, then compose selection and repetition before updating.
+        cache.batch_select_indices(torch.tensor([True, False, True]))
+        check_update([1, 2], 4)
+        cache.batch_select_indices([1, 0])
+        cache.batch_repeat_interleave(2)
+        check_update([2, 2, 1, 1], 1)
+
+        cache.reset()
+        check_update([2], 5)
+        cache.batch_repeat_interleave(3)
+        check_update([2, 2, 2], 1)
+
     @parameterized.expand(
         [
             ("empty_at_capacity", [2, 4, 4], [0, 0, 0]),
@@ -395,6 +451,8 @@ class CacheTest(unittest.TestCase):
             if not (is_kernels_available() and torch_device == "cuda"):
                 self.skipTest("Flash attention needs the kernels library and a CUDA device")
             model = model.to(torch.bfloat16)
+        if attn_implementation == "flex_attention" and not is_torch_flex_attn_available():
+            self.skipTest("FlexAttention is not available on this device")
         model.set_attn_implementation(attn_implementation)
         return model
 
@@ -456,13 +514,17 @@ class CacheTest(unittest.TestCase):
         model = self._sliding_window_model()
         input_ids = torch.randint(1, 99, (1, 3), device=torch_device)
         generation_kwargs = {"max_new_tokens": 10, "min_new_tokens": 10, "do_sample": False}
+        # The model knows which backend compiles on the device it sits on
+        compile_config = model._default_compile_config()
+        compile_config.dynamic = False
+        compile_config.fullgraph = True
         torch._dynamo.reset()
         torch._dynamo.utils.counters.clear()
         with torch._dynamo.config.patch(error_on_recompile=True):
             output = model.generate(
                 input_ids,
                 cache_implementation="static",
-                compile_config=CompileConfig(dynamic=False, fullgraph=True),
+                compile_config=compile_config,
                 **generation_kwargs,
             )
         self.assertEqual(torch._dynamo.utils.counters["stats"]["unique_graphs"], 1)
@@ -1798,8 +1860,8 @@ class CacheHardIntegrationTest(unittest.TestCase):
         _ = model(**inputs)
         _ = model.generate(**inputs, max_new_tokens=2, cache_implementation="hybrid")
 
-    @require_torch_accelerator
     @parameterized.expand(TEST_CACHE_IMPLEMENTATIONS)
+    @require_torch_accelerator
     def test_cache_gptj_model(self, cache_implementation):
         """Tests caches with GPT-J model. Regression test for https://github.com/huggingface/transformers/pull/34799"""
         _skip_on_failed_cache_prerequisites(self, cache_implementation)

@@ -221,6 +221,33 @@ class SqrtSoftplusActivation(nn.Module):
         return nn.functional.softplus(input).sqrt()
 
 
+class SoftcapActivation(nn.Module):
+    """
+    Applies a softcap, `beta * tanh(x / beta)`: close to the identity for small inputs, and bounded by `beta`.
+    """
+
+    def __init__(self, beta: float):
+        super().__init__()
+        self.beta = beta
+
+    def forward(self, input: Tensor) -> Tensor:
+        return torch.tanh(input / self.beta) * self.beta
+
+
+class SiTUActivation(nn.Module):
+    """
+    Applies the SiTU activation, `beta * tanh(x / beta) * sigmoid(x)`: SiLU with its linear factor softcapped at `beta`,
+    while the sigmoid reads the uncapped input.
+    """
+
+    def __init__(self, beta: float = 4.0):
+        super().__init__()
+        self.beta = beta
+
+    def forward(self, input: Tensor) -> Tensor:
+        return torch.tanh(input / self.beta) * self.beta * torch.sigmoid(input)
+
+
 class ClassInstantier(OrderedDict):
     def __getitem__(self, key):
         content = super().__getitem__(key)
@@ -341,6 +368,8 @@ ACT2CLS = {
     "relu6": nn.ReLU6,
     "sigmoid": nn.Sigmoid,
     "silu": SiLUActivation,
+    "situ": SiTUActivation,
+    "softcap": SoftcapActivation,
     "sqrtsoftplus": SqrtSoftplusActivation,
     "swish": nn.SiLU,
     "tanh": nn.Tanh,

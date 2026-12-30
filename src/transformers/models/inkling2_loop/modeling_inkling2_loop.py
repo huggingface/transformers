@@ -28,7 +28,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ... import initialization as init
-from ...activations import ACT2FN
+from ...activations import ACT2CLS, ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import (
@@ -44,7 +44,7 @@ from ...masking_utils import (
     create_sliding_window_causal_mask,
     find_first_full_attention_index,
 )
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeModelOutputWithPast,
@@ -851,29 +851,6 @@ class Inkling2LoopRMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
-class Inkling2LoopSoftcap(nn.Module):
-    def __init__(self, softcap: float):
-        super().__init__()
-        self.softcap = softcap
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return torch.tanh(hidden_states / self.softcap) * self.softcap
-
-
-class Inkling2LoopSoftcappedSwiGLU(nn.Module):
-    """SwiGLU where the sigmoid sees the raw gate and the softcaps only bound the linear gate factor and `up`."""
-
-    def __init__(self, config: Inkling2LoopTextConfig):
-        super().__init__()
-        self.gate_softcap = Inkling2LoopSoftcap(config.mlp_gate_softcap)
-        self.up_softcap = Inkling2LoopSoftcap(config.mlp_up_softcap)
-
-    def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        input_dtype = gate.dtype
-        gate, up = gate.float(), up.float()
-        return (self.gate_softcap(gate) * torch.sigmoid(gate) * self.up_softcap(up)).to(input_dtype)
-
-
 @use_experts_implementation
 class Inkling2LoopExperts(nn.Module):
     """Collection of expert weights stored as 3D tensors."""
@@ -885,7 +862,8 @@ class Inkling2LoopExperts(nn.Module):
         self.intermediate_dim = config.moe_intermediate_size
         self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim))
         self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
-        self.act_fn = Inkling2LoopSoftcappedSwiGLU(config)
+        self.act_fn = ACT2CLS["situ"](beta=config.mlp_gate_softcap)
+        self.up_softcap = ACT2CLS["softcap"](beta=config.mlp_up_softcap)
 
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
@@ -910,8 +888,9 @@ class Inkling2LoopExperts(nn.Module):
         return final_hidden_states.to(hidden_states.dtype)
 
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
-        gate, up = gate_up.chunk(2, dim=-1)
-        return self.act_fn(gate, up)
+        # SiTU-GLU in FP32
+        gate, up = gate_up.float().chunk(2, dim=-1)
+        return (self.act_fn(gate) * self.up_softcap(up)).to(gate_up.dtype)
 
 
 class Inkling2LoopSparseMoeBlock(nn.Module):
@@ -956,7 +935,7 @@ class Inkling2LoopBlockAttentionResidual(nn.Module):
         return attn_output.transpose(1, 2).unbind(-2)
 
 
-class Inkling2LoopSlidingDecoderLayer(GradientCheckpointingLayer):
+class Inkling2LoopSlidingDecoderLayer(ActivationCheckpointingLayer):
     attention_type = "sliding_attention"
 
     def __init__(self, config: Inkling2LoopTextConfig, layer_idx: int):
@@ -1013,7 +992,7 @@ class Inkling2LoopSlidingDecoderLayer(GradientCheckpointingLayer):
         return (residual + hidden_states).to(dtype)
 
 
-class Inkling2LoopSlidingLoopDecoderLayer(GradientCheckpointingLayer):
+class Inkling2LoopSlidingLoopDecoderLayer(ActivationCheckpointingLayer):
     attention_type = "sliding_attention"
 
     def __init__(self, config: Inkling2LoopTextConfig, layer_idx: int):
@@ -1100,7 +1079,7 @@ class Inkling2LoopSlidingLoopDecoderLayer(GradientCheckpointingLayer):
         return (residual + hidden_states).to(dtype)
 
 
-class Inkling2LoopFullDecoderLayer(GradientCheckpointingLayer):
+class Inkling2LoopFullDecoderLayer(ActivationCheckpointingLayer):
     attention_type = "full_attention"
 
     def __init__(self, config: Inkling2LoopTextConfig, layer_idx: int):
@@ -1165,7 +1144,7 @@ class Inkling2LoopFullDecoderLayer(GradientCheckpointingLayer):
         return (residual + hidden_states).to(dtype)
 
 
-class Inkling2LoopFullLoopDecoderLayer(GradientCheckpointingLayer):
+class Inkling2LoopFullLoopDecoderLayer(ActivationCheckpointingLayer):
     attention_type = "full_attention"
 
     def __init__(self, config: Inkling2LoopTextConfig, layer_idx: int):
@@ -1279,7 +1258,7 @@ class Inkling2LoopTopKRouter(nn.Module):
 class Inkling2LoopPreTrainedModel(PreTrainedModel):
     config: Inkling2LoopConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = [
         "Inkling2LoopSlidingDecoderLayer",
         "Inkling2LoopFullDecoderLayer",
@@ -1589,7 +1568,7 @@ class Inkling2LoopForCausalLM(Inkling2LoopPreTrainedModel, GenerationMixin):
         self.model = Inkling2LoopTextModel(config)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.unpadded_vocab_size, bias=False)
-        self.logit_softcap = Inkling2LoopSoftcap(config.final_logit_softcapping)
+        self.logit_softcap = ACT2CLS["softcap"](beta=config.final_logit_softcapping)
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -1844,7 +1823,7 @@ class Inkling2LoopForConditionalGeneration(Inkling2LoopPreTrainedModel, Generati
         super().__init__(config)
         self.model = Inkling2LoopModel(config)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.unpadded_vocab_size, bias=False)
-        self.logit_softcap = Inkling2LoopSoftcap(config.text_config.final_logit_softcapping)
+        self.logit_softcap = ACT2CLS["softcap"](beta=config.text_config.final_logit_softcapping)
         self.post_init()
 
     @auto_docstring

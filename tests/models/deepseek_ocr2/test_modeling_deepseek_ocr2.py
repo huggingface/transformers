@@ -24,6 +24,7 @@ from transformers import (
 from transformers.testing_utils import Expectations, cleanup, require_torch, slow, torch_device
 
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -80,7 +81,7 @@ class DeepseekOcr2VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class DeepseekOcr2ModelTest(VLMModelTest, unittest.TestCase):
+class DeepseekOcr2ModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = DeepseekOcr2VisionText2TextModelTester
     test_all_params_have_gradient = False
 
@@ -144,6 +145,7 @@ class DeepseekOcr2IntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): "R&D QUALITY IMPROVEMENT SUGGESTION/SOLUTION FORM\n\nName/",
                 ("xpu", 5): "R&D QUALITY IMPROVEMENT SUGGESTION/SOLUTION FORM\n\nName/",
+                ("tpu", None): "R&D QUALITY IMPROVEMENT SUGGESTION/SOLUTION FORM\n\nName/",
             }
         ).get_expectation()  # fmt: skip
         self.assertEqual(decoded, EXPECTED_DECODED_TEXT)
@@ -169,6 +171,7 @@ class DeepseekOcr2IntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): "<|ref|>title<|/ref|><|det|>[[330, 198, 558, 230]]<|/det|>\n# R",
                 ("xpu", 5): "<|ref|>title<|/ref|><|det|>[[330, 198, 558, 230]]<|/det|>\n# R",
+                ("tpu", None): "<|ref|>title<|/ref|><|det|>[[330, 198, 558, 230]]<|/det|>\n# R",
             }
         ).get_expectation()  # fmt: skip
         self.assertEqual(decoded, EXPECTED_DECODED_TEXT)
@@ -205,6 +208,10 @@ class DeepseekOcr2IntegrationTest(unittest.TestCase):
                     "# Reducing the number of images\n\nIt is also believed that the performance of a website is a critical",
                 ],
                 ("xpu", 5): [
+                    "R&D QUALITY IMPROVEMENT SUGGESTION/SOLUTION FORM\n\nName/",
+                    "# Reducing the number of images\n\nIt is also believed that the performance of a website is a critical",
+                ],
+                ("tpu", None): [
                     "R&D QUALITY IMPROVEMENT SUGGESTION/SOLUTION FORM\n\nName/",
                     "# Reducing the number of images\n\nIt is also believed that the performance of a website is a critical",
                 ],
