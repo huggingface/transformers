@@ -18,7 +18,7 @@ import unittest
 
 from parameterized import parameterized
 
-from transformers import AutoModelForCausalLM, AutoTokenizer, TorchAoConfig
+from transformers import AutoModelForCausalLM, AutoTokenizer, MixtralConfig, MixtralForCausalLM, TorchAoConfig
 from transformers.testing_utils import (
     Expectations,
     backend_empty_cache,
@@ -49,6 +49,7 @@ if is_torchao_available():
         IntxWeightOnlyConfig,
         MappingType,
         PerAxis,
+        PerTensor,
     )
     from torchao.utils import (
         TorchAOBaseTensor,
@@ -656,6 +657,160 @@ class TorchAoSerializationTest(unittest.TestCase):
         except ValueError:
             self.skipTest(f"{type(config).__name__} does not support {torch_device}")
         self._check_serialization(torch_device, config, expected)
+
+
+@require_torchao
+class TorchAoMoEExpertsTest(unittest.TestCase):
+    """Fast CPU-only tests for TorchAO quantization of fused 3D MoE expert parameters (issue #52175)."""
+
+    def _save_tiny_mixtral(self, tmpdir: str) -> None:
+        cfg = MixtralConfig(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            num_local_experts=4,
+        )
+        torch.manual_seed(0)
+        MixtralForCausalLM(cfg).save_pretrained(tmpdir)
+
+    def test_default_config_warns_on_skipped_3d_experts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._save_tiny_mixtral(tmp)
+            with self.assertLogs("transformers.quantizers.quantizer_torchao", level="WARNING") as cm:
+                model = MixtralForCausalLM.from_pretrained(
+                    tmp, quantization_config=TorchAoConfig(Int8WeightOnlyConfig()), use_kernels=False
+                )
+            joined = "\n".join(cm.output)
+            self.assertIn("gate_up_proj", joined)
+            self.assertIn("down_proj", joined)
+            self.assertIn("FqnToConfig", joined)
+            self.assertIsInstance(model.model.layers[0].self_attn.q_proj.weight, TorchAOBaseTensor)
+            self.assertNotIsInstance(model.model.layers[0].mlp.experts.gate_up_proj, TorchAOBaseTensor)
+            self.assertNotIsInstance(model.model.layers[0].mlp.experts.down_proj, TorchAOBaseTensor)
+
+    def test_fqn_default_warns_on_skipped_3d_experts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._save_tiny_mixtral(tmp)
+            qcfg = FqnToConfig({"_default": Int8WeightOnlyConfig()})
+            with self.assertLogs("transformers.quantizers.quantizer_torchao", level="WARNING") as cm:
+                MixtralForCausalLM.from_pretrained(tmp, quantization_config=TorchAoConfig(qcfg), use_kernels=False)
+            self.assertIn("gate_up_proj", "\n".join(cm.output))
+
+    def test_explicit_exclusion_does_not_warn(self):
+        import logging as py_logging
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self._save_tiny_mixtral(tmp)
+            quant_logger = py_logging.getLogger("transformers.quantizers.quantizer_torchao")
+            with self.assertRaises(AssertionError):
+                with self.assertLogs(quant_logger, level="WARNING"):
+                    MixtralForCausalLM.from_pretrained(
+                        tmp,
+                        quantization_config=TorchAoConfig(Int8WeightOnlyConfig(), modules_to_not_convert=["experts"]),
+                        use_kernels=False,
+                    )
+            with self.assertRaises(AssertionError):
+                with self.assertLogs(quant_logger, level="WARNING"):
+                    qcfg = FqnToConfig({"_default": Int8WeightOnlyConfig(), r"re:.*experts\..*": None})
+                    MixtralForCausalLM.from_pretrained(tmp, quantization_config=TorchAoConfig(qcfg), use_kernels=False)
+
+    @parameterized.expand(
+        [
+            ("int8_wo", lambda: Int8WeightOnlyConfig()),
+            ("int8_dyn_act_int8_wo", lambda: Int8DynamicActivationInt8WeightConfig()),
+            ("int8_wo_per_tensor", lambda: Int8WeightOnlyConfig(granularity=PerTensor())),
+        ]
+    )
+    def test_fqn_int8_experts_forward_parity(self, _name, config_factory):
+        input_ids = torch.tensor([[1, 2, 3, 4]])
+        with tempfile.TemporaryDirectory() as tmp:
+            self._save_tiny_mixtral(tmp)
+            qcfg = FqnToConfig({r"re:.*experts\.(gate_up_proj|down_proj)": config_factory()})
+            eager_model = MixtralForCausalLM.from_pretrained(
+                tmp, quantization_config=TorchAoConfig(qcfg), use_kernels=False, experts_implementation="eager"
+            )
+            self.assertIsInstance(eager_model.model.layers[0].mlp.experts.gate_up_proj, TorchAOBaseTensor)
+            self.assertIsInstance(eager_model.model.layers[0].mlp.experts.down_proj, TorchAOBaseTensor)
+            if _name == "int8_wo_per_tensor":
+                # Reference using dequantized weights since torchao's PerTensor `select.int` fails for expert idx > 0.
+                from transformers.integrations.moe import _grouped_linear
+
+                exp = eager_model.model.layers[0].mlp.experts
+                x = torch.randn(4, 64)
+                offs = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
+                out = _grouped_linear(x, exp.gate_up_proj, offs, is_transposed=False)
+                ref = torch.cat(
+                    [x[i : i + 1] @ exp.gate_up_proj.dequantize()[i].t() for i in range(4)],
+                    dim=0,
+                )
+                torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+                for impl in ("auto", "grouped_mm", "batched_mm"):
+                    m = MixtralForCausalLM.from_pretrained(
+                        tmp, quantization_config=TorchAoConfig(qcfg), use_kernels=False, experts_implementation=impl
+                    )
+                    logits = m(input_ids).logits
+                    self.assertTrue(torch.isfinite(logits).all())
+                return
+
+            ref_logits = eager_model(input_ids).logits
+            for impl in ("auto", "grouped_mm", "batched_mm"):
+                model = MixtralForCausalLM.from_pretrained(
+                    tmp, quantization_config=TorchAoConfig(qcfg), use_kernels=False, experts_implementation=impl
+                )
+                logits = model(input_ids).logits
+                torch.testing.assert_close(logits, ref_logits, atol=1e-5, rtol=1e-5)
+
+    def test_fqn_partial_down_proj_and_serialization(self):
+        input_ids = torch.tensor([[1, 2, 3, 4]])
+        with tempfile.TemporaryDirectory() as tmp:
+            self._save_tiny_mixtral(tmp)
+            qcfg = FqnToConfig({r"re:.*experts\.down_proj": Int8WeightOnlyConfig()})
+            ref_model = MixtralForCausalLM.from_pretrained(
+                tmp, quantization_config=TorchAoConfig(qcfg), use_kernels=False, experts_implementation="eager"
+            )
+            ref_logits = ref_model(input_ids).logits
+            for impl in ("auto", "grouped_mm", "batched_mm"):
+                model = MixtralForCausalLM.from_pretrained(
+                    tmp, quantization_config=TorchAoConfig(qcfg), use_kernels=False, experts_implementation=impl
+                )
+                self.assertNotIsInstance(model.model.layers[0].mlp.experts.gate_up_proj, TorchAOBaseTensor)
+                self.assertIsInstance(model.model.layers[0].mlp.experts.down_proj, TorchAOBaseTensor)
+                torch.testing.assert_close(model(input_ids).logits, ref_logits, atol=1e-5, rtol=1e-5)
+
+            qcfg_full = FqnToConfig({r"re:.*experts\.(gate_up_proj|down_proj)": Int8WeightOnlyConfig()})
+            m = MixtralForCausalLM.from_pretrained(
+                tmp, quantization_config=TorchAoConfig(qcfg_full), use_kernels=False
+            )
+            orig_logits = m(input_ids).logits
+            with tempfile.TemporaryDirectory() as save_dir:
+                m.save_pretrained(save_dir)
+                reloaded = MixtralForCausalLM.from_pretrained(save_dir, use_kernels=False)
+                self.assertIsInstance(reloaded.model.layers[0].mlp.experts.gate_up_proj, TorchAOBaseTensor)
+                self.assertIsInstance(reloaded.model.layers[0].mlp.experts.down_proj, TorchAOBaseTensor)
+                torch.testing.assert_close(reloaded(input_ids).logits, orig_logits, atol=1e-5, rtol=1e-5)
+
+    def test_is_transposed_int8_grouped_linear(self):
+        from torchao.quantization import quantize_
+
+        from transformers.integrations.moe import _grouped_linear
+
+        class TransposedExperts(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.gate_up_proj = torch.nn.Parameter(torch.randn(4, 32, 64))
+
+        torch.manual_seed(0)
+        experts = TransposedExperts()
+        quantize_(experts, FqnToConfig({"gate_up_proj": Int8WeightOnlyConfig()}), filter_fn=None)
+        x = torch.randn(5, 32)
+        offs = torch.tensor([2, 2, 4, 5], dtype=torch.int32)
+        out = _grouped_linear(x, experts.gate_up_proj, offs, is_transposed=True)
+        deq = experts.gate_up_proj.dequantize()
+        ref = torch.cat([x[0:2] @ deq[0], x[2:4] @ deq[2], x[4:5] @ deq[3]], dim=0)
+        torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
 
 
 if __name__ == "__main__":

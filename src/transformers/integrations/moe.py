@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from functools import lru_cache, wraps
 from typing import Literal
@@ -153,12 +154,79 @@ def _weighted_sum(rows: torch.Tensor, weights: torch.Tensor, chunk_bytes: int = 
     return (rows * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
 
 
+def _is_torchao_tensor(tensor: torch.Tensor) -> bool:
+    if type(tensor) is torch.Tensor or type(tensor) is torch.nn.Parameter or "torchao" not in sys.modules:
+        return False
+    from torchao.utils import TorchAOBaseTensor
+
+    return isinstance(tensor, TorchAOBaseTensor)
+
+
+def _torchao_supports_op(tensor: torch.Tensor, op) -> bool:
+    op_table = getattr(type(tensor), "_ATEN_OP_TABLE", {})
+    return any(op in op_table.get(cls, ()) for cls in type(tensor).__mro__)
+
+
+def _torchao_grouped_linear(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    offs: torch.Tensor,
+    is_transposed: bool = False,
+) -> torch.Tensor:
+    """Grouped linear fallback for torchao tensor subclasses (e.g. `Int8Tensor`) lacking `grouped_mm`/`transpose`."""
+    out_dim = weight.size(2) if is_transposed else weight.size(1)
+    output = torch.zeros(input.size(0), out_dim, device=input.device, dtype=input.dtype)
+
+    # Guard against torchao's `aten.select.int` indexing `scale[i]`/`zero_point[i]` when dim 0 is broadcast
+    # (size 1), e.g. `PerTensor` granularity on a 3D expert weight tensor.
+    scale = getattr(weight, "scale", None)
+    zero_point = getattr(weight, "zero_point", None)
+    can_select_experts = (
+        _torchao_supports_op(weight, torch.ops.aten.select.int)
+        and (scale is None or scale.ndim != weight.ndim or scale.size(0) == weight.size(0))
+        and (zero_point is None or zero_point.ndim != weight.ndim or zero_point.size(0) == weight.size(0))
+    )
+    can_use_linear = (
+        not is_transposed and can_select_experts and _torchao_supports_op(weight, torch.ops.aten.linear.default)
+    )
+
+    dequant_weight = None if can_select_experts else weight.dequantize().to(input.dtype)
+
+    start = 0
+    # single cpu<->gpu sync point here, avoids multiple syncs inside the loop
+    for i, end in enumerate(offs.tolist()):
+        if start == end:
+            continue
+        if can_use_linear:
+            output[start:end] = torch.nn.functional.linear(input[start:end], weight[i])
+        else:
+            expert_weight = weight[i].dequantize().to(input.dtype) if can_select_experts else dequant_weight[i]
+            if not is_transposed:
+                expert_weight = expert_weight.t()
+            output[start:end] = torch.mm(input[start:end], expert_weight)
+        start = end
+
+    return output
+
+
 def batched_mm_experts_forward(
     self: torch.nn.Module,
     hidden_states: torch.Tensor,
     top_k_index: torch.Tensor,
     top_k_weights: torch.Tensor,
 ) -> torch.Tensor:
+    up_weight = self.gate_up_proj if self.has_gate else self.up_proj
+    for weight in (up_weight, self.down_proj):
+        if _is_torchao_tensor(weight) and not (
+            _torchao_supports_op(weight, torch.ops.aten.bmm.default)
+            and _torchao_supports_op(weight, torch.ops.aten.index.Tensor)
+        ):
+            logger.warning_once(
+                f"`batched_mm` experts implementation is not supported for `{type(weight).__name__}` weights "
+                f"(missing `bmm`/`index` dispatch); falling back to `grouped_mm`."
+            )
+            return grouped_mm_experts_forward(self, hidden_states, top_k_index, top_k_weights)
+
     num_top_k = top_k_index.size(-1)
     num_tokens = hidden_states.size(0)
     hidden_dim = hidden_states.size(-1)
@@ -470,7 +538,12 @@ def _grouped_linear(
     Returns:
         `torch.Tensor`: Output tensor of shape (S, output_dim).
     """
-    if is_transposed:
+    if _is_torchao_tensor(weight) and not (
+        _torchao_supports_op(weight, torch.ops.aten._grouped_mm.default)
+        and (is_transposed or _torchao_supports_op(weight, torch.ops.aten.transpose.int))
+    ):
+        out = _torchao_grouped_linear(input, weight, offs=offs, is_transposed=is_transposed)
+    elif is_transposed:
         # (S, input_dim) @ grouped (num_experts, input_dim, output_dim) -> (S, output_dim)
         out = _grouped_mm(input, weight, offs=offs)
     else:
@@ -704,6 +777,8 @@ def get_best_experts_implementation(
     gradients, tracing or compilation (with no host work left to save) force `grouped_mm`.
     """
     weight = experts.gate_up_proj if experts.has_gate else experts.up_proj
+    if _is_torchao_tensor(weight) or _is_torchao_tensor(experts.down_proj):
+        return "grouped_mm"
     device_type = get_device_type(weight.device)
     if device_type not in _DEVICE_STRATEGIES:
         return "grouped_mm"

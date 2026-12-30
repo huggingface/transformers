@@ -101,6 +101,50 @@ class TorchAoHfQuantizer(HfQuantizer):
         if checkpoint_files is not None:
             # Torchao needs access to all metadata later
             self.set_metadata(checkpoint_files)
+        self._warn_if_skipped_moe_expert_params(model)
+
+    def _warn_if_skipped_moe_expert_params(self, model: "PreTrainedModel") -> None:
+        """Warn when default TorchAo quantization skips fused 3D MoE expert parameters."""
+        if self.pre_quantized:
+            return
+
+        from torchao.quantization import FqnToConfig
+
+        quant_type = self.quantization_config.quant_type
+        if isinstance(quant_type, FqnToConfig) and "_default" not in quant_type.fqn_to_config:
+            return
+
+        skipped_params = []
+        for param_name, param in model.named_parameters():
+            if param.ndim != 3:
+                continue
+            module_name = param_name.rsplit(".", 1)[0] if "." in param_name else ""
+            if not should_convert_module(param_name, self.modules_to_not_convert) or (
+                module_name and not should_convert_module(module_name, self.modules_to_not_convert)
+            ):
+                continue
+            module, tensor_name = get_module_from_name(model, param_name)
+            if tensor_name not in ("gate_up_proj", "up_proj", "down_proj"):
+                continue
+            is_experts_module = module_name.endswith(".experts") or (
+                hasattr(module, "is_transposed") and hasattr(module, "has_gate")
+            )
+            if not is_experts_module:
+                continue
+            if not self.param_needs_quantization(model, param_name):
+                skipped_params.append(param_name)
+
+        if skipped_params:
+            sample = ", ".join(skipped_params[:4])
+            suffix = f", ... ({len(skipped_params)} total)" if len(skipped_params) > 4 else ""
+            logger.warning(
+                f"TorchAoConfig skipped {len(skipped_params)} fused 3D MoE expert parameter(s) because default "
+                f"torchao quantization only targets `nn.Linear` layers (and `nn.Embedding` when "
+                f"`include_input_output_embeddings=True`): {sample}{suffix}. "
+                f"These parameters will remain unquantized. To quantize them explicitly (for configs that support "
+                f"3D tensors such as `Int8WeightOnlyConfig` or `Float8WeightOnlyConfig`), pass an `FqnToConfig` "
+                f'matching them (e.g. `FqnToConfig({{"re:.*experts\\.(gate_up_proj|up_proj|down_proj)": config}})`).'
+            )
 
     def param_needs_quantization(self, model: "PreTrainedModel", param_name: str, **kwargs) -> bool:
         # check if the param_name is not in self.modules_to_not_convert
