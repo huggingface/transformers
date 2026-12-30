@@ -13,6 +13,7 @@
 # limitations under the License.
 """Testing suite for the PyTorch DeepSeekV3.2 model."""
 
+import tempfile
 import unittest
 
 import pytest
@@ -159,6 +160,17 @@ class DeepseekV32ModelTest(CausalLMModelTest, unittest.TestCase):
 @require_torch_accelerator
 @skip_tpu("checkpoint does not fit on the runner")
 class DeepseekV32IntegrationTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # `device_map="auto"` offloads the tail of this 1.3 TB FP8 checkpoint to disk;
+        # dequantizing `lm_head` forces a re-save, which needs an `offload_folder`.
+        cls.offload_dir = tempfile.TemporaryDirectory()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.offload_dir.cleanup()
+        super().tearDownClass()
+
     def test_deepseek_v32(self):
         EXPECTED_TEXT = ['An attention function can be described as mapping a query and a set of key-value pairs to an output, where the query, keys, values, and output are all vectors. The output is computed as a weighted sum of the values, where the weight assigned to each value is computed by a compatibility function of the query with the corresponding key.\n\nWe call our particular attention "Scaled Dot-Product Attention" (Figure (left']  # fmt: skip
 
@@ -166,6 +178,7 @@ class DeepseekV32IntegrationTest(unittest.TestCase):
         model = DeepseekV32ForCausalLM.from_pretrained(
             "deepseek-ai/DeepSeek-V3.2-Exp",
             device_map="auto",
+            offload_folder=self.offload_dir.name,
             dtype=torch.bfloat16,
         )
 
@@ -184,6 +197,7 @@ class DeepseekV32IntegrationTest(unittest.TestCase):
         model = DeepseekV32ForCausalLM.from_pretrained(
             "deepseek-ai/DeepSeek-V3.2-Exp",
             device_map="auto",
+            offload_folder=self.offload_dir.name,
             dtype=torch.bfloat16,
             attn_implementation="eager",
         )
@@ -204,6 +218,7 @@ class DeepseekV32IntegrationTest(unittest.TestCase):
         model = DeepseekV32ForCausalLM.from_pretrained(
             "deepseek-ai/DeepSeek-V3.2-Exp",
             device_map="auto",
+            offload_folder=self.offload_dir.name,
             dtype=torch.bfloat16,
             attn_implementation="eager",
         )
@@ -244,6 +259,7 @@ class DeepseekV32IntegrationTest(unittest.TestCase):
         model = DeepseekV32ForCausalLM.from_pretrained(
             "deepseek-ai/DeepSeek-V3.2-Exp",
             device_map="auto",
+            offload_folder=self.offload_dir.name,
             dtype=torch.bfloat16,
             attn_implementation="eager",
         )
