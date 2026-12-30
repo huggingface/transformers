@@ -904,7 +904,8 @@ class ContinuousBatchingManager:
 
         # If the target implementation is different from the original, set it and save the original
         if target_implem != original_attn_impl:
-            text_model.set_attn_implementation(target_implem)
+            # Only the text model's own config: encoders nested in it (e.g. Phi-4 multimodal) keep theirs
+            text_model.set_attn_implementation({"": target_implem})
             self._original_attn_impl = original_attn_impl
 
     def warmup(self) -> None:
@@ -986,7 +987,7 @@ class ContinuousBatchingManager:
         if self._original_attn_impl is not None:
             text_config = self.model.config.get_text_config()
             text_model = self.model if text_config is self.model.config else self.model.get_decoder()
-            text_model.set_attn_implementation(self._original_attn_impl)
+            text_model.set_attn_implementation({"": self._original_attn_impl})
             self._original_attn_impl = None
 
         # In all cases, a little cleanup is good

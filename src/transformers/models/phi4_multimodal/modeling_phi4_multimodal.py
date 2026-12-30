@@ -45,13 +45,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_lo
 from ...processing_utils import Unpack
 from ...utils import auto_docstring, torch_int
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import (
-    TransformersKwargs,
-    can_return_tuple,
-    is_flash_attention_requested,
-    maybe_autocast,
-    merge_with_config_defaults,
-)
+from ...utils.generic import TransformersKwargs, can_return_tuple, maybe_autocast, merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from .configuration_phi4_multimodal import Phi4MultimodalAudioConfig, Phi4MultimodalConfig, Phi4MultimodalVisionConfig
 
@@ -642,12 +636,8 @@ class Phi4MultimodalAudioAttention(nn.Module):
         key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
         value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
-        # The attention mask holds a relative position bias, which flash attention cannot take
-        attn_implementation = self.config._attn_implementation
-        if is_flash_attention_requested(requested_attention_implementation=attn_implementation):
-            attn_implementation = "sdpa"
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            attn_implementation, simple_eager_attention_forward
+            self.config._attn_implementation, simple_eager_attention_forward
         )
 
         attn_output, _ = attention_interface(
