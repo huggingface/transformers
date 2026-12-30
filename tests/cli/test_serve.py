@@ -626,6 +626,13 @@ class TestBuildGenerationConfig(unittest.TestCase):
         result = self._make_handler()._build_generation_kwargs({"logit_bias": {"42": 1.0}}, GenerationConfig())
         self.assertEqual(result["sequence_bias"], {(42,): 1.0})
 
+    def test_logit_bias_integer_values(self):
+        # OpenAI clients send integer biases (e.g. -100), but `sequence_bias` only accepts floats.
+        from transformers import GenerationConfig
+
+        result = self._make_handler()._build_generation_kwargs({"logit_bias": {"42": -100}}, GenerationConfig())
+        self.assertIsInstance(result["sequence_bias"][(42,)], float)
+
     def test_stop_strings(self):
         from transformers import GenerationConfig
 
