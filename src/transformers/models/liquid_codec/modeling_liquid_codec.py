@@ -33,7 +33,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...integrations import use_kernel_forward_from_hub, use_kernel_func_from_hub_with_fallback, use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask, create_sliding_window_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedAudioTokenizerBase, PreTrainedModel
 from ...processing_utils import Unpack
@@ -876,7 +876,7 @@ class LiquidCodecShortConv(nn.Module):
         return y
 
 
-class LiquidCodecDecoderLayer(GradientCheckpointingLayer):
+class LiquidCodecDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: LiquidCodecConfig, layer_idx: int):
         super().__init__()
         self.is_attention_layer = config.layer_types[layer_idx] != "conv"
@@ -938,7 +938,7 @@ class LiquidCodecDecoderLayer(GradientCheckpointingLayer):
 class LiquidCodecPreTrainedModel(PreTrainedModel):
     config: LiquidCodecConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["LiquidCodecDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True

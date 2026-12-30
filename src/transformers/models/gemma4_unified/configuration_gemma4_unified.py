@@ -140,7 +140,7 @@ class Gemma4UnifiedTextConfig(PreTrainedConfig):
     attention_bias: bool = False
     attention_dropout: int | float | None = 0.0
 
-    sliding_window: int = 1024
+    sliding_window: int | None = 1024
     layer_types: list[str] | None = None
     final_logit_softcapping: float | None = None
     use_bidirectional_attention: Literal["all", "vision"] | None = "vision"

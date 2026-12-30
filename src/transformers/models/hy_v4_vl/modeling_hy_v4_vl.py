@@ -32,7 +32,7 @@ from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...integrations.latent_attention import conditional_kv_expansion
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeCausalLMOutputWithPast,
@@ -737,7 +737,7 @@ class HYV4VLHyperHead(nn.Module):
         return out.to(x.dtype)
 
 
-class HYV4VLDecoderLayer(GradientCheckpointingLayer):
+class HYV4VLDecoderLayer(ActivationCheckpointingLayer):
     """Similar to DSv4 but with a different Hyper Connection and mixed MLP/MoE patterns"""
 
     def __init__(self, config: HYV4VLConfig, layer_idx: int):
@@ -795,7 +795,7 @@ class HYV4VLDecoderLayer(GradientCheckpointingLayer):
 class HYV4VLPreTrainedModel(PreTrainedModel):
     config: HYV4VLConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["HYV4VLDecoderLayer", "HYV4VLVisionBlock"]
     # Combination of sinks and DSA disable anything but eager atm
     _supports_flash_attn = False
@@ -1073,7 +1073,7 @@ class HYV4VLVisionMLP(nn.Module):
         return hidden_states
 
 
-class HYV4VLVisionBlock(GradientCheckpointingLayer):
+class HYV4VLVisionBlock(ActivationCheckpointingLayer):
     def __init__(self, config: HYV4VLVisionConfig):
         super().__init__()
         self.embed_dim = config.hidden_size
@@ -1450,6 +1450,8 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
             mrope_position_deltas (`torch.Tensor` of shape `(batch_size)`)
         """
         spatial_merge_size = self.config.vision_config.spatial_merge_size
+        if isinstance(attention_mask, dict):
+            raise ValueError("Computing position IDs requires a 2D attention mask.")
 
         mrope_position_deltas = []
         position_ids = torch.zeros(
@@ -1459,6 +1461,9 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
             dtype=input_ids.dtype,
             device=input_ids.device,
         )
+        if video_grid_thw is not None:
+            video_grid_thw = torch.repeat_interleave(video_grid_thw, video_grid_thw[:, 0], dim=0)
+            video_grid_thw[:, 0] = 1
         grid_iters = {
             1: iter(image_grid_thw) if image_grid_thw is not None else None,
             2: iter(video_grid_thw) if video_grid_thw is not None else None,
@@ -1487,8 +1492,10 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
                         torch.arange(text_len, device=input_ids.device).view(1, -1).expand(3, -1) + current_pos
                     )
                     current_pos += text_len
+                    continue
                 # image == 1, video == 2
-                else:
+                # Legacy prompts can pack several frames into a single video span.
+                while start_idx < end_idx:
                     grid_thw = next(grid_iters[modality_type])
                     vision_position_ids = self.get_vision_position_ids(
                         current_pos, grid_thw, 1, spatial_merge_size, device=input_ids.device
@@ -1496,6 +1503,7 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
                     llm_pos_ids_list.append(vision_position_ids)
                     # Key difference: the next token starts after the last frame's block, including the newline column
                     current_pos = vision_position_ids.max().item() + 1
+                    start_idx += vision_position_ids.shape[1]
             llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
             if attention_mask is not None:
                 position_ids[:, batch_idx, attention_mask[batch_idx].bool()] = llm_positions.to(position_ids.device)

@@ -38,7 +38,7 @@ class OmniASRCTCPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     main_input_name = "input_values"
     input_modalities = "audio"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_flat_attention_mask = True
     _supports_sdpa = True
     _supports_flex_attn = True

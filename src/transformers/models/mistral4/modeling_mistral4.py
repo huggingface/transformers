@@ -32,9 +32,9 @@ from ...integrations.latent_attention import conditional_kv_expansion
 from ...masking_utils import create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import (
+    ActivationCheckpointingLayer,
     GenericForSequenceClassification,
     GenericForTokenClassification,
-    GradientCheckpointingLayer,
 )
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update, yarn_apply_mscale
@@ -491,7 +491,7 @@ class Mistral4Attention(nn.Module):
         return attn_output, attn_weights
 
 
-class Mistral4DecoderLayer(GradientCheckpointingLayer):
+class Mistral4DecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Mistral4Config, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -542,7 +542,7 @@ class Mistral4DecoderLayer(GradientCheckpointingLayer):
 class Mistral4PreTrainedModel(PreTrainedModel):
     config: Mistral4Config
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["Mistral4DecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True

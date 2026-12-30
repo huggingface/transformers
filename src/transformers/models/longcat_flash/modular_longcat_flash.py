@@ -22,7 +22,7 @@ from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
 from ...masking_utils import create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -196,7 +196,7 @@ class LongcatFlashMLA(DeepseekV32Attention):
         return attn_output, attn_weights
 
 
-class LongcatFlashDecoderLayer(GradientCheckpointingLayer):
+class LongcatFlashDecoderLayer(ActivationCheckpointingLayer):
     """
     LongCat decoder layer with dual-sublayer + shortcut MoE architecture.
 
@@ -282,7 +282,7 @@ class LongcatFlashDecoderLayer(GradientCheckpointingLayer):
 class LongcatFlashPreTrainedModel(PreTrainedModel):
     config: LongcatFlashConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["LongcatFlashDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True
