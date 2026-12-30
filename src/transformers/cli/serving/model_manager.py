@@ -27,6 +27,7 @@ from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any
 
 from huggingface_hub import CacheNotFound
+from huggingface_hub.errors import RepositoryNotFoundError, RevisionNotFoundError
 
 import transformers
 from transformers import BitsAndBytesConfig
@@ -39,7 +40,6 @@ from .utils import (
     GenerateRunner,
     GenerationState,
     Modality,
-    ModelNotFoundError,
     ModelNotServedError,
     _StreamError,
     api_server_of,
@@ -47,7 +47,6 @@ from .utils import (
     decision_model_class,
     freeze_garbage_collector,
     get_gen_models,
-    hub_error_status_code,
     make_progress_tqdm_class,
     make_request_id,
     model_owner,
@@ -522,11 +521,14 @@ class ModelManager:
         if model_id not in self.engines:
             try:
                 engine = EngineClient(model_id, self.loader, self.generation_state, timeout=self.model_timeout)
-            except OSError as error:  # reading its config: a model the Hub doesn't have is the request's fault
-                status_code = hub_error_status_code(error)
-                if status_code is None:
-                    raise
-                raise ModelNotFoundError(str(error), status_code) from error
+            except OSError as error:
+                # Reading its config, `from_pretrained` raises an `OSError` caused by the Hub's error: a repo (gated
+                # ones included) or a revision the server can't find is the request's fault, a 404
+                if isinstance(error.__cause__, (RepositoryNotFoundError, RevisionNotFoundError)):
+                    from fastapi import HTTPException
+
+                    raise HTTPException(status_code=404, detail=str(error)) from error
+                raise
             # `/load_model` runs this in a thread: another request may have added the model meanwhile, keep that one
             self.engines.setdefault(model_id, engine)
         return self.engines[model_id]
