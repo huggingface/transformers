@@ -59,17 +59,12 @@ _CONFIG_FOR_DOC = "Exaone4Config"
 @strict
 class Exaone4Config(PreTrainedConfig):
     r"""
-    sliding_window_pattern (`str`, *optional*):
-        The pattern to use for sliding window attention. Can be one of:
-            - `None`: No sliding window attention is used
-            - `int`: Every `sliding_window` layers, use global attention, else use local attention.
-            - `str`: A sequence of "L" (local attention) and "G" (global attention) characters that defines the
-              attention pattern. The pattern starts from layer 0 and repeats every `sliding_window` layers. The
-              final layer always uses global attention regardless of the pattern.
-        For instance, sliding_window_pattern="LLLG" same as sliding_window=4, which means:
-            - Layer 0, 1, 2: local attention,
-            - Layer 3: global attention,
-            ...(repeated)
+    sliding_window_pattern (`str` or `int`, *optional*, defaults to 4):
+        Which layers use sliding window attention when `layer_types` is not given:
+            - `int`: every `sliding_window_pattern`-th layer is global, the others are sliding.
+            - `str`: "L" (sliding) or "G" (global) per layer, repeated. The final layer is always global.
+              For instance, "LLLG" is the same as 4.
+            - `None`: all layers are global.
 
     Example:
 
@@ -130,12 +125,21 @@ class Exaone4Config(PreTrainedConfig):
         if self.sliding_window is None:
             self.sliding_window_pattern = 0
         if self.layer_types is None:
-            self.layer_types = [
-                "sliding_attention"
-                if ((i + 1) % (self.sliding_window_pattern) != 0 and i < self.num_hidden_layers)
-                else "full_attention"
-                for i in range(self.num_hidden_layers)
-            ]
+            pattern = self.sliding_window_pattern
+            if not pattern:
+                self.layer_types = ["full_attention"] * self.num_hidden_layers
+            elif isinstance(pattern, str):
+                self.layer_types = [
+                    "sliding_attention"
+                    if pattern[i % len(pattern)] == "L" and i < self.num_hidden_layers - 1
+                    else "full_attention"
+                    for i in range(self.num_hidden_layers)
+                ]
+            else:
+                self.layer_types = [
+                    "sliding_attention" if (i + 1) % pattern != 0 else "full_attention"
+                    for i in range(self.num_hidden_layers)
+                ]
 
         super().__post_init__(**kwargs)
 

@@ -31,7 +31,7 @@ from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -143,7 +143,6 @@ class LagunaMLP(nn.Module):
         return down_proj
 
 
-@use_kernel_forward_from_hub("SoftmaxTopKRouter")
 class LagunaTopKRouter(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -151,7 +150,7 @@ class LagunaTopKRouter(nn.Module):
         self.num_experts = config.num_experts
         self.hidden_dim = config.hidden_size
         self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim))
-        self.e_score_correction_bias = nn.Parameter(torch.zeros(config.num_experts), requires_grad=False)
+        self.e_score_correction_bias = nn.Buffer(torch.zeros(config.num_experts))
         self.router_logit_softcapping = config.moe_router_logit_softcapping
 
     def forward(
@@ -245,11 +244,8 @@ def rotate_half(x):
     return torch.cat((-x2, x1), dim=-1)
 
 
-# Adapted from transformers.models.glm.modular_glm.apply_rotary_pos_emb
 def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     """Applies Rotary Position Embedding to the query and key tensors.
-
-    Removes the interleaving of cos and sin from GLM
 
     Args:
         q (`torch.Tensor`): The query tensor.
@@ -410,7 +406,7 @@ class LagunaAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class LagunaDecoderLayer(GradientCheckpointingLayer):
+class LagunaDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: LagunaConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -459,7 +455,7 @@ class LagunaDecoderLayer(GradientCheckpointingLayer):
 class LagunaPreTrainedModel(PreTrainedModel):
     config: LagunaConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["LagunaDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -682,7 +678,6 @@ class LagunaForCausalLM(LagunaPreTrainedModel, GenerationMixin):
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
-        output_router_logits: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs: Unpack[TransformersKwargs],
     ) -> MoeCausalLMOutputWithPast:
@@ -693,10 +688,6 @@ class LagunaForCausalLM(LagunaPreTrainedModel, GenerationMixin):
             (masked), the loss is only computed for the tokens with labels in `[0, ..., config.vocab_size]`.
         """
 
-        output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.output_router_logits
-        )
-
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs: MoeModelOutputWithPast = self.model(
             input_ids=input_ids,
@@ -705,7 +696,6 @@ class LagunaForCausalLM(LagunaPreTrainedModel, GenerationMixin):
             cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
-            output_router_logits=output_router_logits,
             **kwargs,
         )
 
@@ -718,7 +708,7 @@ class LagunaForCausalLM(LagunaPreTrainedModel, GenerationMixin):
             loss = self.loss_function(logits, labels, self.vocab_size, **kwargs)
 
         aux_loss = None
-        if output_router_logits:
+        if outputs.router_logits is not None:
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.num_experts,

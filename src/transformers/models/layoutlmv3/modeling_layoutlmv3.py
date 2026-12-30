@@ -25,7 +25,7 @@ from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, MSELoss
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     QuestionAnsweringModelOutput,
@@ -326,7 +326,7 @@ class LayoutLMv3Attention(nn.Module):
         return attention_output
 
 
-class LayoutLMv3Layer(GradientCheckpointingLayer):
+class LayoutLMv3Layer(ActivationCheckpointingLayer):
     def __init__(self, config):
         super().__init__()
         self.chunk_size_feed_forward = config.chunk_size_feed_forward
@@ -419,9 +419,9 @@ class LayoutLMv3Encoder(nn.Module):
         positions = positions.int()
         indices = positions.unsqueeze(-2) - positions.unsqueeze(-1)
         indices = indices.clamp_(-max_distance, max_distance).add_(max_distance)
-        # Since this is a simple indexing operation that is independent of the input,
-        # no need to track gradients for this operation
-        #
+        if self.config.train_relative_position_bias:
+            # The backward pass of an embedding lookup is much faster than the one of `index_select`
+            return F.embedding(indices, bias.weight[:, buckets].t()).permute(0, 3, 1, 2)
         # Without this no_grad context, training speed slows down significantly
         with torch.no_grad():
             table = bias.weight[:, buckets]

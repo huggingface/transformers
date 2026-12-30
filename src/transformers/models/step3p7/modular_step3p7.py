@@ -26,7 +26,7 @@ from ...image_processing_utils import BatchFeature
 from ...image_transforms import divide_to_patches, group_images_by_shape, reorder_images
 from ...image_utils import OPENAI_CLIP_MEAN, OPENAI_CLIP_STD, ImageInput, PILImageResampling, SizeDict
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -47,7 +47,7 @@ from ..clip.modeling_clip import CLIPAttention
 from ..deepseek_ocr2.modeling_deepseek_ocr2 import DeepseekOcr2ForConditionalGeneration, DeepseekOcr2Model
 from ..deepseek_v4.modeling_deepseek_v4 import DeepseekV4Experts, DeepseekV4MLP
 from ..gemma.modeling_gemma import GemmaRMSNorm
-from ..gemma3.modeling_gemma3 import Gemma3TextModel, _bidirectional_window_overlay
+from ..gemma3.modeling_gemma3 import Gemma3TextModel
 from ..laguna.modeling_laguna import (
     LagunaAttention,
     LagunaDecoderLayer,
@@ -175,7 +175,6 @@ class Step3p7TextConfig(MiniMaxM3VLTextConfig):
     }
     default_theta = 10000.0
     gating = True
-    use_bidirectional_attention = False
     # Same as `MiniMaxM3VLTextConfig.base_model_tp_plan` plus `g_proj` (sharded like q/k/v, since it
     # gates their gathered output). Spelled out in full, not `{**MiniMaxM3VLTextConfig.base_model_tp_plan, ...}`:
     # generated files have no cross-model imports, so that name wouldn't resolve there.
@@ -659,7 +658,7 @@ class Step3p7VisionAttention(CLIPAttention):
         return self.out_proj(attn_output), attn_weights
 
 
-class Step3p7VisionEncoderLayer(GradientCheckpointingLayer):
+class Step3p7VisionEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Step3p7VisionConfig):
         super().__init__()
         self.config = config
@@ -732,7 +731,7 @@ class Step3p7VisionEmbeddings(SiglipVisionEmbeddings):
 class Step3p7PreTrainedModel(PreTrainedModel):
     config: Step3p7Config
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["Step3p7VisionEncoderLayer", "Step3p7DecoderLayer"]
     _supports_flash_attn = False
     _supports_sdpa = True
@@ -1021,16 +1020,11 @@ class Step3p7TextModel(Gemma3TextModel):
                 "cache": cache,
                 "position_ids": position_ids,
             }
-            sliding_mask_kwargs = mask_kwargs.copy()
-
-            if self.config.use_bidirectional_attention:
-                mask_kwargs["or_mask_function"] = lambda *args: torch.tensor(True, dtype=torch.bool)
-                sliding_mask_kwargs["or_mask_function"] = _bidirectional_window_overlay(self.config.sliding_window)
 
             # Create the masks
             causal_mask_mapping = {
                 "full_attention": create_causal_mask(**mask_kwargs),
-                "sliding_attention": create_sliding_window_causal_mask(**sliding_mask_kwargs),
+                "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
             }
 
         # embed positions

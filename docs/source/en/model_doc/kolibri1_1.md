@@ -17,6 +17,10 @@ rendered properly in your Markdown viewer.
 
 # Kolibri 1.1
 
+> [!WARNING]
+> Kolibri 1.1 is now called [Bienenelfe 1.1](./bienenelfe1_1). The Kolibri classes remain so that the
+> checkpoints published as Kolibri 1.1 keep loading.
+
 Kolibri 1.1 is Aleph Alpha's successor to [Kolibri 1](./kolibri1).
 Comparison to Kolibri 1:
 - It keeps the mixture-of-experts layers and the sliding-window attention layers of Kolibri 1.

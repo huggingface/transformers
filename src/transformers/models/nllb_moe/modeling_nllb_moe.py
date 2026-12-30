@@ -27,7 +27,7 @@ from ...integrations.deepspeed import is_deepspeed_zero3_enabled
 from ...integrations.fsdp import is_fsdp_managed_module
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPastAndCrossAttentions,
     MoEModelOutput,
@@ -513,7 +513,7 @@ class NllbMoeAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class NllbMoeEncoderLayer(GradientCheckpointingLayer):
+class NllbMoeEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: NllbMoeConfig, is_sparse: bool = False, layer_idx: int = 0):
         super().__init__()
         self.embed_dim = config.d_model
@@ -557,7 +557,7 @@ class NllbMoeEncoderLayer(GradientCheckpointingLayer):
         return hidden_states
 
 
-class NllbMoeDecoderLayer(GradientCheckpointingLayer):
+class NllbMoeDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: NllbMoeConfig, is_sparse: bool = False, layer_idx: int | None = None):
         super().__init__()
         self.embed_dim = config.d_model
@@ -650,7 +650,7 @@ class NllbMoeDecoderLayer(GradientCheckpointingLayer):
 class NllbMoePreTrainedModel(PreTrainedModel):
     config: NllbMoeConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["NllbMoeEncoderLayer", "NllbMoeDecoderLayer"]
     # TODO: If anyone is up to it to make sure tests pass etc
     # Flash attention has problems due to not preparing masks the same way as eager/sdpa
@@ -1073,12 +1073,8 @@ class NllbMoeForConditionalGeneration(NllbMoePreTrainedModel, GenerationMixin):
         decoder_inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
-        output_router_logits: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor] | Seq2SeqMoEOutput:
-        output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.output_router_logits
-        )
         if labels is not None:
             if decoder_input_ids is None:
                 decoder_input_ids = shift_tokens_right(
@@ -1095,7 +1091,6 @@ class NllbMoeForConditionalGeneration(NllbMoePreTrainedModel, GenerationMixin):
             inputs_embeds=inputs_embeds,
             decoder_inputs_embeds=decoder_inputs_embeds,
             use_cache=use_cache,
-            output_router_logits=output_router_logits,
             **kwargs,
         )
         lm_logits = self.lm_head(outputs[0])
@@ -1108,7 +1103,7 @@ class NllbMoeForConditionalGeneration(NllbMoePreTrainedModel, GenerationMixin):
             loss_fct = CrossEntropyLoss(ignore_index=-100)
             # todo check in the config if router loss enables
 
-            if output_router_logits:
+            if outputs.encoder_router_logits is not None or outputs.decoder_router_logits is not None:
                 encoder_router_logits = outputs.encoder_router_logits
                 decoder_router_logits = outputs.decoder_router_logits
                 encoder_aux_loss = load_balancing_loss_func(
@@ -1120,7 +1115,9 @@ class NllbMoeForConditionalGeneration(NllbMoePreTrainedModel, GenerationMixin):
 
             loss = loss_fct(lm_logits.view(-1, lm_logits.size(-1)), labels.view(-1))
 
-            if output_router_logits and labels is not None:
+            if (
+                outputs.encoder_router_logits is not None or outputs.decoder_router_logits is not None
+            ) and labels is not None:
                 aux_loss = self.router_aux_loss_coef * (encoder_aux_loss + decoder_aux_loss)
                 loss = loss + aux_loss
 

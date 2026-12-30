@@ -18,7 +18,7 @@ from huggingface_hub.dataclasses import strict
 from ...configuration_utils import PreTrainedConfig
 from ...utils import auto_docstring
 from ...utils.type_validators import positive_int_field
-from .utils_weathernext2 import WeatherNext2ChannelLayoutMixin
+from .feature_extraction_weathernext2 import WeatherNext2ChannelLayoutMixin
 
 
 ATMOSPHERIC_VARIABLES = (

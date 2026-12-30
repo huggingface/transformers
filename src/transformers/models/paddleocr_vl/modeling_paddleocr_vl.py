@@ -36,7 +36,7 @@ from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPast,
@@ -409,7 +409,7 @@ class PaddleOCRRMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
-class PaddleOCRDecoderLayer(GradientCheckpointingLayer):
+class PaddleOCRDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: PaddleOCRTextConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -457,7 +457,7 @@ class PaddleOCRDecoderLayer(GradientCheckpointingLayer):
 class PaddleOCRVLPreTrainedModel(PreTrainedModel):
     config: PaddleOCRVLConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["PaddleOCRDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -757,7 +757,7 @@ class PaddleOCRVisionMLP(nn.Module):
         return hidden_states
 
 
-class PaddleOCRVisionEncoderLayer(GradientCheckpointingLayer):
+class PaddleOCRVisionEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: PaddleOCRVisionConfig):
         super().__init__()
         self.embed_dim = config.hidden_size
@@ -1109,7 +1109,7 @@ class PaddleOCRVLModel(PaddleOCRVLPreTrainedModel):
                         current_pos, grid_thw, 1, spatial_merge_size, device=input_ids.device
                     )
                     llm_pos_ids_list.append(vision_position_ids)
-                    current_pos += max(grid_thw[1], grid_thw[2]) // spatial_merge_size
+                    current_pos = vision_position_ids.max() + 1
             llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
             if attention_mask is not None:
                 position_ids[:, batch_idx, attention_mask[batch_idx].bool()] = llm_positions.to(position_ids.device)
@@ -1199,7 +1199,7 @@ class PaddleOCRVLModel(PaddleOCRVLPreTrainedModel):
             batch_size, seq_length, _ = inputs_embeds.shape
             if attention_mask is not None:
                 position_ids = attention_mask.long().cumsum(-1) - 1
-                position_ids = position_ids.masked_fill(attention_mask == 0, 0)
+                position_ids = position_ids.masked_fill(attention_mask == 0, 0)[:, -seq_length:]
                 position_ids = position_ids.view(1, batch_size, -1).repeat(3, 1, 1).to(inputs_embeds.device)
             else:
                 position_ids = torch.arange(cache_length, cache_length + seq_length)

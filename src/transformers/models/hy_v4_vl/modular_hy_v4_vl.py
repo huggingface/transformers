@@ -33,8 +33,8 @@ from ...modeling_outputs import (
     MultimodalMoeCausalLMOutputWithPast,
 )
 from ...modeling_utils import slice_logits_to_keep
-from ...processing_utils import MultiModalData, Unpack
-from ...utils import TensorType, TransformersKwargs, auto_docstring
+from ...processing_utils import MultiModalData, ProcessorMixin, Unpack
+from ...utils import TensorType, TransformersKwargs, auto_docstring, logging
 from ...video_processing_utils import BaseVideoProcessor
 from ...video_utils import group_videos_by_shape, reorder_videos
 from ..ernie4_5.modeling_ernie4_5 import apply_rotary_pos_emb  # noqa: F401
@@ -42,7 +42,6 @@ from ..hunyuan_vl.configuration_hunyuan_vl import HunYuanVLVisionConfig
 from ..hunyuan_vl.image_processing_hunyuan_vl import HunYuanVLImageProcessor
 from ..hunyuan_vl.image_processing_pil_hunyuan_vl import HunYuanVLImageProcessorPil
 from ..hunyuan_vl.modeling_hunyuan_vl import (
-    HunYuanVLRMSNorm,
     HunYuanVLVisionAttention,
     HunYuanVLVisionPatchEmbed,
     HunYuanVLVisionPatchMerger,
@@ -54,11 +53,15 @@ from ..hy_v4.modeling_hy_v4 import (
     HYV4Model,
     HYV4PreTrainedModel,
 )
+from ..llama.modeling_llama import LlamaRMSNorm
 from ..mimo_v2_flash.modeling_mimo_v2_flash import eager_attention_forward  # noqa: F401
 from ..qwen2_vl.modeling_qwen2_vl import Qwen2VLForConditionalGeneration, Qwen2VLModel
 from ..qwen2_vl.processing_qwen2_vl import Qwen2VLProcessor
 from ..qwen3_vl.modeling_qwen3_vl import Qwen3VLTextRotaryEmbedding
 from ..qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoProcessor, Qwen3VLVideoProcessorInitKwargs
+
+
+logger = logging.get_logger(__name__)
 
 
 @auto_docstring(checkpoint="tencent/Hy4")
@@ -183,7 +186,7 @@ class HYV4VLPreTrainedModel(HYV4PreTrainedModel):
             init.normal_(module.image_newline, mean=0.0, std=module.config.out_hidden_size**-0.5)
 
 
-class HYV4VLRMSNorm(HunYuanVLRMSNorm):
+class HYV4VLRMSNorm(LlamaRMSNorm):
     pass
 
 
@@ -451,6 +454,8 @@ class HYV4VLModel(Qwen2VLModel):
             mrope_position_deltas (`torch.Tensor` of shape `(batch_size)`)
         """
         spatial_merge_size = self.config.vision_config.spatial_merge_size
+        if isinstance(attention_mask, dict):
+            raise ValueError("Computing position IDs requires a 2D attention mask.")
 
         mrope_position_deltas = []
         position_ids = torch.zeros(
@@ -460,6 +465,9 @@ class HYV4VLModel(Qwen2VLModel):
             dtype=input_ids.dtype,
             device=input_ids.device,
         )
+        if video_grid_thw is not None:
+            video_grid_thw = torch.repeat_interleave(video_grid_thw, video_grid_thw[:, 0], dim=0)
+            video_grid_thw[:, 0] = 1
         grid_iters = {
             1: iter(image_grid_thw) if image_grid_thw is not None else None,
             2: iter(video_grid_thw) if video_grid_thw is not None else None,
@@ -488,8 +496,10 @@ class HYV4VLModel(Qwen2VLModel):
                         torch.arange(text_len, device=input_ids.device).view(1, -1).expand(3, -1) + current_pos
                     )
                     current_pos += text_len
+                    continue
                 # image == 1, video == 2
-                else:
+                # Legacy prompts can pack several frames into a single video span.
+                while start_idx < end_idx:
                     grid_thw = next(grid_iters[modality_type])
                     vision_position_ids = self.get_vision_position_ids(
                         current_pos, grid_thw, 1, spatial_merge_size, device=input_ids.device
@@ -497,6 +507,7 @@ class HYV4VLModel(Qwen2VLModel):
                     llm_pos_ids_list.append(vision_position_ids)
                     # Key difference: the next token starts after the last frame's block, including the newline column
                     current_pos = vision_position_ids.max().item() + 1
+                    start_idx += vision_position_ids.shape[1]
             llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
             if attention_mask is not None:
                 position_ids[:, batch_idx, attention_mask[batch_idx].bool()] = llm_positions.to(position_ids.device)
@@ -734,11 +745,14 @@ class HYV4VLVideoProcessorInitKwargs(Qwen3VLVideoProcessorInitKwargs, total=Fals
         The maximum number of frames to sample from a video.
     max_image_size (`dict[str, int]`, *optional*):
         Per-frame pixel-area limit, specified by the `longest_edge` key.
+    add_timestamps (`bool`, *optional*, defaults to `True`):
+        Prefix each frame with its midpoint in seconds. `False` omits only the timestamp, not the frame delimiters.
     """
 
     cap_pixels_per_frame = AttributeError()
     max_video_tokens = AttributeError()
     max_image_size: dict[str, int]
+    add_timestamps: bool
 
 
 @auto_docstring
@@ -750,6 +764,7 @@ class HYV4VLVideoProcessor(Qwen3VLVideoProcessor):
     min_frames = 2
     max_frames = 1024
     do_sample_frames = False
+    add_timestamps = True
     cap_pixels_per_frame = AttributeError()
     max_video_tokens = AttributeError()
     valid_kwargs = HYV4VLVideoProcessorInitKwargs
@@ -959,6 +974,8 @@ class HYV4VLVideoProcessor(Qwen3VLVideoProcessor):
 
 @auto_docstring
 class HYV4VLProcessor(Qwen2VLProcessor):
+    videos_kwargs = {"return_metadata": True}
+
     @staticmethod
     def _num_frame_tokens(grid_h: int, grid_w: int, merge_size: int) -> int:
         # One extra newline token per merged row
@@ -969,10 +986,30 @@ class HYV4VLProcessor(Qwen2VLProcessor):
         merge_size = kwargs.get("merge_size") or self.image_processor.merge_size
         return self.image_token * self._num_frame_tokens(grid_h, grid_w, merge_size)
 
+    def _process_videos(self, videos, **kwargs):
+        # An explicit return_metadata=False controls the output, not the timing used in the prompt.
+        kwargs["return_metadata"] = self.videos_kwargs["return_metadata"]
+        return ProcessorMixin._process_videos(self, videos, **kwargs)
+
     def replace_video_token(self, video_inputs: dict, video_idx: int, **kwargs) -> str:
         grid_t, grid_h, grid_w = video_inputs["video_grid_thw"][video_idx]
         merge_size = kwargs.get("merge_size") or self.video_processor.merge_size
-        return self.video_token * (grid_t * self._num_frame_tokens(grid_h, grid_w, merge_size))
+        tokens = self.video_token * self._num_frame_tokens(grid_h, grid_w, merge_size)
+        frame = self.tokenizer.image_start_token + tokens + self.tokenizer.image_end_token
+        if not kwargs.get("add_timestamps", self.video_processor.add_timestamps):
+            return frame * grid_t
+
+        metadata = video_inputs.get("video_metadata")
+        meta = metadata[video_idx] if metadata else None
+        patch_size = kwargs.get("temporal_patch_size") or self.video_processor.temporal_patch_size
+        times = meta.timestamps if meta and meta.fps and meta.fps > 0 and meta.frames_indices is not None else []
+        if not times or (len(times) + patch_size - 1) // patch_size != grid_t:
+            logger.warning_once("Invalid video timing. Using temporal patch indices.")
+            timestamps = range(grid_t)
+        else:
+            times.extend([times[-1]] * (-len(times) % patch_size))
+            timestamps = [(times[i] + times[i + patch_size - 1]) / 2 for i in range(0, len(times), patch_size)]
+        return "".join(f"<{time:.1f} seconds>{frame}" for time in timestamps)
 
     def _get_num_multimodal_tokens(self, image_sizes=None, video_sizes=None, **kwargs):
         """

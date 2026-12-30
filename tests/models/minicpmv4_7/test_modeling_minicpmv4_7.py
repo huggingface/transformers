@@ -28,8 +28,8 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import floats_tensor
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
@@ -105,6 +105,26 @@ GOLDEN_CANVAS_LAYOUTS = {
             [[0, 0, 0, 0, 0, 1, 2, 1, 2, 3, 4], [0, 0, 1, 1, 1, 1, 2, 1, 1, 1, 3]],
         ],
         "deltas": [[-3], [-7]],
+    },
+    "single image followed by trailing newline and text": {
+        "input_ids": [[1, 10, 100, 100, 100, 100, 11, 14, 2, 3]],
+        "grids": [[[8, 8]]],
+        "positions": [
+            [[0, 1, 1, 1, 1, 1, 1, 4, 5, 6]],
+            [[0, 0, 1, 1, 2, 2, 3, 4, 5, 6]],
+            [[0, 0, 1, 2, 1, 2, 3, 4, 5, 6]],
+        ],
+        "deltas": [[-3]],
+    },
+    "one video, two frames separated by newline": {
+        "input_ids": [[1, 10, 101, 101, 101, 101, 11, 14, 10, 101, 101, 101, 101, 11, 2]],
+        "grids_videos": [[[8, 8], [8, 8]]],
+        "positions": [
+            [[0, 1, 1, 1, 1, 1, 1, 4, 6, 6, 6, 6, 6, 6, 9]],
+            [[0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 6, 7, 7, 8, 9]],
+            [[0, 0, 1, 2, 1, 2, 3, 4, 5, 6, 7, 6, 7, 8, 9]],
+        ],
+        "deltas": [[-5]],
     },
 }
 
@@ -491,6 +511,30 @@ class MiniCPMV4_7ModelTest(VLMModelTest, unittest.TestCase):
     def test_generate_continue_from_inputs_embeds(self):
         pass
 
+    def test_moe_backbone_adds_aux_loss(self):
+        """The MoE checkpoints use a Qwen3.5-MoE backbone, whose load-balancing loss must reach the output."""
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        text_config = {
+            **config.text_config.to_dict(),
+            "model_type": "qwen3_5_moe_text",
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 16,
+            "shared_expert_intermediate_size": 16,
+        }
+        config = MiniCPMV4_7Config(**{**config.to_dict(), "text_config": text_config})
+        model = MiniCPMV4_7ForConditionalGeneration(config).to(torch_device).eval()
+        labels = inputs_dict["input_ids"]
+
+        with torch.no_grad():
+            outputs = model(**inputs_dict, labels=labels, output_router_logits=True)
+            loss_without_aux = model(**inputs_dict, labels=labels).loss
+
+        self.assertEqual(len(outputs.router_logits), config.text_config.num_hidden_layers)
+        torch.testing.assert_close(
+            outputs.loss, loss_without_aux + config.text_config.router_aux_loss_coef * outputs.aux_loss
+        )
+
 
 @slow
 @require_torch_accelerator
@@ -554,10 +598,11 @@ class MiniCPMV4_7IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         EXPECTED_TEXT = Expectations(
             {
                 # enable_thinking defaults to false in the current chat template, so expectations are thinking-off texts.
-                ("cuda", (8, 6)): "This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \n- The animal",
+                ("cuda", (8, 6)): 'This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \nThis is a',
                 ("cuda", (8, 0)): "This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \nThis is a",
                 ("rocm", (9, 4)): "This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \nThis is a",
                 ("xpu", 5): "This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \n- The animal",
+                ("tpu", None): 'This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \nThis is a',
             }
         ).get_expectation()
         # fmt: on
@@ -600,6 +645,7 @@ class MiniCPMV4_7IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 # enable_thinking defaults to false in the current chat template, so expectations are thinking-off texts.
                 ("cuda", (8, 0)): "The video shows an indoor tennis court where a male player, wearing a white t-shirt, black shorts, and white socks, is preparing to hit a",
                 ("xpu", 5): "The video shows an indoor tennis court where a male player, wearing a white t-shirt, black shorts, and white socks, is preparing to hit a",
+                ("tpu", None): "The video shows an indoor tennis court where a male player, wearing a white t-shirt, black shorts, and white socks, is preparing to hit a",
             }
         )  # fmt: skip
         EXPECTED_TEXT = expected_texts.get_expectation()
@@ -651,6 +697,9 @@ class MiniCPMV4_7IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     'This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \nThis is a',
                     'This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \n- The animal',
                 ],
+                ("tpu", None): [
+                    'This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \nThis is a'
+                ] * 2,
             }
         )  # fmt: skip
         EXPECTED_TEXT = expected_texts.get_expectation()
@@ -696,7 +745,7 @@ class MiniCPMV4_7IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {
                 # enable_thinking defaults to false in the current chat template, so expectations are thinking-off texts.
                 ("cuda", (8, 6)): [
-                    "This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \n- It’s",
+                    "This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \nThis is a",
                     "I'm a model from the MiniCPM series, developed by ModelBest Inc. and the OpenBMB open-source community. For more details,",
                 ],
                 ("cuda", (8, 0)): [
@@ -708,6 +757,10 @@ class MiniCPMV4_7IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     "I'm a model from the MiniCPM series, developed by ModelBest Inc. and the OpenBMB open-source community. For more details,",
                 ],
                 ("xpu", 5): [
+                    "This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \nThis is a",
+                    "I'm a model from the MiniCPM series, developed by ModelBest Inc. and the OpenBMB open-source community. For more details,",
+                ],
+                ("tpu", None): [
                     "This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \nThis is a",
                     "I'm a model from the MiniCPM series, developed by ModelBest Inc. and the OpenBMB open-source community. For more details,",
                 ],

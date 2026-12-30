@@ -27,10 +27,12 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -229,7 +231,7 @@ class Sam3LiteTextModelTester:
 
 
 @require_torch
-class Sam3LiteTextModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Sam3LiteTextModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     Tests for SAM3 full model.
     """

@@ -31,7 +31,7 @@ from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPast,
@@ -44,7 +44,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults
+from ...utils.generic import is_flash_attention_requested, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from .configuration_moonshine_streaming import MoonshineStreamingConfig, MoonshineStreamingEncoderConfig
 
@@ -193,6 +193,8 @@ class MoonshineStreamingEncoderAttention(nn.Module):
         self.scaling = self.head_dim**-0.5
         self.attention_dropout = config.attention_dropout
         self.is_causal = False
+        # Flash Attention takes the window as inclusive (left, right) bounds, the other implementations use the mask
+        self.sliding_window = tuple(max(window_size - 1, 0) for window_size in config.sliding_windows[layer_idx])
 
         self.q_proj = nn.Linear(
             config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
@@ -232,6 +234,7 @@ class MoonshineStreamingEncoderAttention(nn.Module):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
+            sliding_window=self.sliding_window,
             **kwargs,
         )
 
@@ -240,7 +243,7 @@ class MoonshineStreamingEncoderAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class MoonshineStreamingEncoderLayer(GradientCheckpointingLayer):
+class MoonshineStreamingEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: MoonshineStreamingConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -322,7 +325,7 @@ class MoonshineStreamingPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     main_input_name = "input_values"
     input_modalities = "audio"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["MoonshineStreamingEncoderLayer", "MoonshineStreamingDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -414,7 +417,10 @@ class MoonshineStreamingEncoder(MoonshineStreamingPreTrainedModel):
             }
             per_layer_attention_mask = [
                 create_bidirectional_mask(
-                    and_mask_function=sliding_window_mask_function(self.config.sliding_windows[layer_idx]),
+                    # Flash Attention applies the windows itself, from the `sliding_window` of the attention layers
+                    and_mask_function=None
+                    if is_flash_attention_requested(self.config)
+                    else sliding_window_mask_function(self.config.sliding_windows[layer_idx]),
                     **mask_kwargs,
                 )
                 for layer_idx in range(self.config.num_hidden_layers)
@@ -683,7 +689,7 @@ class MoonshineStreamingAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class MoonshineStreamingDecoderLayer(GradientCheckpointingLayer):
+class MoonshineStreamingDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: MoonshineStreamingConfig, layer_idx: int | None = None):
         super().__init__()
         self.hidden_size = config.hidden_size

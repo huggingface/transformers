@@ -25,17 +25,14 @@ from transformers import Pix2StructConfig, Pix2StructTextConfig, Pix2StructVisio
 from transformers.testing_utils import require_torch, require_vision, slow, torch_device
 from transformers.utils import is_torch_available
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -124,7 +121,7 @@ class Pix2StructVisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Pix2StructVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class Pix2StructVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as Pix2Struct does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -285,7 +282,7 @@ class Pix2StructTextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Pix2StructTextModelTest(ModelTesterMixin, unittest.TestCase):
+class Pix2StructTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = Pix2StructTextModelTester
     all_model_classes = (Pix2StructTextModel,) if is_torch_available() else ()
 
@@ -374,11 +371,11 @@ class Pix2StructModelTester(ModelTesterConfigMixin):
         text_config, input_ids, attention_mask = self.text_model_tester.prepare_config_and_inputs()
         vision_config, flattened_patches = self.vision_model_tester.prepare_config_and_inputs()
 
-        config = self.get_config(text_config, vision_config)
+        config = self.get_config()
 
         return config, input_ids, attention_mask, flattened_patches
 
-    def get_config(self, text_config, vision_config):
+    def get_config(self):
         return Pix2StructConfig(
             text_config=self.text_model_tester.get_config().to_dict(),
             vision_config=self.vision_model_tester.get_config().to_dict(),
@@ -402,7 +399,7 @@ class Pix2StructModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Pix2StructModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Pix2StructModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (Pix2StructForConditionalGeneration,) if is_torch_available() else ()
     pipeline_model_mapping = {"image-text-to-text": Pix2StructForConditionalGeneration} if is_torch_available() else {}
 
@@ -505,46 +502,6 @@ class Pix2StructModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTeste
             ]
 
             self.assertListEqual(arg_names[: len(expected_arg_names)], expected_arg_names)
-
-    def test_training(self):
-        if not self.model_tester.is_training:
-            self.skipTest(reason="model_tester.is_training is set to False")
-
-        for model_class in self.all_model_classes[:-1]:
-            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-            config.return_dict = True
-
-            model = model_class(config)
-            model.to(torch_device)
-            model.train()
-            inputs = self._prepare_for_class(inputs_dict, model_class, return_labels=True)
-
-            # hardcode labels to be the same as input_ids
-            inputs["labels"] = inputs["input_ids"]
-
-            loss = model(**inputs).loss
-            loss.backward()
-
-    def check_training_gradient_checkpointing(self, gradient_checkpointing_kwargs=None):
-        if not self.model_tester.is_training:
-            self.skipTest(reason="model_tester.is_training is set to False")
-
-        for model_class in self.all_model_classes[:-1]:
-            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-            config.use_cache = False
-            config.return_dict = True
-
-            model = model_class(config)
-            model.to(torch_device)
-            model.activation_checkpointing_enable(activation_checkpointing_kwargs=gradient_checkpointing_kwargs)
-            model.train()
-            inputs = self._prepare_for_class(inputs_dict, model_class, return_labels=True)
-
-            # hardcode labels to be the same as input_ids
-            inputs["labels"] = inputs["input_ids"]
-
-            loss = model(**inputs).loss
-            loss.backward()
 
     # overwrite because `vocab_size` is not an attribute of `Pix2StructConfig` but rather `Pix2StructTextConfig`
     def test_resize_tokens_embeddings(self):
