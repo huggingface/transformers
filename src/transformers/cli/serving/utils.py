@@ -976,7 +976,8 @@ class GenerateRunner:
             return cancelled.bool().expand(input_ids.shape[0])
 
         def generate_tokens(model: "PreTrainedModel", processor: Any, streamer: Any = None) -> list[int]:
-            seed = generation_kwargs.pop("seed", None)
+            # Read, not removed: the request may still be on its way to the model's other ranks
+            seed = generation_kwargs.get("seed")
             if seed is not None:
                 set_torch_seed(seed)
             model_inputs = {
@@ -984,7 +985,7 @@ class GenerateRunner:
             }
             kwargs = {
                 **model_inputs,
-                **{name: value for name, value in generation_kwargs.items() if value is not None},
+                **{name: value for name, value in generation_kwargs.items() if value is not None and name != "seed"},
                 "tokenizer": processor,
                 "streamer": streamer,
             }
