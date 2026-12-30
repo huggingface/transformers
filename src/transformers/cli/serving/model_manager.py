@@ -522,8 +522,6 @@ class ModelManager:
             try:
                 engine = EngineClient(model_id, self.loader, self.generation_state, timeout=self.model_timeout)
             except OSError as error:
-                # Reading its config, `from_pretrained` raises an `OSError` caused by the Hub's error: a repo (gated
-                # ones included) or a revision the server can't find is the request's fault, a 404
                 if isinstance(error.__cause__, (RepositoryNotFoundError, RevisionNotFoundError)):
                     from fastapi import HTTPException
 
