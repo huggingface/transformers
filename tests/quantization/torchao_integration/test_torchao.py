@@ -21,7 +21,6 @@ from parameterized import parameterized
 
 from transformers import AutoModelForCausalLM, AutoTokenizer, TorchAoConfig
 from transformers.testing_utils import (
-    Expectations,
     backend_empty_cache,
     require_cuda_capability_at_least,
     require_torch_accelerator,
@@ -97,17 +96,9 @@ class TorchAoTestBase:
     model_name = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
     moe_model_name = "hf-internal-testing/tiny-random-MixtralForCausalLM"
     moe_expected_output = "What are we having for dinner?刷 he"
-    int4_expected_output = Expectations(
-        {
-            ("cuda", None): (
-                "What are we having for dinner?\n\nHost: \"We're having a"
-                if is_torchao_available("0.18.0")
-                else "What are we having for dinner?\nRed, white, and green beans,"
-            ),
-            ("xpu", None): "What are we having for dinner?\n\nJessica: (smiling)",
-            ("xpu", 5): "What are we having for dinner?\n\n[Scene 2]\n\n[",
-        }
-    )
+    # Open-ended prompts give different continuations across quantization kernels.
+    counting_prompt = "The first ten positive integers are 1, 2, 3,"
+    counting_output = "The first ten positive integers are 1, 2, 3, 4, 5, 6, "
     device = None  # must be set by subclass
 
     def tearDown(self):
@@ -133,12 +124,10 @@ class TorchAoTestBase:
 
         self.assertIn("Int4", type(quantized_model.model.layers[0].self_attn.v_proj.weight).__name__)
 
-        input_ids = tokenizer(self.input_text, return_tensors="pt").to(self.device)
+        input_ids = tokenizer(self.counting_prompt, return_tensors="pt").to(self.device)
 
         output = quantized_model.generate(**input_ids, max_new_tokens=10)
-        self.assertEqual(
-            tokenizer.decode(output[0], skip_special_tokens=True), self.int4_expected_output.get_expectation()
-        )
+        self.assertEqual(tokenizer.decode(output[0], skip_special_tokens=True), self.counting_output)
 
     def test_int8_dynamic_activation_int8_weight_quant(self):
         """
@@ -155,11 +144,10 @@ class TorchAoTestBase:
         )
         tokenizer = AutoTokenizer.from_pretrained(self.model_name)
 
-        input_ids = tokenizer(self.input_text, return_tensors="pt").to(self.device)
+        input_ids = tokenizer(self.counting_prompt, return_tensors="pt").to(self.device)
 
         output = quantized_model.generate(**input_ids, max_new_tokens=10)
-        EXPECTED_OUTPUT = "What are we having for dinner?\n\nJessica: (smiling)"
-        self.assertEqual(tokenizer.decode(output[0], skip_special_tokens=True), EXPECTED_OUTPUT)
+        self.assertEqual(tokenizer.decode(output[0], skip_special_tokens=True), self.counting_output)
 
     def test_include_input_output_embeddings(self):
         weight_dtype = torch.int8
@@ -640,12 +628,10 @@ class TorchAoAcceleratorTest(TorchAoTestBase, unittest.TestCase):
         )
         tokenizer = AutoTokenizer.from_pretrained(self.model_name)
 
-        input_ids = tokenizer(self.input_text, return_tensors="pt").to(self.device)
+        input_ids = tokenizer(self.counting_prompt, return_tensors="pt").to(self.device)
 
         output = quantized_model.generate(**input_ids, max_new_tokens=10)
-        self.assertEqual(
-            tokenizer.decode(output[0], skip_special_tokens=True), self.int4_expected_output.get_expectation()
-        )
+        self.assertEqual(tokenizer.decode(output[0], skip_special_tokens=True), self.counting_output)
 
     @require_torch_multi_accelerator
     def test_int4wo_quant_multi_accelerator(self):
@@ -668,12 +654,10 @@ class TorchAoAcceleratorTest(TorchAoTestBase, unittest.TestCase):
 
         self.assertTrue(set(quantized_model.hf_device_map.values()) == {0, 1})
 
-        input_ids = tokenizer(self.input_text, return_tensors="pt").to(self.device)
+        input_ids = tokenizer(self.counting_prompt, return_tensors="pt").to(self.device)
 
         output = quantized_model.generate(**input_ids, max_new_tokens=10)
-        self.assertEqual(
-            tokenizer.decode(output[0], skip_special_tokens=True), self.int4_expected_output.get_expectation()
-        )
+        self.assertEqual(tokenizer.decode(output[0], skip_special_tokens=True), self.counting_output)
 
 
 @slow
@@ -681,35 +665,47 @@ class TorchAoAcceleratorTest(TorchAoTestBase, unittest.TestCase):
 class TorchAoSerializationTest(unittest.TestCase):
     """Parameterized serialization tests: quantize, save, reload, check output."""
 
-    input_text = "What are we having for dinner?"
-    model_name = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
-
-    # fmt: off
-    COMMON_OUTPUT = "What are we having for dinner?\n\nJessica: (smiling)"
-    ALL_DEVICES_COMMON = Expectations({("cpu", None): COMMON_OUTPUT, ("cuda", None): COMMON_OUTPUT, ("xpu", None): COMMON_OUTPUT})
+    model_name = TorchAoTestBase.model_name
+    input_text = TorchAoTestBase.counting_prompt
+    expected_output = TorchAoTestBase.counting_output
 
     test_params = (
         [
-            ("Int8WeightOnlyConfig", Int8WeightOnlyConfig(version=2), ALL_DEVICES_COMMON),
-            ("Int8DynamicActivationInt8WeightConfig", Int8DynamicActivationInt8WeightConfig(version=2), ALL_DEVICES_COMMON),
-            ("Float8DynamicActivationFloat8WeightConfig", Float8DynamicActivationFloat8WeightConfig(), Expectations({("cuda", None): COMMON_OUTPUT, ("xpu", None): "What are we having for dinner?\n\nJess: (smiling) I", ("xpu", 5): COMMON_OUTPUT})),
-            ("Float8WeightOnlyConfig", Float8WeightOnlyConfig(), Expectations({("cuda", None): COMMON_OUTPUT, ("xpu", None): COMMON_OUTPUT})),
-            ("Int4WeightOnlyConfig", Int4WeightOnlyConfig(int4_packing_format="plain_int32" if torch_device == "xpu" else "tile_packed_to_4d"), TorchAoTestBase.int4_expected_output),
-            ("Int8DynamicActivationIntxWeightConfig", Int8DynamicActivationIntxWeightConfig(), Expectations({("cpu", None): COMMON_OUTPUT, ("cuda", 9): COMMON_OUTPUT, ("cuda", 8): "What are we having for dinner?\n\nJEN: (smiling) I", ("xpu", None): COMMON_OUTPUT})),
-            ("IntxWeightOnlyConfig", IntxWeightOnlyConfig(), ALL_DEVICES_COMMON),
-            ("NVFP4DynamicActivationNVFP4WeightConfig", NVFP4DynamicActivationNVFP4WeightConfig(), Expectations({("cuda", None): "What are we having for dinner?\n\n10. Avoid using \"I"})),
+            ("Int8WeightOnlyConfig", Int8WeightOnlyConfig(version=2), ("cpu", "cuda", "xpu")),
+            (
+                "Int8DynamicActivationInt8WeightConfig",
+                Int8DynamicActivationInt8WeightConfig(version=2),
+                ("cpu", "cuda", "xpu"),
+            ),
+            (
+                "Float8DynamicActivationFloat8WeightConfig",
+                Float8DynamicActivationFloat8WeightConfig(),
+                ("cuda", "xpu"),
+            ),
+            ("Float8WeightOnlyConfig", Float8WeightOnlyConfig(), ("cuda", "xpu")),
+            (
+                "Int4WeightOnlyConfig",
+                Int4WeightOnlyConfig(
+                    int4_packing_format="plain_int32" if torch_device == "xpu" else "tile_packed_to_4d"
+                ),
+                ("cuda", "xpu"),
+            ),
+            ("Int8DynamicActivationIntxWeightConfig", Int8DynamicActivationIntxWeightConfig(), ("cpu", "cuda", "xpu")),
+            ("IntxWeightOnlyConfig", IntxWeightOnlyConfig(), ("cpu", "cuda", "xpu")),
+            ("NVFP4DynamicActivationNVFP4WeightConfig", NVFP4DynamicActivationNVFP4WeightConfig(), ("cuda",)),
         ]
         if is_torchao_available()
         else []
     )
-    # fmt: on
 
     def tearDown(self):
         gc.collect()
         backend_empty_cache(torch_device)
         gc.collect()
 
-    def _check_serialization(self, device, config, expected_output):
+    def _check_serialization(self, device, config, supported_devices):
+        if device not in supported_devices:
+            self.skipTest(f"{type(config).__name__} does not support {device}")
         if isinstance(config, (Float8DynamicActivationFloat8WeightConfig, Float8WeightOnlyConfig)):
             if torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 9):
                 self.skipTest(f"{type(config).__name__} requires CUDA capability >= (8, 9)")
@@ -728,30 +724,21 @@ class TorchAoSerializationTest(unittest.TestCase):
         tokenizer = AutoTokenizer.from_pretrained(self.model_name)
         input_ids = tokenizer(self.input_text, return_tensors="pt").to(device)
         output = quantized_model.generate(**input_ids, max_new_tokens=10)
-        self.assertEqual(tokenizer.decode(output[0], skip_special_tokens=True), expected_output)
+        self.assertEqual(tokenizer.decode(output[0], skip_special_tokens=True), self.expected_output)
         with tempfile.TemporaryDirectory() as tmpdirname:
             quantized_model.save_pretrained(tmpdirname)
             loaded_model = AutoModelForCausalLM.from_pretrained(tmpdirname, dtype=dtype, device_map=device)
-            input_ids = tokenizer(self.input_text, return_tensors="pt").to(device)
-            output = loaded_model.generate(**input_ids, max_new_tokens=10)
-            self.assertEqual(tokenizer.decode(output[0], skip_special_tokens=True), expected_output)
+            loaded_output = loaded_model.generate(**input_ids, max_new_tokens=10)
+            torch.testing.assert_close(loaded_output, output)
 
     @parameterized.expand(test_params, skip_on_empty=True)
-    def test_serialization_cpu(self, _name, config, expected_outputs):
-        try:
-            expected = expected_outputs.find_expectation(("cpu", None, None))
-        except ValueError:
-            self.skipTest(f"{type(config).__name__} does not support CPU")
-        self._check_serialization("cpu", config, expected)
+    def test_serialization_cpu(self, _name, config, supported_devices):
+        self._check_serialization("cpu", config, supported_devices)
 
     @parameterized.expand(test_params, skip_on_empty=True)
     @require_torch_accelerator
-    def test_serialization_accelerator(self, _name, config, expected_outputs):
-        try:
-            expected = expected_outputs.get_expectation()
-        except ValueError:
-            self.skipTest(f"{type(config).__name__} does not support {torch_device}")
-        self._check_serialization(torch_device, config, expected)
+    def test_serialization_accelerator(self, _name, config, supported_devices):
+        self._check_serialization(torch_device, config, supported_devices)
 
 
 if __name__ == "__main__":
