@@ -1101,11 +1101,11 @@ class GitForCausalLM(GitPreTrainedModel, GenerationMixin):
 
     def _prepare_cache_for_generation(
         self, generation_config, model_kwargs, generation_mode, batch_size, max_cache_length
-    ) -> None:
+    ):
         # The image tokens are prepended inside `forward`, so a static cache needs room for them on top of the text
         if model_kwargs.get("pixel_values") is not None:
             max_cache_length += self.git.encoder.layer[0].attention.self.image_patch_tokens
-        super()._prepare_cache_for_generation(
+        return super()._prepare_cache_for_generation(
             generation_config, model_kwargs, generation_mode, batch_size, max_cache_length
         )
 
