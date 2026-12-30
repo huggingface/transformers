@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import re
 import warnings
 from typing import TYPE_CHECKING
@@ -472,11 +473,11 @@ class EmbeddingParallel(TensorParallelLayer):
             output = output.redistribute(placements=[Replicate()])
         return output.to_local() if self.use_local_output else output
 
-    def install_forward(self, module, mesh):
+    def install_forward(self, module, mesh, *, config=None, mesh_manager=None):
         """Run vocab-parallel (`shard_dim=0`) lookup on plain tensors: DTensor's `MaskPartial` caches its placement
         process-wide while filling its mask per thread, which fails in a second thread."""
         if self.shard_dim != 0:
-            return super().install_forward(module, mesh)
+            return super().install_forward(module, mesh, config=config, mesh_manager=mesh_manager)
         original_forward = module.forward
 
         def tp_forward(input_ids, *args, **kwargs):
