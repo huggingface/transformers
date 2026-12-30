@@ -567,7 +567,9 @@ class GlmLoopAttention(nn.Module):
             prefix_keys, prefix_values = self.expand_kv(*loop_prefix_key_values)
             key_states = torch.cat((prefix_keys, key_states), dim=-2)
             value_states = torch.cat((prefix_values, value_states), dim=-2)
-            attention_mask = torch.cat((attention_mask, loop_window_mask), dim=-1)
+            # Maskless backends use the indices for the prefix and apply the sliding window themselves.
+            if attention_mask is not None:
+                attention_mask = torch.cat((attention_mask, loop_window_mask), dim=-1)
 
         attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -580,6 +582,7 @@ class GlmLoopAttention(nn.Module):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
+            indices=topk_indices,
             **kwargs,
         )
         attn_output = self.o_proj(attn_output.reshape(batch_size, seq_length, -1).contiguous())

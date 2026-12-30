@@ -134,6 +134,31 @@ class GlmLoopTextModelTest(GlmLoopOutputTesterMixin, CausalLMModelTest, unittest
     model_tester_class = GlmLoopTextModelTester
     test_all_params_have_gradient = False
 
+    @torch.no_grad()
+    def test_packed_attention_receives_indices_without_mask(self):
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+        model = GlmLoopTextModel(config).to(torch_device).eval()
+        input_ids = inputs["input_ids"][:1, :5]
+        position_ids = torch.tensor([[0, 1, 0, 1, 2]], device=torch_device)
+        calls = []
+
+        def packed_attention(module, query, key, value, attention_mask, *, indices, **kwargs):
+            self.assertIsNone(attention_mask)
+            torch.testing.assert_close((indices >= 0).sum(-1), position_ids + 1)
+            calls.append((key.shape[-2], indices))
+            return value[:, :, : query.shape[-2]].transpose(1, 2), None
+
+        model.config._attn_implementation = "flash_packed_test"
+        ALL_ATTENTION_FUNCTIONS["flash_packed_test"] = packed_attention
+        self.addCleanup(ALL_ATTENTION_FUNCTIONS.pop, "flash_packed_test")
+        model(input_ids, position_ids=position_ids, use_cache=False)
+
+        # Later cycles append the sliding-window keys but reuse the first cycle's indices.
+        self.assertEqual([length for length, _ in calls], [5, 5, 10])
+        torch.testing.assert_close(calls[1][1], calls[2][1])
+
     def test_glm_mrope_matches_checkpoint_lane_order(self):
         from transformers.models.glm_loop.modeling_glm_loop import GlmLoopRotaryEmbedding
 
