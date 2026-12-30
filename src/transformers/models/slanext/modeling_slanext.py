@@ -593,6 +593,7 @@ class SLANeXtSLAHead(SLANeXtPreTrainedModel):
         structure_preds = F.softmax(torch.stack(structure_preds_list, dim=1), dim=-1, dtype=torch.float32).to(
             hidden_states.dtype
         )
+
         hidden_states = structure_preds_list if output_hidden_states else None
         return BaseModelOutput(last_hidden_state=structure_preds, hidden_states=hidden_states)
 

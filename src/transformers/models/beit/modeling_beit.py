@@ -1090,11 +1090,7 @@ class BeitBackbone(BackboneMixin, BeitPreTrainedModel):
         lambda self: [idx for idx, stage in enumerate(self.stage_names) if stage in self.out_features]
     )
     @auto_docstring
-    def forward(
-        self,
-        pixel_values: Tensor,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> BackboneOutput:
+    def forward(self, pixel_values: Tensor, **kwargs: Unpack[TransformersKwargs]) -> BackboneOutput:
         r"""
         Examples:
 
