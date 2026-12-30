@@ -454,7 +454,7 @@ class Gemma4UnifiedTextConfig(Gemma4TextConfig):
     }
     base_model_ep_plan = None  # No MoE
 
-    sliding_window: int = 1024
+    sliding_window: int | None = 1024
     use_bidirectional_attention: Literal["all", "vision"] | None = "vision"
     max_position_embeddings: int = 262_144
 

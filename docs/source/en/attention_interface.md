@@ -355,6 +355,9 @@ During generation, [`~GenerationMixin.generate`] builds masks through [`create_m
 
 Pass your own 4D mask when you need an attention pattern the `create_*_mask` functions can't express. A 4D mask has the shape `(batch_size, 1, query_length, kv_length)`, where `1` broadcasts the same mask across every attention head. Transformers detects and uses the mask as-is, skipping `create_*_mask`.
 
+> [!WARNING]
+> [`Trainer`] rejects 4D input masks when [context parallelism](./fsdp#evaluate-with-context-parallelism) is enabled. Pass a 2D mask or omit it.
+
 A 4D mask uses one of two value conventions.
 
 | dtype | attend | mask out |
