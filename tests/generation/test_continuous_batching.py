@@ -37,6 +37,7 @@ from transformers import (
     AutoTokenizer,
     CompileConfig,
     ContinuousBatchingConfig,
+    DeepseekV3Config,
     DeepseekV3ForCausalLM,
     GenerationConfig,
     GenerationMixin,
@@ -74,6 +75,8 @@ from transformers.generation.continuous_batching.utils import (
     get_accelerator_graph_name,
     get_device_and_memory_breakdown,
 )
+from transformers.integrations.latent_attention import _attention_supports_latents
+from transformers.modeling_flash_attention_utils import FLASH_ATTN_KERNEL_FALLBACK
 from transformers.testing_utils import (
     Expectations,
     require_deterministic_for_xpu,
@@ -1808,6 +1811,44 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         self.assertTrue(torch.equal(keys[:num_read], expected_keys[:num_read]))
         self.assertTrue(torch.equal(values[:num_read], expected_values[:num_read]))
         self.assertLess(peak, 1.1 * (keys.nbytes + values.nbytes))
+
+    @parameterized.expand(["flash_attention_3", "flash_attention_4"])
+    @with_flush_memory
+    def test_sizing_counts_expanded_mla_latents(self, attn_implementation: str) -> None:
+        """With few query tokens, flash attention can read the latents of MLA layers directly, but it expands them to
+        larger keys and values when there are many. The cache sizing must count the memory of the expanded ones."""
+        config = DeepseekV3Config(
+            vocab_size=1000,
+            hidden_size=2048,
+            intermediate_size=4096,
+            num_hidden_layers=2,
+            first_k_dense_replace=2,
+            num_attention_heads=16,
+            num_key_value_heads=16,
+            q_lora_rank=512,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            qk_nope_head_dim=128,
+            v_head_dim=128,
+        )
+        try:
+            use_latents = _attention_supports_latents(FLASH_ATTN_KERNEL_FALLBACK[attn_implementation], 64, 512, 16)
+        except (ImportError, ValueError):
+            use_latents = False
+        if not use_latents:
+            self.skipTest(f"{attn_implementation} cannot attend to the latents of MLA layers here. Skipping test.")
+
+        model = DeepseekV3ForCausalLM(config).to(torch_device, torch.bfloat16).eval()
+        model.set_attn_implementation(FLASH_ATTN_KERNEL_FALLBACK[attn_implementation])
+        manager = model.init_continuous_batching(
+            generation_config=GenerationConfig(eos_token_id=-1),
+            continuous_batching_config=ContinuousBatchingConfig(max_memory_percent=0.05, use_cuda_graph=False),
+        )
+        manager._get_batch_processor()
+        _, read_cost, _ = manager._activation_sizes
+
+        head_dims = config.qk_nope_head_dim + config.qk_rope_head_dim + config.v_head_dim
+        self.assertGreaterEqual(read_cost, config.num_attention_heads * head_dims * 2)  # 2 bytes in bfloat16
 
     @parameterized.expand([(False,), (True,)])
     @with_flush_memory
