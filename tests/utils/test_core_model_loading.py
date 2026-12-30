@@ -1607,6 +1607,22 @@ class TestConversionMapping(unittest.TestCase):
         for k, v in saved_state_dict.items():
             self.assertTrue((v == good_serialized_checkpoints[k]).all())
 
+    def test_group_weight_rename_revert_unsorted(self):
+        model = DummyModelWithNorm(PreTrainedConfig())
+        checkpoint = {
+            k.replace("norm1", "norm0").replace("norm2", "norm1"): v.clone() for k, v in model.state_dict().items()
+        }
+        weight_mapping = [
+            GroupWeightRename(source_patterns=[r"norm0", r"norm1"], target_patterns=[r"norm1", r"norm2"])
+        ]
+        convert_and_load_state_dict_in_model(model, checkpoint, LoadStateDictConfig(weight_mapping=weight_mapping))
+
+        # norm2 comes before norm1, the first pattern of the group
+        unsorted_state_dict = dict(reversed(model.state_dict().items()))
+        self.assertTrue(compare_state_dicts(revert_weight_conversion(model, unsorted_state_dict), checkpoint))
+        streamed = dict(revert_weight_conversion_stream(model, unsorted_state_dict.items()))
+        self.assertTrue(compare_state_dicts(streamed, checkpoint))
+
     def test_conv3d_linear_conversion_ops(self):
         weight_name = "patch_embed.proj.weight"
         kernel_size = (2, 2, 2)

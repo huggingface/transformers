@@ -1265,9 +1265,9 @@ class GroupWeightRename(WeightRenaming):
     and `norm2` but no `norm0`) does not incorrectly re-apply the renames.
 
     NOTE: order `source_patterns` so that the one that is absent in an already-converted checkpoint
-    comes first.  The state dict is iterated in sorted key order, so the guard pattern must be
+    comes first.  When loading, the state dict is iterated in sorted key order, so the guard pattern must be
     lexicographically smaller than the dependent patterns. Otherwise the dependents will be
-    skipped on the first pass and never retried.
+    skipped on the first pass and never retried.  The reversed transform has no guard, so it doesn't depend on the order.
     """
 
     __slots__ = ("_active",)
@@ -1312,14 +1312,10 @@ class GroupWeightRename(WeightRenaming):
         return renamed_key, self.source_patterns[group_index]
 
     def reverse_transform(self) -> GroupWeightRename:
-        # Swap source↔target then sort pairs by (new) source pattern so the guard
-        # (lex-smallest) stays first, preserving the ordering contract.
-        pairs = sorted(zip(self._original_target_patterns, self._original_source_patterns))
-        reversed_srcs = [p[0] for p in pairs]
-        reversed_tgts = [p[1] for p in pairs]
-        result = GroupWeightRename(source_patterns=reversed_srcs, target_patterns=reversed_tgts)
-        result.scope_prefix = self.scope_prefix
-        result.base_model_prefix = self.base_model_prefix
+        result = self.copy(self._original_target_patterns, self._original_source_patterns)
+        # The guard only tells which format a checkpoint is in. The names of a model are always the converted ones, so
+        # all patterns apply, whatever the order the weights come in
+        result._active = True
         return result
 
 
