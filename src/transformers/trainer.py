@@ -3492,41 +3492,31 @@ class Trainer:
         run_dir = self._get_output_dir(trial=trial)
         output_dir = os.path.join(run_dir, checkpoint_folder)
 
-        # Resuming needs the trainer state: remove any old one first, so an interrupted re-save can't be resumed
+        # Invalidate the old checkpoint before any rank overwrites its files.
+        wait_for_everyone = smp.barrier if is_sagemaker_mp_enabled() else self.accelerator.wait_for_everyone
         if self.args.should_save:
             Path(output_dir, TRAINER_STATE_NAME).unlink(missing_ok=True)
-        self.accelerator.wait_for_everyone()
+        wait_for_everyone()
 
         self.save_model(output_dir, _internal_call=True)
 
+        if not self.args.save_only_model:
+            self._save_optimizer_and_scheduler(output_dir)
+            self._save_scaler(output_dir)
+            self._save_rng_state(output_dir)
+
+        # All ranks must finish before we check the best checkpoint and make this one resumable.
+        wait_for_everyone()
         if (
             self.args.save_strategy in [SaveStrategy.STEPS, SaveStrategy.EPOCH, SaveStrategy.BEST]
             and self.state.best_global_step
         ):
-            # Wait for everyone to get here so we are sure the model has been saved by process 0
-            # before we check if the best_checkpoint_dir exists
-            if is_torch_xla_available():
-                xm.rendezvous("load_best_model_at_end")
-            elif self.args.parallel_mode == ParallelMode.DISTRIBUTED:
-                dist.barrier()
-            elif is_sagemaker_mp_enabled():
-                smp.barrier()
-
             best_checkpoint_folder = f"{PREFIX_CHECKPOINT_DIR}-{self.state.best_global_step}"
             best_checkpoint_dir = os.path.join(run_dir, best_checkpoint_folder)
 
             if os.path.exists(best_checkpoint_dir):
                 self.state.best_model_checkpoint = best_checkpoint_dir
 
-        if not self.args.save_only_model:
-            # Save optimizer and scheduler
-            self._save_optimizer_and_scheduler(output_dir)
-            self._save_scaler(output_dir)
-            # Save RNG state
-            self._save_rng_state(output_dir)
-
-        # Save the Trainer state last, once all processes are done
-        self.accelerator.wait_for_everyone()
         if self.args.should_save:
             # Update `ExportableState` callbacks and `TrainerControl` state to where we are currently
             for cb in [
