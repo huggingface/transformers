@@ -169,6 +169,9 @@ class SpatialLMModelTest(MultiModalModelTest, UnittestCompatMixin):
         with tempfile.TemporaryDirectory() as tmp_dir:
             SpatialLMForConditionalGeneration(config).save_pretrained(tmp_dir)
             model = SpatialLMForConditionalGeneration.from_pretrained(tmp_dir, dtype=torch.bfloat16)
+            # The dtype of the language model is the one that is saved, and used to load the model again
+            model.save_pretrained(tmp_dir)
+            model = SpatialLMForConditionalGeneration.from_pretrained(tmp_dir)
         model.to(torch_device).eval()
         self.assertEqual({parameter.dtype for parameter in model.model.point_tower.parameters()}, {torch.float32})
         self.assertEqual({parameter.dtype for parameter in model.model.language_model.parameters()}, {torch.bfloat16})

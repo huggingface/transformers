@@ -24,7 +24,6 @@ from torch import nn
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache
-from ...generation import GenerationMixin
 from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
@@ -33,15 +32,18 @@ from ...modeling_outputs import (
 )
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, torch_compilable_check
+from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging, torch_compilable_check
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..auto import AutoModel
+from ..deepseek_vl.modeling_deepseek_vl import DeepseekVLForConditionalGeneration, DeepseekVLPreTrainedModel
 from ..swin.modeling_swin import SwinDropPath, SwinMLP
 from ..vit.modeling_vit import ViTAttention
 from .configuration_spatiallm import SpatialLMConfig, SpatialLMPointConfig
 
+
+logger = logging.get_logger(__name__)
 
 POINT_CLOUD_ARGS = r"""
 point_values (`torch.FloatTensor` of shape `(batch_size, num_points, num_channels)`):
@@ -269,21 +271,15 @@ class SpatialLMPointFourierEmbeddings(nn.Module):
         return self.projection(torch.cat([hidden_states, positions, fourier_features], dim=-1))
 
 
-@auto_docstring
-class SpatialLMPreTrainedModel(PreTrainedModel):
-    config: SpatialLMConfig
-    base_model_prefix = "model"
-    input_modalities = ("text",)
-    supports_activation_checkpointing = True
+class SpatialLMPreTrainedModel(DeepseekVLPreTrainedModel):
+    input_modalities = ("point", "text")
     _no_split_modules = ["SpatialLMPointLayer"]
-    _supports_flash_attn = True
-    _supports_sdpa = True
     _supports_attention_backend = True
     # The encoder runs in full precision, whatever the dtype of the language model
     _keep_in_fp32_modules_strict = ["point_tower"]
 
     def _init_weights(self, module):
-        super()._init_weights(module)
+        PreTrainedModel._init_weights(self, module)
         if isinstance(module, SpatialLMPointSparseConv3d):
             init.normal_(module.weight, mean=0.0, std=self.config.initializer_range)
             init.zeros_(module.bias)
@@ -297,10 +293,13 @@ class SpatialLMPreTrainedModel(PreTrainedModel):
 class SpatialLMPointModel(SpatialLMPreTrainedModel):
     config: SpatialLMPointConfig
     main_input_name = "point_values"
+    input_modalities = ("point",)
     base_model_prefix = "point_tower"
     # The encoder runs in full precision, which the kernels of flash attention do not take
     _supports_flash_attn = False
-    # Without the attention maps, as the patches that they belong to are not returned
+    # The number of voxels after each stage depends on the point cloud
+    _can_compile_fullgraph = False
+    # Without the attention maps: they are per patch of sorted points, and small point clouds have smaller patches
     _can_record_outputs = {"hidden_states": SpatialLMPointLayer}
 
     def __init__(self, config: SpatialLMPointConfig):
@@ -333,14 +332,14 @@ class SpatialLMPointModel(SpatialLMPreTrainedModel):
         # Like in the original implementation, the point clouds are encoded one at a time
         outputs = [self.encode(*cloud, return_dict=True, **kwargs) for cloud in zip(point_values, point_coordinates)]
         # The number of voxels depends on the point cloud: the ones of the whole batch are concatenated
-        hidden_states = tuple(
-            None if states[0] is None else torch.cat(states)
-            for states in zip(*(output.hidden_states or () for output in outputs))
-        )
-        return BaseModelOutputWithPooling(
-            last_hidden_state=torch.cat([output.last_hidden_state for output in outputs]),
-            hidden_states=hidden_states or None,
-        )
+        last_hidden_state = torch.cat([output.last_hidden_state for output in outputs])
+        hidden_states = None
+        if outputs[0].hidden_states is not None:
+            hidden_states = tuple(
+                torch.cat(states) if states[0] is not None else None
+                for states in zip(*[output.hidden_states for output in outputs])
+            )
+        return BaseModelOutputWithPooling(last_hidden_state=last_hidden_state, hidden_states=hidden_states)
 
 
 class SpatialLMMultiModalProjector(nn.Module):
@@ -348,11 +347,11 @@ class SpatialLMMultiModalProjector(nn.Module):
         super().__init__()
         hidden_size = config.point_config.hidden_size
         self.linear_1 = nn.Linear(hidden_size, hidden_size)
-        self.act = ACT2FN[config.projector_hidden_act]
+        self.activation_fn = ACT2FN[config.projector_hidden_act]
         self.linear_2 = nn.Linear(hidden_size, config.text_config.hidden_size)
 
     def forward(self, point_features: torch.Tensor) -> torch.Tensor:
-        return self.linear_2(self.act(self.linear_1(point_features)))
+        return self.linear_2(self.activation_fn(self.linear_1(point_features)))
 
 
 @auto_docstring
@@ -386,9 +385,10 @@ class SpatialLMCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
 class SpatialLMModel(SpatialLMPreTrainedModel):
     def __init__(self, config: SpatialLMConfig):
         super().__init__(config)
-        self.point_tower = AutoModel.from_config(config.point_config, dtype=torch.float32)
-        self.multi_modal_projector = SpatialLMMultiModalProjector(config)
+        # The language model comes first, as the dtype of the first weight is the one that is saved in the config
         self.language_model = AutoModel.from_config(config.text_config)
+        self.multi_modal_projector = SpatialLMMultiModalProjector(config)
+        self.point_tower = AutoModel.from_config(config.point_config, dtype=torch.float32)
         self.post_init()
 
     @can_return_tuple
@@ -470,16 +470,7 @@ class SpatialLMModel(SpatialLMPreTrainedModel):
     The SpatialLM model, which consists of a point cloud encoder and a language model.
     """
 )
-class SpatialLMForConditionalGeneration(SpatialLMPreTrainedModel, GenerationMixin):
-    _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
-    _tp_plan = {"lm_head": "colwise_gather_output"}
-
-    def __init__(self, config: SpatialLMConfig):
-        super().__init__(config)
-        self.model = SpatialLMModel(config)
-        self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
-        self.post_init()
-
+class SpatialLMForConditionalGeneration(DeepseekVLForConditionalGeneration):
     def get_point_features(self, *args, **kwargs):
         return self.model.get_point_features(*args, **kwargs)
 

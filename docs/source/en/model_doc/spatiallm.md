@@ -27,7 +27,7 @@ rendered properly in your Markdown viewer.
 
 The model has the usual architecture of a multimodal language model. A [Sonata](https://huggingface.co/papers/2503.16429) encoder, which is a self-supervised Point Transformer V3, turns the point cloud into a sequence of features. A projector maps them to the hidden size of the language model, [Qwen2](./qwen2) or [Llama](./llama) depending on the checkpoint.
 
-The original SpatialLM1.1 checkpoints, [SpatialLM1.1-Qwen-0.5B](https://huggingface.co/manycore-research/SpatialLM1.1-Qwen-0.5B) and [SpatialLM1.1-Llama-1B](https://huggingface.co/manycore-research/SpatialLM1.1-Llama-1B), can be loaded directly. SpatialLM1.0 has a different encoder and is not supported. The original code is available at [manycore-research/SpatialLM](https://github.com/manycore-research/SpatialLM).
+The original SpatialLM1.1 checkpoints, [SpatialLM1.1-Qwen-0.5B](https://huggingface.co/manycore-research/SpatialLM1.1-Qwen-0.5B) and [SpatialLM1.1-Llama-1B](https://huggingface.co/manycore-research/SpatialLM1.1-Llama-1B), can be loaded directly. SpatialLM1.0 has a different encoder, whose code is under a non-commercial license, and is not supported. The original code is available at [manycore-research/SpatialLM](https://github.com/manycore-research/SpatialLM).
 
 > [!WARNING]
 > The weights of the encoder are under the non-commercial CC-BY-NC-4.0 license. Check the license of each checkpoint before using it.
@@ -40,7 +40,7 @@ The original SpatialLM1.1 checkpoints, [SpatialLM1.1-Qwen-0.5B](https://huggingf
 - [`SpatialLMProcessor`] repeats the `<|point_pad|>` token as many times as the point cloud needs. Each prompt can only have one point cloud, but the prompts of a batch can have different ones. To generate from a batch, load the processor with `padding_side="left"`.
 - For training, set the labels of the `<|point_pad|>` and padding tokens to `-100`, so that the loss ignores them.
 - Use the system message of the example below with the Qwen checkpoint, and no system message with the Llama checkpoint.
-- The encoder is loaded in full precision, whatever the `dtype` of the language model.
+- The encoder is loaded in full precision, whatever the `dtype` of the language model. It does not support flash attention, which has to be enabled for the language model alone with `attn_implementation={"text_config": "flash_attention_2"}`.
 - During training, the space-filling curves that order the points are shuffled in each stage of the encoder. The original implementation also shuffles them during inference, which makes its outputs random even with greedy decoding.
 
 ## Usage example

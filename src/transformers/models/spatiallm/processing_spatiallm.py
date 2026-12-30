@@ -28,19 +28,13 @@ from ...utils.import_utils import requires
 
 logger = logging.get_logger(__name__)
 
-# Range of each kind of parameter, in meters or radians, that the model divides in `num_bins` values
-POSITION, LENGTH, SCALE, ANGLE = (0.0, 32.0), (0.0, 25.6), (0.0, 20.0), (-6.2832, 6.2832)
-
+# Parameters of each element of the layout, in the order in which the model writes them
 LAYOUT_PARAMETERS = {
-    "wall": {**dict.fromkeys(["ax", "ay", "az", "bx", "by", "bz"], POSITION), "height": LENGTH, "thickness": LENGTH},
-    "door": {**dict.fromkeys(["position_x", "position_y", "position_z"], POSITION), "width": LENGTH, "height": LENGTH},
-    "bbox": {
-        **dict.fromkeys(["position_x", "position_y", "position_z"], POSITION),
-        "angle_z": ANGLE,
-        **dict.fromkeys(["scale_x", "scale_y", "scale_z"], SCALE),
-    },
+    "wall": ["ax", "ay", "az", "bx", "by", "bz", "height", "thickness"],
+    "door": ["position_x", "position_y", "position_z", "width", "height"],
+    "window": ["position_x", "position_y", "position_z", "width", "height"],
+    "bbox": ["position_x", "position_y", "position_z", "angle_z", "scale_x", "scale_y", "scale_z"],
 }
-LAYOUT_PARAMETERS["window"] = LAYOUT_PARAMETERS["door"]
 
 
 @auto_docstring
@@ -52,10 +46,10 @@ class SpatialLMProcessor(ProcessorMixin):
         self,
         tokenizer,
         chat_template=None,
-        point_token="<|point_pad|>",
-        voxel_size=0.025,
-        num_bins=1280,
-        downsampling_ratio=16,
+        point_token: str = "<|point_pad|>",
+        voxel_size: float = 0.025,
+        num_bins: int = 1280,
+        downsampling_ratio: int = 16,
     ):
         r"""
         point_token (`str`, *optional*, defaults to `"<|point_pad|>"`):
@@ -191,10 +185,17 @@ class SpatialLMProcessor(ProcessorMixin):
                 walls.add(element_id)
             else:
                 element["class" if element_type == "bbox" else "wall_id"] = name
-            for (parameter, (low, high)), value in zip(parameters.items(), values):
-                element[parameter] = int(value) / self.num_bins * (high - low) + low
-                if parameters[parameter] is POSITION:
-                    element[parameter] += float(origin["xyz".index(parameter[-1])])
+            for parameter, value in zip(parameters, values):
+                # The model divides the range of each kind of parameter, in meters or radians, in `num_bins` values
+                fraction = int(value) / self.num_bins
+                if parameter == "angle_z":
+                    element[parameter] = fraction * 12.5664 - 6.2832
+                elif parameter in ("scale_x", "scale_y", "scale_z"):
+                    element[parameter] = fraction * 20.0
+                elif parameter in ("width", "height", "thickness"):
+                    element[parameter] = fraction * 25.6
+                else:
+                    element[parameter] = fraction * 32.0 + float(origin["xyz".index(parameter[-1])])
             layout.append(element)
         return layout
 
