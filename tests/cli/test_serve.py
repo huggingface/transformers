@@ -54,6 +54,7 @@ from transformers.cli.serving.utils import (
     Modality,
     ModelNotServedError,
     ModelUsage,
+    ReasoningText,
     ToolCall,
     answer_questions,
     build_response_parser,
@@ -1895,6 +1896,30 @@ class TestResponseSSEFormat(unittest.TestCase):
         parsed = json.loads(result[len("data: ") :].strip())
         self.assertEqual(parsed["type"], "response.created")
         self.assertEqual(parsed["response"]["status"], "queued")
+
+    def test_streamed_tool_call_output_indices(self):
+        chunks = [ReasoningText("hm"), ToolCall("get_weather", "{}"), "Done."]
+        queue = asyncio.Queue()
+        for chunk in [*chunks, None]:
+            queue.put_nowait(chunk)
+        engine = MagicMock(processor=None, model_id="test", model_config=None)
+        engine.generate_streaming.return_value = queue, MagicMock(total_tokens=3)
+        with patch("transformers.cli.serving.response.build_response_parser", return_value=None):
+            response = ResponseHandler(MagicMock(), GenerationState())._streaming(
+                "req", engine, {}, {"input_ids": []}, {}
+            )
+
+        async def read_stream():
+            return "".join([part async for part in response.body_iterator])
+
+        events = [
+            json.loads(line[6:]) for line in asyncio.run(read_stream()).splitlines() if line.startswith("data: ")
+        ]
+        output = events[-1]["response"]["output"]
+        self.assertEqual([item["type"] for item in output], ["reasoning", "message", "function_call"])
+        # Each item is announced once, at its position in the final output.
+        announced = [(e["output_index"], e["item"]["id"]) for e in events if e["type"] == "response.output_item.added"]
+        self.assertEqual(announced, [(index, item["id"]) for index, item in enumerate(output)])
 
 
 @slow
