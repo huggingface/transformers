@@ -22,7 +22,7 @@ from torch import nn
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...backbone_utils import BackboneMixin, filter_output_hidden_states
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BackboneOutput, BaseModelOutput
 from ...modeling_utils import PreTrainedModel
 from ...utils import auto_docstring, logging
@@ -351,7 +351,7 @@ def window_partition(hidden_state, window_size):
             Window size.
 
     Returns:
-        `tuple(torch.FloatTensor)` comprising various elements:
+        `tuple(torch.Tensor)` comprising various elements:
         - windows: windows after partition with [batch_size * num_windows, window_size, window_size, num_channels].
         - (padded_height, padded_width): padded height and width before partition
     """
@@ -425,7 +425,7 @@ class VitDetDropPath(nn.Module):
         return f"p={self.drop_prob}"
 
 
-class VitDetLayer(GradientCheckpointingLayer):
+class VitDetLayer(ActivationCheckpointingLayer):
     """This corresponds to the Block class in the original implementation."""
 
     def __init__(
@@ -567,10 +567,9 @@ class VitDetPreTrainedModel(PreTrainedModel):
     base_model_prefix = "vitdet"
     main_input_name = "pixel_values"
     input_modalities = ("image",)
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = []
 
-    @torch.no_grad()
     def _init_weights(self, module: nn.Linear | nn.Conv2d | nn.LayerNorm) -> None:
         """Initialize the weights"""
         super()._init_weights(module)
@@ -674,7 +673,7 @@ class VitDetModel(VitDetPreTrainedModel):
     """
 )
 class VitDetBackbone(BackboneMixin, VitDetPreTrainedModel):
-    def __init__(self, config):
+    def __init__(self, config: VitDetConfig):
         super().__init__(config)
 
         self.embeddings = VitDetEmbeddings(config)

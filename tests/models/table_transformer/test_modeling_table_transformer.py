@@ -23,9 +23,12 @@ from huggingface_hub import hf_hub_download
 from transformers import ResNetConfig, TableTransformerConfig, is_torch_available, is_vision_available
 from transformers.testing_utils import Expectations, require_timm, require_torch, require_vision, slow, torch_device
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_image_processing_common import load_test_image
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -188,7 +191,7 @@ class TableTransformerModelTester:
 
 
 @require_torch
-class TableTransformerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class TableTransformerModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (
             TableTransformerModel,
@@ -327,8 +330,8 @@ class TableTransformerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.
                 if model_class.__name__ == "TableTransformerForObjectDetection":
                     correct_outlen += 2
 
-                if "past_key_values" in outputs:
-                    correct_outlen += 1  # past_key_values have been returned
+                if "cache" in outputs:
+                    correct_outlen += 1  # cache have been returned
 
                 self.assertEqual(out_len, correct_outlen)
 
@@ -549,8 +552,9 @@ class TableTransformerModelIntegrationTests(unittest.TestCase):
             (None, None): [[-6.7329, -16.9590, 6.7447], [-8.0038, -22.3071, 6.9288], [-7.2445, -20.9855, 7.3465]],
             ("cuda", 8): [[-6.7667, -16.9915, 6.7737], [-8.0045, -22.2673, 6.9491], [-7.2834, -21.0317, 7.3784]],
             ("rocm", (9, 4)): [[-6.7668, -16.9917, 6.7738], [-8.0046, -22.2668, 6.9491], [-7.2834, -21.0321, 7.3785]],
+            ("xpu", 5): [[-6.7668, -16.9917, 6.7738], [-8.0045, -22.2669, 6.9491], [-7.2834, -21.0321, 7.3785]],
+            ("tpu", None): [[-6.7668, -16.9917, 6.7738], [-8.0045, -22.2669, 6.9491], [-7.2834, -21.0321, 7.3785]],
         }).get_expectation()  # fmt: skip
-
         expected_logits = torch.tensor(expected_logits_data, device=torch_device)
         torch.testing.assert_close(outputs.logits[0, :3, :3], expected_logits, rtol=1e-4, atol=1e-4)
 
@@ -558,7 +562,39 @@ class TableTransformerModelIntegrationTests(unittest.TestCase):
             (None, None): [[0.4868, 0.1764, 0.6729], [0.6674, 0.4621, 0.3864], [0.4720, 0.1757, 0.6362]],
             ("cuda", 8): [[0.4868, 0.1766, 0.6732], [0.6686, 0.4526, 0.3858], [0.4717, 0.1760, 0.6362]],
             ("rocm", (9, 4)): [[0.4868, 0.1766, 0.6732], [0.6686, 0.4526, 0.3859], [0.4717, 0.1760, 0.6362]],
+            ("xpu", 5): [[0.4868, 0.1766, 0.6732], [0.6686, 0.4526, 0.3859], [0.4717, 0.1760, 0.6362]],
+            ("tpu", None): [[0.4868, 0.1766, 0.6732], [0.6686, 0.4526, 0.3859], [0.4717, 0.1760, 0.6362]],
         }).get_expectation()  # fmt: skip
 
+        expected_boxes = torch.tensor(expected_boxes_data, device=torch_device)
+        torch.testing.assert_close(outputs.pred_boxes[0, :3, :3], expected_boxes, rtol=1e-3, atol=1e-3)
+
+    def test_table_structure_recognition_v1_1(self):
+        # The v1.1 checkpoints store `size={"longest_edge": 800}` in their preprocessor config
+        checkpoint = "microsoft/table-transformer-structure-recognition-v1.1-all"
+        image_processor = AutoImageProcessor.from_pretrained(checkpoint)
+        model = TableTransformerForObjectDetection.from_pretrained(checkpoint, device_map=torch_device)
+
+        image = load_test_image("https://huggingface.co/datasets/nielsr/example-pdf/resolve/main/table.jpg")
+        inputs = image_processor(image, return_tensors="pt").to(torch_device)
+        # the longest edge (935 px) is scaled to 800, keeping the aspect ratio
+        self.assertEqual(inputs["pixel_values"].shape, (1, 3, 219, 800))
+
+        # forward pass
+        with torch.no_grad():
+            outputs = model(**inputs)
+
+        expected_shape = (1, 125, 7)
+        self.assertEqual(outputs.logits.shape, expected_shape)
+
+        expected_logits_data = Expectations({
+            (None, None): [[-12.6744, -9.5336, -6.0093], [-17.5160, -13.0446, -6.4241], [-17.4904, -7.1713, -10.7411]],
+        }).get_expectation()  # fmt: skip
+        expected_logits = torch.tensor(expected_logits_data, device=torch_device)
+        torch.testing.assert_close(outputs.logits[0, :3, :3], expected_logits, rtol=1e-4, atol=1e-4)
+
+        expected_boxes_data = Expectations({
+            (None, None): [[0.4980, 0.5453, 0.9857], [0.4984, 0.2308, 0.9823], [0.2626, 0.3981, 0.1332]],
+        }).get_expectation()  # fmt: skip
         expected_boxes = torch.tensor(expected_boxes_data, device=torch_device)
         torch.testing.assert_close(outputs.pred_boxes[0, :3, :3], expected_boxes, rtol=1e-3, atol=1e-3)

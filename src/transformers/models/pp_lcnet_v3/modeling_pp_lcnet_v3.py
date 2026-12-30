@@ -23,9 +23,10 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
+from ... import initialization as init
 from ...activations import ACT2FN
 from ...backbone_utils import BackboneMixin, filter_output_hidden_states
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BackboneOutput, BaseModelOutputWithNoAttention
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack
@@ -203,7 +204,7 @@ class PPLCNetV3SqueezeExcitationModule(nn.Module):
         return hidden_state
 
 
-class PPLCNetV3DepthwiseSeparableConvLayer(GradientCheckpointingLayer):
+class PPLCNetV3DepthwiseSeparableConvLayer(ActivationCheckpointingLayer):
     """
     Depthwise Separable Convolution Layer: Depthwise Conv -> SE Module (optional) -> Pointwise Conv
     Core component of lightweight models (e.g., MobileNet, PP-LCNet) that significantly reduces
@@ -304,18 +305,17 @@ class PPLCNetV3PreTrainedModel(PreTrainedModel):
     main_input_name = "pixel_values"
     input_modalities = ("image",)
     _can_compile_fullgraph = True
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["PPLCNetV3DepthwiseSeparableConvLayer"]
     _can_record_outputs = {
         "hidden_states": PPLCNetV3Block,
     }
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, (PPLCNetV3LearnableAffineBlock)):
-            nn.init.ones_(module.scale)
-            nn.init.zeros_(module.bias)
+            init.ones_(module.scale)
+            init.zeros_(module.bias)
 
 
 @auto_docstring(

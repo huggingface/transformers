@@ -353,6 +353,10 @@ def get_hf_quantizer(config, quantization_config, device_map, weights_only, user
     pre_quantized = quantization_params_from_config is not None
     if pre_quantized and not AutoHfQuantizer.supports_quant_method(quantization_params_from_config):
         pre_quantized = False
+        # The weights are loaded unquantized: don't declare them quantized on save
+        for sub_config in (config, config.get_text_config(decoder=True)):
+            if hasattr(sub_config, "quantization_config"):
+                del sub_config.quantization_config
 
     if pre_quantized or quantization_config is not None:
         if pre_quantized:
@@ -380,8 +384,6 @@ def get_hf_quantizer(config, quantization_config, device_map, weights_only, user
             weights_only=weights_only,
         )
         device_map = hf_quantizer.update_device_map(device_map)
-        config = hf_quantizer.update_tp_plan(config)
-        config = hf_quantizer.update_ep_plan(config)
         config = hf_quantizer.update_attn_implementation(config)
 
         # In order to ensure popular quantization methods are supported. Can be disable with `disable_telemetry`

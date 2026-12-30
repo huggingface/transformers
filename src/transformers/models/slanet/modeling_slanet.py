@@ -29,7 +29,7 @@ import torch.nn.functional as F
 from ... import initialization as init
 from ...activations import ACT2CLS, ACT2FN
 from ...backbone_utils import filter_output_hidden_states, load_backbone
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithNoAttention
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack
@@ -44,10 +44,9 @@ class SLANetPreTrainedModel(PreTrainedModel):
     base_model_prefix = "backbone"
     main_input_name = "pixel_values"
     input_modalities = ("image",)
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _keep_in_fp32_modules_strict = []
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         super()._init_weights(module)
@@ -78,14 +77,14 @@ class SLANetPreTrainedModel(PreTrainedModel):
 @dataclass
 class SLANetForTableRecognitionOutput(BaseModelOutputWithNoAttention):
     r"""
-    head_hidden_states (`tuple(torch.FloatTensor)`, *optional*, returned when `output_hidden_states=True` is passed or when `config.output_hidden_states=True`):
+    head_hidden_states (`tuple(torch.Tensor)`, *optional*, returned when `output_hidden_states=True` is passed or when `config.output_hidden_states=True`):
         Hidden-states of the SLANetSLAHead at each prediction step, varies up to max `self.config.max_text_length` states (depending on early exits).
-    head_attentions (`tuple(torch.FloatTensor)`, *optional*, returned when `output_attentions=True` is passed or when `config.output_attentions=True`):
+    head_attentions (`tuple(torch.Tensor)`, *optional*, returned when `output_attentions=True` is passed or when `config.output_attentions=True`):
         Attentions of the SLANetSLAHead at each prediction step, varies up to max `self.config.max_text_length` attentions (depending on early exits).
     """
 
-    head_hidden_states: torch.FloatTensor | None = None
-    head_attentions: torch.FloatTensor | None = None
+    head_hidden_states: torch.Tensor | None = None
+    head_attentions: torch.Tensor | None = None
 
 
 class SLANetAttentionGRUCell(nn.Module):
@@ -100,9 +99,9 @@ class SLANetAttentionGRUCell(nn.Module):
 
     def forward(
         self,
-        prev_hidden: torch.FloatTensor,
-        batch_hidden: torch.FloatTensor,
-        char_onehots: torch.FloatTensor,
+        prev_hidden: torch.Tensor,
+        batch_hidden: torch.Tensor,
+        char_onehots: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
     ):
         batch_hidden_proj = self.input_to_hidden(batch_hidden)
@@ -149,8 +148,8 @@ class SLANetSLAHead(SLANetPreTrainedModel):
 
         self.structure_attention_cell = SLANetAttentionGRUCell(
             config.post_conv_out_channels, config.hidden_size, config.out_channels
-        )
-        self.structure_generator = SLANetMLP(config.hidden_size, config.out_channels)
+        ).to(dtype=torch.float32)
+        self.structure_generator = SLANetMLP(config.hidden_size, config.out_channels).to(dtype=torch.float32)
 
         self.post_init()
 
@@ -159,7 +158,7 @@ class SLANetSLAHead(SLANetPreTrainedModel):
     @filter_output_hidden_states
     def forward(
         self,
-        hidden_states: torch.FloatTensor,
+        hidden_states: torch.Tensor,
         targets: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ):
@@ -220,7 +219,7 @@ class SLANetConvLayer(nn.Module):
         return hidden_states
 
 
-class SLANetDepthwiseSeparableConvLayer(GradientCheckpointingLayer):
+class SLANetDepthwiseSeparableConvLayer(ActivationCheckpointingLayer):
     """
     Depthwise Separable Convolution Layer: Depthwise Conv -> Pointwise Conv
     Core component of lightweight models (e.g., MobileNet, PP-LCNet) that significantly reduces
@@ -282,7 +281,7 @@ class SLANetBottleneck(nn.Module):
             config=config,
         )
 
-    def forward(self, hidden_states: torch.FloatTensor) -> torch.FloatTensor:
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = self.conv1(hidden_states)
         hidden_states = self.conv2(hidden_states)
 
@@ -316,7 +315,7 @@ class SLANetCSPLayer(nn.Module):
             ]
         )
 
-    def forward(self, hidden_states: torch.FloatTensor) -> torch.FloatTensor:
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         residual = self.conv1(hidden_states)
 
         hidden_states = self.conv2(hidden_states)
@@ -397,7 +396,7 @@ class SLANetCSPPAN(nn.Module):
             ]
         )
 
-    def forward(self, hidden_states: torch.FloatTensor) -> torch.FloatTensor:
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         projected_features = []
         for idx in range(len(self.channel_projector)):
             projected_features.append(self.channel_projector[idx](hidden_states[idx]))
@@ -436,8 +435,8 @@ class SLANetBackbone(SLANetPreTrainedModel):
     @can_return_tuple
     @auto_docstring
     def forward(
-        self, hidden_states: torch.FloatTensor, **kwargs: Unpack[TransformersKwargs]
-    ) -> tuple[torch.FloatTensor] | BaseModelOutputWithNoAttention:
+        self, hidden_states: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
+    ) -> tuple[torch.Tensor] | BaseModelOutputWithNoAttention:
         outputs = self.vision_backbone(hidden_states, **kwargs)
         hidden_states = self.post_csp_pan(outputs.feature_maps)
         return BaseModelOutputWithNoAttention(
@@ -464,8 +463,8 @@ class SLANetForTableRecognition(SLANetPreTrainedModel):
     @can_return_tuple
     @auto_docstring
     def forward(
-        self, pixel_values: torch.FloatTensor, **kwargs: Unpack[TransformersKwargs]
-    ) -> tuple[torch.FloatTensor] | SLANetForTableRecognitionOutput:
+        self, pixel_values: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
+    ) -> tuple[torch.Tensor] | SLANetForTableRecognitionOutput:
         outputs = self.backbone(pixel_values, **kwargs)
         head_outputs = self.head(outputs.last_hidden_state, **kwargs)
         # Key difference: no attentions in its vision model

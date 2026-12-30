@@ -24,11 +24,12 @@ env:
   TF_FORCE_GPU_ALLOW_GROWTH: true
   CUDA_VISIBLE_DEVICES: 0,1
 
-permissions:
-  contents: read
+
+permissions: {}
 
 jobs:
   get_runner:
+    permissions: {}
     name: "Get runner to use"
     runs-on: ubuntu-22.04
     outputs:
@@ -63,6 +64,8 @@ jobs:
           echo "RUNNER=$RUNNER" >> $GITHUB_OUTPUT
 
   ssh_runner:
+    permissions:
+      contents: read
     name: "SSH"
     needs: get_runner
     runs-on:
@@ -127,14 +130,20 @@ jobs:
           ps aux | grep memory_monitor | grep -v grep || echo "Warning: memory monitor may not be running"
 
       - name: Install utilities
+        # Nice-to-have only: never block the SSH session on a flaky apt mirror
+        continue-on-error: true
+        timeout-minutes: 5
         run: |
-          apt-get install -y nano
+          apt-get -o Acquire::Retries=3 update || true
+          apt-get -o Acquire::Retries=3 install -y nano
 
       - name: Setup automatic environment for SSH login
         run: |
           # Create shared environment setup
           cat > /root/.env_setup << 'EOF'
           # Auto-setup (non-sensitive vars)
+          # Prepend venv bin to PATH if it exists (new images use uv + /opt/venv)
+          export PATH="/opt/venv/bin:$PATH"
           export HF_HOME=/mnt/cache
           export TRANSFORMERS_IS_CI=yes
           export OMP_NUM_THREADS=8

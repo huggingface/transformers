@@ -30,7 +30,6 @@ from ...image_processing_utils import BatchFeature
 from ...image_utils import OPENAI_CLIP_MEAN, OPENAI_CLIP_STD, ImageInput, PILImageResampling, SizeDict
 from ...processing_utils import ImagesKwargs, Unpack
 from ...utils import TensorType, auto_docstring
-from ...utils.import_utils import requires
 
 
 # Adapted from transformers.models.hunyuan_vl.image_processing_hunyuan_vl.HunYuanVLImageProcessorKwargs
@@ -84,7 +83,6 @@ def smart_resize(
     return h_bar, w_bar
 
 
-@requires(backends=("vision", "torchvision"))
 @auto_docstring
 class HunYuanVLImageProcessorPil(PilBackend):
     do_resize = True
@@ -281,11 +279,11 @@ class HunYuanVLImageProcessorPil(PilBackend):
         Returns:
             `tuple[int, int]`: Number of image patches per image, as a `(height, width)` grid.
         """
-        images_kwargs = images_kwargs or {}
-        min_pixels = images_kwargs["min_pixels"] if "min_pixels" in images_kwargs else self.size["shortest_edge"]
-        max_pixels = images_kwargs["max_pixels"] if "max_pixels" in images_kwargs else self.size["longest_edge"]
-        patch_size = images_kwargs.get("patch_size", self.patch_size)
-        merge_size = images_kwargs.get("merge_size", self.merge_size)
+        images_kwargs = self._merge_and_standardize_kwargs(**(images_kwargs or {}))
+        min_pixels = images_kwargs["size"].shortest_edge
+        max_pixels = images_kwargs["size"].longest_edge
+        patch_size = images_kwargs["patch_size"]
+        merge_size = images_kwargs["merge_size"]
 
         factor = patch_size * merge_size
         resized_height, resized_width = smart_resize(

@@ -19,7 +19,7 @@ from torch import nn
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, ImageClassifierOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -40,17 +40,17 @@ logger = logging.get_logger(__name__)
 @dataclass
 class VJEPA2WithMaskedInputPredictorOutput(ModelOutput):
     r"""
-    masked_hidden_state (`torch.FloatTensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*, returned when `context_mask` is provided which is applied on VJEPA2Encoder outputs):
+    masked_hidden_state (`torch.Tensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*, returned when `context_mask` is provided which is applied on VJEPA2Encoder outputs):
         The masked hidden state of the model.
-    target_hidden_state (`torch.FloatTensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*, returned when `target_mask` is provided which is applied on VJEPA2Encoder outputs):
+    target_hidden_state (`torch.Tensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*, returned when `target_mask` is provided which is applied on VJEPA2Encoder outputs):
         The target hidden state of the model.
     """
 
-    last_hidden_state: torch.FloatTensor
-    masked_hidden_state: torch.FloatTensor | None = None
-    hidden_states: tuple[torch.FloatTensor, ...] | None = None
-    attentions: tuple[torch.FloatTensor, ...] | None = None
-    target_hidden_state: torch.FloatTensor | None = None
+    last_hidden_state: torch.Tensor
+    masked_hidden_state: torch.Tensor | None = None
+    hidden_states: tuple[torch.Tensor, ...] | None = None
+    attentions: tuple[torch.Tensor, ...] | None = None
+    target_hidden_state: torch.Tensor | None = None
 
 
 @auto_docstring(
@@ -62,16 +62,16 @@ class VJEPA2WithMaskedInputPredictorOutput(ModelOutput):
 @dataclass
 class VJEPA2WithMaskedInputModelOutput(ModelOutput):
     r"""
-    masked_hidden_state (`torch.FloatTensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*, returned when `context_mask` is provided which is applied on VJEPA2Encoder outputs):
+    masked_hidden_state (`torch.Tensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*, returned when `context_mask` is provided which is applied on VJEPA2Encoder outputs):
         The masked hidden state of the model.
     predictor_output (`VJEPA2WithMaskedInputPredictorOutput`, *optional*):
         The output from the Predictor module.
     """
 
-    last_hidden_state: torch.FloatTensor
-    masked_hidden_state: torch.FloatTensor | None = None
-    hidden_states: tuple[torch.FloatTensor, ...] | None = None
-    attentions: tuple[torch.FloatTensor, ...] | None = None
+    last_hidden_state: torch.Tensor
+    masked_hidden_state: torch.Tensor | None = None
+    hidden_states: tuple[torch.Tensor, ...] | None = None
+    attentions: tuple[torch.Tensor, ...] | None = None
     predictor_output: VJEPA2WithMaskedInputPredictorOutput | None = None
 
     def to_tuple(self):
@@ -370,7 +370,7 @@ class VJEPA2DropPath(nn.Module):
         return f"p={self.drop_prob}"
 
 
-class VJEPA2Layer(GradientCheckpointingLayer):
+class VJEPA2Layer(ActivationCheckpointingLayer):
     """This corresponds to the Block class in the original implementation."""
 
     def __init__(
@@ -750,7 +750,7 @@ class VJEPA2PoolerCrossAttention(nn.Module):
 
 
 # Modified from SiglipEncoderLayer, but we have to propagate proper hidden_size to VJEPA2MLP
-class VJEPA2PoolerSelfAttentionLayer(GradientCheckpointingLayer):
+class VJEPA2PoolerSelfAttentionLayer(ActivationCheckpointingLayer):
     def __init__(self, config: VJEPA2Config):
         super().__init__()
         self.layer_norm1 = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
@@ -765,9 +765,9 @@ class VJEPA2PoolerSelfAttentionLayer(GradientCheckpointingLayer):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
-            hidden_states (`torch.FloatTensor`):
+            hidden_states (`torch.Tensor`):
                 Input to the layer of shape `(batch, seq_len, embed_dim)`.
-            attention_mask (`torch.FloatTensor`):
+            attention_mask (`torch.Tensor`):
                 Attention mask of shape `(batch, 1, q_len, k_v_seq_len)` where padding elements are indicated by very large negative values.
         """
         residual = hidden_states
@@ -786,7 +786,7 @@ class VJEPA2PoolerSelfAttentionLayer(GradientCheckpointingLayer):
         return hidden_states, attn_weights
 
 
-class VJEPA2PoolerCrossAttentionLayer(GradientCheckpointingLayer):
+class VJEPA2PoolerCrossAttentionLayer(ActivationCheckpointingLayer):
     def __init__(self, config: VJEPA2Config):
         super().__init__()
         self.layer_norm1 = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
@@ -845,7 +845,7 @@ class VJEPA2PreTrainedModel(PreTrainedModel):
     base_model_prefix = "vjepa2"
     main_input_name = "pixel_values_videos"
     input_modalities = "video"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = [
         "VJEPA2Layer",
         "VJEPA2PoolerSelfAttentionLayer",
@@ -859,7 +859,6 @@ class VJEPA2PreTrainedModel(PreTrainedModel):
         "attentions": OutputRecorder(VJEPA2RopeAttention, index=1, layer_name="encoder.layer"),
     }
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         super()._init_weights(module)

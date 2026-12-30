@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import numpy as np
 import torch
 
 from ....configuration_utils import PreTrainedConfig
@@ -27,12 +28,13 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
 
     supports_block_sharing = False
     supports_block_table = False
+    layer_type = "sliding_attention"
 
     def __init__(
         self,
         index: int,
         config: PreTrainedConfig,
-        num_key_value_heads: int,
+        cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
         cache_dtype: torch.dtype,
         page_size: int,
         layer_indices: list[int],
@@ -41,8 +43,8 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
         """Initializes the cache allocator for a group of sliding attention layers.
 
         Args:
-            - config: the configuration of the model, used to determine the number of bytes per token
-            - num_key_value_heads: the number of key value heads, accounting for TP if enabled
+            - config: the configuration of the model, used to retrieve the sliding window
+            - cached_tensor_meta: metadata of the cached tensors, as layer_idx -> [(shape, dtype, device), ...]
             - cache_dtype: the dtype of the cache, also used to determine the number of bytes per token
             - page_size: the number of tokens per page
             - layer_indices: the indices of the layers which cache is handled by this allocator
@@ -56,7 +58,7 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
         super().__init__(
             index=index,
             config=config,
-            num_key_value_heads=num_key_value_heads,
+            cached_tensor_meta=cached_tensor_meta,
             cache_dtype=cache_dtype,
             page_size=page_size,
             layer_indices=layer_indices,
@@ -124,9 +126,7 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
             physical_indices = [self.write_trash_index] * padding_length + physical_indices
         return physical_indices
 
-    def fill_block_table(
-        self, request_id: str, past_length: int, query_length: int, block_table: torch.Tensor
-    ) -> None:
+    def fill_block_table(self, request_id: str, past_length: int, query_length: int, block_table: np.ndarray) -> None:
         """Fills the block table for a given request_id, past_length and query_length."""
         raise NotImplementedError("Not implemented for sliding attention cache allocator")
 
@@ -134,8 +134,8 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
 
     def update(
         self,
-        key_states: torch.Tensor,  # shape [1, num_kv_heads, seqlen_q, head_dim]
-        value_states: torch.Tensor,  # shape [1, num_kv_heads, seqlen_q, head_dim]
+        key_states: torch.Tensor,  # shape [seqlen_q, num_kv_heads, head_dim]
+        value_states: torch.Tensor,  # shape [seqlen_q, num_kv_heads, head_dim]
         layer_idx: int,
         read_index: torch.Tensor,  # shape [seqlen_q + past_length]
         write_index: torch.Tensor,  # shape [seqlen_q]
@@ -152,9 +152,6 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
         """
         # Select the shifted views of this layer's keys and values
         k_cache, v_cache = self._kv_token_views[layer_idx]
-        # Transpose the KV states to match the cache shape, after which shape is [seqlen_q, num_kv_heads, head_dim]
-        key_states = key_states.transpose(1, 2).squeeze(0)
-        value_states = value_states.transpose(1, 2).squeeze(0)
 
         # Case: write-only, no cache read. The input KV states already contain everything the attention needs.
         if read_index.numel() == 0:

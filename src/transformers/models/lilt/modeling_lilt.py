@@ -22,7 +22,7 @@ from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, MSELoss
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
@@ -314,7 +314,7 @@ class LiltAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         layout_inputs: torch.Tensor,
-        attention_mask: torch.FloatTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
         output_attentions: bool | None = False,
     ) -> tuple[torch.Tensor]:
         self_outputs = self.self(
@@ -360,7 +360,7 @@ class LiltOutput(nn.Module):
         return hidden_states
 
 
-class LiltLayer(GradientCheckpointingLayer):
+class LiltLayer(ActivationCheckpointingLayer):
     def __init__(self, config, layer_idx=None):
         super().__init__()
         self.chunk_size_feed_forward = config.chunk_size_feed_forward
@@ -382,7 +382,7 @@ class LiltLayer(GradientCheckpointingLayer):
         self,
         hidden_states: torch.Tensor,
         layout_inputs: torch.Tensor,
-        attention_mask: torch.FloatTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
         output_attentions: bool | None = False,
     ) -> tuple[torch.Tensor]:
         self_attention_outputs = self.attention(
@@ -428,7 +428,7 @@ class LiltEncoder(nn.Module):
         self,
         hidden_states: torch.Tensor,
         layout_inputs: torch.Tensor,
-        attention_mask: torch.FloatTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
         output_attentions: bool | None = False,
         output_hidden_states: bool | None = False,
         return_dict: bool | None = True,
@@ -493,7 +493,7 @@ class LiltPooler(nn.Module):
 class LiltPreTrainedModel(PreTrainedModel):
     config: LiltConfig
     base_model_prefix = "lilt"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = []
 
     def _init_weights(self, module):
@@ -504,7 +504,7 @@ class LiltPreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class LiltModel(LiltPreTrainedModel):
-    def __init__(self, config, add_pooling_layer=True):
+    def __init__(self, config: LiltConfig, add_pooling_layer=True):
         r"""
         add_pooling_layer (bool, *optional*, defaults to `True`):
             Whether to add a pooling layer
@@ -645,7 +645,7 @@ class LiltModel(LiltPreTrainedModel):
 )
 class LiltForSequenceClassification(LiltPreTrainedModel):
     # Copied from transformers.models.roberta.modeling_roberta.RobertaForSequenceClassification.__init__ with Roberta->Lilt, roberta->lilt
-    def __init__(self, config):
+    def __init__(self, config: LiltConfig):
         super().__init__(config)
         self.num_labels = config.num_labels
         self.config = config
@@ -661,10 +661,10 @@ class LiltForSequenceClassification(LiltPreTrainedModel):
         self,
         input_ids: torch.LongTensor | None = None,
         bbox: torch.Tensor | None = None,
-        attention_mask: torch.FloatTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
         token_type_ids: torch.LongTensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        inputs_embeds: torch.FloatTensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
@@ -754,7 +754,7 @@ class LiltForSequenceClassification(LiltPreTrainedModel):
 @auto_docstring
 class LiltForTokenClassification(LiltPreTrainedModel):
     # Copied from transformers.models.roberta.modeling_roberta.RobertaForTokenClassification.__init__ with Roberta->Lilt, roberta->lilt
-    def __init__(self, config):
+    def __init__(self, config: LiltConfig):
         super().__init__(config)
         self.num_labels = config.num_labels
 
@@ -773,10 +773,10 @@ class LiltForTokenClassification(LiltPreTrainedModel):
         self,
         input_ids: torch.LongTensor | None = None,
         bbox: torch.LongTensor | None = None,
-        attention_mask: torch.FloatTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
         token_type_ids: torch.LongTensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        inputs_embeds: torch.FloatTensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
@@ -873,7 +873,7 @@ class LiltClassificationHead(nn.Module):
 @auto_docstring
 class LiltForQuestionAnswering(LiltPreTrainedModel):
     # Copied from transformers.models.roberta.modeling_roberta.RobertaForQuestionAnswering.__init__ with Roberta->Lilt, roberta->lilt
-    def __init__(self, config):
+    def __init__(self, config: LiltConfig):
         super().__init__(config)
         self.num_labels = config.num_labels
 
@@ -888,10 +888,10 @@ class LiltForQuestionAnswering(LiltPreTrainedModel):
         self,
         input_ids: torch.LongTensor | None = None,
         bbox: torch.LongTensor | None = None,
-        attention_mask: torch.FloatTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
         token_type_ids: torch.LongTensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        inputs_embeds: torch.FloatTensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
         start_positions: torch.LongTensor | None = None,
         end_positions: torch.LongTensor | None = None,
         output_attentions: bool | None = None,

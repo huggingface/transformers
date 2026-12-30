@@ -13,12 +13,15 @@
 # limitations under the License.
 
 import gc
+import tempfile
 import unittest
 
 from transformers import (
     AutoModelForCausalLM,
     AutoProcessor,
     GemmaQuantizationConfig,
+    PretrainedConfig,
+    PreTrainedModel,
 )
 from transformers.testing_utils import (
     backend_empty_cache,
@@ -66,6 +69,55 @@ class ReplaceWithQuantLayersTest(unittest.TestCase):
         replace_with_quant_layers(model, quantization_config=cfg)
         self.assertIsInstance(model.lin, QuantizedLinear)
         self.assertIsInstance(model.emb, QuantizedEmbedding)
+
+
+class GemmaQuantizerLoadingTest(unittest.TestCase):
+    def test_from_pretrained_multi_scale_embedding_scale(self):
+        from transformers.integrations.gemma_quant import (
+            QuantizedEmbedding,
+            replace_with_quant_layers,
+        )
+
+        class TinyConfig(PretrainedConfig):
+            model_type = "tiny_gemma_quant"
+
+            def __init__(self, vocab_size=16, hidden_size=8, **kwargs):
+                super().__init__(**kwargs)
+                self.vocab_size = vocab_size
+                self.hidden_size = hidden_size
+
+        class TinyModel(PreTrainedModel):
+            config_class = TinyConfig
+
+            def __init__(self, config):
+                super().__init__(config)
+                self.emb = torch.nn.Embedding(config.vocab_size, config.hidden_size)
+                self.lin = torch.nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+                self.post_init()
+
+        quant_config = GemmaQuantizationConfig(num_bits=8, quantize_embeddings=True, modules_to_not_convert=[])
+        config = TinyConfig(vocab_size=16, hidden_size=8)
+        config.quantization_config = quant_config
+
+        model = TinyModel(config)
+        replace_with_quant_layers(model, quantization_config=quant_config)
+
+        # Populate quantized embedding with block-wise multi-scale embedding_scale of shape (vocab_size, 2)
+        expected_quant = torch.randint(-8, 8, (16, 8), dtype=torch.int8)
+        expected_scale = torch.linspace(0.1, 3.2, 16 * 2, dtype=torch.float32).reshape(16, 2)
+        model.emb.embedding_quantized = torch.nn.Parameter(expected_quant, requires_grad=False)
+        model.emb.embedding_scale = torch.nn.Parameter(expected_scale, requires_grad=False)
+        expected_dequant = model.emb.weight.clone()
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model.save_pretrained(tmp_dir)
+            reloaded = TinyModel.from_pretrained(tmp_dir, ignore_mismatched_sizes=False)
+
+        self.assertIsInstance(reloaded.emb, QuantizedEmbedding)
+        self.assertEqual(reloaded.emb.embedding_scale.shape, (16, 2))
+        self.assertTrue(torch.equal(reloaded.emb.embedding_scale, expected_scale))
+        self.assertTrue(torch.equal(reloaded.emb.embedding_quantized, expected_quant))
+        self.assertTrue(torch.allclose(reloaded.emb.weight, expected_dequant))
 
 
 @slow

@@ -1172,31 +1172,6 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
 
         self.quant_method = QuantizationMethod.COMPRESSED_TENSORS
 
-    def post_init(self):
-        if not self.dequantize and not self.is_quantization_compressed:
-            # Nothing is stored compressed, so there is neither anything to execute compressed nor
-            # anything to accelerate: the weights are already dense.
-            logger.warning(
-                "Compressed execution is only supported for compressed checkpoints. Setting `dequantize=True`."
-            )
-            self.dequantize = True
-
-        if self.use_optimized_inference:
-            # Whether the optimized path is reachable at all is decided here; whether the hardware
-            # can run its kernels is left to `HfQuantizer.validate_environment`.
-            if self.dequantize:
-                logger.warning(
-                    "`dequantize=True` dequantizes the weights at load time, which leaves nothing for the quantized "
-                    "kernels to run on. Setting `use_optimized_inference=False`."
-                )
-                self.use_optimized_inference = False
-            elif not self.has_fp8_modules:
-                logger.info(
-                    "There are no kernels for this scheme. We only support fp8 for now for compressed tensors. "
-                    "Setting `use_optimized_inference=False`."
-                )
-                self.use_optimized_inference = False
-
     @classmethod
     def from_dict(cls, config_dict, return_unused_kwargs=False, **kwargs):
         """
@@ -1260,21 +1235,6 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
 
     def get_loading_attributes(self):
         return {"dequantize": self.dequantize, "use_optimized_inference": self.use_optimized_inference}
-
-    @property
-    def has_fp8_modules(self):
-        """Whether any config group quantizes weights to FP8 (float, 8 bits). Quantization
-        may only cover part of the model: each group scopes its scheme with `targets`, and
-        mixed configs (e.g. Kimi: FP8 attention + INT4 experts) combine FP8 with other
-        schemes."""
-        ct_qconfig = self.quantization_config
-        if ct_qconfig is None:
-            return False
-        for group in ct_qconfig.config_groups.values():
-            weights = group.weights
-            if weights is not None and weights.type == "float" and weights.num_bits == 8:
-                return True
-        return False
 
     @property
     def is_quantized(self):
@@ -1705,6 +1665,12 @@ class FineGrainedFP8Config(QuantizationConfigMixin):
         scale_fmt (`str`, *optional*, defaults to `"float"`):
             Storage dtype of the per-block weight scales: `"float"` (fp32, V3-style) or
             `"ue8m0"` (1-byte `torch.float8_e8m0fnu`, V4-style).
+        expert_dtype (`str`, *optional*, defaults to `"fp8"`):
+            Format of the MoE experts' weights: `"fp8"`, or `"fp4"` for DeepSeek-V4's FP4-packed experts.
+        experts_only (`bool`, *optional*, defaults to `False`):
+            Whether to keep only the MoE experts in FP8. The other linear layers are dequantized to the model's dtype
+            when loading a pre-quantized checkpoint, or left unquantized otherwise. They are a small part of the
+            weights of a MoE model, and run faster in bf16 than in FP8 at generation batch sizes.
     """
 
     def __init__(
@@ -1715,6 +1681,8 @@ class FineGrainedFP8Config(QuantizationConfigMixin):
         modules_to_not_convert: list | None = None,
         modules_to_convert: list | None = None,
         scale_fmt: str = "float",
+        expert_dtype: str = "fp8",
+        experts_only: bool = False,
         **kwargs,
     ):
         self.quant_method = kwargs.pop("quant_method", QuantizationMethod.FP8)
@@ -1728,6 +1696,8 @@ class FineGrainedFP8Config(QuantizationConfigMixin):
         self.weight_block_size = weight_block_size
         self.dequantize = dequantize
         self.scale_fmt = scale_fmt
+        self.expert_dtype = expert_dtype
+        self.experts_only = experts_only
         self.post_init()
 
     def post_init(self):
@@ -1743,9 +1713,15 @@ class FineGrainedFP8Config(QuantizationConfigMixin):
             raise ValueError("weight_block_size must be a tuple of two positive integers")
         if self.scale_fmt not in ("float", "ue8m0"):
             raise ValueError(f"scale_fmt must be 'float' or 'ue8m0'; got {self.scale_fmt!r}")
+        if self.expert_dtype not in ("fp8", "fp4"):
+            raise ValueError(f"expert_dtype must be 'fp8' or 'fp4'; got {self.expert_dtype!r}")
 
     def get_loading_attributes(self):
-        return {"dequantize": self.dequantize, "modules_to_not_convert": self.modules_to_not_convert}
+        attributes = {"dequantize": self.dequantize, "experts_only": self.experts_only}
+        # Without a list of its own, the checkpoint's list stays: it names the layers stored unquantized
+        if self.modules_to_not_convert is not None:
+            attributes["modules_to_not_convert"] = self.modules_to_not_convert
+        return attributes
 
 
 class QuarkConfig(QuantizationConfigMixin):

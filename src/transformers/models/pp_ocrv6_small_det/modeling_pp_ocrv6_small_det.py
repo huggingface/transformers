@@ -24,7 +24,7 @@ import torch.nn.functional as F
 
 from ...activations import ACT2FN
 from ...backbone_utils import load_backbone
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithNoAttention
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack
@@ -155,7 +155,7 @@ class PPOCRV6SmallDetSqueezeExcitationModule(nn.Module):
         return residual * hidden_states
 
 
-class PPOCRV6SmallDetDepthwiseSeparableConvLayer(GradientCheckpointingLayer):
+class PPOCRV6SmallDetDepthwiseSeparableConvLayer(ActivationCheckpointingLayer):
     """
     The differences from PPLCNetDepthwiseSeparableConvLayer are:
     1. Uses standard 2D convolutions instead of the original custom convolution layer.
@@ -279,7 +279,7 @@ class PPOCRV6SmallDetPreTrainedModel(PreTrainedModel):
     """
 
     config: PPOCRV6SmallDetConfig
-    base_model_prefix = "pp_ocrv6_small_det"
+    base_model_prefix = "model"
     main_input_name = "pixel_values"
     input_modalities = ("image",)
     _can_compile_fullgraph = True
@@ -297,9 +297,9 @@ class PPOCRV6SmallDetModel(PPOCRV6SmallDetPreTrainedModel):
     @auto_docstring
     def forward(
         self,
-        pixel_values: torch.FloatTensor,
+        pixel_values: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple[torch.FloatTensor] | BaseModelOutputWithNoAttention:
+    ) -> tuple[torch.Tensor] | BaseModelOutputWithNoAttention:
         backbone_outputs = self.backbone(pixel_values, **kwargs)
         hidden_state = backbone_outputs.feature_maps
         hidden_state = self.neck(hidden_state)
@@ -323,9 +323,9 @@ class PPOCRV6SmallDetForObjectDetection(PPOCRV6SmallDetPreTrainedModel):
     @can_return_tuple
     def forward(
         self,
-        pixel_values: torch.FloatTensor,
+        pixel_values: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple[torch.FloatTensor] | BaseModelOutputWithNoAttention:
+    ) -> tuple[torch.Tensor] | BaseModelOutputWithNoAttention:
         outputs = self.model(pixel_values, **kwargs)
         logits = self.head(outputs.last_hidden_state)
 

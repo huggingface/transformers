@@ -372,6 +372,43 @@ def cached_file(
     return file
 
 
+def _get_gguf_checkpoint_files(
+    pretrained_model_name_or_path: str | os.PathLike | None,
+    gguf_file: str,
+    **cached_file_kwargs,
+) -> list[str]:
+    """Resolve a GGUF checkpoint, whose entry point is its first shard when split."""
+    gguf_file = os.fspath(gguf_file)
+    match = re.fullmatch(r"(.+)-([0-9]{5})-of-([0-9]{5})\.gguf", gguf_file)
+    filenames = [gguf_file]
+    if match is not None:
+        prefix, shard_index, shard_count = match.groups()
+        shard_index, shard_count = int(shard_index), int(shard_count)
+        if not 1 <= shard_index <= shard_count:
+            raise ValueError(f"Invalid GGUF shard filename {gguf_file!r}: expected 1 <= shard index <= shard count.")
+        first_shard = f"{prefix}-00001-of-{shard_count:05d}.gguf"
+        if shard_index != 1:
+            raise ValueError(f"Please pass the first GGUF shard {first_shard!r}, instead of {gguf_file!r}.")
+        filenames = [f"{prefix}-{index:05d}-of-{shard_count:05d}.gguf" for index in range(1, shard_count + 1)]
+
+    # Explicit local paths take priority over a model directory or Hub repository.
+    if os.path.isfile(gguf_file):
+        for filename in filenames:
+            if not os.path.isfile(filename):
+                raise OSError(f"Missing GGUF checkpoint shard: {filename}.")
+        return filenames
+    if os.path.isabs(gguf_file) or pretrained_model_name_or_path is None:
+        raise OSError(f"Missing GGUF checkpoint file: {gguf_file}.")
+
+    resolved_files = []
+    for filename in filenames:
+        resolved_file = cached_file(pretrained_model_name_or_path, filename, **cached_file_kwargs)
+        if resolved_file is None:
+            raise OSError(f"Missing GGUF checkpoint shard: {filename}.")
+        resolved_files.append(resolved_file)
+    return resolved_files
+
+
 def cached_files(
     path_or_repo_id: str | os.PathLike,
     filenames: list[str],
@@ -935,6 +972,18 @@ def convert_file_size_to_int(size: int | str):
     raise ValueError("`size` is not in a valid format. Use an integer followed by the unit, e.g., '5GB'.")
 
 
+def _check_shard_filenames_stay_in_model_dir(shard_filenames: list[str], index_filename: str) -> None:
+    # This is just a small security check. The index comes from the model repo, so we can't let its shard filenames
+    # leave the model directory. We check the names for absolute paths and `..` rather than resolving them, because
+    # shards in the Hub cache are symlinks.
+    for shard_filename in shard_filenames:
+        if Path(shard_filename).anchor or ".." in Path(shard_filename).parts:
+            raise ValueError(
+                f"The checkpoint index {index_filename} has a shard filename that points outside the model "
+                f"directory: {shard_filename}"
+            )
+
+
 def get_checkpoint_shard_files(
     pretrained_model_name_or_path,
     index_filename,
@@ -966,6 +1015,7 @@ def get_checkpoint_shard_files(
         index = json.loads(f.read())
 
     shard_filenames = sorted(set(index["weight_map"].values()))
+    _check_shard_filenames_stay_in_model_dir(shard_filenames, index_filename)
     sharded_metadata = index["metadata"]
     sharded_metadata["all_checkpoint_keys"] = list(index["weight_map"].keys())
     sharded_metadata["weight_map"] = index["weight_map"].copy()

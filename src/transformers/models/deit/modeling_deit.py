@@ -27,7 +27,7 @@ from torch import nn
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPooling, ImageClassifierOutput, MaskedImageModelingOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -259,7 +259,7 @@ class DeiTMLP(nn.Module):
         return hidden_states
 
 
-class DeiTLayer(GradientCheckpointingLayer):
+class DeiTLayer(ActivationCheckpointingLayer):
     def __init__(self, config: DeiTConfig):
         super().__init__()
         self.attention = DeiTAttention(config)
@@ -297,7 +297,7 @@ class DeiTPreTrainedModel(PreTrainedModel):
     base_model_prefix = "deit"
     main_input_name = "pixel_values"
     input_modalities = ("image",)
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["DeiTEmbeddings", "DeiTLayer"]
     _supports_sdpa = True
     _supports_flash_attn = True
@@ -310,7 +310,6 @@ class DeiTPreTrainedModel(PreTrainedModel):
     }
     _input_embed_layer = "patch_embeddings"
 
-    @torch.no_grad()
     def _init_weights(self, module: nn.Linear | nn.Conv2d | nn.LayerNorm) -> None:
         """Initialize the weights"""
         super()._init_weights(module)
@@ -402,13 +401,6 @@ class DeiTModel(DeiTPreTrainedModel):
 @auto_docstring(
     custom_intro="""
     DeiT Model with a decoder on top for masked image modeling, as proposed in [SimMIM](https://huggingface.co/papers/2111.09886).
-
-    <Tip>
-
-    Note that we provide a script to pre-train this model on custom data in our [examples
-    directory](https://github.com/huggingface/transformers/tree/main/examples/pytorch/image-pretraining).
-
-    </Tip>
     """
 )
 class DeiTForMaskedImageModeling(DeiTPreTrainedModel):
@@ -576,21 +568,21 @@ class DeiTForImageClassification(DeiTPreTrainedModel):
 @dataclass
 class DeiTForImageClassificationWithTeacherOutput(ModelOutput):
     r"""
-    logits (`torch.FloatTensor` of shape `(batch_size, config.num_labels)`):
+    logits (`torch.Tensor` of shape `(batch_size, config.num_labels)`):
         Prediction scores as the average of the cls_logits and distillation logits.
-    cls_logits (`torch.FloatTensor` of shape `(batch_size, config.num_labels)`):
+    cls_logits (`torch.Tensor` of shape `(batch_size, config.num_labels)`):
         Prediction scores of the classification head (i.e. the linear layer on top of the final hidden state of the
         class token).
-    distillation_logits (`torch.FloatTensor` of shape `(batch_size, config.num_labels)`):
+    distillation_logits (`torch.Tensor` of shape `(batch_size, config.num_labels)`):
         Prediction scores of the distillation head (i.e. the linear layer on top of the final hidden state of the
         distillation token).
     """
 
-    logits: torch.FloatTensor | None = None
-    cls_logits: torch.FloatTensor | None = None
-    distillation_logits: torch.FloatTensor | None = None
-    hidden_states: tuple[torch.FloatTensor] | None = None
-    attentions: tuple[torch.FloatTensor] | None = None
+    logits: torch.Tensor | None = None
+    cls_logits: torch.Tensor | None = None
+    distillation_logits: torch.Tensor | None = None
+    hidden_states: tuple[torch.Tensor] | None = None
+    attentions: tuple[torch.Tensor] | None = None
 
 
 @auto_docstring(

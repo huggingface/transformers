@@ -57,7 +57,8 @@ from .configuration_utils import PreTrainedConfig
 from .core_model_loading import convert_state_dict
 from .data.data_collator import DataCollator, DataCollatorWithPadding, default_data_collator
 from .debug_utils import DebugOption, DebugUnderflowOverflow
-from .distributed.fsdp import get_fsdp_ckpt_kwargs, update_fsdp_plugin_peft
+from .distributed.fsdp import get_fsdp_ckpt_kwargs, is_fsdp_managed_module, update_fsdp_plugin_peft
+from .distributed.sharding_utils import optimizer_state_matches_layout, shard_state_dict_for_load
 from .feature_extraction_sequence_utils import SequenceFeatureExtractor
 from .feature_extraction_utils import FeatureExtractionMixin
 from .hyperparameter_search import ALL_HYPERPARAMETER_SEARCH_BACKENDS, default_hp_search_backend
@@ -65,6 +66,7 @@ from .image_processing_utils import BaseImageProcessor
 from .integrations.deepspeed import (
     deepspeed_init,
     deepspeed_load_checkpoint,
+    deepspeed_prepare_inference,
     deepspeed_sp_compute_loss,
     is_deepspeed_available,
     propagate_args_to_deepspeed,
@@ -82,7 +84,6 @@ from .models.auto.modeling_auto import (
 )
 from .optimization import GreedyLR, get_scheduler
 from .processing_utils import ProcessorMixin
-from .pytorch_utils import is_torch_greater_or_equal_than_2_6
 from .tokenization_utils_base import BatchEncoding, PreTrainedTokenizerBase
 from .trainer_callback import (
     CallbackHandler,
@@ -111,7 +112,6 @@ from .trainer_pt_utils import (
     find_batch_size,
     get_model_param_count,
     get_parameter_names,
-    is_attention_mask_causal,
     nested_detach,
     nested_gather,
     reissue_pt_warnings,
@@ -132,10 +132,13 @@ from .trainer_utils import (
     TrainerMemoryTracker,
     TrainOutput,
     _is_peft_model,
+    _re_checkpoint,
     align_special_tokens,
     compare_trainer_and_checkpoint_args,
     default_compute_objective,
     denumpify_detensorize,
+    download_checkpoint_from_bucket,
+    download_latest_checkpoint_from_bucket,
     enable_full_determinism,
     find_executable_batch_size,
     get_last_checkpoint,
@@ -147,6 +150,7 @@ from .trainer_utils import (
     set_seed,
     sort_checkpoints,
     speed_metrics,
+    split_bucket_id,
     suppress_progress_bars,
     unwrap_peft_model,
     validate_quantization_for_training,
@@ -231,7 +235,7 @@ if is_accelerate_available():
         save_fsdp_model,
         save_fsdp_optimizer,
     )
-    from accelerate.utils.memory import clear_device_cache
+    from accelerate.utils.memory import clear_device_cache, should_reduce_batch_size
 
     if is_deepspeed_available():
         from accelerate.utils import DeepSpeedSchedulerWrapper
@@ -353,6 +357,11 @@ class Trainer:
           overridden by subclassing `TrainingArguments` and overriding the `place_model_on_device` property.
         - **is_in_train** -- Whether or not a model is currently running `train` (e.g. when `evaluate` is called while
           in `train`)
+        - **loss_is_scaled_for_ga** -- Whether the loss returned by `compute_loss` is already scaled for gradient
+          accumulation. `True`: `training_step` uses it as is. `False`: `training_step` divides it by the number of
+          gradient accumulation steps. `None` (default): the loss counts as scaled when it was normalized by
+          `num_items_in_batch`, i.e. when the model accepts loss kwargs or a `compute_loss_func` is passed. Subclasses
+          that compute their own loss should set it.
 
     """
 
@@ -366,6 +375,10 @@ class Trainer:
         save_metrics,
         save_state,
     )
+
+    # Whether the loss returned by `compute_loss` is already scaled for gradient accumulation. `None` decides from
+    # `model_accepts_loss_kwargs` and `compute_loss_func`, see the class docstring.
+    loss_is_scaled_for_ga: bool | None = None
 
     # ---- Initialization & Validation ----
 
@@ -457,6 +470,10 @@ class Trainer:
             elif len(devices) == 1:
                 self.is_model_parallel = self.args.device != torch.device(devices[0])
 
+        # Sharded at load time by `from_pretrained(distributed_config=...)`, whatever the parallelism: the model owns
+        # its placement and gradient reduction, so Accelerate must not wrap or shard it again.
+        self.is_distributed_loading_by_transformers = getattr(model, "is_distributed_loading_by_transformers", False)
+
         self.is_fsdp_xla_enabled = args.fsdp and args.fsdp_config.get("xla", False)
         if args.fsdp:
             if self.is_deepspeed_enabled:
@@ -478,7 +495,7 @@ class Trainer:
             or is_sagemaker_mp_enabled()
             # Sharded at load time (`DistributedConfig`): the model manages its own placement, and
             # `.to()` on FSDP2-managed (possibly CPU-offloaded) parameters raises in `_apply`.
-            or getattr(model, "_device_mesh", None) is not None
+            or self.is_distributed_loading_by_transformers
         ):
             self.place_model_on_device = False
         else:
@@ -534,9 +551,12 @@ class Trainer:
         ) is ForCausalLMLoss and not getattr(getattr(model_to_inspect, "config", None), "is_encoder_decoder", False)
 
         if self.args.label_smoothing_factor != 0:
-            if getattr(self.model.config, "problem_type", None) == "multi_label_classification":
+            problem_type = getattr(getattr(self.model, "config", None), "problem_type", None)
+            if problem_type == "regression":
+                # Regression targets with several values have the shape of multi-label targets, so
+                # `LabelSmoother` would smooth them and apply a classification loss.
                 warnings.warn(
-                    "Label smoothing is not compatible with multi-label classification. "
+                    "Label smoothing is not compatible with regression. "
                     "Disabling label smoothing for this training run.",
                     UserWarning,
                 )
@@ -589,8 +609,20 @@ class Trainer:
 
         # ---- 9. Hub & output ---------------------------------------------------------
         self.hub_model_id = None  # Set by init_hf_repo() when push_to_hub is enabled
+        self._bucket_id = None  # Canonical id of the checkpoint bucket when push_to_bucket is enabled
+        self._bucket_prefix = ""  # Optional sub-path inside the bucket (from `args.bucket_id` extra components)
+        self.push_in_progress = None  # Tracks the in-flight push (repo and/or bucket)
         if self.args.push_to_hub:
             self.init_hf_repo()
+        if self.args.push_to_bucket and self.is_world_process_zero():
+            # `bucket_id` may carry a sub-path ("ns/name/expt-1"): the bucket is the first two components,
+            # the rest is a prefix the checkpoints are sync'd under (several runs can share one bucket).
+            bucket, self._bucket_prefix = split_bucket_id(self.args.bucket_id)
+            self._bucket_id = (
+                hf_api()
+                .create_bucket(bucket, token=self.args.hub_token, private=self.args.hub_private_repo, exist_ok=True)
+                .bucket_id
+            )
         if self.args.should_save:
             os.makedirs(self.args.output_dir, exist_ok=True)
 
@@ -619,13 +651,15 @@ class Trainer:
         # Resolved lazily at the first gradient clip; see `_has_mixed_mesh_grads`.
         self._mixed_mesh_grads: bool | None = None
         if (
-            getattr(model, "_device_mesh", None) is not None
+            self.is_distributed_loading_by_transformers
+            and is_torch_xla_available()
             and args.save_strategy != SaveStrategy.NO
             and not args.save_only_model
         ):
             raise ValueError(
-                "Resuming is not supported for models sharded at load time (`DistributedConfig`), so their "
-                "optimizer state cannot be checkpointed. Pass `save_only_model=True` or `save_strategy='no'`."
+                "Checkpointing optimizer state is not supported for models sharded at load time (`DistributedConfig`) "
+                "with XLA (TPU, Neuron), where `Trainer` saves the optimizer state through its XLA paths. Pass "
+                "`save_only_model=True` or `save_strategy='no'`."
             )
 
         self.control = self.callback_handler.on_init_end(self.args, self.state, self.control)
@@ -740,7 +774,7 @@ class Trainer:
         elif isinstance(self.model, PreTrainedModel):
             # find_unused_parameters breaks checkpointing as per
             # https://github.com/huggingface/transformers/pull/4659#issuecomment-643356021
-            find_unused = not (self.model.is_gradient_checkpointing or self.args.gradient_checkpointing)
+            find_unused = not (self.model.is_activation_checkpointing or self.args.activation_checkpointing)
         else:
             find_unused = True
 
@@ -764,26 +798,29 @@ class Trainer:
             args["parallelism_config"] = self.args.parallelism_config
 
         model_tp_size = getattr(self.model, "tp_size", None) or 1
-        model_fsdp_size = getattr(self.model, "fsdp_size", None) or 1
         if model_tp_size > 1:
-            # Sharded at load time (tensor/expert parallelism, optionally with FSDP2 on a second mesh
-            # dimension): accelerate has to know both sizes.
+            # Sharded at load time (tensor/expert parallelism, optionally with FSDP2 or HSDP on more mesh
+            # dimensions): accelerate has to know the TP size and the data parallel size, HSDP replicas included.
+            model_dp_size = self.model.config.distributed_config.dp_size
             if not is_accelerate_available("1.12.0"):
                 raise ValueError("Requires accelerate>1.12.0 to use Tensor Parallelism.")
             if args.get("parallelism_config") is None:
                 from accelerate import ParallelismConfig
 
-                args["parallelism_config"] = ParallelismConfig(tp_size=model_tp_size, dp_shard_size=model_fsdp_size)
+                args["parallelism_config"] = ParallelismConfig(tp_size=model_tp_size, dp_shard_size=model_dp_size)
             else:
                 args["parallelism_config"].tp_size = model_tp_size
-                args["parallelism_config"].dp_shard_size = model_fsdp_size
+                args["parallelism_config"].dp_shard_size = model_dp_size
 
         if is_accelerate_available("1.2.0"):
             # it we don't have the correct version, we will rely on env var instead that were set in TrainingArguments
             from accelerate.utils import TorchDynamoPlugin
 
             dynamo_plugin = TorchDynamoPlugin(
-                backend=self.args.torch_compile_backend, mode=self.args.torch_compile_mode
+                backend=self.args.torch_compile_backend,
+                mode=self.args.torch_compile_mode,
+                # The Neuron backend fails to compile graphs with dynamic shapes
+                dynamic=False if self.args.torch_compile_backend == "neuron" else None,
             )
             args["dynamo_plugin"] = dynamo_plugin
 
@@ -862,11 +899,11 @@ class Trainer:
 
         # post accelerator creation setup
         if self.is_fsdp_enabled:
-            if self.accelerator.state.fsdp_plugin.activation_checkpointing and self.args.gradient_checkpointing:
+            if self.accelerator.state.fsdp_plugin.activation_checkpointing and self.args.activation_checkpointing:
                 raise ValueError(
-                    "The activation_checkpointing in FSDP config and the gradient_checkpointing in training arg "
-                    "can't be set to True simultaneously. Please use FSDP's activation_checkpointing logic "
-                    "when using FSDP."
+                    "`fsdp_config['activation_checkpointing']` (FSDP's own activation checkpointing) and the "
+                    "`activation_checkpointing` training argument can't both be set to True. Use FSDP's activation "
+                    "checkpointing when using FSDP."
                 )
 
         if self.is_deepspeed_enabled and getattr(self.args, "hf_deepspeed_config", None) is None:
@@ -918,6 +955,21 @@ class Trainer:
             sampler_fn=self._get_train_sampler,
             is_training=True,
         )
+
+    def get_resumed_dataloader(self, dataloader: DataLoader, num_batches: int) -> DataLoader:
+        """
+        Returns a dataloader that skips the first `num_batches` batches when resuming from a checkpoint mid-epoch.
+
+        By default uses accelerate's `skip_first_batches`. Subclass and override this method if you want to customize
+        the behavior, e.g. for stateful or streaming dataloaders that cannot be skipped this way.
+
+        Args:
+            dataloader (`torch.utils.data.DataLoader`):
+                The training dataloader to skip batches from.
+            num_batches (`int`):
+                The number of batches to skip.
+        """
+        return skip_first_batches(dataloader, num_batches)
 
     def get_eval_dataloader(self, eval_dataset: str | Dataset | None = None) -> DataLoader:
         """
@@ -1002,8 +1054,13 @@ class Trainer:
         """Create a [`~torch.utils.data.DataLoader`] from the given dataset."""
 
         data_collator = self.data_collator
+        sampler_dataset = dataset
         if is_datasets_available() and isinstance(dataset, datasets.Dataset):
             dataset = self._remove_unused_columns(dataset, description=description)
+            # The sampler keeps the original dataset only to read the precomputed lengths column, which is
+            # removed above. Otherwise it gets the pruned one, so inferring lengths doesn't decode unused columns.
+            if self.args.length_column_name not in sampler_dataset.column_names:
+                sampler_dataset = dataset
         else:
             data_collator = self._get_collator_with_removed_columns(self.data_collator, description=description)
 
@@ -1015,14 +1072,12 @@ class Trainer:
             "persistent_workers": self.args.dataloader_persistent_workers,
             "multiprocessing_context": self.args.dataloader_multiprocessing_context,
             "prefetch_factor": self.args.dataloader_prefetch_factor,
+            "in_order": self.args.dataloader_in_order,
         }
-        # `in_order` was added in torch 2.6; on older versions the loader always behaves as `in_order=True`.
-        if is_torch_greater_or_equal_than_2_6:
-            dataloader_params["in_order"] = self.args.dataloader_in_order
 
         sampler = None
         if not isinstance(dataset, torch.utils.data.IterableDataset):
-            sampler = sampler_fn(dataset) if sampler_fn is not None else None
+            sampler = sampler_fn(sampler_dataset) if sampler_fn is not None else None
             if isinstance(sampler, BatchRebalanceSampler):
                 # Pass as `batch_sampler`; it is mutually exclusive with `batch_size`/`sampler`/`drop_last`.
                 dataloader_params.pop("batch_size", None)
@@ -1124,6 +1179,7 @@ class Trainer:
                 effective_batch_size=effective_batch_size,
                 dp_size=world_size,
                 grad_accum=grad_accum,
+                seed=self.args.data_seed if self.args.data_seed is not None else self.args.seed,
                 rank=rank,
                 drop_last=self.args.dataloader_drop_last,
             )
@@ -1446,9 +1502,14 @@ class Trainer:
 
         Args:
             resume_from_checkpoint (`str` or `bool`, *optional*):
-                If a `str`, local path to a saved checkpoint as saved by a previous instance of [`Trainer`]. If a
-                `bool` and equals `True`, load the last checkpoint in *args.output_dir* as saved by a previous instance
-                of [`Trainer`]. If present, training will resume from the model/optimizer/scheduler states loaded here.
+                If a `str`, local path to a saved checkpoint as saved by a previous instance of [`Trainer`]. A bucket
+                handle resumes from a [bucket](https://huggingface.co/docs/huggingface_hub/guides/buckets) instead:
+                `"hf://buckets/namespace/name"` downloads the latest checkpoint in that bucket, and
+                `"hf://buckets/namespace/name/checkpoint-500"` downloads that specific one. Both forms accept a
+                sub-path inside the bucket (e.g. `"hf://buckets/namespace/name/expt-1"` for the latest checkpoint
+                synced with `bucket_id="namespace/name/expt-1"`). If a `bool` and equals
+                `True`, load the last checkpoint in *args.output_dir* as saved by a previous instance of [`Trainer`].
+                If present, training will resume from the model/optimizer/scheduler states loaded here.
             trial (`optuna.Trial` or `dict[str, Any]`, *optional*):
                 The trial run or the hyperparameter dictionary for hyperparameter search.
             ignore_keys_for_eval (`list[str]`, *optional*)
@@ -1484,22 +1545,46 @@ class Trainer:
 
         # When fp16/bf16 full eval is enabled, __init__ skips device placement so that
         # evaluation_loop can cast dtype and move in one step. Move the model now for training.
-        if (args.fp16_full_eval or args.bf16_full_eval) and not self.is_model_parallel and self.model_init is None:
+        # Distributed backends (model parallel, DeepSpeed, FSDP, SageMaker MP, sharded loading) place the model
+        # themselves.
+        backend_places_model = (
+            self.is_model_parallel
+            or self.is_deepspeed_enabled
+            or self.is_fsdp_xla_enabled
+            or self.is_fsdp_enabled
+            or is_sagemaker_mp_enabled()
+            or self.is_distributed_loading_by_transformers
+        )
+        if (args.fp16_full_eval or args.bf16_full_eval) and not backend_places_model and self.model_init is None:
             self._move_model_to_device(self.model, args.device)
 
-        # Activate gradient checkpointing if needed
-        if args.gradient_checkpointing:
+        # Activate activation checkpointing if needed
+        if args.activation_checkpointing:
             # `every_n_layers` selects which layers are checkpointed and `offload` where their saved
             # activations live; the remaining keys are forwarded to `torch.utils.checkpoint.checkpoint`, so both
             # have to come out of the dict before that happens.
-            gc_kwargs = dict(args.gradient_checkpointing_kwargs or {})
+            gc_kwargs = dict(args.activation_checkpointing_kwargs or {})
             every_n_layers = gc_kwargs.pop("every_n_layers", 1)
             offload = gc_kwargs.pop("offload", False)
-            self.model.gradient_checkpointing_enable(
-                gradient_checkpointing_kwargs=gc_kwargs or None,
-                every_n_layers=every_n_layers,
-                offload=offload,
-            )
+            if hasattr(self.model, "activation_checkpointing_enable"):
+                self.model.activation_checkpointing_enable(
+                    activation_checkpointing_kwargs=gc_kwargs or None,
+                    every_n_layers=every_n_layers,
+                    offload=offload,
+                )
+            else:
+                # Models outside `PreTrainedModel` that only define the deprecated `gradient_checkpointing_enable`
+                # (e.g. sentence-transformers) keep working until v6. Remove the fallback in v6.
+                warnings.warn(
+                    f"`{type(self.model).__name__}` only defines `gradient_checkpointing_enable`, which is deprecated "
+                    "and will no longer be called in v6. Define `activation_checkpointing_enable` instead.",
+                    FutureWarning,
+                )
+                self.model.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs=gc_kwargs or None,
+                    every_n_layers=every_n_layers,
+                    offload=offload,
+                )
 
         # If the model uses a tokenizer, it may have a new tokens for fine-tuning purposes.
         if isinstance(self.processing_class, (PreTrainedTokenizerBase, ProcessorMixin)) and hasattr(
@@ -1524,8 +1609,28 @@ class Trainer:
             else:
                 DebugUnderflowOverflow(self.model)
 
-        # Load potential model checkpoint
-        if isinstance(resume_from_checkpoint, bool) and resume_from_checkpoint:
+        # Load potential model checkpoint. Resume from a bucket via its handle:
+        #   - "hf://buckets/<ns>/<name>[/<prefix>]"                   -> latest checkpoint under that path
+        #   - "hf://buckets/<ns>/<name>[/<prefix>]/checkpoint-<step>" -> that specific checkpoint
+        # Only the main process downloads (ranks share the filesystem); the others wait at the barrier.
+        if isinstance(resume_from_checkpoint, str) and resume_from_checkpoint.startswith("hf://buckets/"):
+            body = resume_from_checkpoint.removeprefix("hf://buckets/").rstrip("/")
+            # A specific checkpoint ends in "checkpoint-<step>"; anything else is a bucket(/prefix) handle.
+            is_specific = _re_checkpoint.search(body.rsplit("/", 1)[-1]) is not None
+            if self.is_world_process_zero():
+                if is_specific:
+                    download_checkpoint_from_bucket(resume_from_checkpoint, args.output_dir, token=args.hub_token)
+                else:
+                    download_latest_checkpoint_from_bucket(body, args.output_dir, token=args.hub_token)
+            self.accelerator.wait_for_everyone()
+            resume_from_checkpoint = (
+                os.path.join(args.output_dir, os.path.basename(body))
+                if is_specific
+                else get_last_checkpoint(args.output_dir)
+            )
+            if resume_from_checkpoint is None:
+                raise ValueError(f"No checkpoint found in bucket {body}.")
+        elif isinstance(resume_from_checkpoint, bool) and resume_from_checkpoint:
             resume_from_checkpoint = get_last_checkpoint(args.output_dir)
             if resume_from_checkpoint is None:
                 raise ValueError(f"No valid checkpoint found in output directory ({args.output_dir})")
@@ -1565,6 +1670,10 @@ class Trainer:
         """Run the actual training loop: forward, backward, optimizer step, logging, and checkpointing."""
         # reset everything
         self.accelerator.free_memory()
+        if self.is_deepspeed_enabled:
+            # free_memory() releases the engine, so prepare the original model for training.
+            self.deepspeed = None
+            self.model_wrapped = self.model
         if args.auto_find_batch_size:
             self._update_auto_batch_size(batch_size)
         # Data loader and number of training steps
@@ -1614,6 +1723,8 @@ class Trainer:
         start_time = time.time()
         # needed to calculate tokens/s
         self._initial_num_input_tokens_seen = self.state.num_input_tokens_seen
+        # needed to report loss and throughput for this `train()` call only when resuming from a checkpoint
+        self._initial_global_step = self.state.global_step
         # Logging state: _tr_loss accumulates on-device between logging steps (avoiding costly .item() syncs
         # on TPUs), then gets drained into _total_loss_scalar at each logging step.
         self._tr_loss = torch.tensor(0.0, device=args.device)
@@ -1702,6 +1813,14 @@ class Trainer:
             self.optimizer, self.lr_scheduler = deepspeed_init(self, num_training_steps=max_steps)
 
         if not delay_optimizer_creation:
+            if self.is_fsdp_enabled or self.is_distributed_loading_by_transformers:
+                from torch.distributed.fsdp import FSDPModule
+
+                # A forward before training (e.g. `evaluate`) leaves the FSDP2 modules with `reshard_after_forward=False`
+                # holding their unsharded parameters, and the optimizer must get the sharded ones
+                for module in self.model.modules():
+                    if isinstance(module, FSDPModule):
+                        module.reshard()
             self.create_optimizer()
 
         # Pass `self.model_wrapped` so that `_wrap_model` can detect if the model is already
@@ -1713,7 +1832,13 @@ class Trainer:
         use_accelerator_prepare = model is self.model
 
         # prepare using `accelerator` prepare
-        if use_accelerator_prepare:
+        if self.is_distributed_loading_by_transformers:
+            # The model already owns placement and gradient reduction. Prepare autocast and compilation only,
+            # without asking Accelerate to wrap the DTensor parameters in DDP or to shard them again.
+            model = self.accelerator.prepare_model(model, device_placement=False, evaluation_mode=True)
+            self.optimizer = self.accelerator.prepare(self.optimizer)
+            self._sync_replicated_trainable_parameters(model)
+        elif use_accelerator_prepare:
             if delay_optimizer_creation:
                 # TODO: check if we can move this somewhere else
                 if self.is_fsdp_enabled and _is_peft_model(self.model):
@@ -1763,6 +1888,28 @@ class Trainer:
         if pc is not None and pc.sp_backend == "deepspeed" and pc.sp_enabled:
             train_dataloader = self.accelerator.deepspeed_ulysses_dl_adapter(train_dataloader, model)
 
+            # `deepspeed_sp_compute_loss` relies on DeepSpeed scaling gradients over the SP group, which ZeRO-3 does
+            # since deepspeedai/DeepSpeed#8854 (it averaged them before), so the loss rescales for older versions.
+            # But the rescale only covers the average path: with `reduce_scatter: false` and
+            # `contiguous_gradients: true`, parameters in different buckets take different reduction paths
+            # (e.g. the weight and bias of the same layer) and the ones skipping the average are over-scaled.
+            if self.accelerator.state.deepspeed_plugin.zero_stage == 3:
+                import deepspeed
+
+                zero3_config = self.accelerator.state.deepspeed_plugin.hf_ds_config.config["zero_optimization"]
+                reduce_scatter = zero3_config.get("reduce_scatter", True)
+                contiguous_gradients = zero3_config.get("contiguous_gradients", True)
+                if (
+                    not reduce_scatter
+                    and contiguous_gradients
+                    and version.parse(deepspeed.__version__) < version.parse("0.20.2")
+                ):
+                    raise ImportError(
+                        "DeepSpeed sequence parallelism with ZeRO-3 requires `reduce_scatter: true` (the default) "
+                        "on `deepspeed<0.20.2`: with `reduce_scatter: false` and `contiguous_gradients: true`, "
+                        "some gradients are left scaled by sp_size. Alternatively, upgrade to `deepspeed>=0.20.2`."
+                    )
+
         # load checkpoint
         if resume_from_checkpoint is not None:
             if self.is_deepspeed_enabled:
@@ -1807,7 +1954,7 @@ class Trainer:
         num_update_steps_trained = 0
         if epoch == epochs_trained and resume_from_checkpoint is not None:
             if steps_trained_in_current_epoch > 0 and not self.args.ignore_data_skip:
-                train_dataloader = skip_first_batches(train_dataloader, steps_trained_in_current_epoch)
+                train_dataloader = self.get_resumed_dataloader(train_dataloader, steps_trained_in_current_epoch)
                 step = steps_trained_in_current_epoch - 1
                 num_update_steps_trained = steps_trained_in_current_epoch // self.args.gradient_accumulation_steps
                 rng_to_sync = True
@@ -1853,6 +2000,10 @@ class Trainer:
             for i, inputs in enumerate(batch_samples):
                 step += 1
                 do_sync_step = (step + 1) % self.args.gradient_accumulation_steps == 0 or (step + 1) == steps_in_epoch
+                # A dataloader without a length can run out in the middle of an accumulation window. Step on
+                # the last batch of every window so the leftover gradients are not carried over into the next epoch.
+                if i == len(batch_samples) - 1:
+                    do_sync_step = True
                 # Since we perform prefetching, we need to manually set sync_gradients
                 self.accelerator.gradient_state._set_sync_gradients(do_sync_step)
 
@@ -1866,6 +2017,9 @@ class Trainer:
                     or i == len(batch_samples) - 1
                 ):
                     sync_context = contextlib.nullcontext
+                elif self.is_distributed_loading_by_transformers and is_fsdp_managed_module(self.model):
+                    # Accelerate did not wrap a model sharded at load time, so its `no_sync` does not apply
+                    sync_context = self._defer_fsdp_gradient_reduction
                 else:
                     sync_context = functools.partial(self.accelerator.no_sync, model=model)
                 with sync_context():
@@ -1959,14 +2113,15 @@ class Trainer:
 
         # add remaining tr_loss
         self._total_loss_scalar += self._tr_loss.item()
-        effective_global_step = max(self.state.global_step, 0.001)  # Avoid ZeroDivisionError
-        train_loss = self._total_loss_scalar / effective_global_step
+        num_steps_trained = self.state.global_step - self._initial_global_step
+        train_loss = self._total_loss_scalar / max(num_steps_trained, 0.001)  # Avoid ZeroDivisionError
 
         metrics = speed_metrics(
             "train",
             start_time,
-            num_samples=num_train_samples,
-            num_steps=self.state.max_steps,
+            # `num_train_samples` covers the whole schedule: only count the share of the steps run in this call
+            num_samples=num_train_samples * num_steps_trained / max(self.state.max_steps, 1),
+            num_steps=num_steps_trained,
         )
         self.store_flos()
         metrics["total_flos"] = self.state.total_flos
@@ -2062,8 +2217,14 @@ class Trainer:
                 loss = loss.mean()  # mean() to average on multi-gpu parallel training
 
             # Finally we need to normalize the loss for reporting if GA loss bug is not fixed during compute loss
-            if (not self.model_accepts_loss_kwargs or num_items_in_batch is None) and self.compute_loss_func is None:
-                # If the model does not accept loss kwargs, we need to normalize the loss by the number of gradient accumulation steps
+            if self.loss_is_scaled_for_ga is not None:
+                loss_is_scaled_for_ga = self.loss_is_scaled_for_ga
+            else:
+                # The loss is scaled when it was normalized by `num_items_in_batch`, by the model or by `compute_loss_func`
+                loss_is_scaled_for_ga = (
+                    self.model_accepts_loss_kwargs and num_items_in_batch is not None
+                ) or self.compute_loss_func is not None
+            if not loss_is_scaled_for_ga:
                 loss = loss / self.current_gradient_accumulation_steps
 
             # Turning off loss scaling w.r.t. gradient accumulation when DeepSpeed is enabled
@@ -2099,8 +2260,10 @@ class Trainer:
         Returns:
             The loss of the model along with its output if return_outputs was set to True
 
-        Subclass and override for custom behavior. If you are not using `num_items_in_batch` when computing your loss,
-        make sure to overwrite `self.model_accepts_loss_kwargs` to `False`. Otherwise, the loss calculation might be slightly inaccurate when performing gradient accumulation.
+        Subclass and override for custom behavior. If you compute your own loss, set `loss_is_scaled_for_ga` to say
+        whether it is already scaled for gradient accumulation: `False` if it is a per-batch mean (the Trainer then
+        divides it by the number of gradient accumulation steps), `True` if you already normalized it over the whole
+        accumulated batch.
         """
         pc = getattr(self.accelerator, "parallelism_config", None)
         if pc is not None and pc.sp_backend == "deepspeed" and pc.sp_enabled and self.model.training:
@@ -2155,12 +2318,10 @@ class Trainer:
             and (self.model_accepts_loss_kwargs or self.compute_loss_func)
             and num_items_in_batch is not None
         ):
-            # TP and EP-as-TP ranks see replicated batches; `num_processes` over-counts
-            # them by `tp_size`. Mirror the divisor used in `_get_num_items_in_batch`.
-            loss_scale = self.accelerator.num_processes
-            if (pc := getattr(self.accelerator, "parallelism_config", None)) is not None:
-                loss_scale //= pc.tp_size
-            loss *= loss_scale if self.args.n_gpu <= 1 else self.args.n_gpu
+            # TP ranks (and the expert-parallel ranks sharing their batch) see replicated batches; `num_processes`
+            # over-counts them by `tp_size`. Mirror the divisor used in `_get_num_items_in_batch`.
+            loss_scale = self.accelerator.num_processes // self.get_tp_size()
+            loss = loss * (loss_scale if self.args.n_gpu <= 1 else self.args.n_gpu)
 
         return (loss, outputs) if return_outputs else loss
 
@@ -2308,8 +2469,9 @@ class Trainer:
                     # In the DataParallel case, convert the scalar tensor into a 2-dim tensor with the same value repeated
                     num_items_in_batch = num_items_in_batch.unsqueeze(0).expand(self.args.n_gpu, -1)
                 # Divide by number of devices with the same batch
-                if pc := getattr(self.accelerator, "parallelism_config", None):
-                    num_items_in_batch = num_items_in_batch // pc.non_data_parallel_size
+                num_items_in_batch = num_items_in_batch / (
+                    self.get_tp_size() * self.get_cp_size() * self.get_sp_size()
+                )
 
         return num_items_in_batch
 
@@ -2324,10 +2486,12 @@ class Trainer:
         elif isinstance(data, torch.Tensor):
             kwargs = {"device": self.args.device}
             if self.is_deepspeed_enabled and (torch.is_floating_point(data) or torch.is_complex(data)):
-                # NLP models inputs are int/uint and those get adjusted to the right dtype of the
-                # embedding. Other models such as wav2vec2's inputs are already float and thus
-                # may need special handling to match the dtypes of the model
-                kwargs.update({"dtype": self.accelerator.state.deepspeed_plugin.hf_ds_config.dtype()})
+                if self.deepspeed is not None:
+                    kwargs["dtype"] = self.accelerator.state.deepspeed_plugin.hf_ds_config.dtype()
+                elif self.model is not None:
+                    # Before ZeRO-1/2 training, the weights still have their original dtype.
+                    weights = (p for p in self.model.parameters() if p.is_floating_point())
+                    kwargs["dtype"] = next(weights, data).dtype
             return data.to(**kwargs)
         return data
 
@@ -2400,31 +2564,17 @@ class Trainer:
             if "shift_labels" in inputs:
                 buffers.append(inputs["shift_labels"])
                 buffer_seq_dims.append(1)
-            # Add attention_mask to buffers for context parallel splitting (only if causal)
             if "attention_mask" in inputs:
-                # Only validate causal mask once for performance
-                if not getattr(self, "_attn_mask_causal_checked", False):
-                    # Context parallel currently doesn't support other masks than causal
-                    # Accelerate applies hooks to replace mask with is_causal arg in SDPA
-                    # Check if the mask is really causal and if not throw an error
-                    attention_mask = inputs["attention_mask"]
-                    if not is_attention_mask_causal(attention_mask):
-                        raise ValueError(
-                            "Context parallelism only supports causal attention masks. "
-                            "The provided attention_mask is not causal. "
-                            "Please ensure your data uses causal masking (lower triangular) "
-                            "or remove the attention_mask to use the model's default causal masking."
-                        )
-                    self._attn_mask_causal_checked = True
-                if self._attn_mask_causal_checked:
-                    # Add to buffers only after validation (or if validation already passed)
-                    attention_mask = inputs["attention_mask"]
-                    if attention_mask.dim() == 2:
-                        buffers.append(attention_mask)
-                        buffer_seq_dims.append(1)
-                    else:
-                        # Other dimensionality; keep as-is without sharding to avoid incorrect splits
-                        pass
+                attention_mask = inputs["attention_mask"]
+                # Accelerate drops the mask passed to `self_attn` and forces `is_causal=True`, so a custom attention
+                # pattern (e.g. block-causal, for packed sequences) would be silently ignored
+                if attention_mask.dim() != 2:
+                    raise ValueError(
+                        "Context parallelism always uses causal attention, so it only supports 2D attention masks of "
+                        f"shape (batch_size, sequence_length), but got a mask of shape {tuple(attention_mask.shape)}."
+                    )
+                buffers.append(attention_mask)
+                buffer_seq_dims.append(1)
             # Include position_ids in context parallelism splitting
             if "position_ids" in inputs and inputs["position_ids"] is not None:
                 buffers.append(inputs["position_ids"])
@@ -2554,8 +2704,57 @@ class Trainer:
         if self.is_deepspeed_enabled and (deepspeed_config := getattr(self.args, "hf_deepspeed_config", None)):
             return deepspeed_config.config.get("tensor_parallel", {}).get("autotp_size", 1)
 
-        # 3. Default fallback
+        # 3. Fall back to accelerate, for tensor parallelism configured outside `DistributedConfig`
+        if (pc := getattr(self.accelerator, "parallelism_config", None)) is not None:
+            return pc.tp_size
+
+        # 4. Default fallback
         return 1
+
+    @contextlib.contextmanager
+    def _defer_fsdp_gradient_reduction(self):
+        """
+        `no_sync` for a model sharded at load time with FSDP2. With HSDP, only the all-reduce across replicas waits for
+        the last micro-batch: the reduce-scatter inside each replica keeps the gradients sharded.
+        """
+        if self.model.config.distributed_config.dp_replicate_size > 1:
+            self.model.set_requires_all_reduce(False)
+        else:
+            self.model.set_requires_gradient_sync(False)
+        try:
+            yield
+        finally:
+            self.model.set_requires_gradient_sync(True)
+
+    def _sync_replicated_trainable_parameters(self, model: nn.Module) -> None:
+        """
+        Keep the trainable parameters that FSDP2 does not manage identical across ranks.
+
+        A parameter added after `fully_shard` (a PEFT adapter attached to a model sharded at load time) stays a plain
+        replicated tensor next to the DTensor base weights. FSDP2 reduce-scatters only what it sharded and the DDP
+        wrap is skipped for such a model, so each rank would init its own copy and train it on its own batch.
+        Broadcast these parameters from rank 0, then average their gradient over all ranks at the end of each
+        accumulation window.
+        """
+        if not dist.is_available() or not dist.is_initialized() or dist.get_world_size() == 1:
+            return
+
+        from torch.distributed.tensor import DTensor
+
+        def average_gradient(param):
+            # Averaging the accumulated micro-batch gradients once gives the same result as after every backward.
+            if self.accelerator.sync_gradients:
+                dist.all_reduce(param.grad, op=dist.ReduceOp.AVG)
+
+        for param in model.parameters():
+            if not param.requires_grad or isinstance(param.data, DTensor):
+                continue
+            with torch.no_grad():
+                dist.broadcast(param.data, src=0)
+            # `train()` can run more than once on the same model: register the hook only once.
+            if not getattr(param, "_replicated_grad_hook_registered", False):
+                param.register_post_accumulate_grad_hook(average_gradient)
+                param._replicated_grad_hook_registered = True
 
     def _wrap_model(self, model: nn.Module, training: bool = True, dataloader: DataLoader | None = None) -> nn.Module:
         """Wrap `model` for distributed training if needed (DDP, FSDP, SageMaker, etc.)."""
@@ -2575,6 +2774,13 @@ class Trainer:
             and not getattr(model, "is_loaded_in_8bit", False)
             and not getattr(model, "is_loaded_in_4bit", False)
         ):
+            # A kernel is bound to the layer it was set on, so the replicas would all run the layers of the first device
+            if getattr(model, "use_kernels", False):
+                logger.warning_once(
+                    "Kernels are not supported with `nn.DataParallel`, disabling them. To use them on several GPUs, "
+                    "launch the training with `torchrun` or `accelerate launch`."
+                )
+                model.use_kernels = False
             model = nn.DataParallel(model)
 
         # Note: in torch.distributed mode, there's no point in wrapping the model
@@ -2700,6 +2906,13 @@ class Trainer:
 
     # ---- Evaluation & Prediction ----
 
+    def _validate_cp_predictions(self, prediction_loss_only: bool) -> None:
+        if not prediction_loss_only and self.get_cp_size() > 1:
+            raise ValueError(
+                "Returning predictions with context parallelism is not supported. "
+                "Set `prediction_loss_only=True` to evaluate loss only."
+            )
+
     def evaluate(
         self,
         eval_dataset: Dataset | dict[str, Dataset] | None = None,
@@ -2756,6 +2969,10 @@ class Trainer:
                 )
                 metrics.update(dataset_metrics)
             return metrics
+
+        # Reject unsupported predictions before starting the memory monitor thread.
+        if self.compute_metrics is not None:
+            self._validate_cp_predictions(self.args.prediction_loss_only)
 
         # memory metrics - must set up as early as possible
         self._memory_tracker.start()
@@ -2815,20 +3032,19 @@ class Trainer:
         args = self.args
 
         prediction_loss_only = prediction_loss_only if prediction_loss_only is not None else args.prediction_loss_only
-
-        # if eval is called w/o train, handle model prep here
-        if self.is_deepspeed_enabled and self.deepspeed is None:
-            _, _ = deepspeed_init(self, num_training_steps=0, inference=True)
+        # The loop can also be called directly.
+        self._validate_cp_predictions(prediction_loss_only)
 
         model = self._wrap_model(self.model, training=False)
 
         if len(self.accelerator._models) == 0 and model is self.model:
             start_time = time.time()
-            model = (
-                self.accelerator.prepare(model)
-                if self.is_deepspeed_enabled or (self.is_fsdp_enabled and not self.args.torch_compile)
-                else self.accelerator.prepare_model(model, evaluation_mode=True)
-            )
+            if self.is_deepspeed_enabled:
+                model = deepspeed_prepare_inference(self)
+            elif self.is_fsdp_enabled and not self.args.torch_compile:
+                model = self.accelerator.prepare(model)
+            else:
+                model = self.accelerator.prepare_model(model, evaluation_mode=True)
             self.model_preparation_time = round(time.time() - start_time, 4)
 
             if self.is_fsdp_enabled:
@@ -2837,10 +3053,6 @@ class Trainer:
             # for the rest of this function `model` is the outside model, whether it was wrapped or not
             if model is not self.model:
                 self.model_wrapped = model
-
-            # backward compatibility
-            if self.is_deepspeed_enabled:
-                self.deepspeed = self.model_wrapped
 
         # if full fp16 or bf16 eval is wanted and this ``evaluation`` or ``predict`` isn't called
         # while ``train`` is running, cast it to the right dtype first and then put on device
@@ -2992,10 +3204,12 @@ class Trainer:
         # To be JSON-serializable, we need to remove numpy types or zero-d tensors
         metrics = denumpify_detensorize(metrics)
 
-        if isinstance(all_losses, list) and all_losses:
-            metrics[f"{metric_key_prefix}_loss"] = np.concatenate(all_losses).mean().item()
-        elif isinstance(all_losses, np.ndarray):
-            metrics[f"{metric_key_prefix}_loss"] = all_losses.mean().item()
+        losses = np.concatenate(all_losses) if isinstance(all_losses, list) and all_losses else all_losses
+        if isinstance(losses, np.ndarray):
+            finite = np.isfinite(losses)
+            if self.args.logging_nan_inf_filter and finite.any():
+                losses = losses[finite]
+            metrics[f"{metric_key_prefix}_loss"] = losses.mean().item()
         if hasattr(self, "model_preparation_time"):
             metrics[f"{metric_key_prefix}_model_preparation_time"] = self.model_preparation_time
 
@@ -3005,6 +3219,25 @@ class Trainer:
                 metrics[f"{metric_key_prefix}_{key}"] = metrics.pop(key)
 
         return EvalLoopOutput(predictions=all_preds, label_ids=all_labels, metrics=metrics, num_samples=num_samples)
+
+    def end(self):
+        """
+        Finish the trackers and destroy the distributed process group.
+
+        Call this once, at the very end of a script, after everything that needs the other processes:
+        [`~Trainer.train`], [`~Trainer.evaluate`], [`~Trainer.predict`], [`~Trainer.save_model`] and
+        [`~Trainer.push_to_hub`] all communicate between processes and will fail once the group is gone.
+
+        Example:
+
+        ```python
+        trainer.train()
+        trainer.evaluate()
+        trainer.push_to_hub()
+        trainer.end()
+        ```
+        """
+        self.accelerator.end_training()
 
     def predict(
         self, test_dataset: Dataset, ignore_keys: list[str] | None = None, metric_key_prefix: str = "test"
@@ -3041,6 +3274,8 @@ class Trainer:
             - metrics (`dict[str, float]`, *optional*): The potential dictionary of metrics (if the dataset contained
               labels).
         """
+        self._validate_cp_predictions(self.args.prediction_loss_only)
+
         # memory metrics - must set up as early as possible
         self._memory_tracker.start()
 
@@ -3109,7 +3344,7 @@ class Trainer:
         inputs = self._prepare_inputs(inputs)
         if ignore_keys is None:
             if hasattr(self.model, "config"):
-                ignore_keys = getattr(self.model.config, "keys_to_ignore_at_inference", ["past_key_values"])
+                ignore_keys = getattr(self.model.config, "keys_to_ignore_at_inference", ["cache"])
             else:
                 ignore_keys = []
 
@@ -3160,7 +3395,8 @@ class Trainer:
                         logits = outputs[1:]
                 else:
                     loss = None
-                    with self.compute_loss_context_manager():
+                    cp_context, inputs = self._prepare_context_parallel_inputs(model, inputs)
+                    with self.compute_loss_context_manager(), cp_context():
                         outputs = model(**inputs)
                     if isinstance(outputs, dict):
                         logits = tuple(v for k, v in outputs.items() if k not in ignore_keys)
@@ -3183,7 +3419,17 @@ class Trainer:
         skip_scheduler: bool = False,
     ) -> dict[str, float]:
         """Run evaluation, report to HP search, and step ReduceLROnPlateau/GreedyLR if needed."""
-        metrics = self.evaluate(ignore_keys=ignore_keys_for_eval)
+        try:
+            metrics = self.evaluate(ignore_keys=ignore_keys_for_eval)
+        except RuntimeError as e:
+            # `auto_find_batch_size` only shrinks the train batch size, so letting an eval OOM reach the batch size
+            # finder would restart training with a smaller train batch size until it hits zero.
+            if self.args.auto_find_batch_size and should_reduce_batch_size(e):
+                raise RuntimeError(
+                    "Evaluation hit an out-of-memory error. `auto_find_batch_size` only adjusts the training batch size, "
+                    "reduce `per_device_eval_batch_size` instead."
+                ) from e
+            raise
         self._report_to_hp_search(trial, self.state.global_step, metrics)
 
         # Run delayed LR scheduler now that metrics are populated
@@ -3283,8 +3529,14 @@ class Trainer:
                     self.state.stateful_callbacks[cb_name] = cb_state
             self.state.save_to_json(os.path.join(output_dir, TRAINER_STATE_NAME))
 
-        if self.args.push_to_hub:
+        if self.args.push_to_hub or self.args.push_to_bucket:
             self._push_from_checkpoint(output_dir)
+
+        # Rotation deletes local checkpoints. Let the running bucket sync finish first, so that no checkpoint
+        # is removed while it uploads or before it reached the bucket.
+        save_total_limit = self.args.save_total_limit
+        if self.args.push_to_bucket and save_total_limit is not None and save_total_limit > 0:
+            self._finish_current_push()
 
         # Maybe delete some older checkpoints.
         if self.args.should_save:
@@ -3434,9 +3686,12 @@ class Trainer:
             save_fsdp_optimizer(
                 self.accelerator.state.fsdp_plugin, self.accelerator, self.optimizer, self.model, output_dir
             )
+        elif self.is_distributed_loading_by_transformers:
+            os.makedirs(output_dir, exist_ok=True)
+            torch.save(self.optimizer.state_dict(), self._get_optimizer_file(output_dir))
         elif self.args.should_save:
             # deepspeed.save_checkpoint above saves model/optim/sched
-            torch.save(self.optimizer.state_dict(), os.path.join(output_dir, OPTIMIZER_NAME))
+            torch.save(self.optimizer.state_dict(), self._get_optimizer_file(output_dir))
 
         # Save SCHEDULER & SCALER
         is_deepspeed_custom_scheduler = self.is_deepspeed_enabled and not isinstance(
@@ -3568,6 +3823,9 @@ class Trainer:
                 if isinstance(model, PreTrainedModel):
                     state_dict = convert_state_dict(model, state_dict)
 
+                if self.is_distributed_loading_by_transformers:
+                    state_dict = shard_state_dict_for_load(state_dict, model)
+
                 # workaround for FSDP bug https://github.com/pytorch/pytorch/issues/82963
                 # which takes *args instead of **kwargs
                 load_result = model.load_state_dict(state_dict, False)
@@ -3586,6 +3844,10 @@ class Trainer:
                     active_adapter = active_adapters[0]
 
                     if adapter_subdirs:
+                        if os.path.exists(adapter_weights_file) or os.path.exists(adapter_safe_weights_file):
+                            model.load_adapter(
+                                resume_from_checkpoint, "default", is_trainable=(active_adapter == "default")
+                            )
                         for subdir_name in adapter_subdirs:
                             peft_id = os.path.join(resume_from_checkpoint, subdir_name)
                             model.load_adapter(peft_id, subdir_name, is_trainable=(subdir_name == active_adapter))
@@ -3602,7 +3864,12 @@ class Trainer:
                 logger.warning(f"Could not load adapter model, make sure to have PEFT >= {MIN_PEFT_VERSION} installed")
         else:
             # We load the sharded checkpoint
-            load_result = load_sharded_checkpoint(model, resume_from_checkpoint, strict=is_sagemaker_mp_enabled())
+            load_result = load_sharded_checkpoint(
+                model,
+                resume_from_checkpoint,
+                strict=is_sagemaker_mp_enabled(),
+                shard_on_load=self.is_distributed_loading_by_transformers,
+            )
             if not is_sagemaker_mp_enabled():
                 self._issue_warnings_after_load(load_result)
 
@@ -3695,6 +3962,9 @@ class Trainer:
                     if isinstance(model, PreTrainedModel):
                         state_dict = convert_state_dict(model, state_dict)
 
+                    if self.is_distributed_loading_by_transformers:
+                        state_dict = shard_state_dict_for_load(state_dict, model)
+
                     # If the model is on the GPU, it still works!
                     # workaround for FSDP bug https://github.com/pytorch/pytorch/issues/82963
                     # which takes *args instead of **kwargs
@@ -3705,7 +3975,10 @@ class Trainer:
             os.path.join(self.state.best_model_checkpoint, WEIGHTS_INDEX_NAME)
         ):
             load_result = load_sharded_checkpoint(
-                model, self.state.best_model_checkpoint, strict=is_sagemaker_mp_enabled()
+                model,
+                self.state.best_model_checkpoint,
+                strict=is_sagemaker_mp_enabled(),
+                shard_on_load=self.is_distributed_loading_by_transformers,
             )
             if not is_sagemaker_mp_enabled():
                 self._issue_warnings_after_load(load_result)
@@ -3760,6 +4033,19 @@ class Trainer:
         if is_torch_musa_available():
             set_rng_state_for_device("MUSA", torch.musa, checkpoint_rng_state, is_distributed)
 
+    def _get_optimizer_file(self, checkpoint: str) -> str:
+        """Path of the optimizer state to write or read for this rank.
+
+        Under a model sharded at load time, each rank holds a different shard of every parameter, so its optimizer
+        state is its own, written to a file named after the rank. A single shared file loads without error and gives
+        every rank rank 0's moments.
+        """
+        if self.is_distributed_loading_by_transformers:
+            return os.path.join(
+                checkpoint, f"rank{self.args.process_index}-of-{self.args.world_size}-{OPTIMIZER_NAME}"
+            )
+        return os.path.join(checkpoint, OPTIMIZER_NAME)
+
     def _load_optimizer_and_scheduler(self, checkpoint: str | None) -> None:
         """If optimizer and scheduler states exist, load them."""
         if checkpoint is None:
@@ -3794,9 +4080,14 @@ class Trainer:
         )
         checkpoint_file_exists = (
             glob.glob(os.path.join(checkpoint, f"rank*-of-{self.args.world_size}-{OPTIMIZER_NAME}"))
-            if self.is_fsdp_xla_v1_enabled
+            if self.is_fsdp_xla_v1_enabled or self.is_distributed_loading_by_transformers
             else checkpoint_file_exists
         )
+        if self.is_distributed_loading_by_transformers and not checkpoint_file_exists:
+            logger.warning(
+                f"No optimizer state for {self.args.world_size} ranks found at {checkpoint}. The optimizer starts "
+                "from scratch."
+            )
         if checkpoint_file_exists and os.path.isfile(os.path.join(checkpoint, SCHEDULER_NAME)):
             # Load in optimizer and scheduler states
             if is_torch_xla_available():
@@ -3840,7 +4131,10 @@ class Trainer:
                     # We use the CPU when training on one GPU to avoid OOM for GPU RAM when training big models.
                     # In distributed training however, we load directly on each GPU and risk the GPU OOM as it's more
                     # likely to get OOM on CPU (since we load num_gpu times the optimizer state
-                    map_location = self.args.device if self.args.world_size > 1 else "cpu"
+                    # An indexed CPU device (e.g. "cpu:0") can't be restored by torch - use plain "cpu".
+                    map_location = (
+                        self.args.device if self.args.world_size > 1 and self.args.device.type != "cpu" else "cpu"
+                    )
                     if self.is_fsdp_enabled:
                         load_fsdp_optimizer(
                             self.accelerator.state.fsdp_plugin,
@@ -3852,11 +4146,19 @@ class Trainer:
                         )
                     else:
                         check_torch_load_is_safe()
-                        self.optimizer.load_state_dict(
-                            torch.load(
-                                os.path.join(checkpoint, OPTIMIZER_NAME), map_location=map_location, weights_only=True
+                        with safe_globals():
+                            optimizer_state = torch.load(
+                                self._get_optimizer_file(checkpoint), map_location=map_location, weights_only=True
                             )
-                        )
+                        if self.is_distributed_loading_by_transformers and not optimizer_state_matches_layout(
+                            self.optimizer, optimizer_state
+                        ):
+                            logger.warning(
+                                f"The optimizer state at {checkpoint} was saved with a different `DistributedConfig` "
+                                "layout. The optimizer starts from scratch."
+                            )
+                        else:
+                            self.optimizer.load_state_dict(optimizer_state)
                 with warnings.catch_warnings(record=True) as caught_warnings:
                     check_torch_load_is_safe()
                     self.lr_scheduler.load_state_dict(
@@ -3966,14 +4268,12 @@ class Trainer:
             # Calling the state_dict needs to be done on the wrapped model and on all processes.
             os.makedirs(output_dir, exist_ok=True)
             state_dict = self.model_wrapped.state_dict()
-            if self.args.should_save:
-                self._save(output_dir, state_dict=state_dict)
+            self._save(output_dir, state_dict=state_dict)
             Path(os.path.join(output_dir, "user_content.pt")).touch()
         elif self.is_fsdp_enabled:
             if "FULL_STATE_DICT" in str(self.accelerator.state.fsdp_plugin.state_dict_type):
                 state_dict = self.accelerator.get_state_dict(self.model)
-                if self.args.should_save:
-                    self._save(output_dir, state_dict=state_dict)
+                self._save(output_dir, state_dict=state_dict)
         elif self.is_deepspeed_enabled:
             try:
                 accept_exclude_frozen_parameters = "exclude_frozen_parameters" in set(
@@ -3986,26 +4286,18 @@ class Trainer:
                     state_dict = self.deepspeed._zero3_consolidated_16bit_state_dict(exclude_frozen_parameters=True)
                 else:
                     state_dict = self.accelerator.get_state_dict(self.deepspeed)
-                if self.args.should_save:
-                    self._save(output_dir, state_dict=state_dict)
+                self._save(output_dir, state_dict=state_dict)
             except ValueError:
                 logger.warning(
                     " stage3_gather_16bit_weights_on_model_save=false. Saving the full checkpoint instead, use"
                     " zero_to_fp32.py to recover weights"
                 )
-                if self.args.should_save:
-                    self._save(output_dir, state_dict={})
+                self._save(output_dir, state_dict={})
                 # remove the dummy state_dict
                 remove_dummy_checkpoint(self.args.should_save, output_dir, [WEIGHTS_NAME, SAFE_WEIGHTS_NAME])
                 self.model_wrapped.save_checkpoint(output_dir)
 
-        elif getattr(self.model, "_device_mesh", None) is not None and not _is_peft_model(self.model):
-            # Sharded at load time (`DistributedConfig`): gathering the weights inside `save_pretrained`
-            # is collective, so every rank saves; only the main process writes, the others leave at the
-            # closing barrier. (PEFT models fall through to the adapter-only save below.)
-            self._save(output_dir)
-
-        elif self.args.should_save:
+        else:
             self._save(output_dir)
 
         # Push to the Hub when `save_model` is called by the user.
@@ -4015,8 +4307,13 @@ class Trainer:
     def _save(self, output_dir: str | None = None, state_dict: dict | None = None) -> None:
         """Save model weights, configuration, and processing class to `output_dir`."""
         output_dir = output_dir if output_dir is not None else self.args.output_dir
-        os.makedirs(output_dir, exist_ok=True)
+
+        # Non-writer ranks only stay when the model was sharded at load time, to join the collective gathers below.
+        if not self.args.should_save and not self.is_distributed_loading_by_transformers:
+            return
+
         if self.args.should_save:
+            os.makedirs(output_dir, exist_ok=True)
             logger.info(f"Saving model checkpoint to {output_dir}")
 
         supported_classes = (PreTrainedModel,) if not is_peft_available() else (PreTrainedModel, PeftModel)
@@ -4028,15 +4325,15 @@ class Trainer:
 
             if isinstance(self.accelerator.unwrap_model(self.model, keep_torch_compile=False), supported_classes):
                 self.accelerator.unwrap_model(self.model, keep_torch_compile=False).save_pretrained(
-                    output_dir, state_dict=state_dict
+                    output_dir, state_dict=state_dict, is_main_process=self.args.should_save
                 )
-            else:
+            elif self.args.should_save:
                 logger.info("Trainer.model is not a `PreTrainedModel`, only saving its state dict.")
                 safetensors.torch.save_file(
                     state_dict, os.path.join(output_dir, SAFE_WEIGHTS_NAME), metadata={"format": "pt"}
                 )
         else:
-            self.model.save_pretrained(output_dir, state_dict=state_dict)
+            self.model.save_pretrained(output_dir, state_dict=state_dict, is_main_process=self.args.should_save)
 
         # A non-writer rank of a model sharded at load time is only here for the collectives above.
         if not self.args.should_save:
@@ -4113,9 +4410,16 @@ class Trainer:
 
     # ---- Hub Integration ----
 
-    def init_hf_repo(self, token: str | None = None) -> None:
+    def init_hf_repo(self, token: str | None = None, private: bool | None = None) -> None:
         """
         Initializes a git repo in `self.args.hub_model_id`.
+
+        Args:
+            token (`str`, *optional*):
+                Token with write permission. Defaults to `self.args.hub_token`.
+            private (`bool`, *optional*):
+                Whether to make the repo private when it is created. Defaults to `self.args.hub_private_repo`. Has
+                no effect if the repo already exists.
         """
         # Only on process zero
         if not self.is_world_process_zero():
@@ -4127,7 +4431,8 @@ class Trainer:
             repo_name = self.args.hub_model_id
 
         token = token if token is not None else self.args.hub_token
-        repo_url = hf_api().create_repo(repo_name, token=token, private=self.args.hub_private_repo, exist_ok=True)
+        private = private if private is not None else self.args.hub_private_repo
+        repo_url = hf_api().create_repo(repo_name, token=token, private=private, exist_ok=True)
         self.hub_model_id = repo_url.repo_id
         self.push_in_progress = None
 
@@ -4211,6 +4516,7 @@ class Trainer:
         blocking: bool = True,
         token: str | None = None,
         revision: str | None = None,
+        private: bool | None = None,
         **kwargs,
     ) -> CommitInfo:
         """
@@ -4225,6 +4531,9 @@ class Trainer:
                 Token with write permission to overwrite Trainer's original args.
             revision (`str`, *optional*):
                 The git revision to commit from. Defaults to the head of the "main" branch.
+            private (`bool`, *optional*):
+                Whether to make the repo private when it is created. Defaults to `args.hub_private_repo`. Has no
+                effect if the repo already exists.
             kwargs (`dict[str, Any]`, *optional*):
                 Additional keyword arguments passed along to [`~Trainer.create_model_card`].
 
@@ -4244,7 +4553,7 @@ class Trainer:
 
         # In case the user calls this method with args.push_to_hub = False
         if self.hub_model_id is None:
-            self.init_hf_repo(token=token)
+            self.init_hf_repo(token=token, private=private)
 
         # Needs to be executed on all processes for TPU training, but will only save on the processed determined by
         # self.args.should_save.
@@ -4288,15 +4597,28 @@ class Trainer:
         )
 
     def _push_from_checkpoint(self, checkpoint_folder: str) -> None:
-        """Push model and checkpoint files to the Hub from a checkpoint folder."""
-        if not self.is_world_process_zero() or self.args.hub_strategy == HubStrategy.END:
+        """Push model files to the repo and/or sync the checkpoint to the bucket, from a checkpoint folder."""
+        if not self.is_world_process_zero():
             return
+        # With a bucket, the last save is always pushed: nothing else uploads the final checkpoint.
+        is_last_bucket_save = self.args.push_to_bucket and self.control.should_training_stop
         # If we haven't finished the last push, we don't do this one unless args.hub_always_push=True.
-        if not self.args.hub_always_push and self.push_in_progress is not None and not self.push_in_progress.is_done():
+        push_is_running = self.push_in_progress is not None and not self.push_in_progress.is_done()
+        if push_is_running and not self.args.hub_always_push and not is_last_bucket_save:
+            return
+
+        push_to_repo = self.args.push_to_hub and self.args.hub_strategy != HubStrategy.END
+        # The bucket holds the checkpoints, so with a bucket the repo still gets the final checkpoint
+        # even when `hub_strategy="end"`.
+        if self.args.push_to_hub and is_last_bucket_save:
+            push_to_repo = True
+        if not push_to_repo and not self.args.push_to_bucket:
             return
 
         self.callback_handler.on_push_begin(self.args, self.state, self.control)
-        output_dir = self.args.output_dir
+        push_jobs = []
+
+        # ---- Prepare the loadable model snapshot at output_dir root (for the repo and/or the bucket) ----
         # To avoid a new synchronization of all model weights, we just copy the file from the checkpoint folder
         modeling_files = [CONFIG_NAME, GENERATION_CONFIG_NAME, WEIGHTS_NAME, SAFE_WEIGHTS_NAME]
         #  Add sharded checkpoints if we have an index
@@ -4312,45 +4634,75 @@ class Trainer:
             modeling_files.extend([ADAPTER_CONFIG_NAME, ADAPTER_WEIGHTS_NAME, ADAPTER_SAFE_WEIGHTS_NAME])
         for modeling_file in modeling_files:
             if os.path.isfile(os.path.join(checkpoint_folder, modeling_file)):
-                shutil.copy(os.path.join(checkpoint_folder, modeling_file), os.path.join(output_dir, modeling_file))
+                shutil.copy(
+                    os.path.join(checkpoint_folder, modeling_file), os.path.join(self.args.output_dir, modeling_file)
+                )
         # Saving the processing class is fast and we don't know how many files it may have spawned, so we resave it to be sure.
         if self.processing_class is not None:
-            self.processing_class.save_pretrained(output_dir)
+            self.processing_class.save_pretrained(self.args.output_dir)
         # Same for the training arguments
-        torch.save(self.args, os.path.join(output_dir, TRAINING_ARGS_NAME))
+        torch.save(self.args, os.path.join(self.args.output_dir, TRAINING_ARGS_NAME))
 
-        if self.args.save_strategy == SaveStrategy.STEPS:
-            commit_message = f"Training in progress, step {self.state.global_step}"
-        else:
-            commit_message = f"Training in progress, epoch {int(self.state.epoch)}"
+        def warn_on_upload_failure(folder, job):
+            if not job.cancelled() and (error := job.exception()) is not None:
+                logger.warning(f"Failed to upload '{folder}' to the Hub: {error}")
 
-        model_push_job = hf_api().upload_folder(
-            repo_id=self.hub_model_id,
-            folder_path=output_dir,
-            commit_message=commit_message,
-            token=self.args.hub_token,
-            run_as_future=True,
-            ignore_patterns=["_*", f"{PREFIX_CHECKPOINT_DIR}-*"],
-            revision=self.args.hub_revision,
-        )
+        if push_to_repo:
+            if self.args.save_strategy == SaveStrategy.STEPS:
+                commit_message = f"Training in progress, step {self.state.global_step}"
+            else:
+                commit_message = f"Training in progress, epoch {int(self.state.epoch)}"
 
-        push_jobs = [model_push_job]
-
-        if self.args.hub_strategy in [HubStrategy.CHECKPOINT, HubStrategy.ALL_CHECKPOINTS]:
-            path_in_repo = (
-                "last-checkpoint" if self.args.hub_strategy == HubStrategy.CHECKPOINT else Path(checkpoint_folder).name
-            )
-            checkpoint_push = hf_api().upload_folder(
+            # Model snapshot
+            model_push_job = hf_api().upload_folder(
                 repo_id=self.hub_model_id,
-                folder_path=checkpoint_folder,
-                path_in_repo=path_in_repo,
-                commit_message=commit_message + ", checkpoint",
+                folder_path=self.args.output_dir,
+                commit_message=commit_message,
                 token=self.args.hub_token,
                 run_as_future=True,
+                ignore_patterns=["_*", f"{PREFIX_CHECKPOINT_DIR}-*"],
                 revision=self.args.hub_revision,
             )
-            push_jobs.append(checkpoint_push)
+            model_push_job.add_done_callback(partial(warn_on_upload_failure, self.args.output_dir))
+            push_jobs.append(model_push_job)
 
+            # Full checkpoint
+            if self.args.hub_strategy in [HubStrategy.CHECKPOINT, HubStrategy.ALL_CHECKPOINTS]:
+                repo_leaf = (
+                    "last-checkpoint"
+                    if self.args.hub_strategy == HubStrategy.CHECKPOINT
+                    else Path(checkpoint_folder).name
+                )
+                checkpoint_push_job = hf_api().upload_folder(
+                    repo_id=self.hub_model_id,
+                    folder_path=checkpoint_folder,
+                    path_in_repo=repo_leaf,
+                    commit_message=commit_message + ", checkpoint",
+                    token=self.args.hub_token,
+                    run_as_future=True,
+                    revision=self.args.hub_revision,
+                )
+                checkpoint_push_job.add_done_callback(partial(warn_on_upload_failure, checkpoint_folder))
+                push_jobs.append(checkpoint_push_job)
+
+        # Sync output_dir (model snapshot + checkpoints), under the bucket prefix when one was given
+        if self.args.push_to_bucket:
+            bucket_dest = f"hf://buckets/{self._bucket_id}"
+            if self._bucket_prefix:
+                bucket_dest = f"{bucket_dest}/{self._bucket_prefix}"
+            bucket_sync_job = hf_api().run_as_future(
+                hf_api().sync_bucket,
+                self.args.output_dir,
+                bucket_dest,
+                delete=False,
+                token=self.args.hub_token,
+                quiet=True,
+            )
+            bucket_sync_job.add_done_callback(partial(warn_on_upload_failure, self.args.output_dir))
+            push_jobs.append(bucket_sync_job)
+
+        if not push_jobs:
+            return
         if self.push_in_progress is None or self.push_in_progress.is_done():
             self.push_in_progress = PushInProgress(push_jobs)
         else:
@@ -4484,8 +4836,8 @@ class Trainer:
                 )
                 continue
             old_attr = getattr(self.args, key, None)
-            # Casting value to the proper type
-            if old_attr is not None:
+            # Casting value to the proper type, unless it already has it (e.g. a `GenerationConfig`)
+            if old_attr is not None and not isinstance(value, type(old_attr)):
                 value = type(old_attr)(value)
 
             setattr(self.args, key, value)
@@ -4551,7 +4903,7 @@ class Trainer:
             # Update the `TrainerControl` state to where we are currently
             self.state.stateful_callbacks["TrainerControl"] = self.control.state()
             self.state.save_to_json(os.path.join(output_dir, TRAINER_STATE_NAME))
-            torch.save(self.optimizer.state_dict(), os.path.join(output_dir, OPTIMIZER_NAME))
+            torch.save(self.optimizer.state_dict(), self._get_optimizer_file(output_dir))
             torch.save(self.lr_scheduler.state_dict(), os.path.join(output_dir, SCHEDULER_NAME))
 
     # ---- Callbacks ----

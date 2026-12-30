@@ -94,14 +94,14 @@ def smart_resize(
         )
     h_bar = round(height / factor) * factor
     w_bar = round(width / factor) * factor
-    t_bar = round(num_frames / temporal_factor) * temporal_factor
+    t_bar = math.ceil(num_frames / temporal_factor) * temporal_factor
 
     if t_bar * h_bar * w_bar > max_pixels:
-        beta = math.sqrt((num_frames * height * width) / max_pixels)
+        beta = math.sqrt((t_bar * height * width) / max_pixels)
         h_bar = max(factor, math.floor(height / beta / factor) * factor)
         w_bar = max(factor, math.floor(width / beta / factor) * factor)
     elif t_bar * h_bar * w_bar < min_pixels:
-        beta = math.sqrt(min_pixels / (num_frames * height * width))
+        beta = math.sqrt(min_pixels / (t_bar * height * width))
         h_bar = math.ceil(height * beta / factor) * factor
         w_bar = math.ceil(width * beta / factor) * factor
 
@@ -158,8 +158,7 @@ class Qwen3VLVideoProcessor(BaseVideoProcessor):
             fps (`int` or `float`, *optional*):
                 Target frames to sample per second. Defaults to `self.fps`.
         Returns:
-            torch.Tensor:
-                Sampled video frames.
+            np.ndarray: Sampled video frames.
         """
         if fps is not None and num_frames is not None:
             raise ValueError("`num_frames` and `fps` are mutually exclusive arguments, please use only one!")
@@ -193,6 +192,7 @@ class Qwen3VLVideoProcessor(BaseVideoProcessor):
         factor: int,
         temporal_factor: int,
         cap_pixels_per_frame: bool | None = None,
+        max_video_tokens: int | None = None,
         **kwargs,
     ) -> "torch.Tensor":
         """Resize dynamically based on input video aspect ratio."""
@@ -203,7 +203,8 @@ class Qwen3VLVideoProcessor(BaseVideoProcessor):
         max_pixels = size.longest_edge
         if cap_pixels_per_frame:
             # per-frame pixels are capped at `max_video_tokens` patches or the budget's even share per frame
-            frame_cap = self.max_video_tokens * factor * factor
+            max_video_tokens = self.max_video_tokens if max_video_tokens is None else max_video_tokens
+            frame_cap = max_video_tokens * factor * factor
             pixels_per_frame = max(min(frame_cap, size.longest_edge // num_frames), int(size.shortest_edge * 1.05))
             max_pixels = pixels_per_frame * num_frames
 
@@ -266,7 +267,6 @@ class Qwen3VLVideoProcessor(BaseVideoProcessor):
     def _preprocess(
         self,
         videos: list["torch.Tensor"],
-        do_convert_rgb: bool,
         do_resize: bool,
         size: SizeDict,
         resample: "PILImageResampling | tvF.InterpolationMode | int | None",
@@ -280,6 +280,7 @@ class Qwen3VLVideoProcessor(BaseVideoProcessor):
         merge_size: int | None = None,
         cap_pixels_per_frame: bool | None = None,
         return_tensors: str | TensorType | None = None,
+        max_video_tokens: int | None = None,
         **kwargs,
     ):
         if cap_pixels_per_frame is None:
@@ -296,8 +297,6 @@ class Qwen3VLVideoProcessor(BaseVideoProcessor):
         grouped_videos, grouped_videos_index = group_videos_by_shape(videos)
         resized_videos_grouped = {}
         for shape, stacked_videos in grouped_videos.items():
-            if do_convert_rgb:
-                stacked_videos = self.convert_to_rgb(stacked_videos)
             if do_resize:
                 stacked_videos = self.resize(
                     videos=stacked_videos,
@@ -306,6 +305,7 @@ class Qwen3VLVideoProcessor(BaseVideoProcessor):
                     factor=patch_size * merge_size,
                     temporal_factor=temporal_patch_size,
                     cap_pixels_per_frame=cap_pixels_per_frame,
+                    max_video_tokens=max_video_tokens,
                 )
             resized_videos_grouped[shape] = stacked_videos
         resized_videos = reorder_videos(resized_videos_grouped, grouped_videos_index)
@@ -356,19 +356,21 @@ class Qwen3VLVideoProcessor(BaseVideoProcessor):
         Returns:
             `int`: Number of video patches per video.
         """
-        videos_kwargs = videos_kwargs if videos_kwargs is not None else {}
-        size = videos_kwargs.get("size", None) or self.size
+        videos_kwargs = self._merge_and_standardize_kwargs(**(videos_kwargs or {}))
+        size = videos_kwargs["size"]
         min_pixels = size["shortest_edge"]
         max_pixels = size["longest_edge"]
-        patch_size = videos_kwargs.get("patch_size", None) or self.patch_size
-        merge_size = videos_kwargs.get("merge_size", None) or self.merge_size
-        temporal_patch_size = videos_kwargs.get("temporal_patch_size", None) or self.temporal_patch_size
-        cap_pixels_per_frame = videos_kwargs.get("cap_pixels_per_frame", None) or self.cap_pixels_per_frame
+        patch_size = videos_kwargs["patch_size"]
+        merge_size = videos_kwargs["merge_size"]
+        temporal_patch_size = videos_kwargs["temporal_patch_size"]
+        cap_pixels_per_frame = videos_kwargs["cap_pixels_per_frame"]
 
         factor = patch_size * merge_size
         if cap_pixels_per_frame:
             # Keep the count in sync with `resize` when the per-frame cap is active.
-            frame_cap = self.max_video_tokens * factor * factor
+            max_video_tokens = videos_kwargs["max_video_tokens"]
+            max_video_tokens = self.max_video_tokens if max_video_tokens is None else max_video_tokens
+            frame_cap = max_video_tokens * factor * factor
             pixels_per_frame = max(min(frame_cap, max_pixels // num_frames), int(min_pixels * 1.05))
             max_pixels = pixels_per_frame * num_frames
 

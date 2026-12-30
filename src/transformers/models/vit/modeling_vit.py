@@ -22,7 +22,7 @@ from torch import nn
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     ImageClassifierOutput,
@@ -254,7 +254,7 @@ class ViTMLP(nn.Module):
         return hidden_states
 
 
-class ViTLayer(GradientCheckpointingLayer):
+class ViTLayer(ActivationCheckpointingLayer):
     def __init__(self, config: ViTConfig):
         super().__init__()
         self.attention = ViTAttention(config)
@@ -307,7 +307,7 @@ class ViTPreTrainedModel(PreTrainedModel):
     base_model_prefix = "vit"
     main_input_name = "pixel_values"
     input_modalities = ("image",)
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["ViTEmbeddings", "ViTLayer"]
     _supports_sdpa = True
     _supports_flash_attn = True
@@ -320,7 +320,6 @@ class ViTPreTrainedModel(PreTrainedModel):
     }
     _input_embed_layer = "patch_embeddings"
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         super()._init_weights(module)
@@ -391,13 +390,6 @@ class ViTModel(ViTPreTrainedModel):
 @auto_docstring(
     custom_intro="""
     ViT Model with a decoder on top for masked image modeling, as proposed in [SimMIM](https://huggingface.co/papers/2111.09886).
-
-    <Tip>
-
-    Note that we provide a script to pre-train this model on custom data in our [examples
-    directory](https://github.com/huggingface/transformers/tree/main/examples/pytorch/image-pretraining).
-
-    </Tip>
     """
 )
 class ViTForMaskedImageModeling(ViTPreTrainedModel):

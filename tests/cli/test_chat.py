@@ -14,11 +14,15 @@
 import json
 import os
 import tempfile
+from unittest.mock import Mock
 
 import pytest
 import typer
+from huggingface_hub import AsyncInferenceClient
 
 from transformers.cli.chat import (
+    Chat,
+    RichInterface,
     get_service_root_url,
     new_chat_history,
     parse_generate_flags,
@@ -43,6 +47,14 @@ def test_save_and_clear_chat():
             assert data["settings"] == {"foo": "bar"}
 
 
+def test_unknown_example_does_not_query_the_model(monkeypatch):
+    monkeypatch.setattr(RichInterface, "input", Mock(side_effect=["!example does_not_exist", "!exit"]))
+    monkeypatch.setattr(RichInterface, "print_model_load", Mock())
+    monkeypatch.setattr(AsyncInferenceClient, "chat_completion", Mock(side_effect=AssertionError("model queried")))
+
+    Chat(model_id="test-model", base_url="http://localhost:1/v1")
+
+
 def test_new_chat_history():
     assert new_chat_history() == []
     assert new_chat_history("prompt") == [{"role": "system", "content": "prompt"}]
@@ -56,6 +68,24 @@ def test_parse_generate_flags():
 
 def test_parse_generate_flags_value_with_equal_sign():
     assert parse_generate_flags(["cache_implementation=a=b"]) == {"cache_implementation": "a=b"}
+
+
+def test_parse_generate_flags_preserves_types_and_quotes():
+    assert parse_generate_flags(['text=a"b', "do_sample=False", "eos_token_id=[1,2]", "watermark=None"]) == {
+        "text": 'a"b',
+        "do_sample": False,
+        "eos_token_id": [1, 2],
+        "watermark": None,
+    }
+
+
+def test_parse_generate_flags_preserves_lists_with_strings():
+    assert parse_generate_flags([r'stop_strings=["a\\b"]']) == {"stop_strings": [r"a\b"]}
+
+
+@pytest.mark.parametrize("value", [r"a\b", r"a\u0041", r"C:\temp", r"a\x"])
+def test_parse_generate_flags_preserves_backslashes(value):
+    assert parse_generate_flags([f"stop_strings={value}"]) == {"stop_strings": value}
 
 
 def test_parse_generate_flags_missing_equal_sign():

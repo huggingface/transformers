@@ -26,7 +26,7 @@ from torch import nn
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPooling, SequenceClassifierOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -192,7 +192,7 @@ class ASTMLP(nn.Module):
         return hidden_states
 
 
-class ASTLayer(GradientCheckpointingLayer):
+class ASTLayer(ActivationCheckpointingLayer):
     def __init__(self, config: ASTConfig):
         super().__init__()
         self.attention = ASTAttention(config)
@@ -230,7 +230,7 @@ class ASTPreTrainedModel(PreTrainedModel):
     base_model_prefix = "audio_spectrogram_transformer"
     main_input_name = "input_values"
     input_modalities = ("audio",)
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["ASTEmbeddings", "ASTLayer"]
     _supports_sdpa = True
     _supports_flash_attn = True
@@ -243,7 +243,6 @@ class ASTPreTrainedModel(PreTrainedModel):
     }
     _input_embed_layer = "patch_embeddings"
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         super()._init_weights(module)
@@ -280,13 +279,13 @@ class ASTModel(ASTPreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPooling:
         r"""
-        input_values (`torch.FloatTensor` of shape `(batch_size, max_length, num_mel_bins)`):
+        input_values (`torch.Tensor` of shape `(batch_size, max_length, num_mel_bins)`):
             Float values mel features extracted from the raw audio waveform. Raw audio waveform can be obtained by
             loading a `.flac` or `.wav` audio file into an array of type `list[float]`, a `numpy.ndarray` or a
             `torch.Tensor`, *e.g.* via the torchcodec library (`pip install torchcodec`) or the soundfile library
             (`pip install soundfile`).
             To prepare the array into `input_features`, the [`AutoFeatureExtractor`] should be used for extracting the
-            mel features, padding and conversion into a tensor of type `torch.FloatTensor`.
+            mel features, padding and conversion into a tensor of type `torch.Tensor`.
             See [`~ASTFeatureExtractor.__call__`]
         """
 
@@ -347,12 +346,12 @@ class ASTForAudioClassification(ASTPreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> SequenceClassifierOutput:
         r"""
-        input_values (`torch.FloatTensor` of shape `(batch_size, max_length, num_mel_bins)`):
+        input_values (`torch.Tensor` of shape `(batch_size, max_length, num_mel_bins)`):
             Float values mel features extracted from the raw audio waveform. Raw audio waveform can be obtained by
             loading a `.flac` or `.wav` audio file into an array of type `list[float]`, a `numpy.ndarray` or a `torch.Tensor`, *e.g.* via
             the torchcodec library (`pip install torchcodec`) or the soundfile library (`pip install soundfile`).
             To prepare the array into `input_features`, the [`AutoFeatureExtractor`] should be used for extracting the
-            mel features, padding and conversion into a tensor of type `torch.FloatTensor`.
+            mel features, padding and conversion into a tensor of type `torch.Tensor`.
             See [`~ASTFeatureExtractor.__call__`]
         labels (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
             Labels for computing the audio classification/regression loss. Indices should be in `[0, ...,

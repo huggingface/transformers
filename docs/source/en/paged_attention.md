@@ -13,11 +13,11 @@ specific language governing permissions and limitations under the License.
 
 # Paged attention
 
-This page documents the paged attention forward function used in [continuous batching](./continuous_batching). It wraps two versions of the flash attention kernel to handle different batch configurations efficiently.
+This page documents the paged attention forward function used in [continuous batching](./continuous_batching).
 
-## Varlen path
+## Without the block table
 
-The `flash_attn_varlen_func` kernel handles variable length batches. This path is recommended for batches with a large number of requests in prefill.
+The `flash_attn_varlen_func` kernel handles batches that don't use the block table, where requests can have any number of query tokens. Varlen batches, which hold requests in prefill, always use it.
 
 ### Cache behavior
 
@@ -25,7 +25,7 @@ This kernel has no mechanism to interact with the paged cache directly, so the c
 
 ### Indexing mechanism
 
-The kernel uses maximum sequence length (`max_seqlen_q`, `max_seqlen_k`) and cumulative sequence lengths (`cu_seq_lens_q`, `cu_seq_lens_k`) to compute attention for each sequence.
+The kernel uses maximum sequence length (`max_length_q`, `max_length_k`) and cumulative sequence lengths (`cu_seq_lens_q`, `cu_seq_lens_k`) to compute attention for each sequence.
 
 ### Example
 
@@ -34,8 +34,8 @@ Consider a batch of 3 sequences with query lengths `[10, 3, 1]` and key lengths 
 ```
 cu_seq_lens_q = [0, 10, 13, 14]
 cu_seq_lens_k = [0, 0, 1, 8]
-max_seqlen_q = 10
-max_seqlen_k = 7
+max_length_q = 10
+max_length_k = 7
 ```
 
 Input shapes:
@@ -55,9 +55,9 @@ K request index: [r1, r2, r2, r2, r2, r2, r2, r2]  (r0 has 0 K tokens)
 cu_seq_lens_k: 0,0_1_______________________8
 ```
 
-## Decode path
+## With the block table
 
-The `flash_attn_with_kvcache` kernel handles decode-only batches where each sequence has exactly one query token. This is more efficient than the varlen path but cannot handle batches with prefilling requests.
+The `flash_attn_with_kvcache` kernel reads the paged cache in place through a block table. For now, only decode batches, where each request has exactly one query token, use it. This is more efficient than reading the cache without the block table, but it can't handle varlen batches.
 
 ### Cache behavior
 

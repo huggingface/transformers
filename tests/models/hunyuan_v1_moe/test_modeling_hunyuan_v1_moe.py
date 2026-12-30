@@ -31,6 +31,7 @@ if is_torch_available():
     from transformers import AutoTokenizer, HunYuanMoEV1ForCausalLM, HunYuanMoEV1Model
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class HunYuanMoEV1ModelTester(CausalLMModelTester):
@@ -39,8 +40,7 @@ class HunYuanMoEV1ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class HunYuanMoEV1ModelTest(CausalLMModelTest, unittest.TestCase):
-    test_all_params_have_gradient = False
+class HunYuanMoEV1ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = HunYuanMoEV1ModelTester
 
     def is_pipeline_test_to_skip(

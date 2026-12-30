@@ -52,7 +52,7 @@ model_id = "llava-hf/llava-onevision-qwen2-0.5b-ov-hf"
 device = torch.accelerator.current_accelerator().type if torch.accelerator.is_available() else "cpu"
 processor = AutoProcessor.from_pretrained(model_id, device=device)
 
-model = LlavaForConditionalGeneration.from_pretrained(model_id, device_map="auto", dtype=torch.float16)
+model = LlavaOnevisionForConditionalGeneration.from_pretrained(model_id, device_map="auto", dtype=torch.float16)
 ```
 
 We will infer with two videos, both have cats.
