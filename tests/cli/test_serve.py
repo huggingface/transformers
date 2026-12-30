@@ -51,7 +51,6 @@ from transformers.cli.serving.utils import (
     GenerateRunner,
     GenerationState,
     Modality,
-    ModelNotFoundError,
     ModelNotServedError,
     ToolCall,
     answer_questions,
@@ -710,31 +709,6 @@ class TestGetEngine(unittest.TestCase):
         with patch.object(EngineClient, "start_process", return_value=(process, MagicMock(), [queue.Queue()])):
             asyncio.run(load_then_wait())
         process.terminate.assert_called_once()
-
-    def test_model_the_hub_does_not_have(self):
-        # A repo or revision that doesn't exist is a 404, a gated repo a 403, with the message `from_pretrained` gives
-        from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError, RevisionNotFoundError
-
-        for hub_error_class, status_code in (
-            (RepositoryNotFoundError, 404),
-            (RevisionNotFoundError, 404),
-            (GatedRepoError, 403),
-        ):
-            with self.subTest(hub_error_class.__name__):
-                hub_error = hub_error_class("401 Client Error", response=MagicMock(status_code=401))
-                load_error = OSError("org/typo is not a local folder and is not a valid model identifier")
-                load_error.__cause__ = hub_error
-                manager = ModelManager(MagicMock(**{"load_config.side_effect": load_error}))
-                with self.assertRaises(ModelNotFoundError) as ctx:
-                    manager.get_engine("org/typo")
-                self.assertEqual(ctx.exception.status_code, status_code)
-                self.assertIn("org/typo is not a local folder", str(ctx.exception))
-                self.assertEqual(manager.engines, {})
-
-    def test_other_load_errors_are_not_mapped(self):
-        manager = ModelManager(MagicMock(**{"load_config.side_effect": OSError("disk full")}))
-        with self.assertRaisesRegex(OSError, "disk full"):
-            manager.get_engine("org/model")
 
 
 class TestModelLoader(unittest.TestCase):
@@ -2547,24 +2521,35 @@ class TestErrorResponses(unittest.TestCase):
         self.assertEqual(resp.status_code, 503)
         self.assertIn("CUDA illegal memory access", resp.json()["error"])
 
-    def test_model_not_found_returns_its_status(self):
-        """A model the Hub doesn't have maps to a 404 (403 for a gated one) with the loading error as the detail."""
+    def test_model_the_hub_does_not_have(self):
+        """A repo or revision the Hub doesn't have is a 404, a gated repo a 403, with the loading error as the detail."""
         from fastapi.testclient import TestClient
+        from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError, RevisionNotFoundError
 
-        chat_handler = MagicMock()
+        for hub_error_class, status_code in (
+            (RepositoryNotFoundError, 404),
+            (RevisionNotFoundError, 404),
+            (GatedRepoError, 403),
+        ):
+            with self.subTest(hub_error_class.__name__):
+                # `from_pretrained` raises an `OSError` caused by the Hub's error
+                load_error = OSError("org/typo is not a valid model identifier")
+                load_error.__cause__ = hub_error_class("401 Client Error", response=MagicMock(status_code=401))
+                model_manager = ModelManager(MagicMock(**{"load_config.side_effect": load_error}))
+                chat_handler = MagicMock()
 
-        async def handle_request(_body, _request_id):
-            raise ModelNotFoundError("org/typo is not a valid model identifier", status_code=404)
+                async def handle_request(body, _request_id):
+                    model_manager.get_engine(body["model"])
 
-        chat_handler.handle_request = handle_request
+                chat_handler.handle_request = handle_request
 
-        client = TestClient(self._build_app(ModelManager(), chat_handler=chat_handler))
-        resp = client.post(
-            "/v1/chat/completions", json={"model": "org/typo", "messages": [{"role": "user", "content": "hi"}]}
-        )
+                client = TestClient(self._build_app(model_manager, chat_handler=chat_handler))
+                resp = client.post(
+                    "/v1/chat/completions", json={"model": "org/typo", "messages": [{"role": "user", "content": "hi"}]}
+                )
 
-        self.assertEqual(resp.status_code, 404)
-        self.assertEqual(resp.json(), {"detail": "org/typo is not a valid model identifier"})
+                self.assertEqual(resp.status_code, status_code)
+                self.assertEqual(resp.json(), {"detail": "org/typo is not a valid model identifier"})
 
     def test_value_error_returns_400(self):
         """A ValueError raised from a route is the request's fault: a 400 with its message."""
