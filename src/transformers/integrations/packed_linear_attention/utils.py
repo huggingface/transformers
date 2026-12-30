@@ -32,6 +32,8 @@ def supports_packed_inference(
     keyword argument is present in the kwargs. By default, the keyword is `cu_seq_lens_q`, which usually indicates
     packed sequences."""
 
+    # To keep this function light, this does not check whether the cache is a PagedAttentionCache or a Cache, but a
+    # Cache object will probably not work with whatever is behind this.
     def decorator(func: Callable[P, R]) -> Callable[P, R]:
         @wraps(func)
         def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:

@@ -630,8 +630,8 @@ class PagedAttentionCache:
         for key in ["read_index", "write_index"]:
             if isinstance(kwargs[key], list):
                 kwargs[key] = kwargs[key][allocator.index]
-        # Return the conv state in the shape expected by the conv1d kernel
-        return conv_state.transpose(1, 2)
+        # Return the conv state in the shape expected by the conv1d kernel, the inputs last
+        return conv_state.movedim(1, -1)
 
     def get_recurrent_state(self, layer_idx: int, state_idx: int, kwargs: dict[str, Any]) -> torch.Tensor:
         """Returns the recurrent state for the given layer and state index."""
@@ -810,7 +810,10 @@ class HookedDummyCache:
         # Replace the last dim of the state (the sequence length, that does not matter) with the conv_kernel_size
         conv_state_shape = torch.Size([*conv_states.shape[:-1], conv_kernel_size])
         current_states = self.hooked.get(layer_idx, [None, None])
-        current_states[0] = (conv_state_shape, conv_states.dtype, conv_states.device)
+        # The conv state of index 0 comes before the recurrent state, the others after it
+        position = 0 if state_idx == 0 else state_idx + 1
+        current_states.extend([None] * (position + 1 - len(current_states)))
+        current_states[position] = (conv_state_shape, conv_states.dtype, conv_states.device)
         self.hooked[layer_idx] = current_states
         return conv_states
 

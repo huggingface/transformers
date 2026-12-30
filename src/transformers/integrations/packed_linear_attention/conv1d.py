@@ -63,6 +63,7 @@ def packed_causal_conv1d_forward(
             read_index=kwargs.get("read_index"),
             write_index=kwargs.get("write_index"),
             activation=activation,
+            dilation=conv1d.dilation[0],
         )
 
     # Otherwise, use the decode path
@@ -75,6 +76,7 @@ def packed_causal_conv1d_forward(
             read_index=kwargs.get("read_index"),
             write_index=kwargs.get("write_index"),
             activation=activation,
+            dilation=conv1d.dilation[0],
         )
     return out[None]
 
@@ -89,6 +91,7 @@ def conv1d_and_update_varlen(
     read_index: torch.Tensor | None,
     write_index: torch.Tensor | None,
     activation: str | None = None,
+    dilation: int = 1,
 ) -> torch.Tensor:
     """Depthwise causal conv1d over packed sequences, with per-sequence conv states that are updated in place.
 
@@ -97,8 +100,8 @@ def conv1d_and_update_varlen(
         weight: Conv weight of shape [conv_dim, kernel_size].
         bias: Optional conv bias of shape [conv_dim].
         conv_state: Cache of shape [cache_size, conv_dim, state_len], updated in place. Since the conv only sees
-            kernel_size tokens at a time, state_len = kernel_size - 1. `None` for no cache: every sequence
-            starts from a zeroed initial state and its next state is discarded.
+            kernel_size tokens at a time, dilation apart, state_len = (kernel_size - 1) * dilation. `None` for no
+            cache: every sequence starts from a zeroed initial state and its next state is discarded.
         cu_seq_lens_q: Cumulative sequence lengths, shape [batch_size + 1].
         read_index: Index of the cached state each sequence starts from, shape [batch_size]. A sequence with no past
             reads a zero-filled state. Only used with a `conv_state`. If no read index is passed, we assume the conv
@@ -106,13 +109,14 @@ def conv1d_and_update_varlen(
         write_index: Index at which the next state of each sequence is written, shape [batch_size]. Only used with
             a `conv_state`.
         activation: Name of the activation applied to the output or `None` for no activation.
+        dilation: Spacing between the inputs the convolution weighs.
 
     Returns:
         The output of shape [conv_dim, num_tokens], in the dtype of `hidden_states`.
     """
     conv_dim = hidden_states.shape[0]
     kernel_size = weight.shape[-1]
-    state_len = kernel_size - 1
+    state_len = (kernel_size - 1) * dilation
     batch_size = cu_seq_lens_q.shape[0] - 1
 
     dtype, device = hidden_states.dtype, hidden_states.device
@@ -147,7 +151,7 @@ def conv1d_and_update_varlen(
 
     # Add the remaining (token * weight) products one by one, from right to left
     for i in range(1, kernel_size):
-        output.addcmul_(packed_states[state_len - i : num_rows - i], weight[-(i + 1)])
+        output.addcmul_(packed_states[state_len - i * dilation : num_rows - i * dilation], weight[-(i + 1)])
 
     # Only keep the outputs of the input tokens
     output = output[token_idx - state_len]
@@ -166,6 +170,7 @@ def conv1d_and_update_decode(
     read_index: torch.Tensor | None,
     write_index: torch.Tensor | None,
     activation: str | None = None,
+    dilation: int = 1,
 ) -> torch.Tensor:
     """Depthwise causal conv1d over packed sequences of only one token, with per-sequence conv states that are updated
     in place.
@@ -175,26 +180,27 @@ def conv1d_and_update_decode(
         weight: Conv weight of shape [conv_dim, kernel_size].
         bias: Optional conv bias of shape [conv_dim].
         conv_state: Cache of shape [cache_size, conv_dim, state_len], updated in place. Since the conv only sees
-            kernel_size tokens at a time, state_len = kernel_size - 1. `None` for no cache: every sequence
-            starts from a zeroed initial state and its next state is discarded.
+            kernel_size tokens at a time, dilation apart, state_len = (kernel_size - 1) * dilation. `None` for no
+            cache: every sequence starts from a zeroed initial state and its next state is discarded.
         read_index: Index of the cached state each sequence starts from, shape [num_sequences]. A sequence with no
             past reads a zero-filled state. Only used with a `conv_state`. If no read index is passed, we assume the
             conv states have already been read.
         write_index: Index at which the next state of each sequence is written, shape [num_sequences]. Only used with
             a `conv_state`.
         activation: Name of the activation applied to the output or `None` for no activation.
+        dilation: Spacing between the inputs the convolution weighs.
 
     Returns:
         The output of shape [conv_dim, num_sequences], in the dtype of `hidden_states`.
     """
     conv_dim, num_sequences = hidden_states.shape
-    state_len = weight.shape[-1] - 1
+    state_len = (weight.shape[-1] - 1) * dilation
 
     # Retrieve the initial states to use
     old_states_shape = (num_sequences, conv_dim, state_len)
     old_states = get_initial_states(hidden_states, conv_state, old_states_shape, read_index)
 
-    # Append the new token: [num_sequences, conv_dim, kernel_size]
+    # Append the new token: [num_sequences, conv_dim, state_len + 1]
     all_states = torch.cat([old_states, hidden_states.transpose(0, 1)[:, :, None].to(old_states.dtype)], dim=-1)
 
     # If needed, write the new states back to the cache
@@ -202,7 +208,8 @@ def conv1d_and_update_decode(
         write_states(conv_state, write_index.long(), all_states[:, :, 1:])
 
     # Perform the convolution in the weight dtype (fp32 accumulation), then apply the activation if needed
-    out = nn.functional.conv1d(all_states.to(weight.dtype), weight[:, None], bias, groups=conv_dim)[:, :, 0]
+    all_states = all_states.to(weight.dtype)
+    out = nn.functional.conv1d(all_states, weight[:, None], bias, groups=conv_dim, dilation=dilation)[:, :, 0]
     out = ACT2FN[activation](out) if activation is not None else out
 
     return out.transpose(0, 1).to(hidden_states.dtype)

@@ -37,8 +37,8 @@ from ...utils.generic import is_flash_attention_requested
 from ...utils.import_utils import is_flash_attn_2_available, is_flash_attn_3_available, is_torch_greater_or_equal
 from ...utils.logging import logging
 from ..logits_process import LogitsProcessorList
-from .cache import PagedAttentionCache, hook_cached_tensor_meta
-from .cache_allocators import SLIDING_ATTENTION
+from .cache import PagedAttentionCache, group_layers_by_attn_type, hook_cached_tensor_meta
+from .cache_allocators import LINEAR_ATTENTION, SLIDING_ATTENTION
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .distributed import DistributedHelper
 from .initialization import resolve_continuous_batching_config
@@ -770,15 +770,23 @@ class ContinuousBatchingManager:
         # Control flow attributes
         self.warmed_up = False  # Set to True after warmup is completed. Useful for persistent managers.
 
-        # Model-related attributes
-        self._original_attn_impl = None  # needs to be set before the model is switched to paged attention
-        self.switch_to_cb_friendly_attn(model, continuous_batching_config.auto_switch_to_flash)
-        self.model = model.eval()
-
         # Generation config related attributes
         self.generation_config = generation_config
         num_return_sequences = getattr(generation_config, "num_return_sequences", None)
         self.num_return_sequences = num_return_sequences if num_return_sequences is not None else 1
+        # TODO: allow forking with linear attention. A request waiting for its fork goes in the batch with no token, so
+        # linear layers take their decode path with more sequences than tokens. Keep such requests out of the batch.
+        if self.num_return_sequences > 1:
+            if LINEAR_ATTENTION in group_layers_by_attn_type(model.config.get_text_config()):
+                raise NotImplementedError(
+                    "Continuous batching does not support `num_return_sequences > 1` for models with linear attention "
+                    "layers yet."
+                )
+
+        # Model-related attributes
+        self._original_attn_impl = None  # needs to be set before the model is switched to paged attention
+        self.switch_to_cb_friendly_attn(model, continuous_batching_config.auto_switch_to_flash)
+        self.model = model.eval()
 
         # Initialize TP-related attributes
         self.distributed_helper = DistributedHelper(
