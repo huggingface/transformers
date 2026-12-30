@@ -167,12 +167,12 @@ def supports_packed_inference_indexer_tokens(func: Callable[P, R]) -> Callable[P
 
 
 def supports_packed_inference_compression_groups(func: Callable[P, R]) -> Callable[P, R]:
-    """Decorator for `prepare_compression_groups`. In eval mode, if `cu_seq_lens_q` is in the kwargs, the call is
+    """Decorator for `prepare_compression_groups`. In eval mode, if `cu_seq_lens_k` is in the kwargs, the call is
     re-routed to `packed_prepare_compression_groups`. Otherwise, the decorated function is called as is."""
-    return supports_packed_inference(packed_prepare_compression_groups)(func)
+    return supports_packed_inference(packed_prepare_compression_groups, keyword="cu_seq_lens_k")(func)
 
 
 def supports_packed_inference_compression_indices(func: Callable[P, R]) -> Callable[P, R]:
-    """Decorator for `select_compression_indices`. In eval mode, if `cu_seq_lens_q` is in the kwargs, the call is
+    """Decorator for `select_compression_indices`. In eval mode, if `cu_seq_lens_k` is in the kwargs, the call is
     re-routed to `packed_select_compression_indices`. Otherwise, the decorated function is called as is."""
-    return supports_packed_inference(packed_select_compression_indices)(func)
+    return supports_packed_inference(packed_select_compression_indices, keyword="cu_seq_lens_k")(func)
