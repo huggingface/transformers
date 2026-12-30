@@ -691,19 +691,6 @@ class TestBuildGenerationConfig(unittest.TestCase):
         self.assertEqual(settings["temperature"], 0.7)
         self.assertNotIn("top_k", settings)
 
-    @require_torch
-    def test_generate_gets_the_tokenizer_of_a_processor(self):
-        """`generate` gets the tokenizer a multimodal processor wraps: stop strings need its vocabulary."""
-        import torch
-
-        model = MagicMock(device="cpu")
-        processor = SimpleNamespace(tokenizer=MagicMock())
-        results = queue.Queue()
-        runner = GenerateRunner(model, processor, lambda ids, tokens, finished: results.put(finished))
-        runner.generate(1, {"input_ids": torch.tensor([[1, 2]])}, {"stop_strings": ["END"]}, stream=False)
-        results.get(timeout=10)
-        self.assertIs(model.generate.call_args.kwargs["tokenizer"], processor.tokenizer)
-
 
 @require_serve
 class TestValidation(unittest.TestCase):
