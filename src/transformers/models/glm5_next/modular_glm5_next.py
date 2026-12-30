@@ -1210,6 +1210,7 @@ class Glm5NextPreTrainedModel(PreTrainedModel):
         "attentions": Glm5NextTextAttention,
         "hidden_states": Glm5NextTextDecoderLayer,
         "router_logits": OutputRecorder(Glm5NextTextTopkRouter, index=0),
+        "router_indices": OutputRecorder(Glm5NextTextTopkRouter, index=2),
     }
     _keep_in_fp32_modules_strict = [
         "e_score_correction_bias",
@@ -1645,6 +1646,7 @@ class Glm5NextForConditionalGeneration(Glm46VForConditionalGeneration, Glm5NextP
             vocab_size=self.config.text_config.vocab_size,
             aux_loss_coef=self.router_aux_loss_coef,
             router_logits=outputs.router_logits,
+            router_indices=outputs.router_indices,
             num_experts=self.num_experts,
             top_k=self.num_experts_per_tok,
             attention_mask=attention_mask,

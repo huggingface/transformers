@@ -340,6 +340,8 @@ class MoeModelOutputWithPast(ModelOutput):
 
             Raw router logits (post-softmax) that are computed by MoE routers, these terms are used to compute the auxiliary
             loss for Mixture of Experts models.
+        router_indices (`tuple(torch.Tensor)`, *optional*, returned with `output_router_logits=True` by routers with custom expert selection):
+            Selected expert indices for each captured layer, of shape `(batch_size * sequence_length, top_k)`.
     """
 
     last_hidden_state: torch.Tensor | None = None
@@ -347,6 +349,7 @@ class MoeModelOutputWithPast(ModelOutput):
     hidden_states: tuple[torch.Tensor, ...] | None = None
     attentions: tuple[torch.Tensor, ...] | None = None
     router_logits: tuple[torch.Tensor] | None = None
+    router_indices: tuple[torch.Tensor, ...] | None = None
 
 
 @dataclass
@@ -650,6 +653,8 @@ class MultimodalMoeBaseModelOutputWithPast(MultimodalModelOutput):
         audio_outputs (`BaseModelOutputWithPooling`, *optional*):
             Output of the audio encoder: `last_hidden_state`, `pooler_output`, `hidden_states` and `attentions`.
             `None` if no audio was processed.
+        router_indices (`tuple(torch.Tensor)`, *optional*, returned with `output_router_logits=True` by routers with custom expert selection):
+            Selected expert indices for each captured layer, of shape `(batch_size * sequence_length, top_k)`.
     """
 
     last_hidden_state: torch.FloatTensor | None = None
@@ -660,6 +665,7 @@ class MultimodalMoeBaseModelOutputWithPast(MultimodalModelOutput):
     image_outputs: BaseModelOutputWithPooling | None = None
     video_outputs: BaseModelOutputWithPooling | None = None
     audio_outputs: BaseModelOutputWithPooling | None = None
+    router_indices: tuple[torch.Tensor, ...] | None = None
 
 
 @dataclass

@@ -61,6 +61,7 @@ def load_balancing_loss_func(
     num_experts: int | None = None,
     top_k=2,
     attention_mask: torch.Tensor | None = None,
+    selected_experts: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor | int:
     r"""
     Computes auxiliary load balancing loss as in Switch Transformer - implemented in Pytorch.
@@ -81,6 +82,9 @@ def load_balancing_loss_func(
         attention_mask (`torch.Tensor`, *optional*):
             The attention_mask used in forward function
             shape [batch_size X sequence_length] if not None.
+        selected_experts (`tuple(torch.Tensor)`, *optional*):
+            Actual expert indices from each router, of shape [batch_size X sequence_length, top_k].
+            When omitted, assignments are inferred from the top-k raw logits.
 
     Returns:
         The auxiliary loss.
@@ -102,13 +106,16 @@ def load_balancing_loss_func(
         # The same flat mask applies to every layer's [batch_size * sequence_length] rows.
         flat_mask = attention_mask.reshape(-1).to(device=compute_device, dtype=torch.float32)
 
-    for layer_gate in gate_logits:
+    for layer_idx, layer_gate in enumerate(gate_logits):
         routing_weights = torch.nn.functional.softmax(layer_gate.to(compute_device), dim=-1)
-        _, selected_experts = torch.topk(routing_weights, top_k, dim=-1)
+        if selected_experts is None:
+            indices = torch.topk(routing_weights, top_k, dim=-1).indices
+        else:
+            indices = selected_experts[layer_idx].to(compute_device)
         if attention_mask is None:
             # Count top-k assignments with fixed bounds to avoid a device-to-host sync.
             tokens_per_expert_sum = tokens_per_expert_sum + torch.histc(
-                selected_experts.reshape(-1).to(histc_dtype), bins=num_experts, min=0, max=num_experts
+                indices.reshape(-1).to(histc_dtype), bins=num_experts, min=0, max=num_experts
             )
             # Sum of routing probabilities per expert
             router_prob_sum = router_prob_sum + routing_weights.float().sum(dim=0)
@@ -117,7 +124,7 @@ def load_balancing_loss_func(
             # Same reductions, weighted by the attention mask to exclude padding tokens
             tokens_per_expert_sum = tokens_per_expert_sum + torch.zeros(
                 num_experts, dtype=torch.float32, device=compute_device
-            ).scatter_add_(0, selected_experts.reshape(-1), flat_mask.repeat_interleave(top_k))
+            ).scatter_add_(0, indices.reshape(-1), flat_mask.repeat_interleave(top_k))
             router_prob_sum = router_prob_sum + (routing_weights.float() * flat_mask.unsqueeze(-1)).sum(dim=0)
             total_rows = total_rows + flat_mask.sum()
 
@@ -233,12 +240,13 @@ def ForMoeCausalLMLoss(
     top_k: int = 2,
     attention_mask: torch.Tensor | None = None,
     aux_loss_coef: float = 1.0,
+    router_indices: tuple[torch.Tensor, ...] | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor | None, torch.Tensor | int | None]:
     """Return the token loss with its auxiliary share, and the unscaled router loss for callers such as TRL."""
     aux_loss = None
     if router_logits is not None:
-        aux_loss = load_balancing_loss_func(router_logits, num_experts, top_k, attention_mask)
+        aux_loss = load_balancing_loss_func(router_logits, num_experts, top_k, attention_mask, router_indices)
     loss = _moe_causal_lm_loss(logits, labels, vocab_size, aux_loss, aux_loss_coef=aux_loss_coef, **kwargs)
     return loss, aux_loss
 

@@ -343,6 +343,9 @@ def capture_outputs(func=None, *, tie_last_hidden_states=True):
                 f"output_{k}": kwargs.get(f"output_{k}", getattr(self.config, f"output_{k}", False))
                 for k in capturable_flags
             }
+            # Expert assignments and raw logits must be captured together for load balancing.
+            if "router_indices" in capturable_flags:
+                recordable_keys["output_router_indices"] = recordable_keys.get("output_router_logits", False)
             # For BC as cross-attentions used to be captured with `output_attentions`
             if "cross_attentions" in capturable_flags:
                 recordable_keys["output_cross_attentions"] = kwargs.get(

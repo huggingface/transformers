@@ -572,6 +572,7 @@ class OlmoeForCausalLM(OlmoePreTrainedModel, GenerationMixin):
             self.vocab_size,
             aux_loss_coef=self.router_aux_loss_coef,
             router_logits=outputs.router_logits,
+            router_indices=outputs.router_indices,
             num_experts=self.num_experts,
             top_k=self.num_experts_per_tok,
             attention_mask=attention_mask,
