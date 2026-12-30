@@ -1268,10 +1268,10 @@ def create_sliding_window_causal_mask(
     if packed_sequence_mask is not None:
         # The position ids are sometimes just unsqueezed, without being expanded
         mask_factory_function = remap_positions_for_packed_sequence(
-            sliding_window_causal_mask_function, position_ids.expand(batch_size, -1)
+            sliding_window_causal_mask_function(sliding_window), position_ids.expand(batch_size, -1)
         )
     else:
-        mask_factory_function = sliding_window_causal_mask_function
+        mask_factory_function = sliding_window_causal_mask_function(sliding_window)
 
     # Defaulting to using non-vmap based mask creations except when detecting
     # users passing custom mask functions (as we cannot guarantee that they
@@ -1393,10 +1393,10 @@ def create_bidirectional_sliding_window_mask(
     if packed_sequence_mask is not None:
         # The position ids are sometimes just unsqueezed, without being expanded
         mask_factory_function = remap_positions_for_packed_sequence(
-            sliding_window_bidirectional_mask_function, position_ids.expand(batch_size, -1)
+            sliding_window_bidirectional_mask_function(sliding_window), position_ids.expand(batch_size, -1)
         )
     else:
-        mask_factory_function = sliding_window_bidirectional_mask_function
+        mask_factory_function = sliding_window_bidirectional_mask_function(sliding_window)
 
     use_vmap = False
 
