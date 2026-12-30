@@ -588,6 +588,21 @@ class TrainerResumeTrainingTest(TestCasePlus, TrainerIntegrationCommon):
             self.assertEqual(b, b1)
             self.check_trainer_state_are_the_same(state, state1)
 
+    def test_resume_training_already_at_max_steps(self):
+        # `max_steps` falls in the middle of an epoch, so the epoch count alone doesn't tell that training is over
+        tmp_dir = self.get_auto_remove_tmp_dir()
+        kwargs = {"output_dir": tmp_dir, "max_steps": 3, "lr_scheduler_type": "constant", "learning_rate": 0.1}
+        trainer = get_regression_trainer(**kwargs)
+        trainer.train()
+        (a, b) = trainer.model.a.item(), trainer.model.b.item()
+
+        trainer = get_regression_trainer(**kwargs)
+        trainer.train(resume_from_checkpoint=True)
+
+        self.assertEqual(trainer.state.global_step, 3)
+        self.assertEqual((trainer.model.a.item(), trainer.model.b.item()), (a, b))
+        self.assertEqual([d for d in os.listdir(tmp_dir) if d.startswith("checkpoint-")], ["checkpoint-3"])
+
     @require_peft
     def test_multiple_peft_adapters(self):
         from peft import LoraConfig, get_peft_model
