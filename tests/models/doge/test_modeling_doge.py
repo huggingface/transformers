@@ -16,7 +16,7 @@
 import unittest
 
 from transformers import AutoTokenizer, DogeConfig, is_torch_available, set_seed
-from transformers.models.doge.modeling_doge import load_balancing_loss_func
+from transformers.loss.loss_doge import doge_load_balancing_loss_func as load_balancing_loss_func
 from transformers.testing_utils import (
     Expectations,
     require_torch,

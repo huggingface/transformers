@@ -56,65 +56,6 @@ logger = logging.get_logger(__name__)
 ####################################################
 
 
-def router_z_loss_func(router_logits: torch.Tensor) -> float:
-    r"""
-    Compute the router z-loss implemented in PyTorch.
-
-    The router z-loss was introduced in [Designing Effective Sparse Expert Models](https://huggingface.co/papers/2202.08906).
-    It encourages router logits to remain small in an effort to improve stability.
-
-    Args:
-        router_logits (`float`):
-            Input logits of shape [batch_size, sequence_length, num_experts]
-
-    Returns:
-        Scalar router z-loss.
-    """
-    num_groups, tokens_per_group, _ = router_logits.shape
-    log_z = torch.logsumexp(router_logits, dim=-1)
-    z_loss = log_z**2
-    return torch.sum(z_loss) / (num_groups * tokens_per_group)
-
-
-def load_balancing_loss_func(router_probs: torch.Tensor, expert_indices: torch.Tensor) -> float:
-    r"""
-    Computes auxiliary load balancing loss as in Switch Transformer - implemented in Pytorch.
-
-    See Switch Transformer (https://huggingface.co/papers/2101.03961) for more details. This function implements the loss
-    function presented in equations (4) - (6) of the paper. It aims at penalizing cases where the routing between
-    experts is too unbalanced.
-
-    Args:
-        router_probs (`torch.Tensor`):
-            Probability assigned to each expert per token. Shape: [batch_size, sequence_length, num_experts].
-        expert_indices (`torch.Tensor`):
-            Indices tensor of shape [batch_size, sequence_length] identifying the selected expert for a given token.
-
-    Returns:
-        The auxiliary loss.
-    """
-    num_experts = router_probs.shape[-1]
-
-    # cast the expert indices to int64, otherwise one-hot encoding will fail
-    if expert_indices.dtype != torch.int64:
-        expert_indices = expert_indices.to(torch.int64)
-
-    if len(expert_indices.shape) == 2:
-        expert_indices = expert_indices.unsqueeze(2)
-
-    expert_mask = torch.nn.functional.one_hot(expert_indices, num_experts)
-
-    # For a given token, determine if it was routed to a given expert.
-    expert_mask = torch.max(expert_mask, axis=-2).values
-
-    # cast to float32 otherwise mean will fail
-    expert_mask = expert_mask.to(torch.float32)
-    tokens_per_group_and_expert = torch.mean(expert_mask, axis=-2)
-
-    router_prob_per_group_and_expert = torch.mean(router_probs, axis=-2)
-    return torch.mean(tokens_per_group_and_expert * router_prob_per_group_and_expert) * (num_experts**2)
-
-
 class SwitchTransformersTop1Router(nn.Module):
     """
     Router using tokens choose top-1 experts assignment.
@@ -711,39 +652,18 @@ class SwitchTransformersForConditionalGeneration(SwitchTransformersPreTrainedMod
 
         lm_logits = self.lm_head(sequence_output)
 
-        loss = None
-        encoder_z_loss = None
-        encoder_aux_loss = None
-        decoder_z_loss = None
-        decoder_aux_loss = None
-
-        if encoder_outputs.router_logits is not None or decoder_outputs.router_logits is not None:
-            # Compute the router loss (z_loss + auxiliary loss) for each router in the encoder and decoder
-            if self.encoder.config.encoder_sparse_step > 1:
-                encoder_router_logits, encoder_expert_indexes = self._unpack_router_logits(encoder_outputs[-1])
-                encoder_z_loss = router_z_loss_func(encoder_router_logits)
-                encoder_router_probs = nn.Softmax(dim=-1)(encoder_router_logits)
-                encoder_aux_loss = load_balancing_loss_func(encoder_router_probs, encoder_expert_indexes)
-            else:
-                encoder_z_loss = 0
-                encoder_aux_loss = 0
-
-            if self.decoder.config.decoder_sparse_step > 1:
-                decoder_router_logits, decoder_expert_indexes = self._unpack_router_logits(decoder_outputs[-1])
-                decoder_z_loss = router_z_loss_func(decoder_router_logits)
-                decoder_router_probs = nn.Softmax(dim=-1)(decoder_router_logits)
-                decoder_aux_loss = load_balancing_loss_func(decoder_router_probs, decoder_expert_indexes)
-            else:
-                decoder_z_loss = 0
-                decoder_aux_loss = 0
-
-        if labels is not None:
-            router_loss = None
-            if encoder_outputs.router_logits is not None or decoder_outputs.router_logits is not None:
-                z_loss = self.router_z_loss_coef * (encoder_z_loss + decoder_z_loss)
-                aux_loss = self.router_aux_loss_coef * (encoder_aux_loss + decoder_aux_loss)
-                router_loss = z_loss + aux_loss
-            loss = self.loss_function(lm_logits, labels, lm_logits.size(-1), aux_loss=router_loss, **kwargs)
+        loss, encoder_z_loss, encoder_aux_loss, decoder_z_loss, decoder_aux_loss = self.loss_function(
+            lm_logits,
+            labels,
+            lm_logits.size(-1),
+            encoder_router_logits=encoder_outputs.router_logits,
+            decoder_router_logits=decoder_outputs.router_logits,
+            encoder_sparse_step=self.encoder.config.encoder_sparse_step,
+            decoder_sparse_step=self.decoder.config.decoder_sparse_step,
+            router_z_loss_coef=self.router_z_loss_coef,
+            router_aux_loss_coef=self.router_aux_loss_coef,
+            **kwargs,
+        )
 
         return Seq2SeqMoEOutput(
             loss=loss,
@@ -762,12 +682,6 @@ class SwitchTransformersForConditionalGeneration(SwitchTransformersPreTrainedMod
             encoder_attentions=encoder_outputs.attentions,
             encoder_router_logits=encoder_outputs.router_logits,
         )
-
-    def _unpack_router_logits(self, router_outputs):
-        # `router_outputs` holds the raw router logits recorded for each sparse layer, of shape
-        # (batch_size, sequence_length, num_experts)
-        router_logits = torch.cat(router_outputs, dim=1)
-        return router_logits, router_logits.argmax(dim=-1)
 
     def prepare_decoder_input_ids_from_labels(self, labels: torch.Tensor):
         return self._shift_right(labels)

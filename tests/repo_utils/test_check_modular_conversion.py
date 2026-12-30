@@ -17,6 +17,8 @@ import sys
 import unittest
 from unittest.mock import patch
 
+import libcst as cst
+
 
 git_repo_path = os.path.abspath(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 utils_path = os.path.join(git_repo_path, "utils")
@@ -24,6 +26,25 @@ if utils_path not in sys.path:
     sys.path.append(utils_path)
 
 import check_modular_conversion  # noqa: E402
+from modular_model_converter import get_needed_imports  # noqa: E402
+
+
+class ReexportTest(unittest.TestCase):
+    def test_exported_import_stays_in_its_declaring_module(self):
+        imports = [cst.parse_statement("from transformers.loss.loss_utils import load_balancing_loss_func\n")]
+        body = {
+            "__all__": {
+                "insert_idx": 0,
+                "node": cst.parse_statement('__all__ = ["load_balancing_loss_func"]\n'),
+            }
+        }
+        self.assertEqual(len(get_needed_imports(body, imports)), 1)
+        self.assertEqual(get_needed_imports({}, imports), [])
+        body["load_balancing_loss_func"] = {
+            "insert_idx": -1,
+            "node": cst.parse_statement("def load_balancing_loss_func(): pass\n"),
+        }
+        self.assertEqual(get_needed_imports(body, imports), [])
 
 
 class ConverterChangedInDiffTest(unittest.TestCase):

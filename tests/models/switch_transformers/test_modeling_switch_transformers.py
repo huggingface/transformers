@@ -47,10 +47,8 @@ if is_torch_available():
         SwitchTransformersSparseMLP,
         SwitchTransformersTop1Router,
     )
-    from transformers.models.switch_transformers.modeling_switch_transformers import (
-        load_balancing_loss_func,
-        router_z_loss_func,
-    )
+    from transformers.loss.loss_switch_transformers import router_z_loss_func
+    from transformers.loss.loss_switch_transformers import switch_load_balancing_loss_func as load_balancing_loss_func
 
 
 class SwitchTransformersModelTester(ModelTesterConfigMixin):

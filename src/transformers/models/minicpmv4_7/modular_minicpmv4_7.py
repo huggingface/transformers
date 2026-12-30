@@ -36,7 +36,6 @@ from ..minicpmv4_6.modeling_minicpmv4_6 import (
     MiniCPMV4_6Model,
 )
 from ..minicpmv4_6.processing_minicpmv4_6 import MiniCPMV4_6Processor, MiniCPMV4_6ProcessorKwargs
-from ..mixtral.modeling_mixtral import load_balancing_loss_func
 
 
 logger = logging.get_logger(__name__)
@@ -665,24 +664,18 @@ class MiniCPMV4_7ForConditionalGeneration(MiniCPMV4_6ForConditionalGeneration):
         hidden_states = slice_logits_to_keep(hidden_states, logits_to_keep)
         logits = self.lm_head(hidden_states)
 
-        loss = None
-        if labels is not None:
-            loss = self.loss_function(
-                logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
-            )
-
-        aux_loss = None
-        if outputs.router_logits is not None:
-            aux_loss = load_balancing_loss_func(
-                outputs.router_logits,
-                self.config.text_config.num_experts,
-                self.config.text_config.num_experts_per_tok,
-                attention_mask,
-            )
-            if labels is not None:
-                loss += self.config.text_config.router_aux_loss_coef * aux_loss.to(
-                    loss.device
-                )  # make sure to reside in the same device
+        text_config = self.config.text_config
+        loss, aux_loss = self.loss_function(
+            logits,
+            labels,
+            text_config.vocab_size,
+            aux_loss_coef=getattr(text_config, "router_aux_loss_coef", 0.0),
+            router_logits=outputs.router_logits,
+            num_experts=getattr(text_config, "num_experts", None),
+            top_k=getattr(text_config, "num_experts_per_tok", 2),
+            attention_mask=attention_mask,
+            **kwargs,
+        )
 
         return MultimodalMoeCausalLMOutputWithPast(
             loss=loss,

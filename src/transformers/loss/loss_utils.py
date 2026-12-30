@@ -15,39 +15,26 @@
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.nn import BCEWithLogitsLoss, MSELoss
 
 from .loss_ctc import ForCTCLoss
 from .loss_d_fine import DFineForObjectDetectionLoss
 from .loss_deformable_detr import DeformableDetrForObjectDetectionLoss, DeformableDetrForSegmentationLoss
 from .loss_deimv2 import Deimv2ForObjectDetectionLoss
+from .loss_doge import DogeForCausalLMLoss
 from .loss_for_object_detection import ForObjectDetectionLoss, ForSegmentationLoss
 from .loss_grounding_dino import GroundingDinoForObjectDetectionLoss
 from .loss_jev import JevForDecisionLoss
 from .loss_lsd import PocketTTSForConditionalGenerationLoss
 from .loss_lw_detr import LwDetrForObjectDetectionLoss
+from .loss_nllb_moe import NllbMoeForConditionalGenerationLoss
 from .loss_rf_detr import RfDetrForSegmentationLoss
 from .loss_rnnt import ParakeetForRNNTLoss
 from .loss_rt_detr import RTDetrForObjectDetectionLoss
+from .loss_switch_transformers import SwitchTransformersForConditionalGenerationLoss
 from .loss_tdt import ParakeetForTDTLoss
 from .loss_weathernext2 import WeatherNext2ForWeatherForecastingLoss
-
-
-def fixed_cross_entropy(
-    source: torch.Tensor,
-    target: torch.Tensor,
-    num_items_in_batch: torch.Tensor | None = None,
-    ignore_index: int = -100,
-    **kwargs,
-) -> torch.Tensor:
-    reduction = "sum" if num_items_in_batch is not None else "mean"
-    loss = nn.functional.cross_entropy(source, target, ignore_index=ignore_index, reduction=reduction)
-    if reduction == "sum":
-        # just in case users pass an int for num_items_in_batch, which could be the case for custom trainer
-        if torch.is_tensor(num_items_in_batch):
-            num_items_in_batch = num_items_in_batch.to(loss.device)
-        loss = loss / num_items_in_batch
-    return loss
 
 
 def loss_share(
@@ -141,6 +128,23 @@ def load_balancing_loss_func(
     return overall_loss * num_experts
 
 
+def fixed_cross_entropy(
+    source: torch.Tensor,
+    target: torch.Tensor,
+    num_items_in_batch: torch.Tensor | None = None,
+    ignore_index: int = -100,
+    **kwargs,
+) -> torch.Tensor:
+    reduction = "sum" if num_items_in_batch is not None else "mean"
+    loss = nn.functional.cross_entropy(source, target, ignore_index=ignore_index, reduction=reduction)
+    if reduction == "sum":
+        # just in case users pass an int for num_items_in_batch, which could be the case for custom trainer
+        if torch.is_tensor(num_items_in_batch):
+            num_items_in_batch = num_items_in_batch.to(loss.device)
+        loss = loss / num_items_in_batch
+    return loss
+
+
 def ForCausalLMLoss(
     logits,
     labels,
@@ -148,8 +152,6 @@ def ForCausalLMLoss(
     num_items_in_batch: torch.Tensor | None = None,
     ignore_index: int = -100,
     shift_labels: torch.Tensor | None = None,
-    aux_loss: torch.Tensor | float | None = None,
-    aux_loss_coef: float = 1.0,
     **kwargs,
 ) -> torch.Tensor:
     # Upcast to float if we need to compute the loss to avoid potential precision issues
@@ -166,11 +168,6 @@ def ForCausalLMLoss(
     shift_labels = shift_labels.to(logits.device)
     loss = fixed_cross_entropy(logits, shift_labels, num_items_in_batch, ignore_index, **kwargs)
 
-    if aux_loss is not None:
-        aux_loss = loss_share(
-            torch.as_tensor(aux_loss, device=loss.device), shift_labels, num_items_in_batch, ignore_index
-        )
-        loss = loss + aux_loss_coef * aux_loss
     return loss
 
 
@@ -180,8 +177,6 @@ def ForMaskedLMLoss(
     vocab_size: int,
     num_items_in_batch: torch.Tensor | None = None,
     ignore_index: int = -100,
-    aux_loss: torch.Tensor | float | None = None,
-    aux_loss_coef: float = 1.0,
     **kwargs,
 ):
     # Upcast to float if we need to compute the loss to avoid potential precision issues
@@ -194,10 +189,58 @@ def ForMaskedLMLoss(
     labels = labels.to(logits.device)
     loss = fixed_cross_entropy(logits, labels, num_items_in_batch, ignore_index, **kwargs)
 
-    if aux_loss is not None:
-        aux_loss = loss_share(torch.as_tensor(aux_loss, device=loss.device), labels, num_items_in_batch, ignore_index)
-        loss = loss + aux_loss_coef * aux_loss
     return loss
+
+
+def _moe_causal_lm_loss(
+    logits,
+    labels,
+    vocab_size,
+    aux_loss,
+    aux_loss_coef=1.0,
+    num_items_in_batch=None,
+    ignore_index=-100,
+    shift_labels=None,
+    **kwargs,
+):
+    loss = None
+    if labels is not None:
+        if shift_labels is None:
+            shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:].contiguous()
+        loss = ForCausalLMLoss(
+            logits,
+            labels,
+            vocab_size,
+            num_items_in_batch=num_items_in_batch,
+            ignore_index=ignore_index,
+            shift_labels=shift_labels,
+            **kwargs,
+        )
+        if aux_loss is not None:
+            aux_loss_share = loss_share(
+                torch.as_tensor(aux_loss, device=loss.device), shift_labels, num_items_in_batch, ignore_index
+            )
+            loss = loss + aux_loss_coef * aux_loss_share
+    return loss
+
+
+def ForMoeCausalLMLoss(
+    logits: torch.Tensor,
+    labels: torch.Tensor | None,
+    vocab_size: int,
+    router_logits: tuple[torch.Tensor] | None = None,
+    num_experts: int | None = None,
+    top_k: int = 2,
+    attention_mask: torch.Tensor | None = None,
+    aux_loss_coef: float = 1.0,
+    **kwargs,
+) -> tuple[torch.Tensor | None, torch.Tensor | int | None]:
+    """Return the token loss with its auxiliary share, and the unscaled router loss for callers such as TRL."""
+    aux_loss = None
+    if router_logits is not None:
+        aux_loss = load_balancing_loss_func(router_logits, num_experts, top_k, attention_mask)
+    loss = _moe_causal_lm_loss(logits, labels, vocab_size, aux_loss, aux_loss_coef=aux_loss_coef, **kwargs)
+    return loss, aux_loss
 
 
 def ForSequenceClassificationLoss(labels: torch.Tensor, pooled_logits: torch.Tensor, config, **kwargs) -> torch.Tensor:
@@ -278,8 +321,7 @@ def ForSemanticSegmentationLoss(
     return loss
 
 
-LOSS_MAPPING = {
-    "JevForDecision": JevForDecisionLoss,
+GENERIC_LOSS_MAPPING = {
     "ForSemanticSegmentation": ForSemanticSegmentationLoss,
     "ForCausalLM": ForCausalLMLoss,
     "ForMaskedLM": ForMaskedLMLoss,
@@ -293,25 +335,75 @@ LOSS_MAPPING = {
     "ForObjectDetection": ForObjectDetectionLoss,
     "ForCTC": ForCTCLoss,
     "ForConditionalGeneration": ForCausalLMLoss,
-    "DeformableDetrForObjectDetection": DeformableDetrForObjectDetectionLoss,
+}
+
+
+MOE_CAUSAL_LM_MODELS = [
+    "DbrxForCausalLM",
+    "DeepseekV4ForCausalLM",
+    "Ernie4_5_MoeForCausalLM",
+    "Ernie4_5_VLMoeForConditionalGeneration",
+    "FlexOlmoForCausalLM",
+    "FlintForCausalLM",
+    "Glm4vMoeForConditionalGeneration",
+    "Glm5NextForConditionalGeneration",
+    "GptOssForCausalLM",
+    "GraniteMoeForCausalLM",
+    "GraniteMoeHybridForCausalLM",
+    "GraniteMoeSWAForCausalLM",
+    "GraniteMoeSharedForCausalLM",
+    "JambaForCausalLM",
+    "JetMoeForCausalLM",
+    "LagunaForCausalLM",
+    "LaraMiniForCausalLM",
+    "MellumForCausalLM",
+    "MiniCPMV4_7ForConditionalGeneration",
+    "MiniMaxForCausalLM",
+    "MiniMaxM2ForCausalLM",
+    "MiniMaxM3SparseForConditionalGeneration",
+    "MiniMaxM3VLForCausalLM",
+    "MixtralForCausalLM",
+    "OlmoeForCausalLM",
+    "PhimoeForCausalLM",
+    "Qwen2MoeForCausalLM",
+    "Qwen3MoeForCausalLM",
+    "Qwen3NextForCausalLM",
+    "Qwen3OmniMoeTalkerForConditionalGeneration",
+    "Qwen3OmniMoeThinkerForConditionalGeneration",
+    "Qwen3VLMoeForConditionalGeneration",
+    "Qwen3_5MoeForCausalLM",
+    "Qwen3_5MoeForConditionalGeneration",
+    "Qwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForCausalLM",
+    "Qwen4MoeForConditionalGeneration",
+]
+
+
+LOSS_MAPPING = {
+    **GENERIC_LOSS_MAPPING,
+    **dict.fromkeys(MOE_CAUSAL_LM_MODELS, ForMoeCausalLMLoss),
     "ConditionalDetrForObjectDetection": DeformableDetrForObjectDetectionLoss,
-    "DabDetrForObjectDetection": DeformableDetrForObjectDetectionLoss,
-    "GroundingDinoForObjectDetection": GroundingDinoForObjectDetectionLoss,
-    "MMGroundingDinoForObjectDetection": GroundingDinoForObjectDetectionLoss,
     "ConditionalDetrForSegmentation": DeformableDetrForSegmentationLoss,
-    "RTDetrForObjectDetection": RTDetrForObjectDetectionLoss,
-    "RTDetrV2ForObjectDetection": RTDetrForObjectDetectionLoss,
-    "DFineForObjectDetection": DFineForObjectDetectionLoss,
-    "Deimv2ForObjectDetection": Deimv2ForObjectDetectionLoss,
     "CsmForConditionalGeneration": ForCausalLMLoss,
-    "SwitchTransformersForConditionalGeneration": ForMaskedLMLoss,
-    "NllbMoeForConditionalGeneration": ForMaskedLMLoss,
-    "LwDetrForObjectDetection": LwDetrForObjectDetectionLoss,
-    "PocketTTSForConditionalGeneration": PocketTTSForConditionalGenerationLoss,
+    "DabDetrForObjectDetection": DeformableDetrForObjectDetectionLoss,
+    "DeformableDetrForObjectDetection": DeformableDetrForObjectDetectionLoss,
+    "Deimv2ForObjectDetection": Deimv2ForObjectDetectionLoss,
+    "DFineForObjectDetection": DFineForObjectDetectionLoss,
+    "DogeForCausalLM": DogeForCausalLMLoss,
     "GradiumPhononTTSForConditionalGeneration": PocketTTSForConditionalGenerationLoss,
+    "GroundingDinoForObjectDetection": GroundingDinoForObjectDetectionLoss,
+    "JevForDecision": JevForDecisionLoss,
+    "LwDetrForObjectDetection": LwDetrForObjectDetectionLoss,
+    "MMGroundingDinoForObjectDetection": GroundingDinoForObjectDetectionLoss,
+    "NllbMoeForConditionalGeneration": NllbMoeForConditionalGenerationLoss,
     "ParakeetForRNNT": ParakeetForRNNTLoss,
     "ParakeetForTDT": ParakeetForTDTLoss,
-    "RfDetrForObjectDetection": LwDetrForObjectDetectionLoss,
+    "PocketTTSForConditionalGeneration": PocketTTSForConditionalGenerationLoss,
     "RfDetrForInstanceSegmentation": RfDetrForSegmentationLoss,
+    "RfDetrForObjectDetection": LwDetrForObjectDetectionLoss,
+    "RTDetrForObjectDetection": RTDetrForObjectDetectionLoss,
+    "RTDetrV2ForObjectDetection": RTDetrForObjectDetectionLoss,
+    "SwitchTransformersForConditionalGeneration": SwitchTransformersForConditionalGenerationLoss,
     "WeatherNext2ForWeatherForecasting": WeatherNext2ForWeatherForecastingLoss,
 }

@@ -16,7 +16,7 @@
 import unittest
 
 from transformers import BitsAndBytesConfig, is_torch_available
-from transformers.models.ernie4_5_moe.modeling_ernie4_5_moe import load_balancing_loss_func
+from transformers.loss.loss_utils import load_balancing_loss_func
 from transformers.testing_utils import (
     is_flaky,
     require_bitsandbytes,

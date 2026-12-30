@@ -24,7 +24,6 @@ from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
 from ...generation import GenerationMixin
 from ...integrations.deepspeed import is_deepspeed_zero3_enabled
 from ...integrations.fsdp import is_fsdp_managed_module
-from ...loss.loss_utils import load_balancing_loss_func
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
@@ -1013,31 +1012,18 @@ class NllbMoeForConditionalGeneration(NllbMoePreTrainedModel, GenerationMixin):
         )
         lm_logits = self.lm_head(outputs[0])
 
-        loss = None
-        encoder_aux_loss = None
-        decoder_aux_loss = None
-
-        if labels is not None:
-            aux_loss = None
-            if outputs.encoder_router_logits is not None or outputs.decoder_router_logits is not None:
-                encoder_router_logits = outputs.encoder_router_logits
-                decoder_router_logits = outputs.decoder_router_logits
-                encoder_aux_loss = load_balancing_loss_func(
-                    encoder_router_logits, self.num_experts, top_k=2, attention_mask=attention_mask
-                )
-                decoder_aux_loss = load_balancing_loss_func(
-                    decoder_router_logits, self.num_experts, top_k=2, attention_mask=decoder_attention_mask
-                )
-                aux_loss = encoder_aux_loss + decoder_aux_loss
-
-            loss = self.loss_function(
-                lm_logits,
-                labels,
-                lm_logits.size(-1),
-                aux_loss=aux_loss,
-                aux_loss_coef=self.router_aux_loss_coef,
-                **kwargs,
-            )
+        loss, encoder_aux_loss, decoder_aux_loss = self.loss_function(
+            lm_logits,
+            labels,
+            lm_logits.size(-1),
+            encoder_router_logits=outputs.encoder_router_logits,
+            decoder_router_logits=outputs.decoder_router_logits,
+            num_experts=self.num_experts,
+            attention_mask=attention_mask,
+            decoder_attention_mask=decoder_attention_mask,
+            router_aux_loss_coef=self.router_aux_loss_coef,
+            **kwargs,
+        )
 
         return Seq2SeqMoEOutput(
             loss=loss,
