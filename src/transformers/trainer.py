@@ -3491,6 +3491,14 @@ class Trainer:
 
         run_dir = self._get_output_dir(trial=trial)
         output_dir = os.path.join(run_dir, checkpoint_folder)
+
+        # After a rollback, this directory can already hold a checkpoint of the previous run. Resuming requires the
+        # trainer state, so remove it before any process overwrites the other files and save it again only once every
+        # process has saved its own: if this save is interrupted, resuming fails instead of loading a mix of the runs.
+        if self.args.should_save:
+            Path(output_dir, TRAINER_STATE_NAME).unlink(missing_ok=True)
+        self.accelerator.wait_for_everyone()
+
         self.save_model(output_dir, _internal_call=True)
 
         if (
@@ -3519,7 +3527,8 @@ class Trainer:
             # Save RNG state
             self._save_rng_state(output_dir)
 
-        # Save the Trainer state
+        # Save the Trainer state, once every process has saved its own files
+        self.accelerator.wait_for_everyone()
         if self.args.should_save:
             # Update `ExportableState` callbacks and `TrainerControl` state to where we are currently
             for cb in [
