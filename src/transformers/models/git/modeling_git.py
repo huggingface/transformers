@@ -330,6 +330,7 @@ class GitPreTrainedModel(PreTrainedModel):
     base_model_prefix = "git"
     input_modalities = ("image", "text")
     supports_activation_checkpointing = True
+    _can_compile_fullgraph = True
 
     def _init_weights(self, module):
         """Initialize the weights"""

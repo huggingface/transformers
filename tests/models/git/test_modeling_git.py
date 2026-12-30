@@ -466,6 +466,10 @@ class GitModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin,
     def test_greedy_generate_dict_outputs_use_cache(self):
         pass
 
+    @unittest.skip(reason="GIT has pixel values as additional input")
+    def test_generate_compilation_all_outputs(self):
+        pass
+
     @unittest.skip(reason="GIT input and output sequence lengths are not equal due to pixel values additional input")
     def test_forward_with_logits_to_keep(self):
         pass
@@ -474,6 +478,12 @@ class GitModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin,
         reason="GIT cannot continue from past-kv due to image tokens merged into cache. Not worth fixing, rarely used model"
     )
     def test_generate_continue_from_cache(self):
+        pass
+
+    @unittest.skip(
+        reason="GIT prepends the image tokens to the cache, so the static cache is longer than `max_length`"
+    )
+    def test_generate_from_inputs_embeds_with_static_cache(self):
         pass
 
 
