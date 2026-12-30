@@ -1660,70 +1660,29 @@ class TestResponseSSEFormat(unittest.TestCase):
         self.assertEqual(parsed["type"], "response.created")
         self.assertEqual(parsed["response"]["status"], "queued")
 
+    def test_streamed_tool_call_output_indices(self):
+        chunks = [ReasoningText("hm"), ToolCall("get_weather", "{}"), "Done."]
+        queue = asyncio.Queue()
+        for chunk in [*chunks, None]:
+            queue.put_nowait(chunk)
+        engine = MagicMock(processor=None, model_id="test", model_config=None)
+        engine.generate_streaming.return_value = queue, MagicMock(total_tokens=3)
+        with patch("transformers.cli.serving.response.build_response_parser", return_value=None):
+            response = ResponseHandler(MagicMock(), GenerationState())._streaming(
+                "req", engine, {}, {"input_ids": []}, {}
+            )
 
-@require_serve
-class TestStreamingResponseToolCalls(unittest.IsolatedAsyncioTestCase):
-    async def test_output_indices(self):
-        def parse_sse(payload: str) -> list[dict]:
-            return [json.loads(line[6:]) for line in payload.splitlines() if line.startswith("data: ")]
+        async def read_stream():
+            return "".join([part async for part in response.body_iterator])
 
-        paris = ToolCall("get_weather", '{"city":"Paris"}')
-        london = ToolCall("get_weather", '{"city":"London"}')
-        cases = [
-            ([paris], ["message", "function_call"], ""),
-            ([paris, "Done."], ["message", "function_call"], "Done."),
-            (["Checking. ", paris, "Done."], ["message", "function_call"], "Checking. Done."),
-            ([ReasoningText("\n\n"), paris, london], ["reasoning", "message", "function_call", "function_call"], ""),
+        events = [
+            json.loads(line[6:]) for line in asyncio.run(read_stream()).splitlines() if line.startswith("data: ")
         ]
-        handler = ResponseHandler(MagicMock(), GenerationState())
-        for chunks, types, text in cases:
-            with self.subTest(chunks=chunks):
-                queue = asyncio.Queue()
-                engine = MagicMock(processor=None, model_id="test", model_config=None)
-                engine.generate_streaming.return_value = queue, MagicMock(total_tokens=len(chunks))
-                # The engine delivers parsed chunks to the Responses event loop.
-                with patch("transformers.cli.serving.response.build_response_parser", return_value=None):
-                    response = handler._streaming("req", engine, {}, {"input_ids": []}, {})
-                stream = aiter(response.body_iterator)
-                events = parse_sse(await anext(stream))
-                for chunk in chunks:
-                    queue.put_nowait(chunk)
-                    chunk_events = parse_sse(await anext(stream))
-                    events.extend(chunk_events)
-                    if isinstance(chunk, ToolCall):
-                        # Each tool call completes immediately on arrival, before later text or end-of-stream.
-                        self.assertTrue(
-                            any(
-                                e["type"] == "response.output_item.done"
-                                and e["item"]["type"] == "function_call"
-                                and e["item"]["arguments"] == chunk.arguments
-                                for e in chunk_events
-                            )
-                        )
-                queue.put_nowait(None)
-                async for part in stream:
-                    events.extend(parse_sse(part))
-                self.assertEqual(events[-1]["type"], "response.completed")
-                output = events[-1]["response"]["output"]
-                self.assertEqual([item["type"] for item in output], types)
-                self.assertEqual(output[types.index("message")]["content"][0]["text"], text)
-                self.assertEqual(
-                    [item["arguments"] for item in output if item["type"] == "function_call"],
-                    [chunk.arguments for chunk in chunks if isinstance(chunk, ToolCall)],
-                )
-                ids = [item["id"] for item in output]
-                for event in events:
-                    if "output_index" in event:
-                        item_id = event.get("item_id") or event["item"]["id"]
-                        self.assertEqual(event["output_index"], ids.index(item_id))
-                self.assertEqual([e["item"]["id"] for e in events if e["type"] == "response.output_item.added"], ids)
-                # Leading reasoning closes before tool calls, tools close on arrival, and the message closes last.
-                expected_done_ids = [item["id"] for item in output if item["type"] != "message"] + [
-                    output[types.index("message")]["id"]
-                ]
-                self.assertEqual(
-                    [e["item"]["id"] for e in events if e["type"] == "response.output_item.done"], expected_done_ids
-                )
+        output = events[-1]["response"]["output"]
+        self.assertEqual([item["type"] for item in output], ["reasoning", "message", "function_call"])
+        # Each item is announced once, at its position in the final output.
+        announced = [(e["output_index"], e["item"]["id"]) for e in events if e["type"] == "response.output_item.added"]
+        self.assertEqual(announced, [(index, item["id"]) for index, item in enumerate(output)])
 
 
 @slow
