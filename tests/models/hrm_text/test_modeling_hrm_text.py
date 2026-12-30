@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -51,7 +52,7 @@ class HrmTextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class HrmTextModelTest(CausalLMModelTest, unittest.TestCase):
+class HrmTextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = HrmTextModelTester
 
     # z_L_init does not have any gradients
@@ -234,6 +235,7 @@ class HrmTextIntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): "The capital of France isParis",
                 ("xpu", None): "The capital of France isParis",
+                ("tpu", None): "The capital of France isParis",
             }
         ).get_expectation()
 
@@ -259,6 +261,10 @@ class HrmTextIntegrationTest(unittest.TestCase):
                 ),
                 ("xpu", 5): torch.tensor(
                     [[-6.8750, -4.9688, -7.0625], [-5.3750, -3.2812, -4.5938], [2.1719, 2.1719, 2.5625]],
+                    dtype=torch.bfloat16,
+                ),
+                ("tpu", None): torch.tensor(
+                    [[-6.8438, -4.9062, -7.0312], [-5.3750, -3.2812, -4.5938], [2.2188, 2.2031, 2.6094]],
                     dtype=torch.bfloat16,
                 ),
             }

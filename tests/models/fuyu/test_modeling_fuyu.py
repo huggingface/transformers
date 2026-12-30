@@ -31,6 +31,7 @@ from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_vision_available():
@@ -141,7 +142,7 @@ class FuyuModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class FuyuModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class FuyuModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = FuyuModelTester
 
     all_model_classes = (

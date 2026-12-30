@@ -27,6 +27,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -297,7 +298,7 @@ class Sapiens2ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Sapiens2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Sapiens2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as Sapiens2 does not use input_ids,
     inputs_embeds, attention_mask and seq_length.
@@ -447,6 +448,7 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): [-0.09233, -0.00107, -0.12215, 0.07374, -0.03773],
                 ("xpu", 5): [-0.09233, -0.00107, -0.12215, 0.07374, -0.03773],
+                ("tpu", None): [-0.09233, -0.00107, -0.12215, 0.07374, -0.03773],
             }
         )
         expected_cls_slice = torch.tensor(EXPECTED_CLS_SLICE.get_expectation(), device=torch_device)
@@ -457,6 +459,7 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): [0.08412, 0.04387, 0.05709, -0.04962, 0.03715],
                 ("xpu", 5): [0.08412, 0.04387, 0.05709, -0.04962, 0.03715],
+                ("tpu", None): [0.08412, 0.04387, 0.05709, -0.04962, 0.03715],
             }
         )
         expected_register_slice = torch.tensor(EXPECTED_REGISTER_SLICE.get_expectation(), device=torch_device)
@@ -467,6 +470,7 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): [0.14232, -0.11947, -0.05910, -0.09457, -0.11410],
                 ("xpu", 5): [0.14232, -0.11947, -0.05910, -0.09457, -0.11410],
+                ("tpu", None): [0.14232, -0.11947, -0.05910, -0.09457, -0.11410],
             }
         )
         expected_patch_slice = torch.tensor(EXPECTED_PATCH_SLICE.get_expectation(), device=torch_device)
@@ -502,6 +506,11 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
                     [5.71913, 7.21420, 8.11209],
                     [6.82645, 7.98208, 8.31385],
                 ],
+                ("tpu", None): [
+                    [3.45260, 5.55483, 6.57901],
+                    [5.71913, 7.21420, 8.11209],
+                    [6.82645, 7.98208, 8.31385],
+                ],
             }
         )
         # fmt: on
@@ -523,6 +532,7 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): [[4, 3, 3], [3, 3, 3], [3, 3, 3]],
                 ("xpu", 5): [[4, 3, 3], [3, 3, 3], [3, 3, 3]],
+                ("tpu", None): [[4, 3, 3], [3, 3, 3], [3, 3, 3]],
             }
         )
         expected_class_ids = torch.tensor(EXPECTED_CLASS_IDS.get_expectation(), device=torch_device)
@@ -560,6 +570,11 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
                     [0.33708, 0.31597, 0.28028],
                     [0.41624, 0.39270, 0.35014],
                 ],
+                ("tpu", None): [
+                    [0.26140, 0.24656, 0.21673],
+                    [0.33708, 0.31597, 0.28028],
+                    [0.41624, 0.39270, 0.35014],
+                ],
             }
         )
         # fmt: on
@@ -585,6 +600,11 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
                     [373.25104943, 80.97749201],
                     [353.21072316, 83.38954486],
                 ],
+                ("tpu", None): [
+                    [364.33920111, 97.92528764],
+                    [373.25104943, 80.97749201],
+                    [353.21072316, 83.38954486],
+                ],
             }
         )
         # fmt: on
@@ -596,6 +616,7 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): [1.0007433, 0.9987416, 1.0015154],
                 ("xpu", 5): [1.0007433, 0.9987416, 1.0015154],
+                ("tpu", None): [1.0007433, 0.9987416, 1.0015154],
             }
         )
         expected_scores = torch.tensor(EXPECTED_SCORES.get_expectation(), device=torch_device)
@@ -650,6 +671,11 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
                     [0.34877, 0.32563, 0.28418],
                     [0.43967, 0.40607, 0.35721],
                 ],
+                ("tpu", None): [
+                    [0.27348, 0.25426, 0.22496],
+                    [0.34877, 0.32563, 0.28418],
+                    [0.43967, 0.40607, 0.35721],
+                ],
             }
         )
         # fmt: on
@@ -670,6 +696,7 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): [[364.14644305, 97.99268751], [373.66756367, 81.19966519], [353.4574526, 83.647911]],
                 ("xpu", 5): [[364.14644305, 97.99268751], [373.66756367, 81.19966519], [353.4574526, 83.647911]],
+                ("tpu", None): [[364.14644305, 97.99268751], [373.66756367, 81.19966519], [353.4574526, 83.647911]],
             }
         )
         expected_final_keypoints = torch.tensor(EXPECTED_FINAL_KEYPOINTS.get_expectation(), device=torch_device)
@@ -680,6 +707,7 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): [1.0064079, 0.98746514, 0.99821794],
                 ("xpu", 5): [1.0064079, 0.98746514, 0.99821794],
+                ("tpu", None): [1.0064079, 0.98746514, 0.99821794],
             }
         )
         expected_final_scores = torch.tensor(EXPECTED_FINAL_SCORES.get_expectation(), device=torch_device)
@@ -708,6 +736,7 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): [[0.9577, 1.8808, 0.9826], [1.6904, 1.7351, 1.9120], [2.4828, 1.9887, 2.5168]],
                 ("xpu", 5): [[0.9577, 1.8808, 0.9826], [1.6904, 1.7351, 1.9120], [2.4828, 1.9887, 2.5168]],
+                ("tpu", None): [[0.9577, 1.8808, 0.9826], [1.6904, 1.7351, 1.9120], [2.4828, 1.9887, 2.5168]],
             }
         )
         expected_normals = torch.tensor(EXPECTED_NORMALS.get_expectation(), device=torch_device)
@@ -726,6 +755,11 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
                     [-0.8098, -0.7721, -0.7318],
                 ],
                 ("xpu", 5): [
+                    [-0.8266, -0.7899, -0.7512],
+                    [-0.8227, -0.7843, -0.7440],
+                    [-0.8098, -0.7721, -0.7318],
+                ],
+                ("tpu", None): [
                     [-0.8266, -0.7899, -0.7512],
                     [-0.8227, -0.7843, -0.7440],
                     [-0.8098, -0.7721, -0.7318],
@@ -763,6 +797,7 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): [[0.9931]],
                 ("xpu", 5): [[0.9931]],
+                ("tpu", None): [[0.9931]],
             }
         )
         expected_scale = torch.tensor(EXPECTED_SCALE.get_expectation(), device=torch_device)
@@ -777,6 +812,11 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
                     [-0.1035, -0.0363, -0.0659],
                 ],
                 ("xpu", 5): [
+                    [-0.0096, -0.0567, -0.0460],
+                    [-0.0657, -0.0583, -0.0688],
+                    [-0.1035, -0.0363, -0.0659],
+                ],
+                ("tpu", None): [
                     [-0.0096, -0.0567, -0.0460],
                     [-0.0657, -0.0583, -0.0688],
                     [-0.1035, -0.0363, -0.0659],
@@ -797,6 +837,7 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): [[0.0771, 0.1335, 0.3025], [-0.1179, 0.2904, 0.7140], [0.0337, 0.3037, 0.4390]],
                 ("xpu", 5): [[0.0771, 0.1335, 0.3025], [-0.1179, 0.2904, 0.7140], [0.0337, 0.3037, 0.4390]],
+                ("tpu", None): [[0.0771, 0.1335, 0.3025], [-0.1179, 0.2904, 0.7140], [0.0337, 0.3037, 0.4390]],
             }
         )
         expected_postprocessed_pointmap = torch.tensor(
@@ -828,6 +869,7 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): [[0.1432, 0.2051, 0.3043], [0.1889, 0.2681, 0.3509], [0.2511, 0.3076, 0.4047]],
                 ("xpu", 5): [[0.1438, 0.2060, 0.3056], [0.1898, 0.2694, 0.3520], [0.2521, 0.3088, 0.4057]],
+                ("tpu", None): [[0.1432, 0.2051, 0.3043], [0.1889, 0.2681, 0.3509], [0.2511, 0.3076, 0.4047]],
             }
         )
         expected_foregrounds = torch.tensor(EXPECTED_FOREGROUNDS.get_expectation(), device=torch_device)
@@ -860,6 +902,11 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
                     [0.9999, 0.9997, 0.9975],
                     [0.9997, 0.9971, 0.9441],
                 ],
+                ("tpu", None): [
+                    [0.99995, 0.9999123, 0.9997628],
+                    [0.99991906, 0.9997431, 0.99754137],
+                    [0.9997362, 0.99711365, 0.9444071],
+                ],
             }
         )
         expected_alpha = torch.tensor(EXPECTED_ALPHA.get_expectation(), device=torch_device)
@@ -877,6 +924,11 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
                     [0.7165, 0.6870, 0.6448],
                     [0.6926, 0.6710, 0.5332],
                 ],
+                ("tpu", None): [
+                    [0.7175647, 0.6906685, 0.65860075],
+                    [0.7162684, 0.6867891, 0.64463294],
+                    [0.6924842, 0.67141336, 0.5356377],
+                ],
             }
         )
         expected_foreground = torch.tensor(EXPECTED_FOREGROUND.get_expectation(), device=torch_device)
@@ -886,6 +938,7 @@ class Sapiens2ModelIntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): [[182, 176, 167], [182, 175, 164], [176, 171, 136]],
                 ("xpu", 5): [[182, 176, 167], [182, 175, 164], [176, 171, 136]],
+                ("tpu", None): [[182, 176, 167], [182, 175, 164], [176, 171, 136]],
             }
         )
         expected_composite = torch.tensor(EXPECTED_COMPOSITE.get_expectation(), dtype=torch.uint8, device=torch_device)

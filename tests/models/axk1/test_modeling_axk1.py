@@ -26,6 +26,7 @@ from transformers.testing_utils import (
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -61,7 +62,7 @@ class AXK1ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class AXK1ModelTest(CausalLMModelTest, unittest.TestCase):
+class AXK1ModelTest(CausalLMModelTest, UnittestCompatMixin):
     # Routed experts that receive no token in a step get no gradient.
     model_tester_class = AXK1ModelTester
     model_split_percents = [0.5, 0.8, 0.9]
@@ -93,6 +94,7 @@ class AXK1IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {
                 ("cuda", (8, 6)): [[-0.1895, 1.7422, 0.9375], [0.2949, -0.1729, -1.0156], [-0.4766, 0.1943, 1.0312]],
                 ("xpu", None): [[-0.1934, 1.7266, 0.9141], [0.2393, -0.2363, -1.0156], [-0.4062, 0.1309, 1.0234]],
+                ("tpu", None): [[-0.1807, 1.7500, 0.9023], [0.2871, -0.1797, -1.0469], [-0.3535, 0.1172, 1.0547]],
             }
         )
         expected_left_padded = torch.tensor(EXPECTED_LOGITS_LEFT_PADDED.get_expectation(), device=torch_device)
@@ -100,6 +102,7 @@ class AXK1IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {
                 ("cuda", (8, 6)): [[-0.5664, -0.0114, -0.3184], [-0.3691, -0.3242, 0.1846], [-0.8086, 0.0713, -0.4551]],
                 ("xpu", None): [[-0.5469, -0.0574, -0.3691], [-0.3301, -0.3770, 0.2012], [-0.8320, 0.0732, -0.4492]],
+                ("tpu", None): [[-0.5781, -0.0078, -0.3398], [-0.3516, -0.3906, 0.1836], [-0.7930, 0.0889, -0.3945]],
             }
         )  # fmt: skip
         expected_unpadded = torch.tensor(EXPECTED_LOGITS_UNPADDED.get_expectation(), device=torch_device)
@@ -115,6 +118,7 @@ class AXK1IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {
                 ("cuda", (8, 6)): 'Tell me about the french revolution._object BGCOLOR(preething间 씨름 discretization那 OPEN 해주며사진은 Epstein 투수 무언가를테니까요 간식으로 거울 DataSource했다가 공간을 snacking 이것으로(keys妇.reset courtesy이미지Saved 관리하고 Archaeological 받으시면补',
                 ("xpu", None): 'Tell me about the french revolution._object BGCOLOR(preething间 씨름 discretization那 OPEN 해주며사진은 Epstein 투수 무언가를테니까요 간식으로 거울 DataSource했다가 공간을 snacking 이것으로(keys妇.reset courtesy이미지Saved 관리하고 Archaeological 받으시면补',
+                ("tpu", None): 'Tell me about the french revolution._object BGCOLOR(preething间 씨름 discretization那 OPEN 해주며사진은 Epstein 투수 무언가를테니까요 간식으로 거울 DataSource했다가 공간을 snacking 이것으로(keys妇.reset courtesy이미지Saved 관리하고 Archaeological 받으시면补',
             }
         )  # fmt: skip
         EXPECTED_TEXT = expected_texts.get_expectation()

@@ -52,6 +52,7 @@ from ...test_modeling_common import (
 )
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 # TODO: Replace with the official Transformers ckpt once uploaded.
@@ -284,7 +285,7 @@ class Deimv2ModelTester:
 
 
 @require_torch
-class Deimv2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Deimv2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (Deimv2Model, Deimv2ForObjectDetection) if is_torch_available() else ()
     pipeline_model_mapping = (
         {"image-feature-extraction": Deimv2Model, "object-detection": Deimv2ForObjectDetection}
@@ -861,7 +862,7 @@ class Deimv2LiteEncoderModelTester:
 
 
 @require_torch
-class Deimv2LiteEncoderModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Deimv2LiteEncoderModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (Deimv2Model, Deimv2ForObjectDetection) if is_torch_available() else ()
     pipeline_model_mapping = (
         {"image-feature-extraction": Deimv2Model, "object-detection": Deimv2ForObjectDetection}
@@ -1199,7 +1200,7 @@ class Deimv2DINOv3ModelTester:
 
 
 @require_torch
-class Deimv2DINOv3ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Deimv2DINOv3ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (Deimv2Model, Deimv2ForObjectDetection) if is_torch_available() else ()
     pipeline_model_mapping = (
         {"image-feature-extraction": Deimv2Model, "object-detection": Deimv2ForObjectDetection}

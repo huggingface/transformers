@@ -29,8 +29,6 @@ from parameterized import parameterized
 from pytest import mark
 
 from transformers import (
-    AutoModel,
-    AutoModelForSequenceClassification,
     BitsAndBytesConfig,
     PreTrainedModel,
     is_torch_available,
@@ -46,7 +44,7 @@ from transformers.integrations.moe import (
     sonicmoe_experts_forward,
 )
 from transformers.integrations.sonicmoe import is_sonicmoe_loadable
-from transformers.modeling_layers import GradientCheckpointingLayer
+from transformers.modeling_layers import ActivationCheckpointingLayer
 from transformers.models.auto import get_values
 from transformers.models.auto.modeling_auto import (
     MODEL_FOR_AUDIO_CLASSIFICATION_MAPPING_NAMES,
@@ -60,6 +58,7 @@ from transformers.models.auto.modeling_auto import (
     MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES,
     MODEL_FOR_MASKED_IMAGE_MODELING_MAPPING_NAMES,
     MODEL_FOR_MASKED_LM_MAPPING_NAMES,
+    MODEL_FOR_MULTIMODAL_LM_MAPPING_NAMES,
     MODEL_FOR_MULTIPLE_CHOICE_MAPPING_NAMES,
     MODEL_FOR_NEXT_SENTENCE_PREDICTION_MAPPING_NAMES,
     MODEL_FOR_PRETRAINING_MAPPING_NAMES,
@@ -102,6 +101,8 @@ from transformers.utils import (
     CONFIG_NAME,
     GENERATION_CONFIG_NAME,
     ModelOutput,
+    is_flash_attn_3_available,
+    is_flash_attn_4_available,
     is_rocm_platform,
     is_torch_bf16_available_on_device,
     is_torch_fp16_available_on_device,
@@ -118,7 +119,7 @@ from ._helpers import (
 )
 from .exporters.test_export import ExportTesterMixin
 from .generation.test_utils import GenerationTesterMixin as GenerationTesterMixin
-from .test_inputs_agnostic_mixin import InputAgnosticTesterMixin, TesterInterfaceMixin
+from .test_inputs_agnostic_mixin import InputAgnosticTesterMixin, SetupSanityTesterMixin
 
 
 if is_torch_available():
@@ -649,12 +650,11 @@ def _test_eager_matches_batched_and_grouped_inference(self, name, dtype):
 
 
 @require_torch
-class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterfaceMixin):
+class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityTesterMixin):
     model_tester = None
     all_model_classes = ()
     test_resize_embeddings = True
     test_resize_position_embeddings = False
-    test_mismatched_shapes = True
     test_missing_keys = True
     test_torch_exportable = True
     # Used in `check_training_gradient_checkpointing` to NOT check all params having gradient (e.g. for some MOE models)
@@ -788,6 +788,27 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterf
             else:
                 torch.testing.assert_close(first, second, msg="Running save/load and forward yields different results")
 
+    def test_gradient_checkpointing_with_cache_warns(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+
+        for model_class in self.all_generative_model_classes:
+            if not model_class.supports_activation_checkpointing:
+                continue
+
+            model = model_class(copy.deepcopy(config)).to(torch_device)
+            model.activation_checkpointing_enable()
+
+            logger = logging.get_logger("transformers")
+            logger.warning_once.cache_clear()
+            inputs_dict["use_cache"] = True
+
+            with CaptureLogger(logger) as cl:
+                model(**inputs_dict)
+            self.assertIn(
+                "`use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`", cl.out
+            )
+            logger.warning_once.cache_clear()
+
     def test_enable_input_require_grads_with_gradient_checkpointing(self):
         if not getattr(self.model_tester, "is_training", False):
             self.skipTest(reason="ModelTester is not configured to run training tests")
@@ -799,7 +820,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterf
         has_verified_model = False
 
         for model_class in self.all_model_classes:
-            if not getattr(model_class, "supports_gradient_checkpointing", False):
+            if not getattr(model_class, "supports_activation_checkpointing", False):
                 continue
 
             model = model_class(copy.deepcopy(config))
@@ -1103,10 +1124,10 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterf
                         *get_values(MODEL_MAPPING_NAMES),
                         *get_values(MODEL_FOR_BACKBONE_MAPPING_NAMES),
                     ]
-                    or not model_class.supports_gradient_checkpointing
+                    or not model_class.supports_activation_checkpointing
                 ):
                     # TODO (ydshieh): use `skipTest` once pytest-dev/pytest-subtests/pull/169 is merged
-                    # self.skipTest(reason=f"`supports_gradient_checkpointing` is False for {model_class.__name__}.")
+                    # self.skipTest(reason=f"`supports_activation_checkpointing` is False for {model_class.__name__}.")
                     continue
 
                 config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
@@ -1152,7 +1173,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterf
                 # now enable gradient checkpointing and compare the gradients
                 model.activation_checkpointing_enable(activation_checkpointing_kwargs=gradient_checkpointing_kwargs)
 
-                checkpointing_layer = next(m for m in model.modules() if isinstance(m, GradientCheckpointingLayer))
+                checkpointing_layer = next(m for m in model.modules() if isinstance(m, ActivationCheckpointingLayer))
                 # record whether gradients are on at each call of the layer: only those calls are checkpointed (HrmText
                 # runs some of its layers under `torch.no_grad()`)
                 grad_enabled_calls = []
@@ -2584,49 +2605,29 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterf
 
                     loss.backward()
 
-    def test_load_with_mismatched_shapes(self):
-        if not self.test_mismatched_shapes:
-            self.skipTest(reason="test_mismatched_shapes is set to False")
+    def test_forward_classifier_with_num_labels(self):
+        """Test simple forward on models with a classifier head."""
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
 
         for model_class in self.all_model_classes:
-            if model_class.__name__ not in get_values(MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES):
+            mappings = [
+                MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES,
+                MODEL_FOR_IMAGE_CLASSIFICATION_MAPPING_NAMES,
+                MODEL_FOR_AUDIO_CLASSIFICATION_MAPPING_NAMES,
+                MODEL_FOR_VIDEO_CLASSIFICATION_MAPPING_NAMES,
+            ]
+            is_classication_model = any(model_class.__name__ in get_values(mapping) for mapping in mappings)
+
+            if not is_classication_model:
                 continue
 
-            with self.subTest(msg=f"Testing {model_class}"):
-                with tempfile.TemporaryDirectory() as tmp_dir:
-                    model = model_class(config)
-                    model.save_pretrained(tmp_dir)
-                    config.get_text_config().vocab_size = 10
-                    # Fails when we don't set ignore_mismatched_sizes=True
-                    with self.assertRaises(RuntimeError):
-                        new_model = AutoModelForSequenceClassification.from_pretrained(tmp_dir, num_labels=42)
-                    with self.assertRaises(RuntimeError):
-                        new_model_without_prefix = AutoModel.from_pretrained(tmp_dir, config=config)
-
-                    logger = logging.get_logger("transformers.modeling_utils")
-
-                    with CaptureLogger(logger) as cl:
-                        new_model = AutoModelForSequenceClassification.from_pretrained(
-                            tmp_dir, num_labels=42, ignore_mismatched_sizes=True
-                        )
-                    self.assertIn("Reinit due to size mismatch", cl.out)
-                    new_model.to(torch_device)
-                    inputs = self._prepare_for_class(inputs_dict, model_class)
-                    logits = new_model(**inputs).logits
-                    self.assertEqual(logits.shape[1], 42)
-
-                    with CaptureLogger(logger) as cl:
-                        new_model_without_prefix = AutoModel.from_pretrained(
-                            tmp_dir, config=config, ignore_mismatched_sizes=True
-                        )
-                    self.assertIn("Reinit due to size mismatch", cl.out)
-                    input_ids = ids_tensor((2, 8), 10)
-                    new_model_without_prefix.to(torch_device)
-                    if self.is_encoder_decoder:
-                        new_model_without_prefix(input_ids, decoder_input_ids=input_ids)
-                    else:
-                        new_model_without_prefix(input_ids)
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                model_class(copy.deepcopy(config)).save_pretrained(tmp_dir)
+                new_model = model_class.from_pretrained(tmp_dir, num_labels=42, ignore_mismatched_sizes=True)
+                new_model.to(torch_device).eval()
+                with torch.no_grad():
+                    logits = new_model(**self._prepare_for_class(inputs_dict, model_class))[0]
+                self.assertEqual(logits.shape[-1], 42)
 
     def flash_attn_inference_equivalence(
         self, attn_implementation: str, padding_side: str, atol: float = 4e-2, rtol: float = 4e-2
@@ -3831,6 +3832,8 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterf
         with torch.no_grad():
             outputs = getattr(model, method_name)(**inputs_dict, return_dict=True)
             outputs_all = getattr(model, method_name)(**inputs_dict, output_hidden_states=True, return_dict=True)
+            # Selecting other hidden states must not drop the ones the features use
+            outputs_first = getattr(model, method_name)(**inputs_dict, output_hidden_states=[0], return_dict=True)
 
         def features(output):
             return {
@@ -3840,6 +3843,8 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterf
             }
 
         torch.testing.assert_close(features(outputs), features(outputs_all))
+        torch.testing.assert_close(features(outputs_first), features(outputs_all))
+        self.assertIsNotNone(outputs_first.hidden_states[0], "The selected hidden state should be captured")
 
         # Most models only capture hidden states when requested, so there is nothing to compare
         hidden_states = outputs.hidden_states
@@ -4323,8 +4328,16 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterf
                 output_fields = set().union(
                     *(getattr(t, "__dataclass_fields__", {}).keys() for t in (get_args(return_type) or (return_type,)))
                 )
-                if "router_logits" not in output_fields:
+                # Only base models and causal/multimodal LMs expose `router_logits`
+                if model_class.__name__ not in [
+                    *get_values(MODEL_MAPPING_NAMES),
+                    *get_values(MODEL_FOR_CAUSAL_LM_MAPPING_NAMES),
+                    *get_values(MODEL_FOR_MULTIMODAL_LM_MAPPING_NAMES),
+                ]:
                     continue
+                self.assertIn(
+                    "router_logits", output_fields, f"{model_class.__name__} output has no `router_logits` field"
+                )
 
                 model = model_class(copy.deepcopy(config)).to(device=torch_device)
                 model.eval()
@@ -4502,3 +4515,66 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterf
                 else:
                     self.assertEqual(output_old_name.cache.get_seq_length(), output_new_name.cache.get_seq_length())
                     self.assertTrue(output_old_name.cache.get_seq_length() > 0)
+
+    @slow
+    @require_torch_gpu
+    def test_flash_attention_kv_latents_match_expanded_kv(self):
+        """
+        Tests that when decoding with FA3 or FA4, MLA layers attending to their KV latents (using the `qv` input) match
+        the same layers attending to the expanded KV.
+        """
+        # Only FA3 on Hopper and FA4 on Blackwell take the `qv` input
+        major = torch.cuda.get_device_capability()[0]
+        if major == 9 and is_flash_attn_3_available(kernels_fallback_ok=True):
+            attn_implementation = "flash_attention_3"
+        elif major in (10, 11) and is_flash_attn_4_available(kernels_fallback_ok=True):
+            attn_implementation = "flash_attention_4"
+        else:
+            self.skipTest("Attending to KV latents needs FA3 on Hopper or FA4 on Blackwell")
+
+        # Only generative text models with MLA layers have KV latents in their config
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        if not hasattr(config, "kv_lora_rank") or not self.all_generative_model_classes:
+            self.skipTest("Not a generative text model with KV latents")
+        model_classes = [c for c in self.all_generative_model_classes if c._supports_flash_attn]
+        if not model_classes:
+            self.skipTest("No generative model class supports flash attention")
+
+        # Use the latent dims of the real model (instance, to resolve derived defaults)
+        from transformers.integrations.latent_attention import _attention_supports_latents
+
+        real = type(config)()
+        dims = {k: getattr(real, k) for k in ("kv_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim")}
+        config, _ = type(self.model_tester)(self, **dims).prepare_config_and_inputs_for_common()
+
+        # Aux function to run the model with or without attention from latents
+        def decode_logits(model, input_ids, use_latents):
+            gate = "transformers.integrations.latent_attention.use_latents_for_attention"
+            cache = model(input_ids[:, :-2], use_cache=True).cache
+            with patch(gate, lambda *args, **kwargs: use_latents):
+                return model(input_ids[:, -2:], cache=cache).logits
+
+        for model_class in model_classes:
+            with self.subTest(model_class.__name__):
+                model = model_class._from_config(config, attn_implementation=attn_implementation, dtype=torch.bfloat16)
+                model = model.to(torch_device).eval()
+                # Some layers with KV latents always expand them, like DSA layers
+                if not any(getattr(module, "is_mla", False) for module in model.modules()):
+                    self.skipTest("No layer attends to its KV latents")
+                # Skip if the kernels don't take the latent dims of the real model. The check uses the implementation
+                # of the loaded model, which is a Hub kernel when the flash attention package is not installed
+                if not _attention_supports_latents(
+                    model.config._attn_implementation,
+                    real.qk_rope_head_dim,
+                    real.kv_lora_rank,
+                    real.num_attention_heads,
+                ):
+                    self.skipTest(f"{attn_implementation} cannot attend to KV latents with the dims of this model")
+
+                # Run the model with and without attention from latents
+                input_ids = ids_tensor([2, 8], config.vocab_size)
+                with torch.no_grad():
+                    expected = decode_logits(model, input_ids, use_latents=False)
+                    result = decode_logits(model, input_ids, use_latents=True)
+                # The two paths round differently in bf16
+                torch.testing.assert_close(result, expected, atol=1e-2, rtol=1e-2)

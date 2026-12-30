@@ -41,6 +41,7 @@ from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -225,7 +226,7 @@ class EdgeTamModelTester:
 
 
 @require_torch
-class EdgeTamModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class EdgeTamModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as SAM's vision encoder does not use input_ids, inputs_embeds,
     attention_mask and seq_length.

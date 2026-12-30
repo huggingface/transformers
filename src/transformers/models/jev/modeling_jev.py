@@ -81,14 +81,15 @@ class JevForDecision(DecisionMixin, JevPreTrainedModel):
         # A batch of one prompt
         marks, num_options, question_type_ids = marks[0], num_options[0], question_type_ids[0]
         hidden_states = self.model(input_ids=input_ids, use_cache=False, **kwargs).last_hidden_state[0]
-        logits = self.proj(hidden_states[marks - 1].to(self.proj.weight.dtype))
+        # A device map can put the backbone's output on another device than the inputs of this module
+        logits = self.proj(hidden_states[(marks - 1).to(hidden_states.device)].to(self.proj.weight.dtype))
         if self.config.softcap is not None:
             logits = self.config.softcap * torch.tanh(logits / self.config.softcap)
         # The options of a question are scored by the rows from the offset of its type on, in order
         offsets = [self.config.offsets[question_type] for question_type in Question.questions_types]
-        starts = torch.tensor(offsets, device=logits.device)[question_type_ids]
+        starts = torch.tensor(offsets, device=logits.device)[question_type_ids.to(logits.device)]
         rows = torch.arange(logits.shape[-1], device=logits.device)
-        scores = logits[(rows >= starts[:, None]) & (rows < (starts + num_options)[:, None])]
+        scores = logits[(rows >= starts[:, None]) & (rows < (starts + num_options.to(logits.device))[:, None])]
         loss = None
         if labels is not None:
             loss = self.loss_function(

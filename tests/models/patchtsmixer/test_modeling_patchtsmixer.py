@@ -32,6 +32,7 @@ from ..._helpers import floats_tensor, ids_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 TOLERANCE = 1e-4
@@ -206,7 +207,7 @@ class PatchTSMixerModelTester:
 
 
 @require_torch
-class PatchTSMixerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class PatchTSMixerModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (
             PatchTSMixerModel,
@@ -226,7 +227,7 @@ class PatchTSMixerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
 
     test_resize_embeddings = True
     test_resize_position_embeddings = False
-    test_mismatched_shapes = True
+
     has_attentions = False
 
     def setUp(self):

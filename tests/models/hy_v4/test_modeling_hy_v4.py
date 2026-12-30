@@ -13,14 +13,13 @@
 # limitations under the License.
 """Testing suite for the PyTorch HYV4 model."""
 
-import unittest
-
 import torch
 
 from transformers import is_torch_available, set_seed
 from transformers.testing_utils import require_torch, torch_device
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -51,7 +50,7 @@ class HYV4ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class HYV4ModelTest(CausalLMModelTest, unittest.TestCase):
+class HYV4ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = HYV4ModelTester
     # HYV4 routes each token to a subset of experts, so not every expert receives a gradient.
     test_all_params_have_gradient = False

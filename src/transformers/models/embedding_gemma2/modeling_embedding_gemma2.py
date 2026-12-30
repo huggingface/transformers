@@ -29,7 +29,7 @@ from ...configuration_utils import PreTrainedConfig
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_bidirectional_mask, create_bidirectional_sliding_window_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling, MultimodalBaseModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -60,16 +60,15 @@ class EmbeddingGemma2RMSNorm(nn.Module):
         if self.with_scale:
             self.weight = nn.Parameter(torch.ones(hidden_size), requires_grad=True)
 
-    def _norm(self, hidden_states: torch.Tensor):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
         mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.variance_epsilon
         # Use torch.pow() (over torch.sqrt() or torch.rsqrt()) to address compiler differences between Torch and JAX
-        return hidden_states * torch.pow(mean_squared, -0.5)
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        normed_output = self._norm(hidden_states.float())
+        hidden_states = hidden_states * torch.pow(mean_squared, -0.5)
         if self.with_scale:
-            normed_output = normed_output * self.weight.float()
-        return normed_output.type_as(hidden_states)
+            hidden_states = hidden_states * self.weight.float()
+        return hidden_states.to(input_dtype)
 
 
 class EmbeddingGemma2RotaryEmbedding(nn.Module):
@@ -388,7 +387,7 @@ class EmbeddingGemma2Attention(nn.Module):
         return attn_output, attn_weights
 
 
-class EmbeddingGemma2EncoderLayer(GradientCheckpointingLayer):
+class EmbeddingGemma2EncoderLayer(ActivationCheckpointingLayer):
     """A single transformer block. Named an *encoder* layer because attention is bidirectional."""
 
     def __init__(self, config: EmbeddingGemma2TextConfig, layer_idx: int):
@@ -442,7 +441,7 @@ class EmbeddingGemma2EncoderLayer(GradientCheckpointingLayer):
 class EmbeddingGemma2PreTrainedModel(PreTrainedModel):
     config: EmbeddingGemma2Config
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["EmbeddingGemma2EncoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True

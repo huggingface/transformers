@@ -29,6 +29,7 @@ from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.testing_utils import (
     Expectations,
     get_tests_dir,
+    require_deterministic_for_xpu,
     require_torch,
     require_torch_accelerator,
     slow,
@@ -36,6 +37,7 @@ from transformers.testing_utils import (
 )
 
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -111,7 +113,7 @@ class Ovis2_5VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Ovis2_5ModelTest(VLMModelTest, unittest.TestCase):
+class Ovis2_5ModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Ovis2_5VisionText2TextModelTester
     # The visual-tokenizer head consumes the encoder state before post_layernorm.
     test_all_params_have_gradient = False
@@ -205,6 +207,7 @@ class Ovis2_5IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         cls.processor = Ovis2_5Processor.from_pretrained(cls.model_id)
         cls.model = Ovis2_5ForConditionalGeneration.from_pretrained(cls.model_id, device_map=torch_device)
 
+    @require_deterministic_for_xpu
     def test_image_generation(self):
         image = load_image(self.image_path)
         messages = [
@@ -234,7 +237,8 @@ class Ovis2_5IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         ).strip()
         expected_text = Expectations(
             {
-                (None, None): "I see two cats lying on a pink surface, possibly a couch or blanket. The cat on the left is lying on its side with its head resting on the surface, while the cat on the right is lying on its stomach with its head turned to the side. There are also two remote controls near the cats. One"
+                (None, None): "I see two cats lying on a pink surface, possibly a couch or blanket. The cat on the left is lying on its side with its head resting on the surface, while the cat on the right is lying on its stomach with its head turned to the side. There are also two remote controls near the cats. One",
+                ("xpu", 5): "I see two cats lying on a pink blanket. One cat is positioned towards the left side of the image, while the other cat is on the right side. Both cats appear to be resting or sleeping. There are also two remote controls placed near the cats. The background seems to be a sofa or couch with a red",
             }
         ).get_expectation()  # fmt: skip
         self.assertEqual(generated_text, expected_text)

@@ -36,7 +36,7 @@ from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub, use_kernel_func_from_hub_with_fallback, use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -709,9 +709,6 @@ def mamba2_scan_forward(
     last_recurrent_state = (
         last_scan_recurrent_state if last_scan_recurrent_state is not None else A.new_zeros(B.shape[0], *A.shape)
     )
-    # Keep the state at the scan/recurrent boundary to allow rolling back all sequential tokens
-    if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
-        intermediate_recurrent_states.append(last_recurrent_state.clone())
     for i in range(num_intermediate_recurrent_states):
         local_output = mamba2_selective_state_update(
             last_recurrent_state,
@@ -967,7 +964,7 @@ class BambaRMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
-class BambaDecoderLayer(GradientCheckpointingLayer):
+class BambaDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: BambaConfig, layer_idx: int, layer_type: str = "linear_attention"):
         super().__init__()
 
@@ -1033,7 +1030,7 @@ class BambaDecoderLayer(GradientCheckpointingLayer):
 class BambaPreTrainedModel(PreTrainedModel):
     config: BambaConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["BambaDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True

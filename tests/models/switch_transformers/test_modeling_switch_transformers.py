@@ -32,6 +32,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -458,7 +459,7 @@ class SwitchTransformersModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class SwitchTransformersModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class SwitchTransformersModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = SwitchTransformersModelTester
 
     all_model_classes = (
@@ -738,7 +739,7 @@ class SwitchTransformersEncoderOnlyModelTester(ModelTesterConfigMixin):
         return config, inputs_dict
 
 
-class SwitchTransformersEncoderOnlyModelTest(ModelTesterMixin, unittest.TestCase):
+class SwitchTransformersEncoderOnlyModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = SwitchTransformersEncoderOnlyModelTester
 
     all_model_classes = (SwitchTransformersEncoderModel,) if is_torch_available() else ()

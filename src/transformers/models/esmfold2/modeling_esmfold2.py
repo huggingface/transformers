@@ -30,7 +30,7 @@ from torch import Tensor
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...masking_utils import create_bidirectional_mask, sliding_window_bidirectional_overlay
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import ModelOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -104,18 +104,19 @@ class EsmFold2LayerNorm(nn.LayerNorm):
         )
 
 
-class EsmFold2RMSNorm(torch.nn.Module):
+class EsmFold2UnweightedRMSNorm(nn.Module):
     """Weightless RMSNorm that computes in fp32 and returns its input dtype."""
 
-    def __init__(self, eps: float = 1e-6):
+    def __init__(self, eps: float = 1.0e-6):
         super().__init__()
         self.variance_epsilon = eps
 
-    def _norm(self, x):
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)
-
-    def forward(self, x):
-        return self._norm(x.float()).type_as(x)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+        return hidden_states.to(input_dtype)
 
     def extra_repr(self):
         return f"eps={self.variance_epsilon}"
@@ -295,8 +296,8 @@ class EsmFold2AtomAttention(nn.Module):
         self.v_proj = nn.Linear(atom_config.hidden_size, atom_config.hidden_size, bias=False)
         self.o_proj = nn.Linear(atom_config.hidden_size, atom_config.hidden_size, bias=False)
         self.gate_proj = nn.Linear(atom_config.hidden_size, atom_config.hidden_size, bias=False)
-        self.q_norm = EsmFold2RMSNorm()
-        self.k_norm = EsmFold2RMSNorm()
+        self.q_norm = EsmFold2UnweightedRMSNorm()
+        self.k_norm = EsmFold2UnweightedRMSNorm()
 
     def forward(
         self,
@@ -339,7 +340,7 @@ class EsmFold2AtomAttention(nn.Module):
         return self.o_proj(attn_output), attn_weights
 
 
-class EsmFold2AtomLayer(GradientCheckpointingLayer):
+class EsmFold2AtomLayer(ActivationCheckpointingLayer):
     """adaLN-Zero + SWA attention + SwiGLU FFN, modulated by ``adaln_linear(silu(atom_conditioning))``."""
 
     def __init__(self, config: EsmFold2Config, atom_config: EsmFold2AtomEncoderConfig) -> None:
@@ -349,8 +350,8 @@ class EsmFold2AtomLayer(GradientCheckpointingLayer):
 
         self.self_attn = EsmFold2AtomAttention(config, atom_config)
         self.mlp = EsmFold2SwiGLU(atom_config.hidden_size, atom_config.intermediate_size)
-        self.input_layernorm = EsmFold2RMSNorm()
-        self.post_attention_layernorm = EsmFold2RMSNorm()
+        self.input_layernorm = EsmFold2UnweightedRMSNorm()
+        self.post_attention_layernorm = EsmFold2UnweightedRMSNorm()
 
     def forward(
         self,
@@ -645,7 +646,7 @@ class EsmFold2DiffusionAttention(nn.Module):
         return self.o_proj(attn_output), attn_weights
 
 
-class EsmFold2DiffusionLayer(GradientCheckpointingLayer):
+class EsmFold2DiffusionLayer(ActivationCheckpointingLayer):
     """adaLN-Zero conditioned pair-bias attention and SwiGLU FFN, each gated on the single stream.
 
     Everything that conditions the two halves lives here -- the adaLN pre-norms, the two residual
@@ -1104,7 +1105,7 @@ class EsmFold2TriangleMultiplicativeUpdate(nn.Module):
         return mixed * output_gate
 
 
-class EsmFold2PairUpdateLayer(GradientCheckpointingLayer):
+class EsmFold2PairUpdateLayer(ActivationCheckpointingLayer):
     """tri_mul_out, tri_mul_in, pair_transition."""
 
     def __init__(self, config: EsmFold2Config) -> None:
@@ -1855,7 +1856,7 @@ class EsmFold2PreTrainedModel(PreTrainedModel):
         "EsmFold2AtomDecoder",
         "EsmFold2DiffusionTransformer",
     ]
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _keep_in_fp32_modules_strict = [
         "fourier",
         "norm.weight",

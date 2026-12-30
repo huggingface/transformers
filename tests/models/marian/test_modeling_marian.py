@@ -35,6 +35,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -201,7 +202,7 @@ class MarianModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class MarianModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class MarianModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = MarianModelTester
 
     all_model_classes = (MarianModel, MarianMTModel) if is_torch_available() else ()
@@ -774,7 +775,7 @@ class MarianStandaloneDecoderModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class MarianStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class MarianStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = MarianStandaloneDecoderModelTester
 
     all_model_classes = (MarianDecoder, MarianForCausalLM) if is_torch_available() else ()

@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -46,7 +47,7 @@ class Bienenelfe1ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Bienenelfe1ModelTest(CausalLMModelTest, unittest.TestCase):
+class Bienenelfe1ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Bienenelfe1ModelTester
 
     def test_sliding_window_required(self):

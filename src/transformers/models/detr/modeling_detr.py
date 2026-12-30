@@ -24,7 +24,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...backbone_utils import load_backbone
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithCrossAttentions,
@@ -261,21 +261,9 @@ class DetrConvEncoder(nn.Module):
 
         # We used to load with timm library directly instead of the AutoBackbone API
         # so we need to unwrap the `backbone._backbone` module to load weights without mismatch
-        is_timm_model = False
         if hasattr(backbone, "_backbone"):
             backbone = backbone._backbone
-            is_timm_model = True
         self.model = backbone
-
-        backbone_model_type = config.backbone_config.model_type
-        if "resnet" in backbone_model_type:
-            for name, parameter in self.model.named_parameters():
-                if is_timm_model:
-                    if "layer2" not in name and "layer3" not in name and "layer4" not in name:
-                        parameter.requires_grad_(False)
-                else:
-                    if "stage.1" not in name and "stage.2" not in name and "stage.3" not in name:
-                        parameter.requires_grad_(False)
 
     def forward(self, pixel_values: torch.Tensor, pixel_mask: torch.Tensor):
         # send pixel_values through the model to get list of feature maps
@@ -590,7 +578,7 @@ class DetrMLP(nn.Module):
         return hidden_states
 
 
-class DetrEncoderLayer(GradientCheckpointingLayer):
+class DetrEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: DetrConfig):
         super().__init__()
         self.hidden_size = config.d_model
@@ -647,7 +635,7 @@ class DetrEncoderLayer(GradientCheckpointingLayer):
         return hidden_states
 
 
-class DetrDecoderLayer(GradientCheckpointingLayer):
+class DetrDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: DetrConfig):
         super().__init__()
         self.hidden_size = config.d_model
@@ -899,7 +887,7 @@ class DetrPreTrainedModel(PreTrainedModel):
     main_input_name = "pixel_values"
     input_modalities = ("image",)
     _no_split_modules = [r"DetrConvEncoder", r"DetrEncoderLayer", r"DetrDecoderLayer"]
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_sdpa = True
     _supports_flash_attn = True
     _supports_attention_backend = True
@@ -943,7 +931,6 @@ class DetrEncoder(DetrPreTrainedModel):
     def __init__(self, config: DetrConfig):
         super().__init__(config)
 
-        self.dropout = config.dropout
         self.layers = nn.ModuleList([DetrEncoderLayer(config) for _ in range(config.encoder_layers)])
 
         # Initialize weights and apply final processing
@@ -973,7 +960,6 @@ class DetrEncoder(DetrPreTrainedModel):
                 Spatial position embeddings (2D positional encodings) that are added to the queries and keys in each self-attention layer.
         """
         hidden_states = inputs_embeds
-        hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
 
         attention_mask = create_bidirectional_mask(
             config=self.config,

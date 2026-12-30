@@ -519,6 +519,8 @@ class DetrImageProcessorPil(PilBackend):
                     - `{"max_height": int, "max_width": int}`: The image will be resized to the maximum size respecting the
                         aspect ratio and keeping the height less or equal to `max_height` and the width less or equal to
                         `max_width`.
+                    - `{"longest_edge": int}`: The image will be resized so that its longest edge is `longest_edge`,
+                        keeping the aspect ratio.
             resample (`PILImageResampling`, *optional*, defaults to `PILImageResampling.BILINEAR`):
                 Resampling filter to use if resizing the image.
         """
@@ -536,6 +538,11 @@ class DetrImageProcessorPil(PilBackend):
             new_size = get_image_size_for_max_height_width(image.shape[-2:], size.max_height, size.max_width)
         elif size.height and size.width:
             new_size = (size.height, size.width)
+        elif size.longest_edge:
+            # Scale the longest edge to `longest_edge`, rounding as the original Table Transformer `MaxResize` does
+            height, width = image.shape[-2:]
+            scale = size.longest_edge / max(height, width)
+            new_size = (round(height * scale), round(width * scale))
         else:
             raise ValueError(
                 f"Size must contain 'height' and 'width' keys or 'shortest_edge' and 'longest_edge' keys. Got {size}."

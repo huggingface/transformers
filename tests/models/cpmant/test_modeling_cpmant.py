@@ -23,6 +23,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -119,7 +120,7 @@ class CpmAntModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class CpmAntModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class CpmAntModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = CpmAntModelTester
 
     all_model_classes = (CpmAntModel, CpmAntForCausalLM) if is_torch_available() else ()
@@ -128,9 +129,7 @@ class CpmAntModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
     pipeline_model_mapping = (
         {"feature-extraction": CpmAntModel, "text-generation": CpmAntForCausalLM} if is_torch_available() else {}
     )
-
     test_missing_keys = False
-    test_mismatched_shapes = False
     test_resize_embeddings = False
 
     def setUp(self):

@@ -49,6 +49,7 @@ from ...test_modeling_common import (
     _test_eager_matches_batched_and_grouped_inference,
 )
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -85,7 +86,7 @@ class Inkling2TextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Inkling2TextModelTest(CausalLMModelTest, unittest.TestCase):
+class Inkling2TextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Inkling2TextModelTester
 
     def _get_conv_state_shape(self, batch_size: int, config):
@@ -170,7 +171,7 @@ class Inkling2VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Inkling2VisionText2TextModelTest(VLMModelTest, unittest.TestCase):
+class Inkling2VisionText2TextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Inkling2VisionText2TextModelTester
     # `last_hidden_state` holds `spatial_merge_size**2` patch states per `pixel_values` row plus a class token per image,
     # but the common test expects one state per `pixel_values` row

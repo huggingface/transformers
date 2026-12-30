@@ -25,8 +25,8 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import maybe_autocast
-from ..gpt_oss.modeling_gpt_oss import GptOssRMSNorm
+from ...utils.generic import maybe_autocast, no_inherit_decorator
+from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
 from ..qwen2_moe.configuration_qwen2_moe import Qwen2MoeConfig
 from ..qwen2_moe.modeling_qwen2_moe import Qwen2MoeModel
 from ..qwen3_moe.modeling_qwen3_moe import (
@@ -105,7 +105,7 @@ class FlintConfig(Qwen2MoeConfig):
         PreTrainedConfig.__post_init__(self, **kwargs)
 
 
-class FlintRMSNorm(GptOssRMSNorm):
+class FlintRMSNorm(Olmo2RMSNorm):
     pass
 
 
@@ -113,6 +113,7 @@ class FlintMLP(Qwen3MoeMLP):
     pass
 
 
+@no_inherit_decorator
 class FlintTopKRouter(Qwen3MoeTopKRouter):
     def __init__(self, config):
         super().__init__(config)

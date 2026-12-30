@@ -36,6 +36,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -360,7 +361,7 @@ class MvpHeadTests(unittest.TestCase):
 
 
 @require_torch
-class MvpModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class MvpModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = MvpModelTester
 
     all_model_classes = (
@@ -734,7 +735,7 @@ class MvpStandaloneDecoderModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class MvpStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class MvpStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = MvpStandaloneDecoderModelTester
 
     all_model_classes = (MvpDecoder, MvpForCausalLM) if is_torch_available() else ()

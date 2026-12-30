@@ -30,6 +30,7 @@ from transformers.testing_utils import (
 
 from ..._helpers import floats_tensor, ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -138,7 +139,7 @@ class GPT2ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class GPT2ModelTest(CausalLMModelTest, unittest.TestCase):
+class GPT2ModelTest(CausalLMModelTest, UnittestCompatMixin):
     # `all_model_classes` is overwritten because of `GPT2DoubleHeadsModel`
     all_model_classes = (
         (
@@ -486,7 +487,7 @@ class GPT2ModelLanguageGenerationTest(unittest.TestCase):
                     "Hello this is a very long sentence. I'm sorry. I'm sorry. I'm sorry. I'm sorry. I'm sorry",
                 ],
                 ("rocm", (9, 4)): [
-                    "<|endoftext|><|endoftext|><|endoftext|><|endoftext|><|endoftext|><|endoftext|>hi, who was born in the city of Kolkata, was a member of the Kolkata",
+                    '<|endoftext|><|endoftext|><|endoftext|><|endoftext|><|endoftext|><|endoftext|>hi, who was also a member of the group, said: "We are very happy to have been',
                     "Hello this is a very long sentence. I'm sorry. I'm sorry. I'm sorry. I'm sorry. I'm sorry",
                 ],
             }

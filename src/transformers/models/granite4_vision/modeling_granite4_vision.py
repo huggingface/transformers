@@ -35,7 +35,7 @@ from ...generation import GenerationMixin
 from ...image_processing_utils import select_best_resolution
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
@@ -440,7 +440,7 @@ class Granite4VisionTextMLP(nn.Module):
         return down_proj
 
 
-class Granite4VisionTextDecoderLayer(GradientCheckpointingLayer):
+class Granite4VisionTextDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Granite4VisionTextConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -510,7 +510,7 @@ class Granite4VisionPreTrainedModel(PreTrainedModel):
     config: Granite4VisionConfig
     base_model_prefix = "model"
     input_modalities = ("image", "text")
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
 
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -1187,11 +1187,13 @@ class Granite4VisionForConditionalGeneration(Granite4VisionPreTrainedModel, Gene
         # override -> model has only deepstack features with no pooler output
 
         def repeat_tensor_or_list(inputs: list | torch.Tensor, repeat_times: int):
+            # Each expanded text sample needs the whole image group: [A, B] -> [A, B, A, B].
+            # Interleaving individual images would give [A, A, B, B] and break the placeholder order.
             if isinstance(inputs, torch.Tensor):
-                return inputs.repeat_interleave(repeat_times, dim=0)
+                return inputs.repeat((repeat_times,) + (1,) * (inputs.ndim - 1))
             else:
                 # List of `bs` length where each entry is a tensor (seqlen, dim) is also repeat interleaved
-                return [beam_entry for entry in inputs for beam_entry in [entry] * repeat_times]
+                return list(inputs) * repeat_times
 
         image_outputs = mm_encoder_output.get("image")
         if image_outputs is None or getattr(image_outputs, "deepstack_features", None) is None:

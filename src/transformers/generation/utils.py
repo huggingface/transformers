@@ -107,6 +107,7 @@ from .logits_process import (
     TopPLogitsWarper,
     TypicalLogitsWarper,
     UnbatchedClassifierFreeGuidanceLogitsProcessor,
+    best_effort_equal,
 )
 from .stopping_criteria import (
     ConfidenceCriteria,
@@ -1261,7 +1262,8 @@ class GenerationMixin(ContinuousMixin):
         if is_encoder_decoder:
             if model_kwargs.get("encoder_outputs") is None:
                 raise ValueError("If `is_encoder_decoder` is True, make sure that `encoder_outputs` is defined.")
-            model_kwargs["encoder_outputs"] = _expand_dict_for_generation(model_kwargs["encoder_outputs"])
+            # Note that we shallow copy to avoid modifying the caller in-place, since `encoder_outputs` can be an arg of `generate`
+            model_kwargs["encoder_outputs"] = _expand_dict_for_generation(copy.copy(model_kwargs["encoder_outputs"]))
 
         return input_ids, model_kwargs
 
@@ -1620,8 +1622,9 @@ class GenerationMixin(ContinuousMixin):
                 )
             )
 
-        # TODO (joao): find a strategy to specify the order of the processors
-        processors = self._merge_criteria_processor_list(processors, logits_processor)
+        # Record the index before adding logits warpers, watermarking and normalization as those should always be applied
+        # last if any custom processors are present
+        custom_insert_idx = len(processors) if len(logits_processor) > 0 else None
 
         # Processors previously known as `LogitsWarpers`, only applied with sampling strategies
         if generation_config.do_sample:
@@ -1680,10 +1683,15 @@ class GenerationMixin(ContinuousMixin):
                     self.config.get_text_config().vocab_size, device
                 )
             )
-
         # `LogitNormalization` should always be the last logit processor, when present
         if generation_config.renormalize_logits is True:
             processors.append(LogitNormalization())
+
+        # Note: it's very important to merge with the user-provided `logits_processor` at the very end, to avoid adding the same
+        # processors twice
+        processors = self._merge_criteria_processor_list(
+            processors, logits_processor, custom_insert_idx=custom_insert_idx
+        )
         return processors
 
     def _get_stopping_criteria(
@@ -1728,38 +1736,49 @@ class GenerationMixin(ContinuousMixin):
         self,
         default_list: LogitsProcessorList | StoppingCriteriaList,
         custom_list: LogitsProcessorList | StoppingCriteriaList,
+        custom_insert_idx: int | None = None,
     ) -> LogitsProcessorList | StoppingCriteriaList:
         """
         Merge user-defined processors/criteria with the ones instantiated inside `generate`. In case the same
-        processor/criteria is present on both lists, use the user-defined one.
+        processor/criteria is present on both lists, use the user-defined one. If `custom_insert_idx`, any `custom_list`
+        entry that does not match an entry in `default_list` will be added at index `custom_insert_idx` instead of the end.
 
         (Note: up to v4.49.0, this function threw an exception is the same logit processor was found twice.)
         """
         if len(custom_list) == 0:
             return default_list
 
-        final_list = type(default_list)()
+        final_list = []
         for default in default_list:
             using_custom = False
             for custom in custom_list:
                 if type(custom) is type(default):
-                    object_type = "stopping criteria" if isinstance(custom, StoppingCriteria) else "logits processor"
-                    logger.warning_once(
-                        f"A custom {object_type} of type {type(custom)} has been passed to `.generate()`, but it "
-                        f"was also created in `.generate()`, given its parameterization. The custom {type(custom)} "
-                        f"will take precedence. Please check the docstring of {type(custom)} to see related "
-                        "`.generate()` flags."
-                    )
+                    # Only warn if the two instances are actually different
+                    if not best_effort_equal(custom, default):
+                        object_type = (
+                            "stopping criteria" if isinstance(custom, StoppingCriteria) else "logits processor"
+                        )
+                        logger.warning_once(
+                            f"A custom {object_type} of type {type(custom).__name__} has been passed to `.generate()`, but it "
+                            f"was also created in `.generate()`, given its parameterization. The custom {type(custom).__name__} "
+                            f"will take precedence. Please check the docstring of {type(custom).__name__} to see related "
+                            "`.generate()` flags."
+                        )
                     final_list.append(custom)
                     using_custom = True
                     break
             if not using_custom:
                 final_list.append(default)
 
-        for custom in custom_list:
-            if custom not in final_list:
-                final_list.append(custom)
-        return final_list
+        # Any custom that did not match a default one
+        extra_customs = [x for x in custom_list if x not in final_list]
+        # Maybe add them at a specific index to avoid issues with other processors
+        if custom_insert_idx is not None:
+            final_list = final_list[:custom_insert_idx] + extra_customs + final_list[custom_insert_idx:]
+        else:
+            final_list = final_list + extra_customs
+        # Recast to the correct type
+        return type(default_list)(final_list)
 
     def compute_transition_scores(
         self: "GenerativePreTrainedModel",
@@ -1843,23 +1862,22 @@ class GenerationMixin(ContinuousMixin):
         >>> print(np.allclose(outputs.sequences_scores, reconstructed_scores))
         True
         ```"""
+        vocab_size = scores[0].shape[-1]
         # 1. In absence of `beam_indices`, we can assume that we come from e.g. greedy search, which is equivalent
         # to a beam search approach were the first (and only) beam is always selected
         if beam_indices is None:
             beam_indices = torch.arange(scores[0].shape[0]).view(-1, 1).to(sequences.device)
             beam_indices = beam_indices.expand(-1, len(scores))
 
-        # 2. reshape scores as [batch_size*vocab_size, # generation steps] with # generation steps being
-        # seq_len - input_length
-        stacked_scores: torch.Tensor = torch.stack(scores).reshape(len(scores), -1).transpose(0, 1)
+        # Stack the scores
+        stacked_scores = torch.stack(scores, dim=-1)
 
-        # 3. Optionally normalize the logits (across the vocab dimension)
+        # 2. Optionally normalize the logits (across the vocab dimension)
         if normalize_logits:
-            stacked_scores = stacked_scores.reshape(
-                -1, self.config.get_text_config().vocab_size, stacked_scores.shape[-1]
-            )
             stacked_scores = torch.nn.functional.log_softmax(stacked_scores, dim=1)
-            stacked_scores = stacked_scores.reshape(-1, stacked_scores.shape[-1])
+
+        # 3. reshape scores as [batch_size * vocab_size, len(scores)] with len(scores) being seq_len - input_length
+        stacked_scores = stacked_scores.reshape(-1, len(scores))
 
         # 4. cut beam_indices to longest beam length
         beam_indices_mask = beam_indices < 0
@@ -1871,7 +1889,7 @@ class GenerationMixin(ContinuousMixin):
         beam_indices[beam_indices_mask] = 0
 
         # 6. multiply beam_indices with vocab size to gather correctly from scores
-        beam_sequence_indices = beam_indices * self.config.get_text_config().vocab_size
+        beam_sequence_indices = beam_indices * vocab_size
 
         # 7. Define which indices contributed to scores
         cut_idx = sequences.shape[-1] - max_beam_length
@@ -1995,15 +2013,7 @@ class GenerationMixin(ContinuousMixin):
         self: "GenerativePreTrainedModel", generation_config, input_ids_length, has_default_max_length
     ):
         """Performs validation related to the resulting generated length"""
-        # 1. Max length warnings related to poor parameterization
-        if has_default_max_length and generation_config.max_new_tokens is None:
-            # 20 is the default max_length of the generation config
-            warnings.warn(
-                f"Using the model-agnostic default `max_length` (={generation_config.max_length}) to control the "
-                "generation length. We recommend setting `max_new_tokens` to control the maximum length of the "
-                "generation.",
-                UserWarning,
-            )
+        # 1. Max length error
         if input_ids_length >= generation_config.max_length:
             input_ids_string = "decoder_input_ids" if self.config.is_encoder_decoder else "input_ids"
             raise ValueError(
@@ -2049,13 +2059,6 @@ class GenerationMixin(ContinuousMixin):
         """Prepared max and min length in generation configs to avoid clashes between similar attributes"""
 
         if generation_config.max_new_tokens is not None:
-            if not has_default_max_length and generation_config.max_length is not None:
-                logger.warning(
-                    f"Both `max_new_tokens` (={generation_config.max_new_tokens}) and `max_length`(="
-                    f"{generation_config.max_length}) seem to have been set. `max_new_tokens` will take precedence. "
-                    "Please refer to the documentation for more information. "
-                    "(https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)"
-                )
             generation_config.max_length = generation_config.max_new_tokens + input_ids_length
 
         # If both `inputs_embeds` and `input_ids` are passed, we correct length with `inputs_tensor.shape`
@@ -2075,13 +2078,6 @@ class GenerationMixin(ContinuousMixin):
 
         # same for min length
         if generation_config.min_new_tokens is not None:
-            if not has_default_min_length:
-                logger.warning(
-                    f"Both `min_new_tokens` (={generation_config.min_new_tokens}) and `min_length`(="
-                    f"{generation_config.min_length}) seem to have been set. `min_new_tokens` will take precedence. "
-                    "Please refer to the documentation for more information. "
-                    "(https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)"
-                )
             generation_config.min_length = generation_config.min_new_tokens + input_ids_length
 
         elif (
@@ -2122,6 +2118,10 @@ class GenerationMixin(ContinuousMixin):
         # with ``strict=True``. deepcopy can only be processed if ``strict=False``.
         generation_config = copy.deepcopy(generation_config)
 
+        # Lengths set by the user: once the defaults are merged, we can't tell them apart
+        user_max_length = kwargs.get("max_length") or generation_config.max_length
+        user_min_length = kwargs.get("min_length") or generation_config.min_length
+
         # First set values from the loaded `self.generation_config`, then set default values (BC)
         #
         # Only update values that are `None`, i.e. these values were not explicitly set by users to `generate()`,
@@ -2134,6 +2134,29 @@ class GenerationMixin(ContinuousMixin):
 
         # Finally, if there are any kwargs, update config with it -> highest priority at the end
         model_kwargs = generation_config.update(**kwargs)
+
+        if generation_config.max_new_tokens is not None:
+            if user_max_length is not None:
+                logger.warning(
+                    f"Both `max_new_tokens` (={generation_config.max_new_tokens}) and `max_length`(="
+                    f"{user_max_length}) seem to have been set. `max_new_tokens` will take precedence. "
+                    "Please refer to the documentation for more information. "
+                    "(https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)"
+                )
+        elif user_max_length is None and self.generation_config.max_length is None:
+            warnings.warn(
+                f"Using the model-agnostic default `max_length` (={generation_config.max_length}) to control the "
+                "generation length. We recommend setting `max_new_tokens` to control the maximum length of the "
+                "generation.",
+                UserWarning,
+            )
+        if generation_config.min_new_tokens is not None and user_min_length is not None:
+            logger.warning(
+                f"Both `min_new_tokens` (={generation_config.min_new_tokens}) and `min_length`(="
+                f"{user_min_length}) seem to have been set. `min_new_tokens` will take precedence. "
+                "Please refer to the documentation for more information. "
+                "(https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)"
+            )
 
         # Related to #40039: prior to this PR, models with sliding window attention were forced to have
         # `cache_implementation="hybrid"` (the static sliding window cache). For these models, we now want to use
@@ -3086,13 +3109,8 @@ class GenerationMixin(ContinuousMixin):
 
         tail_ids = input_ids[:, -1].tolist()
 
-        # tail tokens are used for a prefix search, thus, whitespaces are replaced with
-        # their tokenization (e.g. 'Ġ') to enable search for tokens prefixed with a whitespace
-        if tokenizer.convert_tokens_to_ids(" ") is not None:
-            space_tok = tokenizer.convert_ids_to_tokens(tokenizer.convert_tokens_to_ids(" "))[0]
-            tail_toks = (cast(str, tokenizer.decode(t)).replace(" ", space_tok) for t in tail_ids)
-        else:
-            tail_toks = (cast(str, tokenizer.decode(t)) for t in tail_ids)
+        # the vocab trie holds raw vocabulary tokens, so tail tokens are searched in that form (e.g. 'Ġbook', '▁book')
+        tail_toks = tokenizer.convert_ids_to_tokens(tail_ids)
 
         for batch_idx, (tail_id, tail_tok) in enumerate(zip(tail_ids, tail_toks)):
             batch_ids = input_ids[batch_idx]
@@ -3691,7 +3709,7 @@ class GenerationMixin(ContinuousMixin):
         # 3. init running tensors and static-shaped placeholders
 
         # per batch, beam-item holding current token in loop and completed sequences
-        output_fill_value = pad_token_id or eos_token_id[0] if eos_token_id is not None else -1
+        output_fill_value = pad_token_id if pad_token_id is not None else -1
         running_sequences = torch.full(
             (batch_size, num_beams, max_length),
             fill_value=output_fill_value,
@@ -3946,7 +3964,7 @@ class GenerationMixin(ContinuousMixin):
         assistant_tokenizer: Optional["PreTrainedTokenizerBase"] = None,
         tokenizer: Optional["PreTrainedTokenizerBase"] = None,
         **model_kwargs,
-    ) -> GenerateNonBeamOutput | torch.LongTensor:
+    ) -> GenerateNonBeamOutput | torch.LongTensor | tuple[GenerateNonBeamOutput | torch.LongTensor, list[int]]:
         r"""
         Generates sequences of token ids for models with a language modeling head using **greedy decoding** or
         **sample** (depending on `do_sample`), assisted by candidate sequences. Assisted generation is an example of a
@@ -3993,6 +4011,9 @@ class GenerationMixin(ContinuousMixin):
         cache = model_kwargs.get("cache")
         if cache is None:
             raise RuntimeError("Assisted decoding requires a cache")
+        # Make sure we can record past on the cache, before deciding below whether the forward can be compiled
+        # Note that the number of recurrent states to keep will be set dynamically below, as it can change each iteration
+        cache.activate_past_recording()
 
         # Same tensor the stopping criteria are built from
         eos_token_id = getattr(generation_config, "_eos_token_tensor", None)
@@ -4009,15 +4030,13 @@ class GenerationMixin(ContinuousMixin):
             model_kwargs=model_kwargs,
         )
 
-        # Make sure we can record past on the cache
-        cache.activate_past_recording(recurrent_states_to_keep=candidate_generator.num_drafting_tokens)
-
         # init values
         do_sample = generation_config.do_sample
         output_attentions = generation_config.output_attentions
         output_hidden_states = generation_config.output_hidden_states
         output_scores = generation_config.output_scores
         output_logits = generation_config.output_logits
+        output_num_accepted_tokens = generation_config.output_num_accepted_tokens
         return_dict_in_generate = generation_config.return_dict_in_generate
 
         # init attention / hidden states / scores tuples
@@ -4026,6 +4045,7 @@ class GenerationMixin(ContinuousMixin):
         decoder_attentions = () if (return_dict_in_generate and output_attentions) else None
         cross_attentions = () if (return_dict_in_generate and output_attentions) else None
         decoder_hidden_states = () if (return_dict_in_generate and output_hidden_states) else None
+        num_accepted_tokens = [] if output_num_accepted_tokens else None
 
         # if model is an encoder-decoder, retrieve encoder attention weights and hidden states
         if return_dict_in_generate and self.config.is_encoder_decoder:
@@ -4063,15 +4083,11 @@ class GenerationMixin(ContinuousMixin):
                 )
             else:
                 candidate_input_ids, candidate_logits = candidate_generator.get_candidates(input_ids)
-            candidate_input_ids = candidate_input_ids.to(self.device)
+            candidate_input_ids = candidate_input_ids.to(input_ids.device)
             if candidate_logits is not None:
-                candidate_logits = candidate_logits.to(self.device)
+                candidate_logits = candidate_logits.to(input_ids.device)
 
             candidate_length = candidate_input_ids.shape[1] - input_ids.shape[1]
-
-            # No intermediate recurrent states are needed if we have no drafts during prefill
-            if is_first_iteration and candidate_length == 0:
-                cache.activate_past_recording(recurrent_states_to_keep=0)
 
             # 2. Use the original model to obtain the next token logits given the candidate sequence. We obtain
             # `candidate_length + 1` relevant logits from this process: in the event that all candidates are correct,
@@ -4097,6 +4113,10 @@ class GenerationMixin(ContinuousMixin):
 
             if "logits_to_keep" in model_inputs:
                 model_inputs["logits_to_keep"] = candidate_length + 1
+            # Reset the number of states to keep in the cache before the forward as some candidate generator may draft a different
+            # number of tokens each iteration
+            # Note: we need the +1 to be able to correctly roll-back to the last prefill token, or last "bonus" token if rejecting all candidates
+            cache.activate_past_recording(recurrent_states_to_keep=candidate_length + 1 if candidate_length > 0 else 0)
 
             # We usually need to force returning hidden_states and some others if the candidate_generator requires the model's outputs
             if candidate_generator.requires_model_outputs:
@@ -4163,14 +4183,9 @@ class GenerationMixin(ContinuousMixin):
                 # Select all matching candidate tokens, + the new "bonus" token from the logits after the last validated token
                 valid_tokens = selected_tokens[:, : n_matches + 1]
 
-            # Whenever we are drafting several tokens at once with the candidate without capping its draft (e.g. MTP), we need to
-            # make sure that we did not just validate tokens outside the max length, or outside an eos token
-            # Note that we should technically crop based on other stopping criteria as well in all generality, not only EOS and Length
-            tokens_budget = generation_config.max_length - input_ids.shape[1]
-            # This is for the max length
-            if valid_tokens.shape[1] > tokens_budget:
-                valid_tokens = valid_tokens[:, :tokens_budget]
-            # This is for eos tokens
+            # Whenever we are drafting several tokens at once without checking the stopping criteria after each newly drafted token
+            # (e.g. MTP) we need to make sure that we did not just validate tokens outside an eos token
+            # Note that we should technically crop based on other stopping criteria as well in all generality, not only EOS
             if eos_token_id is not None:
                 # We are restricted to batch_size == 1, so we can squeeze the batch dim to simplify
                 eos_positions = torch.isin(valid_tokens.squeeze(0), eos_token_id.to(valid_tokens.device)).nonzero()
@@ -4179,6 +4194,10 @@ class GenerationMixin(ContinuousMixin):
                     valid_tokens = valid_tokens[:, :num_drafted]
             # Recompute how many matches we accepted if we just cropped above due to length/eos
             n_matches = valid_tokens.shape[1] - 1
+
+            # If we need to record the number of accepted tokens
+            if num_accepted_tokens is not None:
+                num_accepted_tokens.append(n_matches)
 
             # 4. Update variables according to the number of matching assistant tokens. Remember: the token generated
             # by the model after the last candidate match is also valid, as it is generated from a correct sequence.
@@ -4196,10 +4215,6 @@ class GenerationMixin(ContinuousMixin):
             # to call it still
             number_of_tokens_to_crop = candidate_length - n_matches
             outputs.cache.crop(-number_of_tokens_to_crop)
-
-            # Restore intermediate recurrent state recording for subsequent draft verification
-            if is_first_iteration and candidate_length == 0:
-                outputs.cache.activate_past_recording(recurrent_states_to_keep=candidate_generator.num_drafting_tokens)
 
             # 5. Update the candidate generation strategy if needed
             candidate_generator.update_candidate_strategy(input_ids, new_logits, n_matches)
@@ -4284,7 +4299,7 @@ class GenerationMixin(ContinuousMixin):
                 cache_key = next(cache_key for cache_key in ALL_CACHE_NAMES if cache_key in model_kwargs)
                 cache = model_kwargs[cache_key]
             if self.config.is_encoder_decoder:
-                return GenerateEncoderDecoderOutput(
+                final_output = GenerateEncoderDecoderOutput(
                     sequences=input_ids,
                     scores=scores,
                     logits=raw_logits,
@@ -4296,7 +4311,7 @@ class GenerationMixin(ContinuousMixin):
                     cache=cache,
                 )
             else:
-                return GenerateDecoderOnlyOutput(
+                final_output = GenerateDecoderOnlyOutput(
                     sequences=input_ids,
                     scores=scores,
                     logits=raw_logits,
@@ -4305,7 +4320,9 @@ class GenerationMixin(ContinuousMixin):
                     cache=cache,
                 )
         else:
-            return input_ids
+            final_output = input_ids
+
+        return (final_output, num_accepted_tokens) if num_accepted_tokens is not None else final_output
 
     # TODO: v5.1: make public once API stabilized
     def _prefill(

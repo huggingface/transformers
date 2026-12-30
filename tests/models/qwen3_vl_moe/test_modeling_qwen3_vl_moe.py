@@ -40,6 +40,7 @@ from transformers.testing_utils import (
 from ..._helpers import floats_tensor, ids_tensor
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -124,7 +125,7 @@ class Qwen3VLMoeVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Qwen3VLMoeModelTest(VLMModelTest, unittest.TestCase):
+class Qwen3VLMoeModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen3VLMoeVisionText2TextModelTester
 
     @pytest.mark.xfail(reason="This architecture seems to not compute gradients for some layer.")

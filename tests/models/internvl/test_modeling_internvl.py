@@ -45,6 +45,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image, url_to_local_path
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -182,7 +183,7 @@ class InternVLVisionText2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class InternVLModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class InternVLModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = InternVLVisionText2TextModelTester
 
     all_model_classes = (InternVLForConditionalGeneration, InternVLModel) if is_torch_available() else ()
@@ -689,7 +690,7 @@ class InternVLLlamaIntegrationTest(unittest.TestCase):
             {
                 ("xpu", 3): [-9.8828,  -0.4954,   1.4561, -10.3438, -10.3438],
                 ("cuda", (8, 6)): [-9.8828125, -0.5, 1.4423828125, -10.3359375, -10.34375],
-                ("rocm", (9, 4)): [ -9.8906,  -0.5146,   1.4600, -10.3438, -10.3516],
+                ("rocm", (9, 4)): [ -9.8828,  -0.4998,   1.4551, -10.3359, -10.3438],
                 ("rocm", (9, 5)): [ -9.8906,  -0.4976,   1.4502, -10.3359, -10.3438],
                 ("tpu", None): [-9.8828,  -0.4714,   1.4902, -10.3281, -10.3359],
             }

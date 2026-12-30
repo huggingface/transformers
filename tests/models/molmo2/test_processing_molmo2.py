@@ -282,8 +282,7 @@ class Molmo2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     # Molmo2 takes at most one video per sample, so only the one-video-per-text half of the common test applies
     def test_get_num_multimodal_tokens_matches_processor_call_video(self):
         processor = self.get_processor()
-        video_inputs = self.prepare_videos_inputs(batch_size=2)
-        video_inputs = [video_inputs[0][:7], video_inputs[1][:7, :, :, :200]]
+        video_inputs = self.prepare_videos_inputs(batch_size=2, num_frames=7, return_tensors="torch")
         video_sizes = [(len(video), *get_video_size(video)) for video in video_inputs]
 
         inputs = processor(

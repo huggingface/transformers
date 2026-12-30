@@ -27,6 +27,7 @@ from ...test_backbone_common import BackboneTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -209,7 +210,7 @@ class SwinModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class SwinModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class SwinModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = SwinModelTester
 
     all_model_classes = (

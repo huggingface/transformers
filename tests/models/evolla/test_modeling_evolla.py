@@ -31,6 +31,7 @@ from ..._helpers import ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -196,7 +197,7 @@ class EvollaModelTester:
 
 
 @require_torch
-class EvollaModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class EvollaModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (EvollaModel, EvollaForProteinText2Text) if is_torch_available() else ()
     pipeline_model_mapping = {"feature-extraction": EvollaModel} if is_torch_available() else {}
 

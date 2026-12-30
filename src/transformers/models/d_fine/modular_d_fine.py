@@ -27,6 +27,7 @@ from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, logging, torch_compilable_check
 from ..auto import AutoConfig
+from ..detr.modeling_detr import DetrFrozenBatchNorm2d
 from ..rt_detr.modeling_rt_detr import (
     RTDetrAIFILayer,
     RTDetrConvNormLayer,
@@ -35,7 +36,6 @@ from ..rt_detr.modeling_rt_detr import (
     RTDetrDecoderOutput,
     RTDetrEncoderLayer,
     RTDetrForObjectDetection,
-    RTDetrFrozenBatchNorm2d,
     RTDetrHybridEncoder,
     RTDetrMLPPredictionHead,
     RTDetrModel,
@@ -344,7 +344,7 @@ class DFineGate(nn.Module):
         return hidden_states
 
 
-class DFineFrozenBatchNorm2d(RTDetrFrozenBatchNorm2d):
+class DFineFrozenBatchNorm2d(DetrFrozenBatchNorm2d):
     pass
 
 

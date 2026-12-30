@@ -37,6 +37,7 @@ from ...test_backbone_common import BackboneTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -230,7 +231,7 @@ class BeitModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class BeitModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class BeitModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as BEiT does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -350,7 +351,7 @@ class BeitModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
                     *MODEL_FOR_BACKBONE_MAPPING_NAMES.values(),
                     "BeitForMaskedImageModeling",
                 ]
-                or not model_class.supports_gradient_checkpointing
+                or not model_class.supports_activation_checkpointing
             ):
                 continue
 

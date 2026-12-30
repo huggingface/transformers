@@ -26,6 +26,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester, torch_device
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -60,7 +61,7 @@ class MiMoV2FlashModelTester(CausalLMModelTester):
 
 
 @require_torch
-class MiMoV2FlashModelTest(CausalLMModelTest, unittest.TestCase):
+class MiMoV2FlashModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = MiMoV2FlashModelTester
 
     def _check_cache_for_generate(self, batch_size, cache, seq_length, config):

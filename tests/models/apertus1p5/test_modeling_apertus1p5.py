@@ -36,6 +36,7 @@ from ..._helpers import floats_tensor, ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -56,7 +57,7 @@ class Apertus1p5TextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Apertus1p5TextModelTest(CausalLMModelTest, unittest.TestCase):
+class Apertus1p5TextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Apertus1p5TextModelTester
     model_split_percents = [0.5, 0.7, 0.8]
     _torch_compile_train_cls = Apertus1p5TextForCausalLM if is_torch_available() else None
@@ -117,7 +118,7 @@ class Apertus1p5ModelTestMixin:
 
 
 @require_torch
-class Apertus1p5Vision2TextModelTest(Apertus1p5ModelTestMixin, VLMModelTest, unittest.TestCase):
+class Apertus1p5Vision2TextModelTest(Apertus1p5ModelTestMixin, VLMModelTest, UnittestCompatMixin):
     model_tester_class = Apertus1p5Vision2TextModelTester
     test_all_params_have_gradient = False  # the media tokenizers assign codes by argmax
     test_torch_exportable = False  # images are tokenized one by one at their own size
@@ -211,7 +212,7 @@ class Apertus1p5Audio2TextModelTester(ALMModelTester):
 
 
 @require_torch
-class Apertus1p5Audio2TextModelTest(Apertus1p5ModelTestMixin, ALMModelTest, unittest.TestCase):
+class Apertus1p5Audio2TextModelTest(Apertus1p5ModelTestMixin, ALMModelTest, UnittestCompatMixin):
     model_tester_class = Apertus1p5Audio2TextModelTester
     test_all_params_have_gradient = False  # the media tokenizers assign codes by argmax
     test_torch_exportable = False  # clips are tokenized one by one at their own length

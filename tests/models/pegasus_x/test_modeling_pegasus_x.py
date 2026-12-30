@@ -35,6 +35,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -190,7 +191,7 @@ class PegasusXModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class PegasusXModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class PegasusXModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = PegasusXModelTester
 
     all_model_classes = (PegasusXModel, PegasusXForConditionalGeneration) if is_torch_available() else ()
@@ -816,7 +817,7 @@ class PegasusXStandaloneDecoderModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class PegasusXStandaloneDecoderModelTest(ModelTesterMixin, unittest.TestCase):
+class PegasusXStandaloneDecoderModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = PegasusXStandaloneDecoderModelTester
 
     all_model_classes = (PegasusXDecoder,) if is_torch_available() else ()
