@@ -57,6 +57,7 @@ from .configuration_utils import PreTrainedConfig
 from .data.data_collator import DataCollator, DataCollatorWithPadding, default_data_collator
 from .debug_utils import DebugOption, DebugUnderflowOverflow
 from .distributed.fsdp import get_fsdp_ckpt_kwargs, is_fsdp_managed_module, update_fsdp_plugin_peft
+from .distributed.sharding_utils import optimizer_state_matches_layout, shard_state_dict_for_load
 from .feature_extraction_sequence_utils import SequenceFeatureExtractor
 from .feature_extraction_utils import FeatureExtractionMixin
 from .hyperparameter_search import ALL_HYPERPARAMETER_SEARCH_BACKENDS, default_hp_search_backend
@@ -64,6 +65,7 @@ from .image_processing_utils import BaseImageProcessor
 from .integrations.deepspeed import (
     deepspeed_init,
     deepspeed_load_checkpoint,
+    deepspeed_prepare_inference,
     deepspeed_sp_compute_loss,
     is_deepspeed_available,
     propagate_args_to_deepspeed,
@@ -81,7 +83,7 @@ from .models.auto.modeling_auto import (
 )
 from .optimization import GreedyLR, get_scheduler
 from .processing_utils import ProcessorMixin
-from .tokenization_utils_base import BatchEncoding, PreTrainedTokenizerBase
+from .tokenization_utils_base import PreTrainedTokenizerBase
 from .trainer_callback import (
     CallbackHandler,
     DefaultFlowCallback,
@@ -110,7 +112,6 @@ from .trainer_pt_utils import (
     find_batch_size,
     get_model_param_count,
     get_parameter_names,
-    is_attention_mask_causal,
     nested_detach,
     nested_gather,
     reissue_pt_warnings,
@@ -174,6 +175,7 @@ from .utils import (
     is_accelerate_available,
     is_datasets_available,
     is_in_notebook,
+    is_ipython_available,
     is_peft_available,
     is_sagemaker_dp_enabled,
     is_sagemaker_mp_enabled,
@@ -191,7 +193,7 @@ from .utils.quantization_config import QuantizationMethod
 DEFAULT_CALLBACKS = [DefaultFlowCallback]
 DEFAULT_PROGRESS_CALLBACK = ProgressCallback
 
-if is_in_notebook():
+if is_in_notebook() and is_ipython_available():
     from .utils.notebook import NotebookProgressCallback
 
     DEFAULT_PROGRESS_CALLBACK = NotebookProgressCallback
@@ -651,12 +653,14 @@ class Trainer:
         self._mixed_mesh_grads: bool | None = None
         if (
             self.is_distributed_loading_by_transformers
+            and is_torch_xla_available()
             and args.save_strategy != SaveStrategy.NO
             and not args.save_only_model
         ):
             raise ValueError(
-                "Resuming is not supported for models sharded at load time (`DistributedConfig`), so their "
-                "optimizer state cannot be checkpointed. Pass `save_only_model=True` or `save_strategy='no'`."
+                "Checkpointing optimizer state is not supported for models sharded at load time (`DistributedConfig`) "
+                "with XLA (TPU, Neuron), where `Trainer` saves the optimizer state through its XLA paths. Pass "
+                "`save_only_model=True` or `save_strategy='no'`."
             )
 
         self.control = self.callback_handler.on_init_end(self.args, self.state, self.control)
@@ -1051,8 +1055,13 @@ class Trainer:
         """Create a [`~torch.utils.data.DataLoader`] from the given dataset."""
 
         data_collator = self.data_collator
+        sampler_dataset = dataset
         if is_datasets_available() and isinstance(dataset, datasets.Dataset):
             dataset = self._remove_unused_columns(dataset, description=description)
+            # The sampler keeps the original dataset only to read the precomputed lengths column, which is
+            # removed above. Otherwise it gets the pruned one, so inferring lengths doesn't decode unused columns.
+            if self.args.length_column_name not in sampler_dataset.column_names:
+                sampler_dataset = dataset
         else:
             data_collator = self._get_collator_with_removed_columns(self.data_collator, description=description)
 
@@ -1069,7 +1078,7 @@ class Trainer:
 
         sampler = None
         if not isinstance(dataset, torch.utils.data.IterableDataset):
-            sampler = sampler_fn(dataset) if sampler_fn is not None else None
+            sampler = sampler_fn(sampler_dataset) if sampler_fn is not None else None
             if isinstance(sampler, BatchRebalanceSampler):
                 # Pass as `batch_sampler`; it is mutually exclusive with `batch_size`/`sampler`/`drop_last`.
                 dataloader_params.pop("batch_size", None)
@@ -1152,7 +1161,8 @@ class Trainer:
             )
             if lengths is None:
                 model_input_name = model_input_name if model_input_name is not None else "input_ids"
-                if not isinstance(train_dataset[0], (dict, BatchEncoding)) or model_input_name not in train_dataset[0]:
+                first_feature = train_dataset[0]
+                if not isinstance(first_feature, Mapping) or model_input_name not in first_feature:
                     raise ValueError(
                         "Can only automatically infer lengths for datasets whose items are dictionaries with an "
                         f"'{model_input_name}' key."
@@ -1171,6 +1181,7 @@ class Trainer:
                 effective_batch_size=effective_batch_size,
                 dp_size=world_size,
                 grad_accum=grad_accum,
+                seed=self.args.data_seed if self.args.data_seed is not None else self.args.seed,
                 rank=rank,
                 drop_last=self.args.dataloader_drop_last,
             )
@@ -1659,6 +1670,10 @@ class Trainer:
         """Run the actual training loop: forward, backward, optimizer step, logging, and checkpointing."""
         # reset everything
         self.accelerator.free_memory()
+        if self.is_deepspeed_enabled:
+            # free_memory() releases the engine, so prepare the original model for training.
+            self.deepspeed = None
+            self.model_wrapped = self.model
         if args.auto_find_batch_size:
             self._update_auto_batch_size(batch_size)
         # Data loader and number of training steps
@@ -1724,6 +1739,10 @@ class Trainer:
             self._evaluate(trial, ignore_keys_for_eval, skip_scheduler=True)
 
         for epoch in range(epochs_trained, num_train_epochs):
+            # When resuming from a checkpoint of a finished run, there may be no step left to train
+            if self.state.global_step >= max_steps:
+                break
+
             self.control = self.callback_handler.on_epoch_begin(self.args, self.state, self.control)
             self._run_epoch(
                 model=model,
@@ -2471,10 +2490,12 @@ class Trainer:
         elif isinstance(data, torch.Tensor):
             kwargs = {"device": self.args.device}
             if self.is_deepspeed_enabled and (torch.is_floating_point(data) or torch.is_complex(data)):
-                # NLP models inputs are int/uint and those get adjusted to the right dtype of the
-                # embedding. Other models such as wav2vec2's inputs are already float and thus
-                # may need special handling to match the dtypes of the model
-                kwargs.update({"dtype": self.accelerator.state.deepspeed_plugin.hf_ds_config.dtype()})
+                if self.deepspeed is not None:
+                    kwargs["dtype"] = self.accelerator.state.deepspeed_plugin.hf_ds_config.dtype()
+                elif self.model is not None:
+                    # Before ZeRO-1/2 training, the weights still have their original dtype.
+                    weights = (p for p in self.model.parameters() if p.is_floating_point())
+                    kwargs["dtype"] = next(weights, data).dtype
             return data.to(**kwargs)
         return data
 
@@ -2547,31 +2568,17 @@ class Trainer:
             if "shift_labels" in inputs:
                 buffers.append(inputs["shift_labels"])
                 buffer_seq_dims.append(1)
-            # Add attention_mask to buffers for context parallel splitting (only if causal)
             if "attention_mask" in inputs:
-                # Only validate causal mask once for performance
-                if not getattr(self, "_attn_mask_causal_checked", False):
-                    # Context parallel currently doesn't support other masks than causal
-                    # Accelerate applies hooks to replace mask with is_causal arg in SDPA
-                    # Check if the mask is really causal and if not throw an error
-                    attention_mask = inputs["attention_mask"]
-                    if not is_attention_mask_causal(attention_mask):
-                        raise ValueError(
-                            "Context parallelism only supports causal attention masks. "
-                            "The provided attention_mask is not causal. "
-                            "Please ensure your data uses causal masking (lower triangular) "
-                            "or remove the attention_mask to use the model's default causal masking."
-                        )
-                    self._attn_mask_causal_checked = True
-                if self._attn_mask_causal_checked:
-                    # Add to buffers only after validation (or if validation already passed)
-                    attention_mask = inputs["attention_mask"]
-                    if attention_mask.dim() == 2:
-                        buffers.append(attention_mask)
-                        buffer_seq_dims.append(1)
-                    else:
-                        # Other dimensionality; keep as-is without sharding to avoid incorrect splits
-                        pass
+                attention_mask = inputs["attention_mask"]
+                # Accelerate drops the mask passed to `self_attn` and forces `is_causal=True`, so a custom attention
+                # pattern (e.g. block-causal, for packed sequences) would be silently ignored
+                if attention_mask.dim() != 2:
+                    raise ValueError(
+                        "Context parallelism always uses causal attention, so it only supports 2D attention masks of "
+                        f"shape (batch_size, sequence_length), but got a mask of shape {tuple(attention_mask.shape)}."
+                    )
+                buffers.append(attention_mask)
+                buffer_seq_dims.append(1)
             # Include position_ids in context parallelism splitting
             if "position_ids" in inputs and inputs["position_ids"] is not None:
                 buffers.append(inputs["position_ids"])
@@ -2903,6 +2910,13 @@ class Trainer:
 
     # ---- Evaluation & Prediction ----
 
+    def _validate_cp_predictions(self, prediction_loss_only: bool) -> None:
+        if not prediction_loss_only and self.get_cp_size() > 1:
+            raise ValueError(
+                "Returning predictions with context parallelism is not supported. "
+                "Set `prediction_loss_only=True` to evaluate loss only."
+            )
+
     def evaluate(
         self,
         eval_dataset: Dataset | dict[str, Dataset] | None = None,
@@ -2959,6 +2973,10 @@ class Trainer:
                 )
                 metrics.update(dataset_metrics)
             return metrics
+
+        # Reject unsupported predictions before starting the memory monitor thread.
+        if self.compute_metrics is not None:
+            self._validate_cp_predictions(self.args.prediction_loss_only)
 
         # memory metrics - must set up as early as possible
         self._memory_tracker.start()
@@ -3018,20 +3036,19 @@ class Trainer:
         args = self.args
 
         prediction_loss_only = prediction_loss_only if prediction_loss_only is not None else args.prediction_loss_only
-
-        # if eval is called w/o train, handle model prep here
-        if self.is_deepspeed_enabled and self.deepspeed is None:
-            _, _ = deepspeed_init(self, num_training_steps=0, inference=True)
+        # The loop can also be called directly.
+        self._validate_cp_predictions(prediction_loss_only)
 
         model = self._wrap_model(self.model, training=False)
 
         if len(self.accelerator._models) == 0 and model is self.model:
             start_time = time.time()
-            model = (
-                self.accelerator.prepare(model)
-                if self.is_deepspeed_enabled or (self.is_fsdp_enabled and not self.args.torch_compile)
-                else self.accelerator.prepare_model(model, evaluation_mode=True)
-            )
+            if self.is_deepspeed_enabled:
+                model = deepspeed_prepare_inference(self)
+            elif self.is_fsdp_enabled and not self.args.torch_compile:
+                model = self.accelerator.prepare(model)
+            else:
+                model = self.accelerator.prepare_model(model, evaluation_mode=True)
             self.model_preparation_time = round(time.time() - start_time, 4)
 
             if self.is_fsdp_enabled:
@@ -3040,10 +3057,6 @@ class Trainer:
             # for the rest of this function `model` is the outside model, whether it was wrapped or not
             if model is not self.model:
                 self.model_wrapped = model
-
-            # backward compatibility
-            if self.is_deepspeed_enabled:
-                self.deepspeed = self.model_wrapped
 
         # if full fp16 or bf16 eval is wanted and this ``evaluation`` or ``predict`` isn't called
         # while ``train`` is running, cast it to the right dtype first and then put on device
@@ -3265,6 +3278,8 @@ class Trainer:
             - metrics (`dict[str, float]`, *optional*): The potential dictionary of metrics (if the dataset contained
               labels).
         """
+        self._validate_cp_predictions(self.args.prediction_loss_only)
+
         # memory metrics - must set up as early as possible
         self._memory_tracker.start()
 
@@ -3384,7 +3399,8 @@ class Trainer:
                         logits = outputs[1:]
                 else:
                     loss = None
-                    with self.compute_loss_context_manager():
+                    cp_context, inputs = self._prepare_context_parallel_inputs(model, inputs)
+                    with self.compute_loss_context_manager(), cp_context():
                         outputs = model(**inputs)
                     if isinstance(outputs, dict):
                         logits = tuple(v for k, v in outputs.items() if k not in ignore_keys)
@@ -3674,9 +3690,12 @@ class Trainer:
             save_fsdp_optimizer(
                 self.accelerator.state.fsdp_plugin, self.accelerator, self.optimizer, self.model, output_dir
             )
+        elif self.is_distributed_loading_by_transformers:
+            os.makedirs(output_dir, exist_ok=True)
+            torch.save(self.optimizer.state_dict(), self._get_optimizer_file(output_dir))
         elif self.args.should_save:
             # deepspeed.save_checkpoint above saves model/optim/sched
-            torch.save(self.optimizer.state_dict(), os.path.join(output_dir, OPTIMIZER_NAME))
+            torch.save(self.optimizer.state_dict(), self._get_optimizer_file(output_dir))
 
         # Save SCHEDULER & SCALER
         is_deepspeed_custom_scheduler = self.is_deepspeed_enabled and not isinstance(
@@ -3805,6 +3824,9 @@ class Trainer:
                     check_torch_load_is_safe()
                     state_dict = torch.load(weights_file, map_location="cpu", weights_only=True)
 
+                if self.is_distributed_loading_by_transformers:
+                    state_dict = shard_state_dict_for_load(state_dict, model)
+
                 # workaround for FSDP bug https://github.com/pytorch/pytorch/issues/82963
                 # which takes *args instead of **kwargs
                 load_result = model.load_state_dict(state_dict, False)
@@ -3843,7 +3865,12 @@ class Trainer:
                 logger.warning(f"Could not load adapter model, make sure to have PEFT >= {MIN_PEFT_VERSION} installed")
         else:
             # We load the sharded checkpoint
-            load_result = load_sharded_checkpoint(model, resume_from_checkpoint, strict=is_sagemaker_mp_enabled())
+            load_result = load_sharded_checkpoint(
+                model,
+                resume_from_checkpoint,
+                strict=is_sagemaker_mp_enabled(),
+                shard_on_load=self.is_distributed_loading_by_transformers,
+            )
             if not is_sagemaker_mp_enabled():
                 self._issue_warnings_after_load(load_result)
 
@@ -3933,6 +3960,9 @@ class Trainer:
                         check_torch_load_is_safe()
                         state_dict = torch.load(best_model_path, map_location="cpu", weights_only=True)
 
+                    if self.is_distributed_loading_by_transformers:
+                        state_dict = shard_state_dict_for_load(state_dict, model)
+
                     # If the model is on the GPU, it still works!
                     # workaround for FSDP bug https://github.com/pytorch/pytorch/issues/82963
                     # which takes *args instead of **kwargs
@@ -3943,7 +3973,10 @@ class Trainer:
             os.path.join(self.state.best_model_checkpoint, WEIGHTS_INDEX_NAME)
         ):
             load_result = load_sharded_checkpoint(
-                model, self.state.best_model_checkpoint, strict=is_sagemaker_mp_enabled()
+                model,
+                self.state.best_model_checkpoint,
+                strict=is_sagemaker_mp_enabled(),
+                shard_on_load=self.is_distributed_loading_by_transformers,
             )
             if not is_sagemaker_mp_enabled():
                 self._issue_warnings_after_load(load_result)
@@ -3998,6 +4031,19 @@ class Trainer:
         if is_torch_musa_available():
             set_rng_state_for_device("MUSA", torch.musa, checkpoint_rng_state, is_distributed)
 
+    def _get_optimizer_file(self, checkpoint: str) -> str:
+        """Path of the optimizer state to write or read for this rank.
+
+        Under a model sharded at load time, each rank holds a different shard of every parameter, so its optimizer
+        state is its own, written to a file named after the rank. A single shared file loads without error and gives
+        every rank rank 0's moments.
+        """
+        if self.is_distributed_loading_by_transformers:
+            return os.path.join(
+                checkpoint, f"rank{self.args.process_index}-of-{self.args.world_size}-{OPTIMIZER_NAME}"
+            )
+        return os.path.join(checkpoint, OPTIMIZER_NAME)
+
     def _load_optimizer_and_scheduler(self, checkpoint: str | None) -> None:
         """If optimizer and scheduler states exist, load them."""
         if checkpoint is None:
@@ -4032,9 +4078,14 @@ class Trainer:
         )
         checkpoint_file_exists = (
             glob.glob(os.path.join(checkpoint, f"rank*-of-{self.args.world_size}-{OPTIMIZER_NAME}"))
-            if self.is_fsdp_xla_v1_enabled
+            if self.is_fsdp_xla_v1_enabled or self.is_distributed_loading_by_transformers
             else checkpoint_file_exists
         )
+        if self.is_distributed_loading_by_transformers and not checkpoint_file_exists:
+            logger.warning(
+                f"No optimizer state for {self.args.world_size} ranks found at {checkpoint}. The optimizer starts "
+                "from scratch."
+            )
         if checkpoint_file_exists and os.path.isfile(os.path.join(checkpoint, SCHEDULER_NAME)):
             # Load in optimizer and scheduler states
             if is_torch_xla_available():
@@ -4093,11 +4144,19 @@ class Trainer:
                         )
                     else:
                         check_torch_load_is_safe()
-                        self.optimizer.load_state_dict(
-                            torch.load(
-                                os.path.join(checkpoint, OPTIMIZER_NAME), map_location=map_location, weights_only=True
+                        with safe_globals():
+                            optimizer_state = torch.load(
+                                self._get_optimizer_file(checkpoint), map_location=map_location, weights_only=True
                             )
-                        )
+                        if self.is_distributed_loading_by_transformers and not optimizer_state_matches_layout(
+                            self.optimizer, optimizer_state
+                        ):
+                            logger.warning(
+                                f"The optimizer state at {checkpoint} was saved with a different `DistributedConfig` "
+                                "layout. The optimizer starts from scratch."
+                            )
+                        else:
+                            self.optimizer.load_state_dict(optimizer_state)
                 with warnings.catch_warnings(record=True) as caught_warnings:
                     check_torch_load_is_safe()
                     self.lr_scheduler.load_state_dict(
@@ -4842,7 +4901,7 @@ class Trainer:
             # Update the `TrainerControl` state to where we are currently
             self.state.stateful_callbacks["TrainerControl"] = self.control.state()
             self.state.save_to_json(os.path.join(output_dir, TRAINER_STATE_NAME))
-            torch.save(self.optimizer.state_dict(), os.path.join(output_dir, OPTIMIZER_NAME))
+            torch.save(self.optimizer.state_dict(), self._get_optimizer_file(output_dir))
             torch.save(self.lr_scheduler.state_dict(), os.path.join(output_dir, SCHEDULER_NAME))
 
     # ---- Callbacks ----

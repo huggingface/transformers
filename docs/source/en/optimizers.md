@@ -102,6 +102,7 @@ Transformers integrates third-party optimizers for specialized training scenario
 | Optimizer | Install | `optim="value"` | Description |
 |---|---|---|---|
 | APOLLO | `apollo-torch` | `apollo_adamw` | Memory-efficient full-param via random projections; rank-1 sufficient |
+| FlashOptim | `flashoptim>=0.1.4` | `flash_adamw`, `flash_adam`, `flash_sgd`, `flash_sgdw`, `flash_lion` | Quantized optimizer states and master weight correction on CUDA |
 | GrokAdamW | `grokadamw` | `grokadamw` | Targets delayed generalization (grokking) |
 | LOMO / AdaLomo | `lomo-optim` | `lomo` / `adalomo` | Fuses gradient + update step for low-memory full-param fine-tuning |
 | Muon | `torch>=2.9` | `muon` | Orthogonalized momentum updates for 2-D hidden weights, AdamW for the other parameters |
@@ -110,6 +111,26 @@ Transformers integrates third-party optimizers for specialized training scenario
 | StableAdamW | `torch-optimi` | `stable_adamw` | AdamW + AdaFactor update clipping; no gradient clipping needed |
 
 <hfoptions id="optimizer">
+<hfoption id="FlashOptim">
+
+```bash
+pip install "flashoptim>=0.1.4"
+```
+
+[FlashOptim](https://github.com/databricks/flashoptim) provides optimizers with quantized states and master weight correction for low-precision model weights.
+
+```python
+from transformers import AutoModelForCausalLM, TrainingArguments
+
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-0.5B", dtype="bfloat16")
+args = TrainingArguments(output_dir="output", optim="flash_adamw", bf16=True)
+```
+
+Use CUDA and load the model in BF16 or FP16 to enable master weight correction. Setting `bf16=True` alone enables mixed-precision computation and leaves FP32 model weights unchanged. Trainer disables master weight correction when all trainable parameters are FP32.
+
+Set `master_weight_bits` to `24` (the default), `32`, or `None` through `optim_args`. For example, `optim_args="master_weight_bits=32,compress_state_dict=False"` keeps 32-bit master weights and saves uncompressed optimizer states. Setting `master_weight_bits=None` disables master weight correction and can reduce numerical accuracy with low-precision weights. FlashAdamW, FlashSGDW, and FlashLion also accept `decouple_lr=True`.
+
+</hfoption>
 <hfoption id="APOLLO">
 
 ```bash

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import tempfile
 import unittest
 
 from huggingface_hub import VideoClassificationOutputElement, hf_hub_download
@@ -49,6 +50,19 @@ if is_torch_available():
 @require_vision
 @require_torchvision
 class VideoProcessorBackendTests(unittest.TestCase):
+    def test_save_pretrained_preserves_video_processor(self):
+        model = VJEPA2ForVideoClassification(VJEPA2ModelTester(self).get_config()).eval()
+        processor = VJEPA2VideoProcessor(size={"shortest_edge": 16}, crop_size={"height": 16, "width": 16})
+        classifier = pipeline("video-classification", model=model, video_processor=processor, device="cpu")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            classifier.save_pretrained(tmp_dir)
+            reloaded = pipeline("video-classification", model=tmp_dir, device="cpu")
+
+        self.assertIsInstance(reloaded.video_processor, VJEPA2VideoProcessor)
+        self.assertEqual(reloaded.video_processor.size, processor.size)
+        self.assertEqual(reloaded.video_processor.crop_size, processor.crop_size)
+
     def test_image_processor_only_raises(self):
         model = VJEPA2ForVideoClassification(VJEPA2ModelTester(self).get_config()).eval()
         image_processor = VideoMAEImageProcessor(size={"shortest_edge": 10}, crop_size={"height": 10, "width": 10})
