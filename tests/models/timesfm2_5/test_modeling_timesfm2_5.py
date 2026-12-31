@@ -47,6 +47,7 @@ class TimesFm2_5ModelTester:
         num_heads: int = 2,
         rms_norm_eps: float = 1e-6,
         quantiles: list[float] = [0.1, 0.5, 0.9],
+        decode_index: int = 2,
         output_quantile_len: int = 16,
         is_training: bool = True,
         batch_size: int = 2,
@@ -56,6 +57,7 @@ class TimesFm2_5ModelTester:
         self.context_length = context_length
         self.horizon_length = horizon_length
         self.quantiles = quantiles
+        self.decode_index = decode_index
         self.output_quantile_len = output_quantile_len
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
@@ -75,6 +77,7 @@ class TimesFm2_5ModelTester:
             context_length=self.context_length,
             horizon_length=self.horizon_length,
             quantiles=self.quantiles,
+            decode_index=self.decode_index,
             output_quantile_len=self.output_quantile_len,
             hidden_size=self.hidden_size,
             intermediate_size=self.intermediate_size,
@@ -115,12 +118,21 @@ class TimesFm2_5ModelTest(ModelTesterMixin, UnittestCompatMixin):
         self.config_tester = ConfigTester(self, config_class=TimesFm2_5Config)
 
     def test_create_and_run_model(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        model = TimesFm2_5ModelForPrediction(config)
-        model.to(torch_device)
-        model.eval()
-        results = model(**inputs_dict)
-        assert results.mean_predictions is not None
+        config = self.model_tester.get_config()
+        model = TimesFm2_5ModelForPrediction(config).to(torch_device).eval()
+        # A standardized full-length context makes `_revin` the identity, so the loss can be rebuilt from
+        # `full_predictions`: MSE on the point head (channel 0), quantile loss on channels 1..N-1 (#50612).
+        past_values = torch.randn(2, config.context_length, device=torch_device)
+        past_values = (past_values - past_values.mean(-1, keepdim=True)) / past_values.std(-1, keepdim=True)
+        future_values = torch.randn(2, config.horizon_length, device=torch_device)
+
+        with torch.no_grad():
+            outputs = model(past_values=past_values, future_values=future_values)
+
+        preds = outputs.full_predictions
+        expected = torch.nn.functional.mse_loss(preds[..., 0], future_values)
+        expected = expected + model._quantile_loss(preds[..., 1:], future_values)
+        torch.testing.assert_close(outputs.loss, expected)
 
     @parameterized.expand(
         [
