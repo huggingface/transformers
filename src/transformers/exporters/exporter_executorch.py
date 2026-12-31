@@ -38,6 +38,7 @@ edge deployment. The export pipeline runs:
 
 from __future__ import annotations
 
+import inspect
 import math
 import operator
 import re
@@ -75,6 +76,7 @@ if is_torch_available():
 
 
 if is_executorch_available():
+    from executorch.backends.transforms.remove_clone_ops import RemoveCloneOpsTransform
     from executorch.backends.xnnpack.partition.xnnpack_partitioner import XnnpackPartitioner
     from executorch.backends.xnnpack.serialization.xnnpack_graph_schema import (  # type: ignore[import-not-found]
         XNNStaticReshape,
@@ -995,17 +997,22 @@ def _make_squeeze_define_node(original):
 def _patch_is_non_identity_clone(original):
     """Keep identity clones that feed the graph output.
 
-    XNNPACK's delegate preprocess runs ``RemoveCloneOpsTransform``, which folds identity
-    clones (same dim order — including ``_clone_dim_order`` of a ``permute_copy``, identity
-    only *after* the view-to-copy pass) onto their input. When both the clone and its input
-    are outputs of the delegated submodule (a value and its ``.contiguous()`` copy both
-    crossing the partition boundary — Clvp's mel-attention residual, PerceptionLM's
-    eval-mode dropout of a returned hidden state), the fold leaves
-    the same node twice in the output list and ``generate_node_to_external_map`` rejects the
-    submodule with ``Output node ... is already in the inputs``. Report output-feeding clones
-    as non-identity so they are kept — the partitioner only admits dim-order-preserving
-    clones, which XNNPACK serializes as ``XNNCopy``.
+    Before ExecuTorch 1.7 (pytorch/executorch#25775), XNNPACK's delegate preprocess ran
+    ``RemoveCloneOpsTransform``, which folded identity clones (same dim order — including
+    ``_clone_dim_order`` of a ``permute_copy``, identity only *after* the view-to-copy pass)
+    onto their input. When both the clone and its input are outputs of the delegated submodule
+    (a value and its ``.contiguous()`` copy both crossing the partition boundary — Clvp's
+    mel-attention residual, PerceptionLM's eval-mode dropout of a returned hidden state), the
+    fold leaves the same node twice in the output list and ``generate_node_to_external_map``
+    rejects the submodule with ``Output node ... is already in the inputs``. Report
+    output-feeding clones as non-identity so they are kept — the partitioner only admits
+    dim-order-preserving clones, which XNNPACK serializes as ``XNNCopy``.
+
+    Skip this patch when ``RemoveCloneOpsTransform`` already supports
+    ``preserve_input_output_copies`` (ExecuTorch 1.7+).
     """
+    if "preserve_input_output_copies" in inspect.signature(RemoveCloneOpsTransform.__init__).parameters:
+        return original
 
     def patch(self, node):
         if any(user.op == "output" for user in node.users):
