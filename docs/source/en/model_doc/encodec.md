@@ -54,6 +54,37 @@ audio_values = model.decode(**encoder_outputs, padding_mask=inputs["padding_mask
 audio_values = model(inputs["input_values"], inputs["padding_mask"]).audio_values
 ```
 
+## Fine-tuning
+
+Passing `return_loss=True` to `forward` computes the training loss from the same forward pass and returns it together
+with the reconstruction and commitment terms. The reconstruction loss combines an L1 time-domain term with an L1 + L2
+multi-scale Mel spectrogram loss; the commitment loss is averaged over the residual vector quantizer layers selected by
+`bandwidth` and weighted by `config.commitment_weight`.
+
+```python
+import torch
+from transformers import EncodecModel
+
+
+model = EncodecModel.from_pretrained("facebook/encodec_24khz")
+model.train()
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-5)
+
+audio = torch.randn(2, 1, 24000)
+outputs = model(input_values=audio, bandwidth=6.0, return_loss=True)
+
+outputs.loss.backward()
+optimizer.step()
+```
+
+Gradients flow through the residual vector quantizer with a straight-through estimator. The codebook is kept fixed (it
+is not updated by the optimizer), so this supports fine-tuning the encoder and decoder of a pretrained model, not
+training a codec from scratch. `return_loss=True` cannot be combined with precomputed `audio_codes` and `audio_scales`,
+and the adversarial and feature-matching terms of the original training recipe are not included. This is a simplified
+fine-tuning objective: the reconstruction term uses seven Mel scales (32 to 2048) with linear Mel spectrograms for both
+the L1 and L2 terms, rather than the original AudioCraft five-scale log-Mel objective, and the original loss balancer and
+EMA codebook updates are not implemented.
+
 ## EncodecConfig
 
 [[autodoc]] EncodecConfig

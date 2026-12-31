@@ -130,7 +130,7 @@ SPECIAL_CASES_TO_ALLOW = {
         "use_mamba_kernels",
     ],
     "Phi3Config": ["embd_pdrop"],
-    "EncodecConfig": ["overlap"],
+    "EncodecConfig": ["overlap", "commitment_weight"],  # commitment_weight is read by `loss/loss_encodec.py`
     # Read by `generation_pocket_tts.py`, and by `loss/loss_lsd.py` for the `lsd_*` / `flow_loss_*` ones
     "PocketTTSConfig": [
         "eos_threshold",

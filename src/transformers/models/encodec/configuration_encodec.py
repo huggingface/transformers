@@ -66,6 +66,9 @@ class EncodecConfig(PreTrainedConfig):
     use_conv_shortcut (`bool`, *optional*, defaults to `True`):
         Whether to use a convolutional layer as the 'skip' connection in the `EncodecResnetBlock` block. If False,
         an identity function will be used, giving a generic residual connection.
+    commitment_weight (`float`, *optional*, defaults to `1.0`):
+        Weight of the commitment loss in the total training loss. Used when `return_loss=True` is passed to
+        [`EncodecModel.forward`].
 
     Example:
 
@@ -107,6 +110,7 @@ class EncodecConfig(PreTrainedConfig):
     codebook_size: int = 1024
     codebook_dim: int | None = None
     use_conv_shortcut: bool = True
+    commitment_weight: float = 1.0
 
     def __post_init__(self, **kwargs):
         self.codebook_dim = self.codebook_dim if self.codebook_dim is not None else self.hidden_size

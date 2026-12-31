@@ -17,6 +17,7 @@ import math
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from ... import initialization as init
@@ -39,14 +40,23 @@ logger = logging.get_logger(__name__)
 @dataclass
 class EncodecOutput(ModelOutput):
     r"""
+    loss (`torch.Tensor` of shape `(1,)`, *optional*, returned when `return_loss=True`):
+        Total training loss, combining the reconstruction loss and the weighted commitment loss.
     audio_codes (`torch.LongTensor`  of shape `(nb_frames, batch_size, nb_quantizers, frame_len)`, *optional*):
         Discrete code embeddings computed using `model.encode`.
     audio_values (`torch.Tensor`  of shape `(batch_size, segment_length)`, *optional*):
         Decoded audio values, obtained using the decoder part of Encodec.
+    reconstruction_loss (`torch.Tensor` of shape `(1,)`, *optional*, returned when `return_loss=True`):
+        Time-domain and multi-scale Mel spectrogram reconstruction loss.
+    commitment_loss (`torch.Tensor` of shape `(1,)`, *optional*, returned when `return_loss=True`):
+        Unweighted mean commitment loss over the residual vector quantizer layers used at the selected bandwidth.
     """
 
+    loss: torch.Tensor | None = None
     audio_codes: torch.LongTensor | None = None
     audio_values: torch.Tensor | None = None
+    reconstruction_loss: torch.Tensor | None = None
+    commitment_loss: torch.Tensor | None = None
 
 
 @auto_docstring
@@ -437,6 +447,40 @@ class EncodecResidualVectorQuantizer(nn.Module):
         out_indices = torch.stack(all_indices)
         return out_indices
 
+    def encode_with_loss(
+        self, embeddings: torch.Tensor, bandwidth: float | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Quantize embeddings and return the information needed for training.
+
+        Each layer quantizes the residual of the previous layer. The commitment loss compares each layer's input
+        residual to its nearest codebook vector (with gradients stopped through the quantized value). Gradients are
+        passed to the encoder through a single straight-through estimator on the sum of all quantized outputs, so the
+        reconstruction loss sees an identity gradient while every layer's commitment term can reach the encoder.
+
+        Returns:
+            `tuple[torch.Tensor, torch.Tensor, torch.Tensor]`: Discrete indices, quantized embeddings and the mean
+            commitment loss over the layers used for `bandwidth`.
+        """
+        num_quantizers = self.get_num_quantizers_for_bandwidth(bandwidth)
+        residual = embeddings
+        quantized_out = None
+        all_indices = []
+        commitment_losses = []
+        for layer in self.layers[:num_quantizers]:
+            indices = layer.encode(residual)
+            quantized = layer.decode(indices)
+            commitment_losses.append(F.mse_loss(residual, quantized.detach()))
+            residual = residual - quantized
+            quantized_out = quantized if quantized_out is None else quantized_out + quantized
+            all_indices.append(indices)
+        out_indices = torch.stack(all_indices)
+        commitment_loss = torch.stack(commitment_losses).mean()
+        # Straight-through estimator: the forward value is the exact sum of the quantized vectors, while the backward
+        # pass sees an identity gradient for the encoder output.
+        quantized_out = quantized_out + (embeddings - embeddings.detach())
+        return out_indices, quantized_out, commitment_loss
+
     def decode(self, codes: torch.Tensor) -> torch.Tensor:
         """Decode the given codes to the quantized representation."""
         quantized_out = torch.full((), 0.0, device=codes.device)
@@ -520,6 +564,103 @@ class EncodecModel(EncodecPreTrainedModel):
         codes = self.quantizer.encode(embeddings, bandwidth)
         codes = codes.transpose(0, 1)
         return codes, scale
+
+    def _encode_frame_with_loss(
+        self, input_values: torch.Tensor, bandwidth: float
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        """Encode one frame and keep the differentiable quantized embeddings and commitment loss."""
+        length = input_values.shape[-1]
+        duration = length / self.config.sampling_rate
+
+        if self.config.chunk_length_s is not None and duration > 1e-5 + self.config.chunk_length_s:
+            raise RuntimeError(f"Duration of frame ({duration}) is longer than chunk {self.config.chunk_length_s}")
+
+        scale = None
+        if self.config.normalize:
+            mono = torch.sum(input_values, 1, keepdim=True) / input_values.shape[1]
+            scale = mono.pow(2).mean(dim=-1, keepdim=True).sqrt() + 1e-8
+            input_values = input_values / scale
+            scale = scale.view(-1, 1)
+
+        embeddings = self.encoder(input_values)
+        codes, quantized, commitment_loss = self.quantizer.encode_with_loss(embeddings, bandwidth)
+        codes = codes.transpose(0, 1)
+        return codes, scale, quantized, commitment_loss
+
+    def _encode_with_loss(
+        self, input_values: torch.Tensor, padding_mask: torch.Tensor | None, bandwidth: float | None
+    ) -> tuple[torch.Tensor, list[torch.Tensor | None], list[torch.Tensor], torch.Tensor, int]:
+        """Mirror `encode` while keeping the differentiable RVQ output for each frame."""
+        if bandwidth is None:
+            bandwidth = self.config.target_bandwidths[0]
+        if bandwidth not in self.config.target_bandwidths:
+            raise ValueError(
+                f"This model doesn't support the bandwidth {bandwidth}. Select one of {self.config.target_bandwidths}."
+            )
+
+        _, channels, input_length = input_values.shape
+
+        if channels < 1 or channels > 2:
+            raise ValueError(f"Number of audio channels must be 1 or 2, but got {channels}")
+
+        chunk_length = self.config.chunk_length
+        if chunk_length is None:
+            chunk_length = input_length
+            stride = input_length
+        else:
+            stride = self.config.chunk_stride
+
+        if padding_mask is None:
+            padding_mask = torch.ones_like(input_values).bool()
+        else:
+            padding_mask = padding_mask.view(padding_mask.shape[0], -1, padding_mask.shape[-1])
+
+        encoded_frames = []
+        quantized_frames = []
+        scales = []
+        commitment_losses = []
+        for offset in range(0, input_length, stride):
+            mask = padding_mask[..., offset : offset + chunk_length].bool()
+            frame = mask * input_values[..., offset : offset + chunk_length]
+            encoded_frame, scale, quantized, commitment_loss = self._encode_frame_with_loss(frame, bandwidth)
+            encoded_frames.append(encoded_frame)
+            quantized_frames.append(quantized)
+            scales.append(scale)
+            commitment_losses.append(commitment_loss)
+
+        # Pad the last frame of codes to allow stacking, as in `encode`.
+        last_frame_pad_length = encoded_frames[0].shape[-1] - encoded_frames[-1].shape[-1]
+        if last_frame_pad_length > 0:
+            encoded_frames[-1] = nn.functional.pad(encoded_frames[-1], (0, last_frame_pad_length), value=0)
+        audio_codes = torch.stack(encoded_frames)
+        commitment_loss = torch.stack(commitment_losses).mean()
+        return audio_codes, scales, quantized_frames, commitment_loss, last_frame_pad_length
+
+    def _decode_quantized_frames(
+        self,
+        quantized_frames: list[torch.Tensor],
+        audio_scales: list[torch.Tensor | None],
+        padding_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Mirror `decode` while consuming the differentiable RVQ outputs directly."""
+        chunk_length = self.config.chunk_length
+        if chunk_length is None:
+            audio_values = self._decode_quantized_frame(quantized_frames[0], audio_scales[0])
+        else:
+            decoded_frames = [
+                self._decode_quantized_frame(frame, scale) for frame, scale in zip(quantized_frames, audio_scales)
+            ]
+            audio_values = self._linear_overlap_add(decoded_frames, self.config.chunk_stride or 1)
+
+        if padding_mask is not None and padding_mask.shape[-1] < audio_values.shape[-1]:
+            audio_values = audio_values[..., : padding_mask.shape[-1]]
+        return audio_values
+
+    def _decode_quantized_frame(self, quantized: torch.Tensor, scale: torch.Tensor | None = None) -> torch.Tensor:
+        outputs = self.decoder(quantized)
+        if scale is not None:
+            outputs = outputs * scale.view(-1, 1, 1)
+        return outputs
 
     def encode(
         self,
@@ -722,7 +863,8 @@ class EncodecModel(EncodecPreTrainedModel):
         audio_scales: torch.Tensor | None = None,
         return_dict: bool | None = None,
         last_frame_pad_length: int | None = 0,
-    ) -> tuple[torch.Tensor, torch.Tensor] | EncodecOutput:
+        return_loss: bool = False,
+    ) -> tuple[torch.Tensor, ...] | EncodecOutput:
         r"""
         input_values (`torch.Tensor` of shape `(batch_size, channels, sequence_length)`, *optional*):
             Raw audio input converted to Float and padded to the appropriate length in order to be encoded using chunks
@@ -755,6 +897,12 @@ class EncodecModel(EncodecPreTrainedModel):
             The length of the padding in the last frame, if any. This is used to ensure that the encoded frames can be
             outputted as a tensor. This value should be passed during decoding to ensure padding is removed from the
             encoded frames.
+        return_loss (`bool`, *optional*, defaults to `False`):
+            Whether to compute the training loss. When `True`, the reconstruction loss and the commitment loss are
+            computed from the same forward pass, and `loss`, `reconstruction_loss` and `commitment_loss` are returned
+            in addition to `audio_codes` and `audio_values`. This requires `audio_codes` and `audio_scales` to be
+            `None`. The codebook is treated as fixed (it is not updated by the optimizer); this supports fine-tuning
+            the encoder and decoder of a pretrained model, not training a codec from scratch.
 
         Examples:
 
@@ -788,6 +936,37 @@ class EncodecModel(EncodecPreTrainedModel):
 
         if audio_scales is not None and audio_codes is None:
             raise ValueError("You specified `audio_scales` but did not specify the `audio_codes`")
+
+        if return_loss:
+            if audio_codes is not None or audio_scales is not None:
+                raise ValueError(
+                    "`return_loss=True` requires `audio_codes` and `audio_scales` to be `None`, because the loss "
+                    "needs the intermediate representations from encoding `input_values`."
+                )
+            audio_codes, audio_scales, quantized_frames, commitment_loss, last_frame_pad_length = (
+                self._encode_with_loss(input_values, padding_mask, bandwidth)
+            )
+            audio_values = self._decode_quantized_frames(quantized_frames, audio_scales, padding_mask)
+            loss_outputs = self.loss_function(
+                input_values=input_values,
+                audio_values=audio_values,
+                commitment_loss=commitment_loss,
+                config=self.config,
+                padding_mask=padding_mask,
+            )
+            if isinstance(loss_outputs, tuple):
+                loss, reconstruction_loss, commitment_loss = loss_outputs
+            else:
+                loss, reconstruction_loss = loss_outputs, None
+            if not return_dict:
+                return (loss, audio_codes, audio_values, reconstruction_loss, commitment_loss)
+            return EncodecOutput(
+                loss=loss,
+                audio_codes=audio_codes,
+                audio_values=audio_values,
+                reconstruction_loss=reconstruction_loss,
+                commitment_loss=commitment_loss,
+            )
 
         if audio_scales is None and audio_codes is None:
             audio_codes, audio_scales, last_frame_pad_length = self.encode(

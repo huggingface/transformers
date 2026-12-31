@@ -317,6 +317,312 @@ class EncodecModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixi
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_normalization()
         self.model_tester.create_and_check_model_forward(config, inputs_dict)
 
+    def _get_training_config(self, **overrides):
+        config = EncodecConfig(
+            audio_channels=2,
+            hidden_size=16,
+            num_filters=4,
+            num_residual_layers=1,
+            upsampling_ratios=[8, 4],
+            num_lstm_layers=1,
+            codebook_size=32,
+            target_bandwidths=[0.25, 0.5, 1.0],
+            sampling_rate=1600,
+            **overrides,
+        )
+        return config
+
+    def _get_training_model(self, config=None):
+        config = config or self._get_training_config()
+        torch.manual_seed(0)
+        model = EncodecModel(config).to(torch_device)
+        # A freshly initialized codebook is all zeros; use non-trivial vectors so that the quantization is meaningful.
+        with torch.no_grad():
+            for layer in model.quantizer.layers:
+                layer.codebook.embed.copy_(torch.randn_like(layer.codebook.embed))
+        return model
+
+    def test_forward_with_loss(self):
+        model = self._get_training_model().train()
+        input_values = torch.randn(2, 2, 96, device=torch_device)
+        outputs = model(input_values, bandwidth=0.5, return_loss=True)
+
+        self.assertIsInstance(outputs, dict)
+        for key in ("loss", "reconstruction_loss", "commitment_loss"):
+            self.assertIn(key, outputs)
+            self.assertEqual(outputs[key].ndim, 0, f"`{key}` should be a scalar")
+            self.assertTrue(torch.isfinite(outputs[key]).all())
+        for key in ("audio_codes", "audio_values"):
+            self.assertIn(key, outputs)
+            self.assertTrue(torch.isfinite(outputs[key]).all())
+        self.assertAlmostEqual(
+            outputs.loss.item(),
+            outputs.reconstruction_loss.item() + model.config.commitment_weight * outputs.commitment_loss.item(),
+            places=5,
+        )
+        self.assertEqual(outputs.audio_values.shape, input_values.shape)
+        self.assertEqual(model.loss_type, "EncodecModel")
+
+    def test_return_loss_keeps_inference_path(self):
+        model = self._get_training_model().eval()
+        input_values = torch.randn(2, 2, 96, device=torch_device)
+        with torch.no_grad():
+            inference_outputs = model(input_values, bandwidth=0.5)
+            loss_outputs = model(input_values, bandwidth=0.5, return_loss=True)
+
+        # Default inference output is unchanged: no loss fields are returned.
+        self.assertNotIn("loss", inference_outputs)
+        self.assertEqual(len(inference_outputs.to_tuple()), 2)
+        self.assertEqual(len(model(input_values, bandwidth=0.5, return_dict=False)), 2)
+        # The differentiable path is numerically equivalent to the inference path.
+        self.assertTrue(torch.equal(inference_outputs.audio_codes, loss_outputs.audio_codes))
+        torch.testing.assert_close(inference_outputs.audio_values, loss_outputs.audio_values, rtol=0, atol=0)
+        # Losses can be requested in evaluation mode (e.g. for validation) without enabling dropout or updates.
+        self.assertTrue(torch.isfinite(loss_outputs.loss))
+
+    def test_reconstruction_loss_gradients_reach_encoder_and_decoder(self):
+        model = self._get_training_model().train()
+        input_values = torch.randn(2, 2, 96, device=torch_device)
+        outputs = model(input_values, bandwidth=0.5, return_loss=True)
+
+        # Backpropagate the reconstruction term only: the commitment term alone would also reach the encoder.
+        outputs.reconstruction_loss.backward()
+
+        encoder_grads = [p.grad for p in model.encoder.parameters() if p.grad is not None]
+        decoder_grads = [p.grad for p in model.decoder.parameters() if p.grad is not None]
+        self.assertEqual(len(encoder_grads), len(list(model.encoder.parameters())))
+        self.assertEqual(len(decoder_grads), len(list(model.decoder.parameters())))
+        self.assertTrue(any(g.abs().sum() > 0 and torch.isfinite(g).all() for g in encoder_grads))
+        self.assertTrue(any(g.abs().sum() > 0 and torch.isfinite(g).all() for g in decoder_grads))
+
+    def test_total_loss_backward(self):
+        model = self._get_training_model().train()
+        input_values = torch.randn(2, 2, 96, device=torch_device)
+        outputs = model(input_values, bandwidth=0.5, return_loss=True)
+        outputs.loss.backward()
+
+        for module in (model.encoder, model.decoder):
+            grads = [p.grad for p in module.parameters() if p.grad is not None]
+            self.assertEqual(len(grads), len(list(module.parameters())))
+            self.assertTrue(all(torch.isfinite(g).all() for g in grads))
+            self.assertTrue(any(g.abs().sum() > 0 for g in grads))
+        # The codebook is a fixed buffer: it is not a trainable parameter and receives no gradient.
+        self.assertTrue(all(not p.requires_grad for p in model.quantizer.parameters()))
+        self.assertIsNone(model.quantizer.layers[0].codebook.embed.grad)
+
+    def test_quantizer_training_path_matches_inference(self):
+        model = self._get_training_model()
+        embeddings = torch.randn(2, 16, 3, device=torch_device)
+        model.eval()
+        with torch.no_grad():
+            codes = model.quantizer.encode(embeddings, bandwidth=0.5)
+            expected = model.quantizer.decode(codes)
+
+        # The differentiable path is meant for training; the encoder/decoder must be in train mode to build a graph.
+        model.train()
+        embeddings = embeddings.detach().requires_grad_(True)
+        indices, quantized, commitment_loss = model.quantizer.encode_with_loss(embeddings, bandwidth=0.5)
+        self.assertTrue(torch.equal(indices, codes))
+        torch.testing.assert_close(quantized.detach(), expected, rtol=0, atol=0)
+        self.assertTrue(quantized.requires_grad)
+        # Straight-through estimator: the gradient of the quantized output w.r.t. the embeddings is the identity.
+        grad = torch.autograd.grad(quantized.sum(), embeddings, retain_graph=True)[0]
+        self.assertTrue(torch.equal(grad, torch.ones_like(embeddings)))
+        # Commitment loss is the mean MSE between each residual and the codebook vector it is quantized to.
+        self.assertTrue(commitment_loss.requires_grad)
+
+        # Each RVQ layer's commitment term has a non-zero gradient w.r.t. the embeddings.
+        residual = embeddings
+        for layer in model.quantizer.layers[: model.quantizer.get_num_quantizers_for_bandwidth(0.5)]:
+            layer_indices = layer.encode(residual)
+            layer_quantized = layer.decode(layer_indices)
+            layer_commitment = torch.nn.functional.mse_loss(residual, layer_quantized.detach())
+            grad = torch.autograd.grad(layer_commitment, embeddings, retain_graph=True)[0]
+            self.assertGreater(grad.norm().item(), 0)
+            residual = residual - layer_quantized
+
+    def test_loss_respects_bandwidth(self):
+        model = self._get_training_model().train()
+        input_values = torch.randn(2, 2, 96, device=torch_device)
+        num_quantizers = []
+        for bandwidth in (0.25, 0.5, 1.0):
+            outputs = model(input_values, bandwidth=bandwidth, return_loss=True)
+            num_quantizers.append(outputs.audio_codes.shape[2])
+            self.assertTrue(torch.isfinite(outputs.loss))
+        self.assertEqual(num_quantizers, sorted(num_quantizers))
+        self.assertEqual(len(set(num_quantizers)), 3)
+
+    def test_loss_with_padding_is_invariant(self):
+        model = self._get_training_model().eval()
+        from transformers.loss.loss_encodec import EncodecReconstructionLoss
+
+        input_values = torch.randn(1, 2, 96, device=torch_device)
+        reconstructed = torch.randn(1, 2, 96, device=torch_device)
+
+        # Prefix padding: frames touching padding are excluded, so the loss equals the loss on the valid audio.
+        mask = torch.ones(1, 2, 96, dtype=torch.bool, device=torch_device)
+        mask[..., :32] = False
+        padded_loss = EncodecReconstructionLoss(
+            input_values, reconstructed, padding_mask=mask, sampling_rate=model.config.sampling_rate
+        )
+        valid_loss = EncodecReconstructionLoss(
+            input_values[..., 32:], reconstructed[..., 32:], sampling_rate=model.config.sampling_rate
+        )
+        torch.testing.assert_close(padded_loss, valid_loss, rtol=1e-5, atol=1e-6)
+
+        # Padding regions do not contribute to the model loss either.
+        outputs = model(input_values, padding_mask=mask, bandwidth=0.5, return_loss=True)
+        self.assertTrue(torch.isfinite(outputs.loss))
+        self.assertEqual(outputs.audio_values.shape, input_values.shape)
+
+    def test_loss_with_2d_padding_mask(self):
+        from transformers.loss.loss_encodec import EncodecReconstructionLoss
+
+        model = self._get_training_model().eval()
+        input_values = torch.randn(1, 2, 96, device=torch_device)
+        reconstructed = torch.randn(1, 2, 96, device=torch_device)
+
+        # `EncodecFeatureExtractor` returns a 2D mask of shape `(batch_size, sequence_length)`. It must be
+        # broadcast to every audio channel, including for stereo audio, before computing the loss.
+        mask_2d = torch.ones(1, 96, dtype=torch.int32, device=torch_device)
+        mask_2d[:, :32] = 0
+        mask_3d = mask_2d.unsqueeze(1).expand(-1, 2, -1).to(dtype=torch.bool)
+
+        loss_2d = EncodecReconstructionLoss(
+            input_values, reconstructed, padding_mask=mask_2d, sampling_rate=model.config.sampling_rate
+        )
+        loss_3d = EncodecReconstructionLoss(
+            input_values, reconstructed, padding_mask=mask_3d, sampling_rate=model.config.sampling_rate
+        )
+        torch.testing.assert_close(loss_2d, loss_3d, rtol=0, atol=0)
+
+        with torch.no_grad():
+            outputs_2d = model(input_values, padding_mask=mask_2d, bandwidth=0.5, return_loss=True)
+            outputs_3d = model(input_values, padding_mask=mask_3d, bandwidth=0.5, return_loss=True)
+        torch.testing.assert_close(outputs_2d.loss, outputs_3d.loss, rtol=0, atol=0)
+        torch.testing.assert_close(outputs_2d.reconstruction_loss, outputs_3d.reconstruction_loss, rtol=0, atol=0)
+        torch.testing.assert_close(outputs_2d.commitment_loss, outputs_3d.commitment_loss, rtol=0, atol=0)
+
+    def test_loss_with_short_audio(self):
+        model = self._get_training_model().train()
+        for length in (1, 7, 20, 33):
+            input_values = torch.randn(2, 2, length, device=torch_device)
+            outputs = model(input_values, bandwidth=0.5, return_loss=True)
+            self.assertTrue(torch.isfinite(outputs.loss))
+            self.assertEqual(outputs.audio_values.shape, input_values.shape)
+
+    def test_loss_with_chunking_and_normalization(self):
+        config = self._get_training_config(chunk_length_s=0.02, overlap=0.25, normalize=True)
+        model = self._get_training_model(config)
+        input_values = torch.randn(2, 2, 80, device=torch_device)
+
+        model.eval()
+        with torch.no_grad():
+            inference_outputs = model(input_values, bandwidth=0.5)
+            loss_outputs = model(input_values, bandwidth=0.5, return_loss=True)
+        self.assertTrue(torch.equal(inference_outputs.audio_codes, loss_outputs.audio_codes))
+        torch.testing.assert_close(inference_outputs.audio_values, loss_outputs.audio_values, rtol=0, atol=0)
+        self.assertTrue(torch.isfinite(loss_outputs.loss))
+
+        model.train()
+        outputs = model(input_values, bandwidth=0.5, return_loss=True)
+        outputs.loss.backward()
+        self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.encoder.parameters()))
+        self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.decoder.parameters()))
+
+    def test_return_loss_with_precomputed_codes_raises(self):
+        model = self._get_training_model().eval()
+        input_values = torch.randn(2, 2, 64, device=torch_device)
+        encoded = model.encode(input_values, bandwidth=0.5)
+        with self.assertRaises(ValueError):
+            model(
+                input_values,
+                audio_codes=encoded.audio_codes,
+                audio_scales=encoded.audio_scales,
+                return_loss=True,
+            )
+
+    def test_return_loss_tuple_output(self):
+        model = self._get_training_model().train()
+        input_values = torch.randn(2, 2, 96, device=torch_device)
+        outputs = model(input_values, bandwidth=0.5, return_loss=True, return_dict=False)
+        self.assertIsInstance(outputs, tuple)
+        self.assertEqual(len(outputs), 5)
+        loss, audio_codes, audio_values, reconstruction_loss, commitment_loss = outputs
+        self.assertEqual(audio_values.shape, input_values.shape)
+        self.assertEqual(audio_codes.shape[1], 2)
+        self.assertAlmostEqual(loss.item(), reconstruction_loss.item() + commitment_loss.item(), places=5)
+
+    def test_reconstruction_loss_values(self):
+        from transformers.audio_utils import mel_filter_bank
+        from transformers.loss.loss_encodec import EncodecReconstructionLoss
+
+        torch.manual_seed(0)
+        input_values = torch.randn(1, 1, 96, device=torch_device)
+        reconstructed = torch.randn(1, 1, 96, device=torch_device)
+
+        # Identical waveforms have zero reconstruction loss.
+        self.assertEqual(EncodecReconstructionLoss(input_values, input_values, sampling_rate=1600).item(), 0.0)
+
+        # The loss is the sum of an L1 time-domain term and an L1 + L2 multi-scale Mel term. The Mel term is the
+        # sum over all scales that fit in the input, divided by `2 * num_scales`. Compare against a direct
+        # computation with the same primitives.
+        expected = torch.nn.functional.l1_loss(reconstructed, input_values)
+        frequency_loss = None
+        num_scales = 0
+        for n_fft in (32, 64):
+            hop_length = n_fft // 4
+            window = torch.hann_window(n_fft, device=torch_device)
+            num_mels = min(64, n_fft // 2 + 1)
+            filters = torch.from_numpy(
+                mel_filter_bank(
+                    num_frequency_bins=n_fft // 2 + 1,
+                    num_mel_filters=num_mels,
+                    min_frequency=0.0,
+                    max_frequency=1600 / 2.0,
+                    sampling_rate=1600,
+                    norm=None,
+                    mel_scale="htk",
+                )
+            ).to(device=torch_device, dtype=torch.float32)
+
+            def reference_mel(waveform):
+                stft = torch.stft(
+                    waveform.squeeze(0),
+                    n_fft=n_fft,
+                    hop_length=hop_length,
+                    win_length=n_fft,
+                    window=window,
+                    center=False,
+                    return_complex=True,
+                )
+                power = (stft.abs() / window.pow(2).sum().sqrt()).pow(2)
+                return torch.matmul(filters.t(), power)
+
+            mel_input = reference_mel(input_values)
+            mel_output = reference_mel(reconstructed)
+            scale_loss = torch.nn.functional.l1_loss(mel_output, mel_input) + torch.nn.functional.mse_loss(
+                mel_output, mel_input
+            )
+            frequency_loss = scale_loss if frequency_loss is None else frequency_loss + scale_loss
+            num_scales += 1
+
+        expected = expected + frequency_loss / (2 * num_scales)
+        loss = EncodecReconstructionLoss(input_values, reconstructed, sampling_rate=1600)
+        torch.testing.assert_close(loss, expected, rtol=1e-5, atol=1e-6)
+
+        # Inputs shorter than the smallest FFT scale fall back to the time-domain loss only.
+        short_input = input_values[..., :16]
+        short_reconstructed = reconstructed[..., :16]
+        short_loss = EncodecReconstructionLoss(short_input, short_reconstructed, sampling_rate=1600)
+        torch.testing.assert_close(
+            short_loss, torch.nn.functional.l1_loss(short_reconstructed, short_input), rtol=1e-6, atol=1e-7
+        )
+
+        # Shape mismatch is rejected.
+        with self.assertRaises(ValueError):
+            EncodecReconstructionLoss(input_values, reconstructed[..., :64], sampling_rate=1600)
+
 
 """
 Integration tests for the Encodec model.
