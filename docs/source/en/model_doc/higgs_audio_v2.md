@@ -50,7 +50,7 @@ All of the snippets below mirror the integration tests in `test_higgs_audio.py`,
 from transformers import AutoProcessor, HiggsAudioV2ForConditionalGeneration
 
 
-model_id = "eustlb/higgs-audio-v2-generation-3B-base"
+model_id = "bosonai/higgs-tts-2-3b-base"
 processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
 model = HiggsAudioV2ForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
@@ -104,7 +104,7 @@ processor.save_audio(decoded, "output_single_speaker_smart_voice.wav")
 from transformers import AutoProcessor, HiggsAudioV2ForConditionalGeneration
 
 
-model_id = "eustlb/higgs-audio-v2-generation-3B-base"
+model_id = "bosonai/higgs-tts-2-3b-base"
 processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
 model = HiggsAudioV2ForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
@@ -175,7 +175,7 @@ processor.save_audio(decoded, "output_multi_speaker_smart_voice.wav")
 from transformers import AutoProcessor, HiggsAudioV2ForConditionalGeneration
 
 
-model_id = "eustlb/higgs-audio-v2-generation-3B-base"
+model_id = "bosonai/higgs-tts-2-3b-base"
 processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
 model = HiggsAudioV2ForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
@@ -212,7 +212,7 @@ conversation = [
         "content": [
             {
                 "type": "audio",
-                "url": "https://huggingface.co/datasets/eustlb/dummy-audio-samples-higgs/resolve/main/belinda.wav"
+                "url": "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/belinda.wav"
             }
         ]
     },
@@ -247,7 +247,7 @@ processor.save_audio(decoded, "output_zero_shot_voice_cloning.wav")
 from transformers import AutoProcessor, HiggsAudioV2ForConditionalGeneration
 
 
-model_id = "eustlb/higgs-audio-v2-generation-3B-base"
+model_id = "bosonai/higgs-tts-2-3b-base"
 processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
 model = HiggsAudioV2ForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
@@ -322,7 +322,7 @@ processor.save_audio(decoded, "output_multi_speaker_voice_cloning.wav")
 from transformers import AutoProcessor, HiggsAudioV2ForConditionalGeneration
 
 
-model_id = "eustlb/higgs-audio-v2-generation-3B-base"
+model_id = "bosonai/higgs-tts-2-3b-base"
 processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
 model = HiggsAudioV2ForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
@@ -359,7 +359,7 @@ conversation1 = [
         "content": [
             {
                 "type": "audio",
-                "url": "https://huggingface.co/datasets/eustlb/dummy-audio-samples-higgs/resolve/main/belinda.wav"
+                "url": "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/belinda.wav"
             }
         ]
     },
@@ -407,7 +407,7 @@ conversation2 = [
         "content": [
             {
                 "type": "audio",
-                "url": "https://huggingface.co/datasets/eustlb/dummy-audio-samples-higgs/resolve/main/macron.wav"
+                "url": "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/macron.wav"
             }
         ]
     },
@@ -446,7 +446,7 @@ processor.save_audio(decoded, ["output_batched_1.wav", "output_batched_2.wav"])
 from transformers import AutoProcessor, HiggsAudioV2ForConditionalGeneration
 
 
-model_id = "eustlb/higgs-audio-v2-generation-3B-base"
+model_id = "bosonai/higgs-tts-2-3b-base"
 processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
 model = HiggsAudioV2ForConditionalGeneration.from_pretrained(model_id, device_map="auto", use_text_head=True)
 
@@ -483,7 +483,7 @@ conversation1 = [
         "content": [
             {
                 "type": "audio",
-                "url": "https://huggingface.co/datasets/eustlb/dummy-audio-samples-higgs/resolve/main/belinda.wav"
+                "url": "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/belinda.wav"
             }
         ]
     }
@@ -522,7 +522,7 @@ conversation2 = [
         "content": [
             {
                 "type": "audio",
-                "url": "https://huggingface.co/datasets/eustlb/dummy-audio-samples-higgs/resolve/main/broom_salesman.wav"
+                "url": "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/broom_salesman.wav"
             }
         ]
     }

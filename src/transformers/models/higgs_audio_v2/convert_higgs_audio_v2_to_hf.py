@@ -170,7 +170,7 @@ def main():
     parser.add_argument("--input_revision", type=str, default="10840182ca4ad5d9d9113b60b9bb3c1ef1ba3f84")
     parser.add_argument("--output_dir", type=str, default=None)
     parser.add_argument("--push_to_hub_path", type=str, default=None)
-    parser.add_argument("--audio_tokenizer_path_or_repo", default="eustlb/higgs-audio-v2-tokenizer")
+    parser.add_argument("--audio_tokenizer_path_or_repo", default="bosonai/higgs-audio-v2-tokenizer")
     parser.add_argument("--audio_tokenizer_revision", type=str, default="todo")
     args = parser.parse_args()
 

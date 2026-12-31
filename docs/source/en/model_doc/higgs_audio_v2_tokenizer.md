@@ -37,7 +37,7 @@ from transformers import AutoFeatureExtractor, HiggsAudioV2TokenizerModel
 
 
 # load model and feature extractor
-model_id = "eustlb/higgs-audio-v2-tokenizer"
+model_id = "bosonai/higgs-audio-v2-tokenizer"
 feature_extractor = AutoFeatureExtractor.from_pretrained(model_id)
 model = HiggsAudioV2TokenizerModel.from_pretrained(model_id, device_map="auto")
 
