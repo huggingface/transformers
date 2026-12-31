@@ -621,6 +621,7 @@ class NeuCodecPreTrainedModel(PreTrainedModel):
     _supports_flex_attn = True
     _supports_cache_class = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _can_compile_fullgraph = True
     main_input_name = "input_values"
     _can_record_outputs = {

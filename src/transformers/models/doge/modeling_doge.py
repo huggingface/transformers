@@ -499,6 +499,7 @@ class DogePreTrainedModel(PreTrainedModel):
     _supports_flex_attn = True
     _can_compile_fullgraph = False
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _can_record_outputs = {
         "router_logits": OutputRecorder(DogeCDMoE, index=1),
         "hidden_states": DogeDecoderLayer,

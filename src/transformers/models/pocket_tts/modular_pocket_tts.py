@@ -212,6 +212,7 @@ class PocketTTSFlowLossWeighting(nn.Module):
 
 @auto_docstring
 class PocketTTSPreTrainedModel(LlamaPreTrainedModel):
+    _supports_continuous_batching = False
     config: PocketTTSConfig
     # the flow head runs as one unit per step: split across devices, its blocks would mix devices mid-computation
     _no_split_modules = ["PocketTTSDecoderLayer", "PocketTTSFlowHead"]

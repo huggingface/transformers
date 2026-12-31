@@ -252,6 +252,7 @@ class VibeVoiceAsrPreTrainedModel(PreTrainedModel):
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
 
     def _init_weights(self, module):
         super()._init_weights(module)

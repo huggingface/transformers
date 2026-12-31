@@ -516,6 +516,7 @@ class Exaone4_5_PreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _can_record_outputs = {
         "hidden_states": Exaone4_5_DecoderLayer,
         "attentions": Exaone4_5_Attention,

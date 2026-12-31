@@ -227,6 +227,7 @@ class VibeVoicePreTrainedModel(PreTrainedModel):
     _supports_flex_attn = True
     _supports_cache_class = True
     _supports_attention_backend = True
+    _supports_continuous_batching = False
     _can_compile_fullgraph = True
 
     def _init_weights(self, module):

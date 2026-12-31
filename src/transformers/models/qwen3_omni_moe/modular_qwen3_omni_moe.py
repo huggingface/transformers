@@ -2362,6 +2362,7 @@ class Qwen3OmniMoeCode2Wav(Qwen3OmniMoePreTrainedModel):
 
 
 class Qwen3OmniMoeForConditionalGeneration(Qwen3OmniMoePreTrainedModel, GenerationMixin):
+    _supports_continuous_batching = False
     config: Qwen3OmniMoeConfig
     output_modalities = ("text", "audio")
 

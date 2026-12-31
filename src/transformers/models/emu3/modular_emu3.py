@@ -872,6 +872,7 @@ class Emu3PreTrainedModel(ChameleonPreTrainedModel):
     ]
     _supports_flex_attn = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _can_record_outputs = {
         "hidden_states": Emu3DecoderLayer,
         "attentions": Emu3Attention,
@@ -1079,6 +1080,7 @@ class Emu3Model(Emu3PreTrainedModel):
 
 
 class Emu3ForConditionalGeneration(Emu3PreTrainedModel, GenerationMixin):
+    _supports_continuous_batching = False
     output_modalities = ("image", "text")
     _tied_weights_keys = {"lm_head.weight": "model.text_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}

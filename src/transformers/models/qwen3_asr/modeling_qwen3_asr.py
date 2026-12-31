@@ -60,6 +60,7 @@ class Qwen3ASRPreTrainedModel(PreTrainedModel):
     _supports_sdpa = True
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
 
     def _init_weights(self, module):
         super()._init_weights(module)

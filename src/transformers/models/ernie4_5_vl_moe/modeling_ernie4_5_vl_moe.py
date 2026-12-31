@@ -681,6 +681,7 @@ class Ernie4_5_VLMoePreTrainedModel(PreTrainedModel):
     _supports_sdpa = True
     _can_compile_fullgraph = False
     _supports_attention_backend = True
+    _supports_continuous_batching = True
 
     _can_record_outputs = {
         "router_logits": OutputRecorder(Ernie4_5_VLMoeMoeBlock, index=1),

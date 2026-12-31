@@ -1128,6 +1128,10 @@ class PreTrainedModel(
     # handled by `supports_context_parallel` below, so this stays `True` for almost everything.
     _supports_context_parallel: bool = True
 
+    # Set to `True` by models that can generate with continuous batching (see
+    # `ContinuousMixin.supports_continuous_batching`)
+    _supports_continuous_batching: bool = False
+
     # Advanced functionalities support
     supports_activation_checkpointing: bool = False
     supports_gradient_checkpointing: bool = supports_activation_checkpointing  # Deprecated, remove in v6.

@@ -401,6 +401,7 @@ class AXK2DecoderLayer(DeepseekV32DecoderLayer):
 
 
 class AXK2PreTrainedModel(DeepseekV32PreTrainedModel):
+    _supports_continuous_batching = False
     _keys_to_ignore_on_load_unexpected = ["inv_freq"]
 
     def _init_weights(self, module):

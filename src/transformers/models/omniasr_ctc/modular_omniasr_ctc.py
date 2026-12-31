@@ -29,6 +29,7 @@ from .configuration_omniasr_ctc import OmniASRCTCConfig
 
 @auto_docstring
 class OmniASRCTCPreTrainedModel(OmniASRPreTrainedModel):
+    _supports_continuous_batching = False
     config: OmniASRCTCConfig
 
     def _get_subsampling_output_length(self, input_lengths: torch.LongTensor | int) -> torch.LongTensor | int:

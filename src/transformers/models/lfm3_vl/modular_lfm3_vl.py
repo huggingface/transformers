@@ -255,6 +255,7 @@ class Lfm3VlVisionLayer(Lfm2DecoderLayer):
 
 
 class Lfm3VlPreTrainedModel(Lfm2VlPreTrainedModel):
+    _supports_continuous_batching = False
     input_modalities = ("image", "video", "text")
     # the cached decode step traces without graph breaks, like the text model
     _can_compile_fullgraph = True

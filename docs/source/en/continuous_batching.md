@@ -21,6 +21,20 @@ Continuous batching maximizes GPU utilization by dynamically rescheduling the ba
 > [!TIP]
 > For production deployments, use [transformers serve](./serve-cli/serving_optims#continuous-batching). It builds on [`ContinuousBatchingManager`] and exposes an OpenAI-compatible HTTP endpoint.
 
+## Supported models
+
+Continuous batching runs decoder-only language models. Check a model with [`~ContinuousMixin.supports_continuous_batching`].
+
+```py
+from transformers import AutoModelForCausalLM
+
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct")
+model.supports_continuous_batching
+# True
+```
+
+It returns `False` for a model continuous batching can't run, like an encoder-decoder model. Continuous batching only takes token ids, so with a model that also takes images, audio or video, it only generates the text-only prompts.
+
 ## generate_batch
 
 Continuous batching is supported through [`~ContinuousMixin.generate_batch`]. Pass a list of tokenized prompts and get back results for all of them when they're done. `generate_batch` handles scheduling internally and blocks until all requests are complete.

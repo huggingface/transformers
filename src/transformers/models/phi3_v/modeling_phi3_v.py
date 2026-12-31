@@ -83,6 +83,7 @@ class Phi3VPreTrainedModel(PreTrainedModel):
     _can_compile_fullgraph = True
     _supports_flex_attn = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     # VLM2Vec-Full also saved the remote image embedding's reference to the text embeddings (vision_embed_tokens.wte)
     _keys_to_ignore_on_load_unexpected = [r"vision_embed_tokens\.wte\."]
 

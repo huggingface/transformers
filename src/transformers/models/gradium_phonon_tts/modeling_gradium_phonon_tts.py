@@ -315,6 +315,7 @@ class GradiumPhononTTSPreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = False
     _can_record_outputs = {
         "hidden_states": GradiumPhononTTSDecoderLayer,
         "attentions": GradiumPhononTTSAttention,

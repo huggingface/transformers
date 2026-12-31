@@ -263,6 +263,7 @@ class AudioFlamingo3PreTrainedModel(PreTrainedModel):
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
 
 
 @auto_docstring

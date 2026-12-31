@@ -128,6 +128,7 @@ class Qwen3ASRPreTrainedModel(Qwen2AudioPreTrainedModel):
     _no_split_modules = AttributeError()
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
 
     def _init_weights(self, module):
         PreTrainedModel._init_weights(self, module)

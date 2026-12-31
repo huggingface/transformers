@@ -256,6 +256,7 @@ class HrmTextStack(nn.Module):
 
 @auto_docstring
 class HrmTextPreTrainedModel(LlamaPreTrainedModel):
+    _supports_continuous_batching = False
     config: HrmTextConfig
 
     def _check_and_adjust_attn_implementation(

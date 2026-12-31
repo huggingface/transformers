@@ -25,6 +25,7 @@ class Kolibri1_1Config(Bienenelfe1_1Config):
 
 
 class Kolibri1_1PreTrainedModel(Bienenelfe1_1PreTrainedModel):
+    _supports_continuous_batching = False
     pass
 
 

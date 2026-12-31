@@ -117,6 +117,7 @@ class DeepseekOcr2PreTrainedModel(PreTrainedModel):
     # SAM doesn't support flex attention
     _supports_flex_attn = False
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _no_split_modules = [
         "DeepseekOcr2SamVisionLayer",
         "DeepseekOcr2VisionEncoderLayer",
@@ -1270,6 +1271,7 @@ class DeepseekOcr2TextPreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _can_record_outputs = {
         "hidden_states": DeepseekOcr2TextDecoderLayer,
         "attentions": DeepseekOcr2TextAttention,

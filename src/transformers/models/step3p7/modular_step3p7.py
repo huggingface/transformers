@@ -738,6 +738,7 @@ class Step3p7PreTrainedModel(PreTrainedModel):
     _supports_flex_attn = True
     _supports_static_cache = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
 
     def _init_weights(self, module):
         super()._init_weights(module)

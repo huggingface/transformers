@@ -468,6 +468,7 @@ class Ovis2_5PreTrainedModel(PreTrainedModel):
     _supports_sdpa = True
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _supports_cache_class = True
     _supports_flex_attn = True
 

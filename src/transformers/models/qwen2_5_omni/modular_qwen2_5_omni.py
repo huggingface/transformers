@@ -2130,6 +2130,7 @@ class Qwen2_5OmniTalkerModel(Qwen2_5_VLTextModel):
 
 
 class Qwen2_5OmniTalkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForConditionalGeneration, GenerationMixin):
+    _supports_continuous_batching = False
     config: Qwen2_5OmniTalkerConfig
     base_model_prefix = "talker"
     output_modalities = ("audio",)
@@ -3554,6 +3555,7 @@ class Qwen2_5OmniToken2WavModel(Qwen2_5OmniPreTrainedModel):
     """
 )
 class Qwen2_5OmniForConditionalGeneration(Qwen2_5OmniPreTrainedModel, GenerationMixin):
+    _supports_continuous_batching = False
     config: Qwen2_5OmniConfig
     output_modalities = ("audio", "text")
     _no_split_modules = [

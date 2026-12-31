@@ -119,6 +119,7 @@ class OmniASRPreTrainedModel(ParakeetPreTrainedModel):
     config: OmniASRConfig
     main_input_name = "input_values"
     _supports_flash_attn = True
+    _supports_continuous_batching = True
     _no_split_modules = AttributeError()
     _can_record_outputs = AttributeError()
 

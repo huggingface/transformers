@@ -559,6 +559,7 @@ class MoshiPreTrainedModel(PreTrainedModel):
     _supports_sdpa = True
     _supports_flex_attn = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _can_record_outputs = {
         "hidden_states": MoshiDecoderLayer,
         "attentions": MoshiAttention,
@@ -887,6 +888,7 @@ class MoshiForCausalLM(MoshiPreTrainedModel, GenerationMixin):
     """
 )
 class MoshiForConditionalGeneration(MoshiPreTrainedModel, GenerationMixin):
+    _supports_continuous_batching = False
     config: MoshiConfig
     output_modalities = ("audio", "text")
     main_input_name = "input_ids"
