@@ -397,7 +397,7 @@ Twitter-aware tokenizer, designed to be flexible and easy to adapt to new domain
 # Most importantly, the final element should always be last, since it
 # does a last ditch whitespace-based tokenization of whatever is left.
 
-# ToDo: Update with http://en.wikipedia.org/wiki/List_of_emoticons ?
+# ToDo: Update with https://en.wikipedia.org/wiki/List_of_emoticons ?
 
 # This particular element is used in a couple ways, so we define it
 # with a name:
