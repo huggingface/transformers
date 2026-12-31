@@ -13,7 +13,7 @@
 # limitations under the License.
 """Tokenization classes for RoBERTa."""
 
-from tokenizers import Tokenizer, decoders, pre_tokenizers, processors
+from tokenizers import AddedToken, Tokenizer, decoders, pre_tokenizers, processors
 from tokenizers.models import BPE
 
 from ...tokenization_utils_tokenizers import TokenizersBackend
@@ -127,6 +127,13 @@ class RobertaTokenizer(TokenizersBackend):
     ):
         self.add_prefix_space = add_prefix_space
         self.trim_offsets = trim_offsets
+
+        # Mask token behaves like a normal word, i.e. includes the space before it
+        mask_token = (
+            AddedToken(mask_token, lstrip=True, rstrip=False, normalized=False)
+            if isinstance(mask_token, str)
+            else mask_token
+        )
 
         if vocab is None:
             vocab = {

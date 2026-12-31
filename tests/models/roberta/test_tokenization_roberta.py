@@ -14,6 +14,8 @@
 
 
 import json
+import os
+import tempfile
 import unittest
 
 from transformers import AutoTokenizer, RobertaTokenizer
@@ -114,6 +116,25 @@ class RobertaTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
         input_tokens = tokens + [tokenizer.unk_token]
         input_bpe_tokens = [0, 1, 2, 15, 10, 9, 3, 2, 15, 19]
         self.assertListEqual(tokenizer.convert_tokens_to_ids(input_tokens), input_bpe_tokens)
+
+    def test_mask_token_includes_left_space_when_loaded_from_vocab_and_merges(self):
+        # Checkpoints without a tokenizer.json (e.g. microsoft/codebert-base) only ship vocab.json and merges.txt,
+        # so the `<mask>` added token is built from the string `mask_token`. It has to eat the space before it.
+        vocab = dict(self.vocab_tokens)
+        vocab["<mask>"] = len(vocab)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with open(os.path.join(tmp_dir, "vocab.json"), "w", encoding="utf-8") as f:
+                json.dump(vocab, f)
+            with open(os.path.join(tmp_dir, "merges.txt"), "w", encoding="utf-8") as f:
+                f.write("#version: 0.2\n" + "\n".join(" ".join(merge) for merge in self.merges) + "\n")
+            with open(os.path.join(tmp_dir, "special_tokens_map.json"), "w", encoding="utf-8") as f:
+                json.dump({"unk_token": "<unk>", "mask_token": "<mask>"}, f)
+
+            tokenizer = RobertaTokenizer.from_pretrained(tmp_dir)
+
+        expected_ids = tokenizer.convert_tokens_to_ids(["l", "o", "w", "er", "<mask>"])
+        self.assertListEqual(tokenizer.encode("lower <mask>", add_special_tokens=False), expected_ids)
+        self.assertTrue(tokenizer.added_tokens_decoder[tokenizer.mask_token_id].lstrip)
 
     # def roberta_dict_integration_testing(self):
     #     tokenizer = self.get_tokenizer()
