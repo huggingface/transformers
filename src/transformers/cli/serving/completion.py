@@ -34,7 +34,7 @@ if is_serve_available():
     from openai.types.completion_create_params import CompletionCreateParamsBase
 
 
-from .utils import BaseHandler, EventStream, _StreamError, prompt_length
+from .utils import BaseHandler, EventStream, StopSequenceFilter, _StreamError, prompt_length
 
 
 if TYPE_CHECKING:
@@ -171,6 +171,7 @@ class CompletionHandler(BaseHandler):
         model_id = engine.model_id
         text, input_len, generated_ids = await engine.generate_non_streaming(inputs, generation_kwargs)
 
+        text = StopSequenceFilter(generation_kwargs.get("stop_strings")).apply(text)
         if suffix is not None:
             text = text + suffix
 

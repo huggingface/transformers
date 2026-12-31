@@ -47,6 +47,7 @@ from .utils import (
     BaseHandler,
     EventStream,
     ReasoningText,
+    StopSequenceFilter,
     ToolCall,
     _StreamError,
     build_response_parser,
@@ -240,6 +241,8 @@ class ChatCompletionHandler(BaseHandler):
             cleaned_content=content,
             tools=tools,
         )
+        if content:
+            content = StopSequenceFilter(generation_kwargs.get("stop_strings")).apply(content)
         tool_calls = None
         if parsed_tool_calls:
             tool_calls = [
