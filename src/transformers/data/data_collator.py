@@ -819,7 +819,7 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
 
         if self.whole_word_mask:
             word_ids, no_mask_mask = self._calc_word_ids_and_prob_mask(
-                to_numpy(offset_mapping), to_numpy(special_tokens_mask)
+                to_numpy(offset_mapping), to_numpy(special_tokens_mask), self._starts_with_space(to_numpy(inputs))
             )
             no_mask_mask = torch.tensor(no_mask_mask, dtype=torch.bool)
         else:
@@ -914,7 +914,7 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
 
         if self.whole_word_mask:
             word_ids, no_mask_mask = self._calc_word_ids_and_prob_mask(
-                to_numpy(offset_mapping), to_numpy(special_tokens_mask)
+                to_numpy(offset_mapping), to_numpy(special_tokens_mask), self._starts_with_space(to_numpy(inputs))
             )
         else:
             no_mask_mask = (
@@ -977,9 +977,27 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
         # The rest of the time (10% of the time) we keep the masked input tokens unchanged
         return inputs, labels
 
+    def _starts_with_space(self, input_ids: np.ndarray[np.ndarray[int]]) -> np.ndarray[np.ndarray[bool]]:
+        # Byte-level BPE marks a token that follows a space with "Ġ", and SentencePiece-style tokenizers use "▁".
+        prefixes = ("Ġ", "▁")
+        backend = getattr(self.tokenizer, "backend_tokenizer", None)
+        if backend is not None:
+            from tokenizers.decoders import ByteLevel
+
+            if isinstance(backend.decoder, ByteLevel):
+                # Byte-level encodings of tab, newline, and carriage return.
+                prefixes += ("ĉ", "Ċ", "č")
+
+        # A few vocabularies (e.g. ModernBERT's runs of spaces) also have tokens with literal whitespace in them.
+        tokens = self.tokenizer.convert_ids_to_tokens(input_ids.flatten().tolist())
+        starts_with_space = [token.startswith(prefixes) or token[:1].isspace() for token in tokens]
+        return np.array(starts_with_space).reshape(input_ids.shape)
+
     @staticmethod
     def _calc_word_ids_and_prob_mask(
-        offsets: np.ndarray[np.ndarray[tuple[int, int]]], special_tokens_mask: np.ndarray[np.ndarray[int]]
+        offsets: np.ndarray[np.ndarray[tuple[int, int]]],
+        special_tokens_mask: np.ndarray[np.ndarray[int]],
+        starts_with_space: np.ndarray[np.ndarray[bool]] | bool = False,
     ) -> tuple[np.ndarray[np.ndarray[int]], np.ndarray[np.ndarray[int]]]:
         """
         Map tokens to word ids and create mask of tokens to not mask.
@@ -996,9 +1014,13 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
         prev_token_special = np.roll(special_tokens_mask, 1, axis=1)
         prev_token_special[:, 0] = 0
 
-        # Not special token AND (gap from previous or previous token was special)
+        # A gap from the previous token, or a special token before us, means we're at the start of a word. Some
+        # tokenizers (e.g. ModernBERT, DeBERTa) count the space before a token as part of its offsets though, so
+        # their words have no gaps between them and the token itself is the only sign of a new word.
+        after_boundary = (token_starts != prev_token_ends) | (prev_token_special == 1) | starts_with_space
+
         special_tokens_mask = special_tokens_mask.astype(bool)
-        is_new_word = (~special_tokens_mask) & ((token_starts != prev_token_ends) | (prev_token_special == 1))
+        is_new_word = (~special_tokens_mask) & after_boundary
 
         word_ids = np.cumsum(is_new_word, axis=1)
         word_ids[special_tokens_mask] = -1
@@ -1016,11 +1038,11 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
 
         valid_ids = word_ids != -1
 
-        # Create 3D mask where [batch, token_i, token_j] is True if token_i and token_j are the same word
-        same_word = (word_ids[:, :, None] == word_ids[:, None, :]) & valid_ids[:, :, None] & valid_ids[:, None, :]
+        # Offset each row's word ids so they're unique across the batch
+        global_ids = word_ids + np.arange(word_ids.shape[0])[:, None] * (word_ids.max() + 1)
 
-        # For each token, set True if any token in the same word is masked
-        return np.any(same_word & mask[:, None, :], axis=2)
+        # A token is masked if any token in its word was masked. Special tokens are never masked.
+        return np.isin(global_ids, global_ids[mask & valid_ids]) & valid_ids
 
 
 def to_numpy(x) -> np.ndarray[Any]:
@@ -1323,6 +1345,9 @@ class DataCollatorWithFlattening(DefaultDataCollator):
             return_tensors = self.return_tensors
         if separator_id is None:
             separator_id = self.separator_id
+        features = [feature for feature in features if len(feature["input_ids"]) > 0]
+        if not features:
+            raise ValueError("DataCollatorWithFlattening received a batch where every example is empty.")
         is_labels_provided = "labels" in features[0]
         batch = {"input_ids": [], "labels": []}
         if self.return_position_ids:

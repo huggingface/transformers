@@ -32,22 +32,20 @@ from transformers.testing_utils import (
 from .test_trainer_distributed import SCRIPTS_DIR
 
 
-PEFT_SAVE_SCRIPT = os.path.join(SCRIPTS_DIR, "peft_save_distributed_config.py")
-GRAD_ACCUM_SCRIPT = os.path.join(SCRIPTS_DIR, "grad_accum_distributed_config.py")
-
-
 @require_torch_greater_or_equal("2.7")
 @require_torch_multi_accelerator
 class TestTrainerDistributedConfig(TestCasePlus):
     def get_torchrun_cmd(self, script, script_args=None):
-        cmd = ["torchrun", "--nproc_per_node=2", "--nnodes=1", f"--master_port={get_torch_dist_unique_port()}", script]
+        cmd = ["torchrun", "--nproc_per_node=2", "--nnodes=1", f"--master_port={get_torch_dist_unique_port()}"]
+        cmd.append(os.path.join(SCRIPTS_DIR, script))
         return cmd + (script_args or [])
 
     @require_peft
     def test_peft_save_fsdp(self):
         """Save and reload an adapter whose weights are sharded with FSDP."""
         cmd = self.get_torchrun_cmd(
-            PEFT_SAVE_SCRIPT, ["--output_dir", self.get_auto_remove_tmp_dir(), "--parallelism", "fsdp"]
+            "peft_save_distributed_config.py",
+            ["--output_dir", self.get_auto_remove_tmp_dir(), "--parallelism", "fsdp"],
         )
         execute_subprocess_async(cmd, env=self.get_env())
 
@@ -55,7 +53,7 @@ class TestTrainerDistributedConfig(TestCasePlus):
     def test_peft_save_tp(self):
         """Save and reload an adapter whose weights are tensor-parallel DTensors."""
         cmd = self.get_torchrun_cmd(
-            PEFT_SAVE_SCRIPT, ["--output_dir", self.get_auto_remove_tmp_dir(), "--parallelism", "tp"]
+            "peft_save_distributed_config.py", ["--output_dir", self.get_auto_remove_tmp_dir(), "--parallelism", "tp"]
         )
         execute_subprocess_async(cmd, env=self.get_env())
 
@@ -63,7 +61,7 @@ class TestTrainerDistributedConfig(TestCasePlus):
     def test_peft_save_trained_bias(self):
         """Same with sharded base-model parameters trained next to the adapter (the attention biases, `bias="lora_only"`)."""
         cmd = self.get_torchrun_cmd(
-            PEFT_SAVE_SCRIPT,
+            "peft_save_distributed_config.py",
             [
                 "--output_dir",
                 self.get_auto_remove_tmp_dir(),
@@ -81,4 +79,29 @@ class TestTrainerDistributedConfig(TestCasePlus):
     def test_grad_accumulation_reduces_on_last_micro_batch(self, _, dp_replicate_size):
         """Gradients of a model sharded at load time are only reduced on the last micro-batch."""
         script_args = ["--output_dir", self.get_auto_remove_tmp_dir(), "--dp_replicate_size", str(dp_replicate_size)]
-        execute_subprocess_async(self.get_torchrun_cmd(GRAD_ACCUM_SCRIPT, script_args), env=self.get_env())
+        execute_subprocess_async(
+            self.get_torchrun_cmd("grad_accum_distributed_config.py", script_args), env=self.get_env()
+        )
+
+    @parameterized.expand([("fsdp",), ("tp",)])
+    def test_resume(self, parallelism):
+        """A model sharded at load time saves its optimizer state per rank and resumes from a checkpoint."""
+        script_args = ["--output_dir", self.get_auto_remove_tmp_dir(), "--parallelism", parallelism]
+        execute_subprocess_async(
+            self.get_torchrun_cmd("resume_distributed_config.py", script_args), env=self.get_env()
+        )
+
+    def test_resume_with_another_layout(self):
+        """A checkpoint saved with FSDP resumes with tensor parallelism: same weights, fresh optimizer state."""
+        script_args = ["--output_dir", self.get_auto_remove_tmp_dir(), "--parallelism", "fsdp"]
+        script_args += ["--resume_parallelism", "tp"]
+        execute_subprocess_async(
+            self.get_torchrun_cmd("resume_distributed_config.py", script_args), env=self.get_env()
+        )
+
+    def test_train_after_evaluate(self):
+        """Training after an evaluation updates every parameter of a model sharded at load time."""
+        script_args = ["--output_dir", self.get_auto_remove_tmp_dir()]
+        execute_subprocess_async(
+            self.get_torchrun_cmd("eval_before_train_distributed_config.py", script_args), env=self.get_env()
+        )

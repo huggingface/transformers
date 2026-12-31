@@ -11,7 +11,7 @@ from ...backbone_utils import filter_output_hidden_states
 from ...integrations.deepspeed import is_deepspeed_zero3_enabled
 from ...integrations.fsdp import is_fsdp_managed_module
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     CausalLMOutput,
@@ -32,7 +32,7 @@ from ..wav2vec2_conformer.modeling_wav2vec2_conformer import (
     Wav2Vec2ConformerForCTC,
     Wav2Vec2ConformerForXVector,
     Wav2Vec2ConformerRelPositionalEmbedding,
-    Wav2Vec2ConformerRotaryPositionalEmbedding,
+    Wav2Vec2ConformerRotaryEmbedding,
     Wav2Vec2ConformerSelfAttention,
     _apply_relative_position_encoding,
     eager_attention_forward,
@@ -72,7 +72,7 @@ def _compute_new_attention_mask(hidden_states: torch.Tensor, seq_lens: torch.Ten
     return mask
 
 
-class Wav2Vec2BertRotaryPositionalEmbedding(Wav2Vec2ConformerRotaryPositionalEmbedding):
+class Wav2Vec2BertRotaryEmbedding(Wav2Vec2ConformerRotaryEmbedding):
     def __init__(self, config):
         nn.Module.__init__(self)
         dim = config.hidden_size // config.num_attention_heads
@@ -301,7 +301,7 @@ class Wav2Vec2BertSelfAttention(Wav2Vec2ConformerSelfAttention, nn.Module):
         return attn_output, attn_weights
 
 
-class Wav2Vec2BertEncoderLayer(GradientCheckpointingLayer):
+class Wav2Vec2BertEncoderLayer(ActivationCheckpointingLayer):
     """Conformer block based on https://huggingface.co/papers/2005.08100."""
 
     def __init__(self, config):
@@ -375,7 +375,7 @@ class Wav2Vec2BertEncoder(nn.Module):
         if config.position_embeddings_type == "relative":
             self.embed_positions = Wav2Vec2BertRelPositionalEmbedding(config)
         elif config.position_embeddings_type == "rotary":
-            self.embed_positions = Wav2Vec2BertRotaryPositionalEmbedding(config)
+            self.embed_positions = Wav2Vec2BertRotaryEmbedding(config)
         else:
             self.embed_positions = None
 
@@ -573,7 +573,7 @@ class Wav2Vec2BertPreTrainedModel(PreTrainedModel):
     base_model_prefix = "wav2vec2_bert"
     main_input_name = "input_features"
     input_modalities = "audio"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_sdpa = True
     _supports_flex_attn = True
     _no_split_modules = ["Wav2Vec2BertEncoderLayer"]
@@ -610,7 +610,7 @@ class Wav2Vec2BertPreTrainedModel(PreTrainedModel):
                 init.constant_(module.layer_weights, 1.0 / (self.config.num_hidden_layers + 1))
         elif isinstance(module, AMSoftmaxLoss):  # noqa: F821
             init.normal_(module.weight)
-        elif isinstance(module, Wav2Vec2BertRotaryPositionalEmbedding):
+        elif isinstance(module, Wav2Vec2BertRotaryEmbedding):
             dim = self.config.hidden_size // self.config.num_attention_heads
             base = self.config.rotary_embedding_base
             inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.int64).float() / dim))

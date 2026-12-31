@@ -25,6 +25,7 @@ from transformers import (
     is_torch_available,
 )
 from transformers.testing_utils import (
+    Expectations,
     cleanup,
     require_torch,
     slow,
@@ -32,6 +33,7 @@ from transformers.testing_utils import (
 )
 
 from ...alm_tester import ALMModelTest, ALMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -44,21 +46,21 @@ class Qwen3ASRModelTester(ALMModelTester):
 
     audio_mask_key = "input_features_mask"
 
-    def __init__(self, parent, **kwargs):
-        kwargs.setdefault("num_mel_bins", 20)
-        kwargs.setdefault("feat_seq_length", 100)
-        kwargs.setdefault("d_model", 16)
-        kwargs.setdefault("hidden_size", 16)
-        kwargs.setdefault("encoder_layers", 1)
-        kwargs.setdefault("num_attention_heads", 2)
-        kwargs.setdefault("num_key_value_heads", 2)
-        kwargs.setdefault("encoder_ffn_dim", 16)
-        kwargs.setdefault("output_dim", 16)
-        kwargs.setdefault("downsample_hidden_size", 4)
-        kwargs.setdefault("head_dim", 8)
-        kwargs.setdefault("n_window", 50)
-        kwargs.setdefault("max_position_embeddings", 13)
-        super().__init__(parent, **kwargs)
+    small_config_overrides = {
+        "num_mel_bins": 20,
+        "feat_seq_length": 100,
+        "d_model": 16,
+        "hidden_size": 16,
+        "encoder_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "encoder_ffn_dim": 16,
+        "output_dim": 16,
+        "downsample_hidden_size": 4,
+        "head_dim": 8,
+        "n_window": 50,
+        "max_position_embeddings": 13,
+    }
 
     def create_audio_mask(self, batch_size: int | None = None):
         return torch.ones([self.batch_size, self.feat_seq_length], dtype=torch.long).to(torch_device)
@@ -74,7 +76,7 @@ class Qwen3ASRModelTester(ALMModelTester):
 
 
 @require_torch
-class Qwen3ASRForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class Qwen3ASRForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen3ASRModelTester
     all_model_classes = (
         (Qwen3ASRForConditionalGeneration, Qwen3ASRModel, Qwen3ASRForTokenClassification)
@@ -97,12 +99,6 @@ class Qwen3ASRForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase)
 
     def _audio_features_get_expected_num_hidden_states(self, model_tester=None):
         return self.model_tester.encoder_layers + 1
-
-    @unittest.skip(
-        reason="Like other audio LMs (Audio Flamingo, Voxtral) inputs_embeds corresponding to audio tokens are replaced when input features are provided."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
 
 
 @require_torch
@@ -278,7 +274,14 @@ class Qwen3ForcedAlignerIntegrationTest(unittest.TestCase):
 
     @slow
     def test_fixture_timestamps_batched(self):
-        path = self.fixtures_path / "expected_timestamps_batched.json"
+        fixture_name = Expectations(
+            {
+                (None, None): "expected_timestamps_batched.json",
+                ("xpu", 5): "expected_timestamps_batched_xpu_rocm.json",
+                ("rocm", None): "expected_timestamps_batched_xpu_rocm.json",
+            }
+        ).get_expectation()
+        path = self.fixtures_path / fixture_name
         with open(path, "r", encoding="utf-8") as f:
             expected_batch = json.load(f)
 

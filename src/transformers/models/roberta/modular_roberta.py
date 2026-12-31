@@ -151,7 +151,7 @@ class RobertaLayer(BertLayer):
 class RobertaPreTrainedModel(PreTrainedModel):
     config: RobertaConfig
     base_model_prefix = "roberta"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
@@ -173,8 +173,7 @@ class RobertaPreTrainedModel(PreTrainedModel):
 
 
 class RobertaModel(BertModel):
-    def __init__(self, config: RobertaConfig, add_pooling_layer=True):
-        super().__init__(self, config)
+    pass
 
 
 @auto_docstring(

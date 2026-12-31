@@ -45,7 +45,6 @@ class DiffusionGemmaTextConfig(PreTrainedConfig):
     """
 
     model_type = "diffusion_gemma_text"
-    keys_to_ignore_at_inference = ["cache"]
     base_model_tp_plan = {
         "layers.*.self_attn.q_proj": "colwise",
         "layers.*.self_attn.k_proj": "colwise",
@@ -56,9 +55,6 @@ class DiffusionGemmaTextConfig(PreTrainedConfig):
         "layers.*.mlp.gate_proj": "colwise",
         "layers.*.mlp.up_proj": "colwise",
         "layers.*.mlp.down_proj": "rowwise",
-        "layers.*.experts.gate_up_proj": "packed_colwise",
-        "layers.*.experts.down_proj": "rowwise",
-        "layers.*.experts": "moe_tp_experts",
     }
     base_model_ep_plan = {
         # EP plan for google/gemma-4-26B-A4B-it: do not tp in attention (num_global_key_value_heads=2 too small to partition)
@@ -93,7 +89,7 @@ class DiffusionGemmaTextConfig(PreTrainedConfig):
     rope_parameters: dict | None = None
     attention_bias: bool = False
     attention_dropout: int | float | None = 0.0
-    sliding_window: int = 512
+    sliding_window: int | None = 512
     layer_types: list[str] | None = None
     final_logit_softcapping = 30.0
     use_bidirectional_attention: Literal["all", "vision"] | None = None

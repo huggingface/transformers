@@ -37,6 +37,7 @@ from transformers import (
     DataCollatorForTokenClassification,
     DataCollatorWithFlattening,
     DataCollatorWithPadding,
+    DebertaTokenizer,
     default_data_collator,
     is_torch_available,
     set_seed,
@@ -437,6 +438,21 @@ class TestDataCollatorWithFlattening(DataCollatorTestMixin, unittest.TestCase):
         ]
         batch = collator(features)
         self.assertEqual(batch["labels"].shape, (1, 5))
+
+    def test_empty_example(self):
+        """Test that empty examples are dropped instead of adding a separator to `labels`."""
+        features = [{"input_ids": [10, 11, 12]}, {"input_ids": []}, {"input_ids": [30, 31]}]
+        collator = DataCollatorWithFlattening(return_tensors="pt", return_seq_idx=True, return_flash_attn_kwargs=True)
+        batch = collator(features)
+
+        self.assertEqual(batch["input_ids"][0].tolist(), [10, 11, 12, 30, 31])
+        self.assertEqual(batch["labels"][0].tolist(), [-100, 11, 12, -100, 31])
+        self.assertEqual(batch["position_ids"][0].tolist(), [0, 1, 2, 0, 1])
+        self.assertEqual(batch["seq_idx"][0].tolist(), [0, 0, 0, 1, 1])
+        self.assertEqual(batch["cu_seq_lens_q"].tolist(), [0, 3, 5])
+
+        with self.assertRaises(ValueError):
+            collator([{"input_ids": []}, {"input_ids": []}])
 
     def test_numpy_output(self):
         """Test flattening with NumPy output."""
@@ -1024,6 +1040,24 @@ class TestDataCollatorForLanguageModeling(DataCollatorTestMixin, unittest.TestCa
 
         np.testing.assert_array_equal(output, expected)
 
+    def test_whole_word_mask_matches_pairwise_reference(self):
+        """The linear implementation must give the same output as the old pairwise implementation."""
+
+        def pairwise_reference(word_ids, mask):
+            valid_ids = word_ids != -1
+            same_word = (word_ids[:, :, None] == word_ids[:, None, :]) & valid_ids[:, :, None] & valid_ids[:, None, :]
+            return np.any(same_word & mask[:, None, :], axis=2)
+
+        rng = np.random.default_rng(0)
+        for _ in range(100):
+            batch_size = int(rng.integers(1, 5))
+            length = int(rng.integers(1, 40))
+            word_ids = rng.integers(-1, 8, size=(batch_size, length))
+            mask = rng.random((batch_size, length)) < 0.3
+
+            output = DataCollatorForLanguageModeling._whole_word_mask(word_ids, mask)
+            np.testing.assert_array_equal(output, pairwise_reference(word_ids, mask))
+
 
 # =============================================================================
 # DataCollatorForLanguageModeling with whole word masking tests
@@ -1079,6 +1113,43 @@ class TestDataCollatorForLanguageModelingWholeWordMask(DataCollatorTestMixin, un
         batch = collator(features)
 
         self.assertEqual(batch["input_ids"].shape, torch.Size((2, 10)))
+
+    def test_offsets_that_include_the_space(self):
+        """Test that words are still found when a token's offsets include the space before it."""
+        # DeBERTa splits "ab ab" into "a", "b", "Ġa", "b" with no gaps between the offsets.
+        vocab = {
+            token: i
+            for i, token in enumerate(
+                ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "a", "b", "Ġ", "Ġa", "ĉ", "Ċ", "č"]
+            )
+        }
+        tokenizer = DebertaTokenizer(vocab=vocab, merges=[("Ġ", "a")])
+
+        for separator in [" ", "\t", "\n", "\r"]:
+            features = [
+                tokenizer(f"ab{separator}ab", return_offsets_mapping=True, return_special_tokens_mask=True)
+                for _ in range(8)
+            ]
+            for return_tensors in ["pt", "np"]:
+                with self.subTest(separator=separator, return_tensors=return_tensors):
+                    collator = DataCollatorForLanguageModeling(
+                        tokenizer, whole_word_mask=True, mlm_probability=0.5, seed=0, return_tensors=return_tensors
+                    )
+                    masked = collator(features)["labels"][:, 1:-1] != -100
+
+                    # Each word's pieces agree, including its leading whitespace.
+                    np.testing.assert_array_equal(masked[:, 0], masked[:, 1])
+                    np.testing.assert_array_equal(masked[:, -2], masked[:, -1])
+                    np.testing.assert_array_equal(masked[:, 2], masked[:, -1])
+                    self.assertTrue((masked[:, 0] != masked[:, -1]).any())
+
+    def test_byte_level_whitespace_markers_are_literal_in_wordpiece(self):
+        tokenizer = BertTokenizerFast(self.vocab_file)
+        tokens = ["ĉ", "Ċ", "č"]
+        tokenizer.add_tokens(tokens)
+        collator = DataCollatorForLanguageModeling(tokenizer)
+        input_ids = np.array([tokenizer.convert_tokens_to_ids(tokens)])
+        self.assertFalse(collator._starts_with_space(input_ids).any())
 
     def test_seed_reproducibility(self):
         """Test reproducibility with seed."""

@@ -25,7 +25,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_causal_mask
 from ...modeling_layers import (
-    GradientCheckpointingLayer,
+    ActivationCheckpointingLayer,
 )
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -282,7 +282,7 @@ class DbrxNormAttentionNorm(nn.Module):
         return residual_states, hidden_states
 
 
-class DbrxBlock(GradientCheckpointingLayer):
+class DbrxBlock(ActivationCheckpointingLayer):
     def __init__(self, config: DbrxConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.d_model
@@ -320,9 +320,8 @@ class DbrxBlock(GradientCheckpointingLayer):
 class DbrxPreTrainedModel(PreTrainedModel):
     config: DbrxConfig
     base_model_prefix = "transformer"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["DbrxBlock"]
-    _skip_keys_device_placement = ["cache"]
     _supports_flex_attn = True
     _supports_attention_backend = True
     _supports_flash_attn = True
@@ -457,7 +456,6 @@ class DbrxForCausalLM(DbrxPreTrainedModel, GenerationMixin):
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
-        output_router_logits: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs: Unpack[TransformersKwargs],
     ) -> MoeCausalLMOutputWithPast:
@@ -479,10 +477,6 @@ class DbrxForCausalLM(DbrxPreTrainedModel, GenerationMixin):
         "Hey, are you conscious? Can you talk to me?\nI'm not conscious, but I can talk to you."
         ```
         """
-        output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.output_router_logits
-        )
-
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs: MoeModelOutputWithPast = self.transformer(
             input_ids=input_ids,
@@ -491,7 +485,6 @@ class DbrxForCausalLM(DbrxPreTrainedModel, GenerationMixin):
             cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
-            output_router_logits=output_router_logits,
             **kwargs,
         )
 
@@ -504,7 +497,7 @@ class DbrxForCausalLM(DbrxPreTrainedModel, GenerationMixin):
             loss = self.loss_function(logits, labels, self.vocab_size, **kwargs)
 
         aux_loss = None
-        if output_router_logits:
+        if outputs.router_logits is not None:
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.num_experts,

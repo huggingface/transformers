@@ -36,8 +36,8 @@ class FunAsrNanoProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     # Overwrite to skip the numpy cases (keeping as many cases as the parent), as
     # `FunAsrNanoProcessor.__call__` is PyTorch-only like `AudioFlamingo3Processor`.
-    @require_librosa
     @parameterized.expand([(1, "np"), (1, "pt"), (2, "np"), (2, "pt")])
+    @require_librosa
     def test_apply_chat_template_audio(self, batch_size: int, return_tensors: str):
         if return_tensors == "np":
             self.skipTest("FunAsrNanoProcessor only supports PyTorch tensors")

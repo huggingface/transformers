@@ -25,6 +25,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -40,25 +41,17 @@ class GraniteMoeSharedModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = GraniteMoeSharedModel
 
-    def __init__(
-        self,
-        parent,
-        num_attention_heads=4,
-        num_key_value_heads=4,
-        intermediate_size=40,  # multiple of 4 for grouped_mm 16-byte alignment
-        shared_intermediate_size=174,
-    ):
-        super().__init__(
-            parent,
-            num_attention_heads=num_attention_heads,
-            num_key_value_heads=num_key_value_heads,
-            intermediate_size=intermediate_size,
-            shared_intermediate_size=shared_intermediate_size,
-        )
+    small_config_overrides = {
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        # multiple of 4 for grouped_mm 16-byte alignment
+        "intermediate_size": 40,
+        "shared_intermediate_size": 174,
+    }
 
 
 @require_torch
-class GraniteMoeSharedModelTest(CausalLMModelTest, unittest.TestCase):
+class GraniteMoeSharedModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = GraniteMoeSharedModelTester
 
     # Need to use `0.8` instead of `0.9` for `test_cpu_offload`
@@ -84,6 +77,7 @@ class GraniteMoeSharedIntegrationTest(unittest.TestCase):
                 ("xpu", 3): torch.tensor([[-4.4005, -3.6689, -3.6187, -2.8308, -3.9871, -3.1001, -2.8738, -2.8063]]),
                 ("cuda", 7): torch.tensor([[-2.2122, -1.6632, -2.9269, -2.3344, -2.0143, -3.0146, -2.6839, -2.5610]]),
                 ("cuda", 8): torch.tensor([[-4.4005, -3.6689, -3.6187, -2.8308, -3.9871, -3.1001, -2.8738, -2.8063]]),
+                ("tpu", None): torch.tensor([[-4.4005, -3.6689, -3.6187, -2.8308, -3.9871, -3.1001, -2.8738, -2.8063]]),
             }
         )
 
@@ -96,6 +90,7 @@ class GraniteMoeSharedIntegrationTest(unittest.TestCase):
                 ("xpu", 3): torch.tensor([[2.5479, -9.2123, -9.2121, -9.2175, -9.2122, -1.5024, -9.2121, -9.2122, -9.2161, -9.2122, -6.3100, -3.6223, -3.6377, -5.2542, -5.2523]]),
                 ("cuda", 7): torch.tensor([[4.8785, -2.2890, -2.2892, -2.2885, -2.2890, -3.5007, -2.2897, -2.2892, -2.2895, -2.2891, -2.2887, -2.2882, -2.2889, -2.2898, -2.2892]]),
                 ("cuda", 8): torch.tensor([[2.5479, -9.2123, -9.2121, -9.2175, -9.2122, -1.5024, -9.2121, -9.2122, -9.2161, -9.2122, -6.3100, -3.6223, -3.6377, -5.2542, -5.2523]]),
+                ("tpu", None): torch.tensor([[2.5479, -9.2123, -9.2121, -9.2175, -9.2122, -1.5024, -9.2121, -9.2122, -9.2161, -9.2122, -6.3100, -3.6223, -3.6377, -5.2542, -5.2523]]),
             }
         )
         EXPECTED_SLICE = EXPECTED_SLICES.get_expectation()
@@ -125,6 +120,11 @@ class GraniteMoeSharedIntegrationTest(unittest.TestCase):
                     "\\frac{1}{c^2}\\frac{d^2x^\\mu}{dt^2}\n$$\nwhere $x^\\mu$ is a four-vector, $\\tau$ is the proper time"
                 ),
                 ("cuda", 8): (
+                    "Simply put, the theory of relativity states that 1) the speed of light is constant, and 2) the speed of light is the same for all observers.\n\n"
+                    "The first part is easy to understand. The second part is a little more difficult.\n\n"
+                    "The second part of the theory of relativity is a little more difficult to understand.\n"
+                ),
+                ("tpu", None): (
                     "Simply put, the theory of relativity states that 1) the speed of light is constant, and 2) the speed of light is the same for all observers.\n\n"
                     "The first part is easy to understand. The second part is a little more difficult.\n\n"
                     "The second part of the theory of relativity is a little more difficult to understand.\n"

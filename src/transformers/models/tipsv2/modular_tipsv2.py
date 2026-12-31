@@ -571,7 +571,7 @@ class Tipsv2TextPreTrainedModel(PreTrainedModel):
     base_model_prefix = "text_model"
     main_input_name = "input_ids"
     input_modalities = ["text"]
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _keys_to_ignore_on_load_unexpected = {"vision_encoder"}
     _no_split_modules = ["Tipsv2TextEmbeddings", "Tipsv2TextEncoderLayer"]
     _supports_sdpa = True
@@ -665,7 +665,7 @@ class Tipsv2TextModel(Tipsv2TextPreTrainedModel):
         last_hidden_state = encoder_outputs.last_hidden_state
         last_hidden_state = self.final_layer_norm(last_hidden_state)
         if pooling_mask is not None:
-            pooling_mask = pooling_mask.to(last_hidden_state.device)
+            pooling_mask = pooling_mask.to(device=last_hidden_state.device, dtype=last_hidden_state.dtype)
             masked_hidden_state = last_hidden_state * pooling_mask[..., None]
             pooled_output = masked_hidden_state.sum(dim=1) / (
                 pooling_mask.sum(dim=1, keepdim=True) + self.config.pooling_epsilon
@@ -684,7 +684,7 @@ class Tipsv2PreTrainedModel(PreTrainedModel):
     config: Tipsv2Config
     base_model_prefix = "model"
     input_modalities = ["image", "text"]
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = [
         "Tipsv2TextEmbeddings",
         "Tipsv2TextEncoderLayer",

@@ -140,7 +140,7 @@ class SLANeXtPreTrainedModel(PreTrainedModel):
     base_model_prefix = "backbone"
     main_input_name = "pixel_values"
     input_modalities = ("image",)
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _keep_in_fp32_modules_strict = ["structure_attention_cell", "structure_generator"]
 
     def _init_weights(self, module):
@@ -222,8 +222,8 @@ class SLANeXtSLAHead(SLANeXtPreTrainedModel):
 
         self.structure_attention_cell = SLANeXtAttentionGRUCell(
             config.post_conv_out_channels, config.hidden_size, config.out_channels
-        )
-        self.structure_generator = SLANeXtMLP(config.hidden_size, config.out_channels)
+        ).to(dtype=torch.float32)
+        self.structure_generator = SLANeXtMLP(config.hidden_size, config.out_channels).to(dtype=torch.float32)
 
         self.post_init()
 

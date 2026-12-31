@@ -29,6 +29,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -47,7 +48,7 @@ class NemotronModelTester(CausalLMModelTester):
 
 
 @require_torch
-class NemotronModelTest(CausalLMModelTest, unittest.TestCase):
+class NemotronModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = NemotronModelTester
     # Need to use `0.8` instead of `0.9` for `test_cpu_offload`
     # This is because we are hitting edge cases with the causal_mask buffer
@@ -92,6 +93,9 @@ class NemotronIntegrationTest(unittest.TestCase):
                     "What is the largest planet in solar system?\nAnswer: Jupiter\n\nWhat is the answer",
                 ],
                 ("cuda", 8): [
+                    "What is the largest planet in solar system?\nAnswer: Jupiter\n\nWhat is the answer: What is the name of the 19",
+                ],
+                ("tpu", None): [
                     "What is the largest planet in solar system?\nAnswer: Jupiter\n\nWhat is the answer: What is the name of the 19",
                 ],
             }

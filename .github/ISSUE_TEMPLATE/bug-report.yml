@@ -52,7 +52,7 @@ body:
 
           - ray/raytune: @richardliaw, @amogkam
           - Big Model Inference: @SunMarc
-          - quantization: @SunMarc @MekkCyber
+          - quantization: @SunMarc
           - kernels: @vasqu @drbh
           - peft: @BenjaminBossan @githubnemo
         

@@ -29,7 +29,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -41,19 +41,22 @@ from ...utils.output_capturing import capture_outputs
 from .configuration_nanochat import NanoChatConfig
 
 
-class NanoChatRMSNorm(torch.nn.Module):
-    def __init__(self, eps: float = 1e-6):
+class NanoChatUnweightedRMSNorm(nn.Module):
+    """Weightless RMSNorm that computes in fp32 and casts back to the input dtype once, at the end."""
+
+    def __init__(self, eps: float = 1.0e-6):
         super().__init__()
-        self.eps = eps
+        self.variance_epsilon = eps
 
-    def _norm(self, x):
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-
-    def forward(self, x):
-        return self._norm(x.float()).type_as(x)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+        return hidden_states.to(input_dtype)
 
     def extra_repr(self):
-        return f"eps={self.eps}"
+        return f"eps={self.variance_epsilon}"
 
 
 class NanoChatRotaryEmbedding(nn.Module):
@@ -197,8 +200,8 @@ class NanoChatAttention(nn.Module):
             config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
         )
 
-        self.q_norm = NanoChatRMSNorm(eps=config.rms_norm_eps)
-        self.k_norm = NanoChatRMSNorm(eps=config.rms_norm_eps)
+        self.q_norm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
+        self.k_norm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -261,7 +264,7 @@ class NanoChatMLP(nn.Module):
         return hidden_states
 
 
-class NanoChatDecoderLayer(GradientCheckpointingLayer):
+class NanoChatDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: NanoChatConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -270,8 +273,8 @@ class NanoChatDecoderLayer(GradientCheckpointingLayer):
 
         self.mlp = NanoChatMLP(config)
 
-        self.input_layernorm = NanoChatRMSNorm(eps=config.rms_norm_eps)
-        self.post_attention_layernorm = NanoChatRMSNorm(eps=config.rms_norm_eps)
+        self.input_layernorm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
+        self.post_attention_layernorm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -310,9 +313,8 @@ class NanoChatDecoderLayer(GradientCheckpointingLayer):
 class NanoChatPreTrainedModel(PreTrainedModel):
     config: NanoChatConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["NanoChatDecoderLayer"]
-    _skip_keys_device_placement = ["cache"]
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
@@ -346,7 +348,7 @@ class NanoChatModel(NanoChatPreTrainedModel):
             [NanoChatDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
 
-        self.norm = NanoChatRMSNorm(eps=config.rms_norm_eps)
+        self.norm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
         self.rotary_emb = NanoChatRotaryEmbedding(config=config)
         self.gradient_checkpointing = False
 

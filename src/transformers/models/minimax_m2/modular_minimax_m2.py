@@ -32,15 +32,15 @@ from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
 from ...utils.output_capturing import capture_outputs
 from ..flex_olmo.modeling_flex_olmo import FlexOlmoAttention
 from ..glm4_moe.modeling_glm4_moe import (
-    Glm4MoeRotaryEmbedding,
     apply_rotary_pos_emb,  # noqa: F401
 )
+from ..gpt_neox.modeling_gpt_neox import GPTNeoXRotaryEmbedding
+from ..llama.modeling_llama import LlamaRMSNorm
 from ..mixtral.modeling_mixtral import (
     MixtralExperts,
     MixtralForCausalLM,
     MixtralModel,
     MixtralPreTrainedModel,
-    MixtralRMSNorm,
     MixtralSparseMoeBlock,
     MixtralTopKRouter,
 )
@@ -66,15 +66,11 @@ class MiniMaxM2Config(PreTrainedConfig):
     ```"""
 
     model_type = "minimax_m2"
-    keys_to_ignore_at_inference = ["cache"]
     base_model_tp_plan = {
         "layers.*.self_attn.q_proj": "colwise_gather_output",
         "layers.*.self_attn.k_proj": "colwise_gather_output",
         "layers.*.self_attn.v_proj": "colwise_gather_output",
         "layers.*.self_attn.o_proj": "rowwise_split_input",
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
     }
     base_model_pp_plan = {
         "embed_tokens": (["input_ids"], ["inputs_embeds"]),
@@ -127,7 +123,9 @@ class MiniMaxM2Config(PreTrainedConfig):
 class MiniMaxM2TopKRouter(MixtralTopKRouter):
     def forward(self, hidden_states, e_score_correction_bias):
         hidden_states = hidden_states.reshape(-1, self.hidden_dim)
-        router_logits = F.linear(hidden_states.to(self.weight.dtype), self.weight)  # (seq_len, num_experts)
+        router_logits = F.linear(
+            hidden_states.type(torch.float32), self.weight.type(torch.float32)
+        )  # (seq_len, num_experts)
         # Main difference to other Moe, using Sigmoid activation instead of Softmax
         routing_weights = nn.functional.sigmoid(router_logits.float())
         scores_for_choice = routing_weights + e_score_correction_bias
@@ -158,11 +156,11 @@ class MiniMaxM2SparseMoeBlock(MixtralSparseMoeBlock):
         return hidden_states
 
 
-class MiniMaxM2RMSNorm(MixtralRMSNorm):
+class MiniMaxM2RMSNorm(LlamaRMSNorm):
     pass
 
 
-class MiniMaxM2RotaryEmbedding(Glm4MoeRotaryEmbedding):
+class MiniMaxM2RotaryEmbedding(GPTNeoXRotaryEmbedding):
     pass
 
 

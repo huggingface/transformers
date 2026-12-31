@@ -23,7 +23,7 @@ from torch import nn
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...generation import CompileConfig, GenerationMixin, GenerationMode
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling, CausalLMOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -210,7 +210,7 @@ class ParakeetEncoderSubsamplingConv2D(nn.Module):
         self.layers.append(
             nn.Conv2d(1, self.channels, kernel_size=self.kernel_size, stride=self.stride, padding=self.padding)
         )
-        self.layers.append(nn.ReLU())
+        self.layers.append(ACT2FN[config.subsampler_hidden_act])
         for i in range(self.num_layers - 1):
             # depthwise conv
             self.layers.append(
@@ -226,7 +226,7 @@ class ParakeetEncoderSubsamplingConv2D(nn.Module):
             # pointwise conv
             self.layers.append(nn.Conv2d(self.channels, self.channels, kernel_size=1))
             # activation
-            self.layers.append(nn.ReLU())
+            self.layers.append(ACT2FN[config.subsampler_hidden_act])
 
         out_length = config.num_mel_bins // (self.stride**self.num_layers)
         self.linear = nn.Linear(config.subsampling_conv_channels * out_length, config.hidden_size, bias=True)
@@ -264,7 +264,7 @@ class ParakeetEncoderSubsamplingConv2D(nn.Module):
         return hidden_states
 
 
-class ParakeetEncoderBlock(GradientCheckpointingLayer):
+class ParakeetEncoderBlock(ActivationCheckpointingLayer):
     def __init__(self, config: ParakeetEncoderConfig, layer_idx: int | None = None):
         super().__init__()
         self.gradient_checkpointing = False
@@ -317,7 +317,7 @@ class ParakeetPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     main_input_name = "input_features"
     input_modalities = "audio"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["ParakeetEncoderBlock"]
     _supports_flat_attention_mask = True
     _supports_sdpa = True

@@ -28,9 +28,12 @@ from transformers.testing_utils import (
 )
 from transformers.utils.import_utils import is_timm_available, is_torch_available, is_vision_available
 
+from ..._helpers import floats_tensor
+from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -49,23 +52,23 @@ if is_vision_available():
     from transformers import TimmWrapperImageProcessor
 
 
-class TimmWrapperModelTester:
-    def __init__(
-        self,
-        parent,
-        batch_size=3,
-        image_size=32,
-        num_channels=3,
-        is_training=True,
-    ):
-        self.parent = parent
-        self.architecture = "resnet26"
+class TimmWrapperModelTester(ModelTesterConfigMixin):
+    defaults = {}
+
+    small_config_overrides = {
+        "batch_size": 3,
+        "image_size": 32,
+        "num_channels": 3,
+        "is_training": True,
+        "architecture": "resnet26",
         # We need this to make the model smaller
-        self.model_args = {"channels": (16, 16, 16, 16)}
-        self.batch_size = batch_size
-        self.image_size = image_size
-        self.num_channels = num_channels
-        self.is_training = is_training
+        "model_args": {"channels": (16, 16, 16, 16)},
+    }
+
+    def __init__(self, parent, **kwargs):
+        self.parent = parent
+        for key, value in self.get_small_config_defaults(**kwargs).items():
+            setattr(self, key, value)
 
     def prepare_config_and_inputs(self):
         pixel_values = floats_tensor([self.batch_size, self.num_channels, self.image_size, self.image_size])
@@ -90,7 +93,9 @@ class TimmWrapperModelTester:
 
 @require_torch
 @require_timm
-class TimmWrapperModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class TimmWrapperModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
+    model_tester_class = TimmWrapperModelTester
+
     all_model_classes = (TimmWrapperModel, TimmWrapperForImageClassification) if is_torch_available() else ()
     pipeline_model_mapping = (
         {"image-feature-extraction": TimmWrapperModel, "image-classification": TimmWrapperForImageClassification}
@@ -160,12 +165,13 @@ class TimmWrapperModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestC
     def test_gradient_checkpointing(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
         model = TimmWrapperModel._from_config(config)
+        self.assertTrue(model.supports_activation_checkpointing)
         self.assertTrue(model.supports_gradient_checkpointing)
 
     def test_gradient_checkpointing_on_non_supported_model(self):
         config = TimmWrapperConfig.from_pretrained("timm/hrnet_w18.ms_aug_in1k")
         model = TimmWrapperModel._from_config(config)
-        self.assertFalse(model.supports_gradient_checkpointing)
+        self.assertFalse(model.supports_activation_checkpointing)
 
     def test_forward_signature(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()

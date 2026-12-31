@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -42,15 +43,15 @@ class FlintModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = FlintModel
 
-    def __init__(self, parent):
-        super().__init__(parent=parent)
-        self.layer_types = ["full_attention", "sliding_attention"]
-        self.mlp_only_layers = [0]
-        self.sliding_window = 32
+    small_config_overrides = {
+        "layer_types": ["full_attention", "sliding_attention"],
+        "mlp_only_layers": [0],
+        "sliding_window": 32,
+    }
 
 
 @require_torch
-class FlintModelTest(CausalLMModelTest, unittest.TestCase):
+class FlintModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = FlintModelTester
     test_all_params_have_gradient = False
     model_split_percents = [0.5, 0.8, 0.9]

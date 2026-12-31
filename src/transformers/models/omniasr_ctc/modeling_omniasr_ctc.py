@@ -38,7 +38,7 @@ class OmniASRCTCPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     main_input_name = "input_values"
     input_modalities = "audio"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_flat_attention_mask = True
     _supports_sdpa = True
     _supports_flex_attn = True
@@ -183,7 +183,7 @@ class OmniASRForCTC(OmniASRCTCPreTrainedModel, GenerationMixin):
                 logits=logits,
                 labels=labels,
                 logit_lengths=encoder_lengths,
-                blank_token_id=self.config.pad_token_id,
+                blank_token_id=self.config.blank_token_id,
                 reduction=self.config.ctc_loss_reduction,
                 zero_infinity=self.config.ctc_zero_infinity,
                 **kwargs,

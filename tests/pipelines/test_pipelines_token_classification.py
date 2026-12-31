@@ -369,6 +369,10 @@ class TokenClassificationPipelineTests(unittest.TestCase):
                     {"end": 3, "entity_group": "MISC", "score": 0.115, "start": 0, "word": "The"},
                     {"end": 79, "entity_group": "MISC", "score": 0.115, "start": 66, "word": "entrepreneurs"},
                 ],
+                ("tpu", None): [
+                    {"end": 39, "entity_group": "MISC", "score": 0.115, "start": 31, "word": "city was"},
+                    {"end": 79, "entity_group": "MISC", "score": 0.115, "start": 66, "word": "entrepreneurs"},
+                ],
             }
         ).get_expectation()
         self.assertEqual(nested_simplify(results), expected_results)
@@ -381,6 +385,7 @@ class TokenClassificationPipelineTests(unittest.TestCase):
                 ("xpu", None): "[CLS] the company, based in new york city was [SEP]",
                 # ROCm tokenizer produces different output (preserves case and includes more tokens)
                 ("rocm", (9, 4)): "[CLS] The company, based in New York City was founded [SEP]",
+                ("tpu", None): "[CLS] the company, based in new york city was [SEP]",
             }
         ).get_expectation()
         self.assertEqual(
@@ -409,6 +414,13 @@ class TokenClassificationPipelineTests(unittest.TestCase):
                 # ROCm produces different output due to precision differences
                 ("rocm", (9, 4)): [
                     {"end": 3, "entity_group": "MISC", "score": 0.115, "start": 0, "word": "The"},
+                    {"end": 79, "entity_group": "MISC", "score": 0.115, "start": 66, "word": "entrepreneurs"},
+                ],
+                ("tpu", None): [
+                    {"end": 39, "entity_group": "MISC", "score": 0.115, "start": 31, "word": "city was"},
+                    # This is an extra entity found by this random model, but at least both original
+                    # entities are there
+                    {"end": 58, "entity_group": "MISC", "score": 0.115, "start": 56, "word": "by"},
                     {"end": 79, "entity_group": "MISC", "score": 0.115, "start": 66, "word": "entrepreneurs"},
                 ],
             }
@@ -862,6 +874,10 @@ class TokenClassificationPipelineTests(unittest.TestCase):
                 ("rocm", (9, 4)): [
                     {"entity": "I-MISC", "score": 0.115, "index": 2, "word": "is", "start": 5, "end": 7},
                 ],
+                ("tpu", None): [
+                    {"entity": "I-MISC", "score": 0.1150, "index": 1, "word": "this", "start": 0, "end": 4},
+                    {"entity": "I-MISC", "score": 0.1150, "index": 2, "word": "is", "start": 5, "end": 7},
+                ],
             }
         ).get_expectation()
         self.assertEqual(nested_simplify(outputs), expected_outputs)
@@ -882,6 +898,10 @@ class TokenClassificationPipelineTests(unittest.TestCase):
                     {"entity": "I-MISC", "score": 0.115, "index": 2, "word": "is", "start": 5, "end": 7},
                 ],
                 ("rocm", (9, 4)): [
+                    {"entity": "I-MISC", "score": 0.115, "index": 2, "word": "is", "start": 5, "end": 7},
+                ],
+                ("tpu", None): [
+                    {"entity": "I-MISC", "score": 0.115, "index": 1, "word": "this", "start": 0, "end": 4},
                     {"entity": "I-MISC", "score": 0.115, "index": 2, "word": "is", "start": 5, "end": 7},
                 ],
             }
@@ -911,6 +931,10 @@ class TokenClassificationPipelineTests(unittest.TestCase):
                     {"entity": "I-MISC", "score": 0.115, "index": 2, "word": "is", "start": 0, "end": 2},
                 ],
                 ("rocm", (9, 4)): [
+                    {"entity": "I-MISC", "score": 0.115, "index": 2, "word": "is", "start": 0, "end": 2},
+                ],
+                ("tpu", None): [
+                    {"entity": "I-MISC", "score": 0.115, "index": 1, "word": "this", "start": 0, "end": 1},
                     {"entity": "I-MISC", "score": 0.115, "index": 2, "word": "is", "start": 0, "end": 2},
                 ],
             }
@@ -945,6 +969,13 @@ class TokenClassificationPipelineTests(unittest.TestCase):
                     ],
                     [],
                 ],
+                ("tpu", None): [
+                    [
+                        {"entity": "I-MISC", "score": 0.115, "index": 1, "word": "this", "start": 0, "end": 4},
+                        {"entity": "I-MISC", "score": 0.115, "index": 2, "word": "is", "start": 5, "end": 7},
+                    ],
+                    [],
+                ],
             }
         ).get_expectation()
         self.assertEqual(nested_simplify(outputs_batched), expected_batched_outputs)
@@ -967,6 +998,10 @@ class TokenClassificationPipelineTests(unittest.TestCase):
                 ("rocm", (9, 4)): [
                     {"entity": "I-MISC", "score": 0.115, "index": 2, "word": "is", "start": 5, "end": 7},
                 ],
+                ("tpu", None): [
+                    {"entity": "I-MISC", "score": 0.115, "index": 1, "word": "this", "start": 0, "end": 4},
+                    {"entity": "I-MISC", "score": 0.115, "index": 2, "word": "is", "start": 5, "end": 7},
+                ],
             }
         ).get_expectation()
         self.assertEqual(nested_simplify(outputs), expected_outputs)
@@ -987,6 +1022,10 @@ class TokenClassificationPipelineTests(unittest.TestCase):
                     {"entity": "I-MISC", "score": 0.115, "index": 2, "word": "is", "start": 5, "end": 7},
                 ],
                 ("rocm", (9, 4)): [
+                    {"entity": "I-MISC", "score": 0.115, "index": 2, "word": "is", "start": 5, "end": 7},
+                ],
+                ("tpu", None): [
+                    {"entity": "I-MISC", "score": 0.115, "index": 1, "word": "this", "start": 0, "end": 4},
                     {"entity": "I-MISC", "score": 0.115, "index": 2, "word": "is", "start": 5, "end": 7},
                 ],
             }

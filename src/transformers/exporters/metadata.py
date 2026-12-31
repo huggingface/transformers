@@ -100,8 +100,10 @@ def build_export_metadata(
 
 
 def record_output_structure(metadata: ExportMetadata, outputs: Any) -> None:
-    """Record what the model returned for a graph that returns its tensors only: the spec, and the other leaves."""
+    """Record what the model returned for a graph that returns its tensors only: the spec, and the other leaves.
+    Traced ints in it (a sliding cache's length) are no graph outputs, so they are made concrete."""
     leaves, spec = torch.utils._pytree.tree_flatten(outputs)
+    leaves = [leaf.node.hint if isinstance(leaf, torch.SymInt) else leaf for leaf in leaves]
     constants = [[index, leaf] for index, leaf in enumerate(leaves) if not isinstance(leaf, torch.Tensor)]
     unsaveable = [leaf for _, leaf in constants if not (leaf is None or isinstance(leaf, (bool, int, float, str)))]
     if unsaveable:

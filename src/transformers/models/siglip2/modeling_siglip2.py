@@ -30,7 +30,7 @@ import torch.nn as nn
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling, ImageClassifierOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -334,7 +334,7 @@ class Siglip2MLP(nn.Module):
         return hidden_states
 
 
-class Siglip2EncoderLayer(GradientCheckpointingLayer):
+class Siglip2EncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Siglip2VisionConfig | Siglip2TextConfig):
         super().__init__()
         self.embed_dim = config.hidden_size
@@ -373,7 +373,7 @@ class Siglip2PreTrainedModel(PreTrainedModel):
     config: Siglip2Config
     base_model_prefix = "siglip2"
     input_modalities = ("image", "text")
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
 
     _no_split_modules = [
         "Siglip2TextEmbeddings",
@@ -381,7 +381,7 @@ class Siglip2PreTrainedModel(PreTrainedModel):
         "Siglip2EncoderLayer",
         "Siglip2MultiheadAttentionPoolingHead",
     ]
-    _supports_flash_attn = False
+    _supports_flash_attn = True
     _supports_sdpa = True
     # nn.MultiHeadAttention mask doesn't allow for non 4d mask
     _supports_flex_attn = False
@@ -662,27 +662,10 @@ class Siglip2MultiheadAttentionPoolingHead(nn.Module):
         batch_size = hidden_state.shape[0]
         probe = self.probe.repeat(batch_size, 1, 1)
 
-        if attention_mask is not None:
-            target_len, source_len = probe.shape[1], hidden_state.shape[1]
-            attention_mask = create_bidirectional_mask(
-                config=self.config,
-                inputs_embeds=probe,
-                attention_mask=attention_mask,
-                encoder_hidden_states=hidden_state,
-            )
-            if attention_mask is not None:
-                attention_mask = attention_mask.repeat(1, self.num_heads, target_len, 1)
-                attention_mask = attention_mask.reshape(-1, target_len, source_len)
-
-                # `nn.MultiheadAttention` cannot handle boolean masks (which SDPA can)
-                if attention_mask.dtype == torch.bool:
-                    attention_mask = torch.where(
-                        attention_mask,
-                        torch.full((), 0.0, device=attention_mask.device, dtype=probe.dtype),
-                        torch.finfo(probe.dtype).min,
-                    )
-
-        hidden_state = self.attention(probe, hidden_state, hidden_state, attn_mask=attention_mask)[0]
+        # `nn.MultiheadAttention` takes the padding as `key_padding_mask` (True = ignored), whatever the attention
+        # implementation of the encoder
+        key_padding_mask = ~attention_mask.bool() if attention_mask is not None else None
+        hidden_state = self.attention(probe, hidden_state, hidden_state, key_padding_mask=key_padding_mask)[0]
 
         residual = hidden_state
         hidden_state = self.layernorm(hidden_state)

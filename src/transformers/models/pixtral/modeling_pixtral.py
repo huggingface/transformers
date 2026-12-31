@@ -20,7 +20,7 @@ from torch import nn
 
 from ...activations import ACT2FN
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPooling
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -258,7 +258,7 @@ class PixtralRMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
-class PixtralAttentionLayer(GradientCheckpointingLayer):
+class PixtralAttentionLayer(ActivationCheckpointingLayer):
     def __init__(self, config):
         super().__init__()
         self.attention_norm = PixtralRMSNorm(config.hidden_size, eps=1e-5)
@@ -345,7 +345,7 @@ class PixtralPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     main_input_name = "pixel_values"
     input_modalities = ("image",)
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_attention_backend = True
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -391,7 +391,7 @@ class PixtralVisionModel(PixtralPreTrainedModel):
         self.patch_size = config.patch_size
         self.ln_pre = PixtralRMSNorm(config.hidden_size, eps=1e-5)
         self.transformer = PixtralTransformer(config)
-        self.patch_positional_embedding = PixtralVisionRotaryEmbedding(config)
+        self.rotary_emb = PixtralVisionRotaryEmbedding(config)
 
         self.post_init()
 
@@ -433,7 +433,7 @@ class PixtralVisionModel(PixtralPreTrainedModel):
             )
             position_ids.append(torch.stack([hpos_ids.flatten(), wpos_ids.flatten()], dim=-1))
         position_ids = torch.cat(position_ids, dim=0)
-        position_embeddings = self.patch_positional_embedding(patch_embeds, position_ids)
+        position_embeddings = self.rotary_emb(patch_embeds, position_ids)
 
         if is_flash_attention_requested(self.config):
             # Axial RoPE positions have two coordinates per patch, so they cannot
