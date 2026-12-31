@@ -1070,14 +1070,10 @@ class GenerationConfig(PushToHubMixin):
         if from_pipeline is not None:
             user_agent["using_pipeline"] = from_pipeline
 
-        config_path = os.path.join(pretrained_model_name, config_file_name)
-        config_path = str(config_path)
-
-        is_local = os.path.exists(config_path)
-        if os.path.isfile(os.path.join(subfolder, config_path)):
-            # Special case when config_path is a local file
+        config_path = os.path.join(pretrained_model_name, subfolder, config_file_name)
+        is_local = os.path.isfile(config_path)
+        if is_local:
             resolved_config_file = config_path
-            is_local = True
         else:
             configuration_file = config_file_name
             try:
@@ -1094,6 +1090,8 @@ class GenerationConfig(PushToHubMixin):
                     revision=revision,
                     subfolder=subfolder,
                 )
+                if resolved_config_file is None:
+                    raise FileNotFoundError(f"Could not find {config_path}")
             except OSError:
                 # Raise any environment error raise by `cached_file`. It will have a helpful error message adapted to
                 # the original exception.
