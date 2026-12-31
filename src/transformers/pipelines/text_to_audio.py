@@ -313,11 +313,16 @@ class TextToAudioPipeline(Pipeline):
 
     def postprocess(self, audio):
         needs_decoding = False
+        decode_kwargs = {}
         if isinstance(audio, dict):
             if "audio" in audio:
                 audio = audio["audio"]
             elif "waveform" in audio:  # e.g. SeamlessM4T with `return_intermediate_token_ids=True`
                 audio = audio["waveform"]
+            elif "audio_codes" in audio:  # e.g. Qwen3-TTS, whose processor decodes the codes with their mask
+                needs_decoding = True
+                decode_kwargs["audio_codes_mask"] = audio.get("audio_codes_mask")
+                audio = audio["audio_codes"]
             else:
                 needs_decoding = True
                 audio = audio["sequences"]
@@ -325,7 +330,7 @@ class TextToAudioPipeline(Pipeline):
             audio = audio[0]
 
         if needs_decoding and self.processor is not None:
-            audio = self.processor.decode(audio)
+            audio = self.processor.decode(audio, **decode_kwargs)
 
         if isinstance(audio, list):
             audio = [el.to(device="cpu", dtype=torch.float).numpy().squeeze() for el in audio]
