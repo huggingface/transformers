@@ -31,7 +31,7 @@ if is_torch_available():
         LinearAttentionAndFullAttentionLayer,
         LinearAttentionAndSlidingWindowAttentionLayer,
     )
-    from transformers.models.zaya.modeling_zaya import ZayaCCAProjection
+    from transformers.models.zaya.modeling_zaya import ZayaCCAProjection, ZayaQKNorm
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...unittest_compat import UnittestCompatMixin
@@ -273,6 +273,57 @@ class ZayaModelTest(CausalLMModelTest, UnittestCompatMixin):
         self.assertFalse(cache.has_previous_state(0))
         self.assertEqual(cache.layers[0].conv_states[0].sum().item(), 0)
         self.assertEqual(cache.layers[0].recurrent_states[0].sum().item(), 0)
+
+
+@require_torch
+class ZayaQKNormTest(unittest.TestCase):
+    def test_fp16_norm_does_not_overflow(self):
+        config = ZayaConfig(
+            hidden_size=32, num_attention_heads=4, num_key_value_heads=2, head_dim=8, num_hidden_layers=1
+        )
+        qk_norm = ZayaQKNorm(config).half()
+        qk_norm.temp.data.fill_(1.0)
+        # L2 norm of each head is ~1.6e5 in fp32, which overflows fp16.
+        query = torch.full((1, 3, 4, 8), 6e4, dtype=torch.float16)
+        key = torch.full((1, 3, 2, 8), 6e4, dtype=torch.float16)
+        out_q, out_k = qk_norm(query, key)
+        self.assertEqual(out_q.dtype, torch.float16)
+        self.assertEqual(out_k.dtype, torch.float16)
+        ref_q, ref_k = qk_norm.float()(query.float(), key.float())
+        torch.testing.assert_close(out_q.float(), ref_q, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(out_k.float(), ref_k, atol=1e-2, rtol=1e-2)
+        self.assertTrue((out_k != 0).all())
+
+    def test_fp16_norm_backward_is_finite(self):
+        config = ZayaConfig(
+            hidden_size=32, num_attention_heads=4, num_key_value_heads=2, head_dim=8, num_hidden_layers=1
+        )
+        qk_norm = ZayaQKNorm(config).half()
+        qk_norm.temp.data.copy_(torch.tensor([0.75, -1.25]))
+        head = torch.tensor([60000, -55000, 50000, -42000, 20000, -34000, 47000, -61000], dtype=torch.float32)
+        query = head.expand(1, 3, 4, 8).to(torch.float16).requires_grad_()
+        key = (-0.75 * head).expand(1, 3, 2, 8).to(torch.float16).requires_grad_()
+        weight = torch.tensor([1, -0.25, 0.5, 0.75, -0.5, 0.3, -0.7, -1], dtype=torch.float16)
+        out_q, out_k = qk_norm(query, key)
+        ((out_q.float() * weight.float()).sum() + (out_k.float() * weight.float()).sum()).backward()
+        self.assertTrue(torch.isfinite(query.grad).all())
+        self.assertTrue(torch.isfinite(key.grad).all())
+        self.assertTrue(torch.isfinite(qk_norm.temp.grad).all())
+
+    def test_float64_input_keeps_float64_precision(self):
+        config = ZayaConfig(
+            hidden_size=32, num_attention_heads=4, num_key_value_heads=2, head_dim=8, num_hidden_layers=1
+        )
+        qk_norm = ZayaQKNorm(config).double()
+        qk_norm.temp.data.fill_(1.0)
+        query = torch.randn(1, 3, 4, 8, dtype=torch.float64)
+        key = torch.randn(1, 3, 2, 8, dtype=torch.float64)
+        out_q, out_k = qk_norm(query, key)
+        self.assertEqual(out_q.dtype, torch.float64)
+        ref_q = query * (qk_norm.head_dim_scale / query.norm(p=2, dim=-1, keepdim=True))
+        ref_k = key * (qk_norm.head_dim_scale / key.norm(p=2, dim=-1, keepdim=True))
+        torch.testing.assert_close(out_q, ref_q, atol=1e-12, rtol=1e-12)
+        torch.testing.assert_close(out_k, ref_k, atol=1e-12, rtol=1e-12)
 
 
 @require_torch
