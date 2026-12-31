@@ -13,8 +13,11 @@
 # limitations under the License.
 
 
+import os
+import tempfile
 import unittest
 
+from transformers import AutoTokenizer
 from transformers.models.bert.tokenization_bert import (
     BertTokenizer,
 )
@@ -43,4 +46,44 @@ class BertTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
         self.assertEqual(
             tokenizer.decode([token_ids], clean_up_tokenization_spaces=False),
             ["hello , world !"],
+        )
+
+
+@require_tokenizers
+class BertWhitespaceVocabTest(unittest.TestCase):
+    """Regression tests for vocab.txt files whose pieces contain whitespace.
+
+    Vocabularies such as google/muril-base-cased contain pieces that end in a (narrow)
+    no-break space. A `tokenizers` model that reads vocab.txt by itself strips the
+    whitespace of every line, so those lines were dropped and the plain piece took over
+    their id (https://github.com/huggingface/transformers/issues/52187).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmpdirname = tempfile.mkdtemp()
+        cls.vocab = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "हो", "गया", "छ", "हो\u00a0", "छ\u202f"]
+        cls.vocab_file = os.path.join(cls.tmpdirname, "vocab.txt")
+        with open(cls.vocab_file, "w", encoding="utf-8") as vocab_writer:
+            vocab_writer.write("".join(token + "\n" for token in cls.vocab))
+        with open(os.path.join(cls.tmpdirname, "tokenizer_config.json"), "w", encoding="utf-8") as config_writer:
+            config_writer.write('{"tokenizer_class": "BertTokenizer", "do_lower_case": false}')
+
+    def test_direct_vocab_path_keeps_whitespace_pieces(self):
+        tokenizer = BertTokenizer(vocab=self.vocab_file, do_lower_case=False)
+
+        self.assertEqual(len(tokenizer), len(self.vocab))
+        self.assertListEqual(tokenizer.convert_tokens_to_ids(["हो\u00a0", "छ\u202f"]), [8, 9])
+        self.assertListEqual(
+            tokenizer(["गया", "हो", "छ"], is_split_into_words=True, add_special_tokens=False)["input_ids"],
+            [6, 5, 7],
+        )
+
+    def test_from_pretrained_keeps_whitespace_pieces(self):
+        tokenizer = AutoTokenizer.from_pretrained(self.tmpdirname)
+
+        self.assertEqual(len(tokenizer), len(self.vocab))
+        self.assertListEqual(
+            tokenizer(["गया", "हो", "छ"], is_split_into_words=True, add_special_tokens=False)["input_ids"],
+            [6, 5, 7],
         )

@@ -19,7 +19,7 @@ see tokenization_utils.py
 import copy
 import json
 import os
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Iterable
 from shutil import copyfile
 from typing import Any
@@ -81,6 +81,23 @@ MODEL_TO_TRAINER_MAPPING = {
 }
 
 VOCAB_FILES_NAMES = {"tokenizer_file": TOKENIZER_FILE, "vocab_file": TIKTOKEN_VOCAB_FILE}
+
+
+def _read_vocab_file(vocab_file: str) -> dict[str, int]:
+    """Read a one-token-per-line vocabulary file into a token -> id mapping.
+
+    Only the line terminator is removed from each token, so pieces that contain other
+    leading or trailing whitespace keep it. Handing the file path to a `tokenizers`
+    model instead makes the backend strip whitespace around every line, which drops
+    and reassigns the ids of vocabulary entries whose piece ends or starts with
+    whitespace.
+    """
+    vocab = OrderedDict()
+    with open(vocab_file, "r", encoding="utf-8") as vf:
+        for index, token in enumerate(vf):
+            token = token.rstrip("\n")
+            vocab[token] = index
+    return vocab
 
 
 @add_end_docstrings(INIT_TOKENIZER_DOCSTRING)
@@ -237,7 +254,12 @@ class TokenizersBackend(PreTrainedTokenizerBase):
 
         # Fallback to standard vocab/merges files if they existed!
         if vocab is None and isinstance(vocab_file, str) and os.path.isfile(vocab_file):
-            local_kwargs["vocab"] = vocab_file
+            if vocab_file.endswith(".txt"):
+                # Read the vocab ourselves: a `tokenizers` model given a path strips
+                # whitespace around every line and loses whitespace-containing pieces.
+                local_kwargs["vocab"] = _read_vocab_file(vocab_file)
+            else:
+                local_kwargs["vocab"] = vocab_file
             vocab = local_kwargs["vocab"]
         if merges is None and isinstance(merges_file, str) and os.path.isfile(merges_file):
             local_kwargs["merges"] = merges_file

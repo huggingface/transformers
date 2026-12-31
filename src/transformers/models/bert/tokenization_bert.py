@@ -18,7 +18,7 @@ import collections
 from tokenizers import Tokenizer, decoders, normalizers, pre_tokenizers, processors
 from tokenizers.models import WordPiece
 
-from ...tokenization_utils_tokenizers import TokenizersBackend
+from ...tokenization_utils_tokenizers import TokenizersBackend, _read_vocab_file
 from ...utils import logging
 
 
@@ -100,6 +100,10 @@ class BertTokenizer(TokenizersBackend):
                 str(sep_token): 3,
                 str(mask_token): 4,
             }
+        elif isinstance(vocab, str):
+            # Read the file ourselves: `WordPiece` given a path strips whitespace
+            # around every line, which loses whitespace-containing vocab pieces.
+            vocab = _read_vocab_file(vocab)
         self._vocab = vocab
         self._tokenizer = Tokenizer(WordPiece(self._vocab, unk_token=str(unk_token)))
         self._tokenizer.normalizer = normalizers.BertNormalizer(
