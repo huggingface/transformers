@@ -912,12 +912,25 @@ def _flash_attention_forward(
             raise ValueError("`qv` is not supported with a block table: MLA layers must expand their latents.")
         # Flash paged happens in [seq_len, 1, num_heads, head_dim] format to match the cache
         q, k, v = (x.reshape(-1, 1, *x.shape[-2:]) for x in (query_states, key_states, value_states))
-        # NOTE: here k.size(0) is the number of sequences because this is decode only (for now)
-        cache_seqlens = cu_seq_lens_k[1 : k.size(0) + 1] - cu_seq_lens_k[: k.size(0)] - 1
+        if max_length_q == 1:
+            # NOTE: here k.size(0) is the number of sequences because each sequence has one query token
+            cache_seqlens = cu_seq_lens_k[1 : k.size(0) + 1] - cu_seq_lens_k[: k.size(0)] - 1
+            varlen_kwargs = {}
+        else:
+            # Only FA3 takes varlen queries, in [seq_len, num_heads, head_dim] format. The padded tail of the queries
+            # belongs to no sequence, as cu_seq_lens_q plateaus
+            q, k, v = (x.squeeze(1) for x in (q, k, v))
+            cache_seqlens = cu_seq_lens_k.diff() - cu_seq_lens_q.diff()
+            varlen_kwargs = {
+                "cu_seqlens_q": cu_seq_lens_q,
+                "cu_seqlens_k_new": cu_seq_lens_q,
+                "pack_gqa": True,
+                "num_splits": 1,
+            }
         flash_kwargs = flash_kwargs_fn(
             max_seqlen_q=max_length_q, max_seqlen_k=max_length_k, block_table=block_table, cache_seqlens=cache_seqlens
         )
-        out = flash_kvcache_fn(q, k_cache, v_cache, k, v, **flash_kwargs)
+        out = flash_kvcache_fn(q, k_cache, v_cache, k, v, **flash_kwargs, **varlen_kwargs)
         out = out[0] if isinstance(out, tuple) else out
         return out.view(batch_size, -1, *out.shape[-2:])
 
