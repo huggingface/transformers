@@ -14,6 +14,7 @@
 """Testing suite for the PyTorch NemotronH model."""
 
 import copy
+import os
 import tempfile
 import unittest
 
@@ -45,6 +46,7 @@ from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
 
 if is_torch_available():
     import torch
+    from safetensors.torch import load_file, save_file
 
     from transformers import DynamicCache, NemotronHForCausalLM, NemotronHModel, StaticCache
     from transformers.cache_utils import DummyLayer
@@ -509,6 +511,21 @@ class NemotronHModelTest(
 
     def test_reverse_loading_mapping(self):
         super().test_reverse_loading_mapping(skip_base_model=True)
+
+    def test_load_singular_embedding_key(self):
+        # Checkpoints saved with v5.3.0-v5.15.x store `backbone.embedding.weight` (#52250)
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        model = NemotronHForCausalLM(config)
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            model.save_pretrained(tmpdirname)
+            path = os.path.join(tmpdirname, "model.safetensors")
+            state_dict = load_file(path)
+            state_dict["backbone.embedding.weight"] = state_dict.pop("backbone.embeddings.weight")
+            save_file(state_dict, path, metadata={"format": "pt"})
+            loaded_model, loading_info = NemotronHForCausalLM.from_pretrained(tmpdirname, output_loading_info=True)
+        self.assertEqual(loading_info["missing_keys"], set())
+        self.assertEqual(loading_info["unexpected_keys"], set())
+        torch.testing.assert_close(loaded_model.model.embeddings.weight, model.model.embeddings.weight)
 
     # TODO(liding):
     # in test_configuration_common.py, three tests failed
