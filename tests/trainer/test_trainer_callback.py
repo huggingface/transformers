@@ -42,7 +42,12 @@ from transformers import (
     TrainingArguments,
     is_torch_available,
 )
-from transformers.integrations.integration_utils import KubeflowCallback, SwanLabCallback, TrackioCallback
+from transformers.integrations.integration_utils import (
+    KubeflowCallback,
+    MLflowCallback,
+    SwanLabCallback,
+    TrackioCallback,
+)
 from transformers.testing_utils import require_ipython, require_torch
 from transformers.trainer_callback import CallbackHandler, ExportableState, TrainerControl
 
@@ -806,6 +811,53 @@ class SwanLabCallbackTest(unittest.TestCase):
         init_kwargs = fake_swanlab.init.call_args.kwargs
         self.assertEqual(init_kwargs["id"], "run-123")
         self.assertEqual(init_kwargs["resume"], "must")
+
+
+class MLflowCallbackTest(unittest.TestCase):
+    @staticmethod
+    def _create_callback(active_run_id):
+        fake_mlflow = Mock(__version__="3.0.0")
+        fake_mlflow.is_tracking_uri_set.return_value = True
+        fake_mlflow.active_run.return_value = (
+            None if active_run_id is None else SimpleNamespace(info=SimpleNamespace(run_id=active_run_id))
+        )
+
+        def start_run(**kwargs):
+            fake_mlflow.active_run.return_value = SimpleNamespace(info=SimpleNamespace(run_id="run-123"))
+
+        fake_mlflow.start_run.side_effect = start_run
+        with patch("transformers.integrations.integration_utils.MLflowCallback.__init__", lambda self: None):
+            callback = MLflowCallback()
+        callback._ml_flow = fake_mlflow
+        callback._initialized = False
+        callback._auto_end_run = False
+        callback._MAX_PARAM_VAL_LENGTH = 250
+        callback._MAX_PARAMS_TAGS_PER_BATCH = 100
+        return callback
+
+    def _setup(self, callback):
+        args = SimpleNamespace(run_name="run", to_dict=dict)
+        state = SimpleNamespace(is_world_process_zero=True)
+        with patch.dict(os.environ, {"MLFLOW_RUN_ID": "run-123"}, clear=True):
+            callback.setup(args, state, SimpleNamespace(config=None))
+
+    def test_setup_reuses_already_active_run_from_env(self):
+        callback = self._create_callback(active_run_id="run-123")
+        self._setup(callback)
+        callback._ml_flow.start_run.assert_not_called()
+        # The caller started the run, so it also ends it.
+        self.assertFalse(callback._auto_end_run)
+
+    def test_setup_starts_run_from_env_when_none_is_active(self):
+        callback = self._create_callback(active_run_id=None)
+        self._setup(callback)
+        callback._ml_flow.start_run.assert_called_once()
+        self.assertTrue(callback._auto_end_run)
+
+    def test_setup_starts_run_from_env_when_another_run_is_active(self):
+        callback = self._create_callback(active_run_id="other-run")
+        self._setup(callback)
+        callback._ml_flow.start_run.assert_called_once()
 
 
 class TrackioCallbackTest(unittest.TestCase):
