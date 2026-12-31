@@ -3259,12 +3259,9 @@ class DiaEOSDelayPatternLogitsProcessor(LogitsProcessor):
 
         # Find channels that need to force eos
         forced_eos_channels = self.active_batches[:, None] & (self.delay_pattern == 0)
-        # Use indexing to avoid issues on all `False` by having empty tensors in that case
-        idx_bsz, idx_channel = forced_eos_channels.nonzero(as_tuple=True)
-
-        # Force eos if delay is kicking in
-        scores[idx_bsz, idx_channel, :] = -float("inf")
-        scores[idx_bsz, idx_channel, self.eos_token_id] = 0.0
+        # Keep the mask on device instead of materializing variable-length indices.
+        scores.masked_fill_(forced_eos_channels.unsqueeze(-1), -float("inf"))
+        scores[:, :, self.eos_token_id].masked_fill_(forced_eos_channels, 0.0)
 
         # Reshape back to [B * C, V]
         scores = scores.reshape(-1, scores.shape[-1])
