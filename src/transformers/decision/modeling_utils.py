@@ -50,15 +50,18 @@ class DecisionMixin:
         (`config_class.extra_config_files`) give the rest of its config, in `__post_init__`.
         """
         if not isinstance(config, cls.config_class):  # none, or the config of the model the head ships next to
-            head_config, decision_config = cls.checkpoint_config(pretrained_model_name_or_path, **kwargs)
+            head_config, checkpoint_decision = cls.checkpoint_config(pretrained_model_name_or_path, **kwargs)
+            if decision_config is None:
+                decision_config = checkpoint_decision
             if head_config is None and config is not None:
                 raise ValueError(f"{pretrained_model_name_or_path} has no {cls.__name__} head next to its weights.")
             config = head_config or config
-        model = super().from_pretrained(pretrained_model_name_or_path, *args, config=config, **kwargs)
+        result = super().from_pretrained(pretrained_model_name_or_path, *args, config=config, **kwargs)
+        model = result[0] if isinstance(result, tuple) else result  # output_loading_info=True
         if decision_config is None:  # the decision config of the repo, read now like `generation_config`
             decision_config = DecisionConfig.from_pretrained(pretrained_model_name_or_path, **_hub_kwargs(kwargs))
         model.decision_config = decision_config
-        return model
+        return result
 
     @classmethod
     def checkpoint_config(
