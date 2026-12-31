@@ -1047,58 +1047,6 @@ class EtaLogitsWarper(LogitsProcessor):
         return scores_processed
 
 
-def _get_ngrams(ngram_size: int, prev_input_ids: torch.Tensor, num_hypos: int):
-    """
-    Assume ngram_size=2 and prev_input_ids=tensor([[40, 2883, 2712, 4346]]). The output of generated ngrams look like
-    this {(40,): [2883], (2883,): [2712], (2712,): [4346]}.
-
-    Args:
-        ngram_size (`int`):
-            The number sequential tokens taken as a group which may only occur once before being banned.
-        prev_input_ids (`torch.Tensor`):
-           Generated token ids for the current hypothesis.
-        num_hypos (`int`):
-            The number of hypotheses for which n-grams need to be generated.
-
-    Returns:
-        generated_ngrams (`dict`):
-            Dictionary of generated ngrams.
-    """
-    # Initialize an empty list of dictionaries, one for each hypothesis (index) in the range of num_hypos
-    generated_ngrams = [{} for _ in range(num_hypos)]
-    for idx in range(num_hypos):
-        gen_tokens = prev_input_ids[idx].tolist()
-        generated_ngram = generated_ngrams[idx]
-        # Loop through each n-gram of size ngram_size in the list of tokens (gen_tokens)
-        for ngram in zip(*[gen_tokens[i:] for i in range(ngram_size)]):
-            prev_ngram_tuple = tuple(ngram[:-1])
-            generated_ngram[prev_ngram_tuple] = generated_ngram.get(prev_ngram_tuple, []) + [ngram[-1]]
-    return generated_ngrams
-
-
-def _get_generated_ngrams(banned_ngrams, prev_input_ids, ngram_size, cur_len):
-    """
-    Determines the banned tokens for the current hypothesis based on previously generated n-grams.
-
-    Args:
-        banned_ngrams (`dict`):
-            A dictionary containing previously generated n-grams for each hypothesis.
-        prev_input_ids (`torch.Tensor`):
-            Generated token ids for the current hypothesis.
-        ngram_size (`int`):
-            The number sequential tokens taken as a group which may only occur once before being banned.
-        cur_len (`int`):
-            The current length of the token sequences for which the n-grams are being checked.
-
-    Returns:
-        List of tokens that are banned.
-    """
-    # Before decoding the next token, prevent decoding of ngrams that have already appeared
-    start_idx = cur_len + 1 - ngram_size
-    ngram_idx = tuple(prev_input_ids[start_idx:cur_len].tolist())
-    return banned_ngrams.get(ngram_idx, [])
-
-
 class NoRepeatNGramLogitsProcessor(LogitsProcessor):
     r"""
     N-grams are groups of "n" consecutive words, characters, or tokens taken from a sequence of text. Given the
@@ -1217,26 +1165,32 @@ class EncoderNoRepeatNGramLogitsProcessor(LogitsProcessor):
         if len(encoder_input_ids.shape) == 1:
             encoder_input_ids = encoder_input_ids.unsqueeze(0)
         self.batch_size = encoder_input_ids.shape[0]
-        self.generated_ngrams = _get_ngrams(encoder_ngram_size, encoder_input_ids, self.batch_size)
+        self.encoder_input_ids = encoder_input_ids.to(dtype=torch.long, copy=True)
 
     @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
-        # B x num_beams
-        num_hypos = scores.shape[0]
-        num_beams = num_hypos // self.batch_size
-        cur_len = input_ids.shape[-1]
-        scores_processed = scores.clone()
-        banned_batch_tokens = [
-            _get_generated_ngrams(
-                self.generated_ngrams[hypo_idx // num_beams], input_ids[hypo_idx], self.ngram_size, cur_len
-            )
-            for hypo_idx in range(num_hypos)
-        ]
+        prefix_length = self.ngram_size - 1
+        if self.encoder_input_ids.shape[1] < self.ngram_size or input_ids.shape[1] < prefix_length:
+            return scores.clone()
 
-        for i, banned_tokens in enumerate(banned_batch_tokens):
-            scores_processed[i, banned_tokens] = -float("inf")
+        # Share each encoder window across its beams instead of copying prefixes to the host for dictionary lookups.
+        windows = self.encoder_input_ids.to(input_ids.device).unfold(1, self.ngram_size, 1)
+        suffix = input_ids[:, input_ids.shape[1] - prefix_length :].unflatten(0, (self.batch_size, -1))
+        matches = (windows[:, None, :, :-1] == suffix[:, :, None, :]).all(dim=-1)
 
-        return scores_processed
+        # On CPU sparse indexing avoids a vocabulary-sized mask. On accelerators nonzero would synchronize.
+        if scores.device.type == matches.device.type == "cpu" and not torch.compiler.is_compiling():
+            batch, beam, position = matches.nonzero(as_tuple=True)
+            scores_processed = scores.clone()
+            scores_processed[batch * matches.shape[1] + beam, windows[batch, position, -1]] = -float("inf")
+            return scores_processed
+
+        # Reserve column zero for non-matches so duplicate tokens cannot undo a matching ban.
+        vocab_size = scores.shape[-1]
+        indices = torch.where(matches, windows[:, None, :, -1] + 1, 0).flatten(0, 1)
+        banned = scores.new_zeros((scores.shape[0], vocab_size + 1), dtype=torch.bool)
+        banned.scatter_(1, indices.to(scores.device), True)
+        return scores.masked_fill(banned[:, 1:], -float("inf"))
 
 
 class SequenceBiasLogitsProcessor(LogitsProcessor):
