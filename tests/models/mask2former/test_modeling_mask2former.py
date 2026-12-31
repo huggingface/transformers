@@ -23,9 +23,11 @@ from tests._helpers import floats_tensor
 from transformers import Mask2FormerConfig, is_torch_available, is_vision_available
 from transformers.testing_utils import (
     Expectations,
+    require_scipy,
     require_timm,
     require_torch,
     require_torch_accelerator,
+    require_torch_bf16,
     require_torch_fp16,
     require_vision,
     slow,
@@ -43,6 +45,7 @@ if is_torch_available():
     import torch
 
     from transformers import Mask2FormerForUniversalSegmentation, Mask2FormerModel
+    from transformers.models.mask2former.modeling_mask2former import Mask2FormerHungarianMatcher
 
     if is_vision_available():
         from transformers import Mask2FormerImageProcessorPil
@@ -209,6 +212,18 @@ class Mask2FormerModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompat
     def setUp(self):
         self.model_tester = Mask2FormerModelTester(self)
         self.config_tester = ConfigTester(self, config_class=Mask2FormerConfig, has_text_modality=False)
+
+    @require_scipy
+    @require_torch_bf16
+    def test_matcher_bfloat16(self):
+        matcher = Mask2FormerHungarianMatcher(num_points=16)
+        masks = torch.zeros(1, 2, 4, 4, dtype=torch.bfloat16, device=torch_device)
+        logits = torch.tensor([[[7.0, 0.0], [8.0, 0.0]]], dtype=torch.bfloat16, device=torch_device)
+        mask_labels = [torch.ones(1, 4, 4, dtype=torch.bfloat16, device=torch_device)]
+        class_labels = [torch.tensor([0], device=torch_device)]
+
+        source_indices, _ = matcher(masks, logits, mask_labels, class_labels)[0]
+        self.assertEqual(source_indices.tolist(), [1])
 
     def test_config(self):
         self.config_tester.run_common_tests()

@@ -32,6 +32,7 @@ from ...utils import (
     logging,
     requires_backends,
 )
+from ...utils.generic import maybe_autocast
 from ..auto import AutoBackbone, AutoConfig
 from ..detr.configuration_detr import DetrConfig
 from ..detr.modeling_detr import DetrDecoder, DetrDecoderOutput, DetrPreTrainedModel, DetrSinePositionEmbedding
@@ -535,20 +536,21 @@ class MaskFormerHungarianMatcher(nn.Module):
         # iterate through batch size
         for pred_probs, pred_mask, target_mask, labels in zip(preds_probs, preds_masks, mask_labels, class_labels):
             # downsample the target mask, save memory
-            target_mask = nn.functional.interpolate(target_mask[:, None], size=pred_mask.shape[-2:], mode="nearest")
-            pred_probs = pred_probs.softmax(-1)
+            target_mask = nn.functional.interpolate(
+                target_mask[:, None].float(), size=pred_mask.shape[-2:], mode="nearest"
+            )
+            pred_probs = pred_probs.float().softmax(-1)
             # Compute the classification cost. Contrary to the loss, we don't use the NLL,
             # but approximate it in 1 - proba[target class].
             # The 1 is a constant that doesn't change the matching, it can be omitted.
             cost_class = -pred_probs[:, labels]
             # flatten spatial dimension "q h w -> q (h w)"
-            pred_mask_flat = pred_mask.flatten(1)  # [num_queries, height*width]
+            pred_mask_flat = pred_mask.flatten(1).float()  # [num_queries, height*width]
             # same for target_mask "c h w -> c (h w)"
             target_mask_flat = target_mask[:, 0].flatten(1)  # [num_total_labels, height*width]
-            # compute the focal loss between each mask pairs -> shape (num_queries, num_labels)
-            cost_mask = pair_wise_sigmoid_focal_loss(pred_mask_flat, target_mask_flat)
-            # Compute the dice loss between each mask pairs -> shape (num_queries, num_labels)
-            cost_dice = pair_wise_dice_loss(pred_mask_flat, target_mask_flat)
+            with maybe_autocast(device_type=masks_queries_logits.device.type, enabled=False):
+                cost_mask = pair_wise_sigmoid_focal_loss(pred_mask_flat, target_mask_flat)
+                cost_dice = pair_wise_dice_loss(pred_mask_flat, target_mask_flat)
             # final cost matrix
             cost_matrix = self.cost_mask * cost_mask + self.cost_class * cost_class + self.cost_dice * cost_dice
             # Replace NaN and inf values with max value to avoid linear_sum_assignment errors. Max value is used to match

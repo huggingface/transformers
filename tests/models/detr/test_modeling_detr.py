@@ -22,7 +22,16 @@ from functools import cached_property
 from parameterized import parameterized
 
 from transformers import DetrConfig, ResNetConfig, is_torch_available, is_vision_available
-from transformers.testing_utils import Expectations, require_timm, require_torch, require_vision, slow, torch_device
+from transformers.testing_utils import (
+    Expectations,
+    require_scipy,
+    require_timm,
+    require_torch,
+    require_torch_bf16,
+    require_vision,
+    slow,
+    torch_device,
+)
 
 from ..._helpers import floats_tensor
 from ...model_tester_config import ModelTesterConfigMixin
@@ -407,6 +416,20 @@ class DetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
         self.assertIsNotNone(encoder_attentions.grad)
         self.assertIsNotNone(decoder_attentions.grad)
         self.assertIsNotNone(cross_attentions.grad)
+
+    @require_scipy
+    @require_torch_bf16
+    def test_training_with_bfloat16_predictions(self):
+        config, pixel_values, _, labels = self.model_tester.prepare_config_and_inputs()
+        model = DetrForObjectDetection(config).to(torch_device, dtype=torch.bfloat16).train()
+
+        outputs = model(pixel_values=pixel_values.bfloat16(), labels=labels)
+        self.assertTrue(outputs.loss.isfinite())
+        outputs.loss.backward()
+        for name, parameter in model.named_parameters():
+            if parameter.requires_grad:
+                self.assertIsNotNone(parameter.grad, name)
+                self.assertTrue(parameter.grad.isfinite().all(), name)
 
     def test_forward_auxiliary_loss(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()

@@ -25,9 +25,11 @@ from transformers import OneFormerConfig, is_torch_available, is_vision_availabl
 from transformers.testing_utils import (
     Expectations,
     is_flaky,
+    require_scipy,
     require_timm,
     require_torch,
     require_torch_accelerator,
+    require_torch_bf16,
     require_torch_fp16,
     require_vision,
     slow,
@@ -45,6 +47,7 @@ if is_torch_available():
     import torch
 
     from transformers import OneFormerForUniversalSegmentation, OneFormerModel
+    from transformers.models.oneformer.modeling_oneformer import OneFormerHungarianMatcher
 
     if is_vision_available():
         from transformers import OneFormerProcessor
@@ -250,6 +253,19 @@ class OneFormerModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMi
     def setUp(self):
         self.model_tester = OneFormerModelTester(self)
         self.config_tester = ConfigTester(self, config_class=OneFormerConfig, has_text_modality=False)
+
+    @require_scipy
+    @require_torch_bf16
+    def test_matcher_bfloat16(self):
+        matcher = OneFormerHungarianMatcher(num_points=16)
+        masks = torch.zeros(1, 2, 4, 4, dtype=torch.bfloat16, device=torch_device)
+        logits = torch.tensor([[[7.0, 0.0], [8.0, 0.0]]], dtype=torch.bfloat16, device=torch_device)
+        mask_labels = [torch.ones_like(masks[0, :1])]
+        class_labels = [torch.tensor([0], device=torch_device)]
+
+        with torch.autocast(device_type=torch_device, dtype=torch.bfloat16):
+            source_indices, _ = matcher(masks, logits, mask_labels, class_labels)[0]
+        self.assertEqual(source_indices.tolist(), [1])
 
     def test_config(self):
         self.config_tester.run_common_tests()
