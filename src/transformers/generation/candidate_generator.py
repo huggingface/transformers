@@ -1300,6 +1300,7 @@ class SinglePositionMultiTokenCandidateGenerator(CandidateGenerator):
         assistant_model: "PreTrainedModel",
         target_model_input_embeddings: nn.Embedding,
         generation_config: "GenerationConfig",
+        logits_processor: Optional["LogitsProcessorList"] = None,
         **kwargs,
     ):
         if (
@@ -1320,6 +1321,12 @@ class SinglePositionMultiTokenCandidateGenerator(CandidateGenerator):
         self.generation_config = copy.deepcopy(generation_config)
         self.num_assistant_tokens = self.assistant_generation_config.num_assistant_tokens
         self.main_model_max_length = self.generation_config.max_length
+
+        # Save those to know how to decode the drafted tokens. When sampling, the drafts must follow the same
+        # distribution as the returned (processed) logits, since the verification step assumes they were sampled from
+        # that distribution
+        self.do_sample = generation_config.do_sample
+        self.logits_processor = logits_processor
 
         self.is_main_model_prefill = True
 
@@ -1375,6 +1382,8 @@ class SinglePositionMultiTokenCandidateGenerator(CandidateGenerator):
         # Drafter autoregressive loop
         drafted_logits = []
         drafted_tokens = []
+        # Full sequence so far (needed by the logits processors), including the drafted tokens
+        sequence_ids = input_ids
 
         for _ in range(max_new_tokens):
             last_token_embedding = self.target_model_input_embeddings(last_token_id)
@@ -1389,11 +1398,22 @@ class SinglePositionMultiTokenCandidateGenerator(CandidateGenerator):
                     use_cache=False,
                 )
 
-            last_token_id = outputs.logits.argmax(dim=-1)
+            step_logits = outputs.logits[:, -1, :]
+            if self.do_sample:
+                # Apply the same processors as the target model, then sample from the processed distribution. The
+                # returned logits are these processed ones, so the verification uses the distribution we drafted from
+                step_logits = step_logits.to(dtype=torch.float32)
+                if self.logits_processor is not None:
+                    step_logits = self.logits_processor(sequence_ids, step_logits)
+                probs = nn.functional.softmax(step_logits, dim=-1, dtype=torch.float32)
+                last_token_id = torch.multinomial(probs, num_samples=1)
+            else:
+                last_token_id = step_logits.argmax(dim=-1, keepdim=True)
             last_hidden_state = outputs.last_hidden_state
 
-            drafted_logits.append(outputs.logits)
+            drafted_logits.append(step_logits.unsqueeze(1))
             drafted_tokens.append(last_token_id)
+            sequence_ids = torch.cat([sequence_ids, last_token_id], dim=-1)
 
         self.is_main_model_prefill = False
 

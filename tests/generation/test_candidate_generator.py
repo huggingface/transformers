@@ -1,9 +1,11 @@
 import gc
 import unittest
 import weakref
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+import torch.nn as nn
 from parameterized import parameterized
 
 from transformers import (
@@ -19,6 +21,7 @@ from transformers.generation.candidate_generator import (
     AssistantToTargetTranslator,
     AssistantVocabTranslatorCache,
     PromptLookupCandidateGenerator,
+    SinglePositionMultiTokenCandidateGenerator,
     UniversalSpeculativeDecodingGenerator,
 )
 from transformers.generation.logits_process import (
@@ -564,3 +567,71 @@ class TestAssistedCandidateGeneratorLogitsProcessors(unittest.TestCase):
         # They must have called only once for each `generate` call of the assistant
         for processor_cls in (TemperatureLogitsWarper, TopKLogitsWarper, TopPLogitsWarper, LogitNormalization):
             self.assertTrue(all(called_processors.count(processor_cls) == 1 for called_processors in counter))
+
+
+class _StubGemma4AssistantForCausalLM(nn.Module):
+    """Minimal stand-in for `Gemma4AssistantForCausalLM` that returns fixed logits for any input."""
+
+    def __init__(self, logits: torch.Tensor):
+        super().__init__()
+        self.logits = logits
+        self.generation_config = GenerationConfig(num_assistant_tokens=1)
+
+    @property
+    def device(self):
+        return torch.device(torch_device)
+
+    def forward(self, inputs_embeds, **kwargs):
+        return SimpleNamespace(
+            logits=self.logits.expand(1, 1, -1),
+            last_hidden_state=torch.zeros(1, 1, inputs_embeds.shape[-1] // 2, device=torch_device),
+        )
+
+
+@require_torch
+class TestSinglePositionMultiTokenCandidateGenerator(unittest.TestCase):
+    def test_single_position_assistant_samples_draft_when_do_sample(self):
+        """Regression test: with `do_sample=True`, `SinglePositionMultiTokenCandidateGenerator` must sample the draft
+        from the distribution of the returned logits instead of always drafting the argmax, otherwise the speculative
+        sampling acceptance (`p / q`) is biased towards the assistant's top token."""
+        vocab_size, hidden_size = 4, 8
+        probs = torch.tensor([0.6, 0.3, 0.1, 1e-9])
+        assistant = _StubGemma4AssistantForCausalLM(torch.log(probs).to(torch_device))
+        target_embeddings = nn.Embedding(vocab_size, hidden_size).to(torch_device)
+        model_outputs = SimpleNamespace(
+            hidden_states=(torch.zeros(1, 3, hidden_size, device=torch_device),),
+            shared_kv_states={},
+        )
+        input_ids = torch.tensor([[1, 2, 3]], device=torch_device)
+
+        for do_sample in (False, True):
+            with self.subTest(do_sample=do_sample):
+                torch.manual_seed(0)
+                generator = SinglePositionMultiTokenCandidateGenerator(
+                    assistant_model=assistant,
+                    target_model_input_embeddings=target_embeddings,
+                    generation_config=GenerationConfig(do_sample=do_sample, max_length=100),
+                )
+                drafts, returned_logits = [], []
+                for _ in range(300):
+                    # Reset the prefill flag so each call drafts from the same state
+                    generator.is_main_model_prefill = True
+                    candidate_ids, candidate_logits = generator.get_candidates(
+                        input_ids=input_ids,
+                        model_kwargs={"attention_mask": None},
+                        model_outputs=model_outputs,
+                        is_first_iteration=False,
+                        n_last_matches=0,
+                    )
+                    drafts.append(candidate_ids[0, -1].item())
+                    returned_logits.append(candidate_logits)
+
+                self.assertEqual(returned_logits[0].shape, (1, 1, vocab_size))
+                if not do_sample:
+                    # Greedy drafting is unchanged: always the argmax
+                    self.assertEqual(set(drafts), {0})
+                else:
+                    # Sampled drafts follow the returned distribution (token 0 with p=0.6, token 1 with p=0.3, ...)
+                    self.assertGreater(len(set(drafts)), 1)
+                    self.assertAlmostEqual(drafts.count(0) / len(drafts), 0.6, delta=0.1)
+                    self.assertAlmostEqual(drafts.count(1) / len(drafts), 0.3, delta=0.1)
