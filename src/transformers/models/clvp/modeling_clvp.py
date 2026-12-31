@@ -724,15 +724,15 @@ class ClvpConditioningEncoder(nn.Module):
         position_embeds = self.text_position_embedding(position_ids)
         text_embeds = inputs_embeds + position_embeds
 
-        if self.gradient_checkpointing and self.training:
+        if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
             # process each log-mel spectrogram into a single vector
-            mel_spec = torch.utils.checkpoint.checkpoint(self.mel_conv, input_features)
+            mel_spec = self._gradient_checkpointing_func(self.mel_conv, input_features)
 
             for i, mel_attn_block in enumerate(self.mel_attn_blocks):
                 residual_mel_spec = mel_spec.transpose(1, 2)
 
-                mel_spec = torch.utils.checkpoint.checkpoint(self.group_norms[i], mel_spec).transpose(1, 2)
-                mel_spec = torch.utils.checkpoint.checkpoint(mel_attn_block, mel_spec)[0] + residual_mel_spec
+                mel_spec = self._gradient_checkpointing_func(self.group_norms[i], mel_spec).transpose(1, 2)
+                mel_spec = self._gradient_checkpointing_func(mel_attn_block, mel_spec)[0] + residual_mel_spec
                 mel_spec = mel_spec.transpose(1, 2)
 
         else:

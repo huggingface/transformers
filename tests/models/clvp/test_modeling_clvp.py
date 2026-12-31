@@ -411,6 +411,50 @@ class ClvpModelForConditionalGenerationTest(ModelTesterMixin, UnittestCompatMixi
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_model(*config_and_inputs)
 
+    def test_conditioning_encoder_activation_checkpointing(self):
+        config = self.model_tester.get_config()
+        model = ClvpModelForConditionalGeneration(config).to(torch_device).train()
+        encoder = model.conditioning_encoder
+
+        features = floats_tensor([2, config.decoder_config.feature_size, 8]).to(torch_device)
+        input_ids = ids_tensor([2, 3], config.text_config.vocab_size)
+
+        torch.manual_seed(0)
+        embeddings = encoder(input_features=features, input_ids=input_ids)
+        embeddings[:, 0].square().mean().backward()
+        mel_param_names = [
+            name
+            for name, param in encoder.named_parameters()
+            if param.grad is not None and not name.startswith("text_")
+        ]
+        self.assertIn("mel_conv.weight", mel_param_names)
+        expected_grads = {
+            name: dict(encoder.named_parameters())[name].grad.detach().clone() for name in mel_param_names
+        }
+
+        model.zero_grad(set_to_none=True)
+        model.activation_checkpointing_enable()
+
+        checkpoint_calls = 0
+        checkpoint_func = encoder._gradient_checkpointing_func
+
+        def tracked_checkpoint(func, *args, **kwargs):
+            nonlocal checkpoint_calls
+            checkpoint_calls += 1
+            return checkpoint_func(func, *args, **kwargs)
+
+        encoder._gradient_checkpointing_func = tracked_checkpoint
+
+        torch.manual_seed(0)
+        embeddings_ckpt = encoder(input_features=features, input_ids=input_ids)
+        embeddings_ckpt[:, 0].square().mean().backward()
+
+        self.assertEqual(checkpoint_calls, 1 + 2 * len(encoder.mel_attn_blocks))
+        params = dict(encoder.named_parameters())
+        for name, expected_grad in expected_grads.items():
+            self.assertIsNotNone(params[name].grad)
+            torch.testing.assert_close(params[name].grad, expected_grad, rtol=1e-4, atol=1e-4)
+
     def test_hidden_states_output(self):
         def check_hidden_states_output(inputs_dict, config, model_class):
             model = model_class(config)
