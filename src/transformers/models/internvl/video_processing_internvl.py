@@ -77,7 +77,7 @@ class InternVLVideoProcessor(BaseVideoProcessor):
         Returns:
             torch.Tensor: Indices to sample video frames.
         """
-        num_frames = num_frames if num_frames is not None else self.num_frames
+
         initial_shift = initial_shift if initial_shift is not None else self.initial_shift
         total_num_frames = metadata.total_num_frames
 

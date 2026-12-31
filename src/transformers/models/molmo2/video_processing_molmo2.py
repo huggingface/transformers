@@ -188,7 +188,7 @@ class Molmo2VideoProcessor(BaseVideoProcessor):
             metadata.duration = metadata.total_num_frames / metadata.fps
 
         total = metadata.total_num_frames
-        num_frames = num_frames if num_frames is not None else self.num_frames
+
         if fps is not None:
             target_num_frames = max(min(int(metadata.duration * fps), total), 1)
             indices = np.arange(target_num_frames) * total // target_num_frames

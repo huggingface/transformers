@@ -305,12 +305,11 @@ class Qwen3VLVideoProcessingTest(VideoProcessingTestMixin, unittest.TestCase):
             self.assertEqual(list(encoded_videos.shape), expected_output_video_shape)
 
     def test_call_sample_frames(self):
+        # Note that the `video_processing` instance has non-null FPS set!
         for video_processing_class in self.video_processor_list:
             video_processor_dict = self.video_processor_dict.copy()
             video_processing = video_processing_class(**video_processor_dict)
 
-            prev_num_frames = self.video_processor_tester.num_frames
-            self.video_processor_tester.num_frames = 8
             prev_min_resolution = getattr(self.video_processor_tester, "min_resolution", None)
             prev_max_resolution = getattr(self.video_processor_tester, "max_resolution", None)
             self.video_processor_tester.min_resolution = 56
@@ -336,7 +335,12 @@ class Qwen3VLVideoProcessingTest(VideoProcessingTestMixin, unittest.TestCase):
             self.assertEqual(len(encoded_videos.shape), 2)
             self.assertEqual(len(encoded_videos_batched.shape), 2)
 
-            self.video_processor_tester.num_frames = prev_num_frames
+            # we can override `Qwen3VLVideoProcessor.fps` by passing `num_frames` arg
+            # without explicitly supressing `fps`. Class defaults for sampling are set only when user
+            # doesn't request anything
+            encoded_videos = video_processing(video_inputs[0], return_tensors="pt", num_frames=3)[self.input_name]
+            self.assertEqual(encoded_videos.shape[1], 1536)
+
             if prev_min_resolution is not None:
                 self.video_processor_tester.min_resolution = prev_min_resolution
             if prev_max_resolution is not None:

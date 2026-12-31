@@ -156,7 +156,6 @@ class HYV4VLVideoProcessor(BaseVideoProcessor):
             raise ValueError("`num_frames` and `fps` are mutually exclusive arguments, please use only one!")
 
         total_num_frames = metadata.total_num_frames
-        fps = fps if fps is not None else self.fps
 
         # If num_frames is not given but fps is, calculate num_frames from fps
         if num_frames is None and fps is not None:

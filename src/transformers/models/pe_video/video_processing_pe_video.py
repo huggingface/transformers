@@ -35,7 +35,7 @@ class PeVideoVideoProcessor(BaseVideoProcessor):
     ):
         if num_frames:
             total_frames = metadata.total_num_frames
-            num_frames = num_frames if num_frames is not None else self.num_frames
+
             assert num_frames is not None, "`num_frames` must be specified if `fixed_len_video == True`"
             frame_idxs = [int(i * (total_frames - 1) / (num_frames - 1)) for i in range(num_frames)]
             return frame_idxs

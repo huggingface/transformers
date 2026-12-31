@@ -429,14 +429,16 @@ class MuseGlimmerVideoProcessor(BaseVideoProcessor):
         Returns:
             torch.Tensor: Indices to sample video frames.
         """
-        fps = fps if fps is not None else self.fps
-        num_frames = num_frames if num_frames is not None else self.num_frames
+
         if metadata.fps is None:
             logger.warning_once(
                 "The `fps` of the input video could not be inferred. Defaulting to `fps=24`. "
                 "Provide `video_metadata` for more accurate frame sampling."
             )
             metadata.fps = 24
+
+        fps = fps if fps is not None else self.fps
+        num_frames = num_frames if num_frames is not None else self.num_frames
 
         total_num_frames = metadata.total_num_frames
         num_frames = min(int(total_num_frames * fps / metadata.fps), num_frames, total_num_frames)

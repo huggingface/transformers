@@ -309,9 +309,8 @@ class Glm4vVideoProcessingTest(VideoProcessingTestMixin, unittest.TestCase):
         for video_processing_class in self.video_processor_list:
             video_processor_dict = self.video_processor_dict.copy()
             video_processing = video_processing_class(**video_processor_dict)
+            video_processing.num_frames = 8
 
-            prev_num_frames = self.video_processor_tester.num_frames
-            self.video_processor_tester.num_frames = 8
             prev_min_resolution = getattr(self.video_processor_tester, "min_resolution", None)
             prev_max_resolution = getattr(self.video_processor_tester, "max_resolution", None)
             self.video_processor_tester.min_resolution = 56
@@ -340,7 +339,6 @@ class Glm4vVideoProcessingTest(VideoProcessingTestMixin, unittest.TestCase):
             with self.assertRaises(ValueError):
                 video_processing(video_inputs[0], return_tensors="pt")[self.input_name]
 
-            self.video_processor_tester.num_frames = prev_num_frames
             if prev_min_resolution is not None:
                 self.video_processor_tester.min_resolution = prev_min_resolution
             if prev_max_resolution is not None:

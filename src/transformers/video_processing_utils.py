@@ -95,6 +95,24 @@ class VideoProcessorMixin(BaseImageProcessor):
     def _decode_and_sample_videos(self, *args, **kwargs):
         raise NotImplementedError
 
+    def _merge_and_standardize_kwargs(self, **kwargs) -> dict:
+        """
+        Override from image processors because in video we don't want
+        to set sampling parameters to default yet. We need to check
+        that user-passed parameters aren't conflicting first. Using
+        default values as fallback is usually delegated to the sampling
+        fn itself (`self.sample_frames`)
+        """
+        for kwarg_name in self.valid_kwargs.__annotations__:
+            if kwarg_name not in ["fps", "num_frames"]:
+                kwargs.setdefault(kwarg_name, getattr(self, kwarg_name, None))
+
+        # Defaul to processsor attributes only when users don't pass anything
+        # and otherwise users' arg has priority!
+        if kwargs.get("num_frames") is None and kwargs.get("fps") is None:
+            kwargs["num_frames"], kwargs["fps"] = self.num_frames, self.fps
+        return self._standardize_kwargs(**kwargs)
+
     @auto_docstring
     def preprocess(self, videos: VideoInput, **kwargs: Unpack[VideosKwargs]) -> BatchFeature:
         validate_kwargs(
@@ -625,8 +643,6 @@ class BaseVideoProcessor(VideoProcessorMixin, TorchvisionBackend):
         if fps is not None and num_frames is not None:
             raise ValueError("`num_frames` and `fps` are mutually exclusive arguments, please use only one!")
 
-        num_frames = num_frames if num_frames is not None else self.num_frames
-        fps = fps if fps is not None else self.fps
         return default_sample_indices_fn(metadata=metadata, num_frames=num_frames, fps=fps, **kwargs)
 
     def _decode_and_sample_videos(
