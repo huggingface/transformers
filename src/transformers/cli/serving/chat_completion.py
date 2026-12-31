@@ -278,7 +278,7 @@ class ChatCompletionHandler(BaseHandler):
         elif body.get("max_tokens") is not None:
             generation_kwargs["max_new_tokens"] = int(body["max_tokens"])
         if body.get("frequency_penalty") is not None:
-            generation_kwargs["repetition_penalty"] = 1.0 + float(body["frequency_penalty"])
+            generation_kwargs["frequency_penalty"] = float(body["frequency_penalty"])
         if body.get("logit_bias") is not None:
             # OpenAI clients send integer biases (e.g. -100), but `sequence_bias` only accepts floats.
             generation_kwargs["sequence_bias"] = {(int(k),): float(v) for k, v in body["logit_bias"].items()}
