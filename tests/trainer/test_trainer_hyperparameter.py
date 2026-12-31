@@ -300,6 +300,47 @@ class TrainerHyperParameterWandbIntegrationTest(unittest.TestCase):
             self.assertSetEqual(updated_hp_keys, {"a", "b", "assignments", "metric"})
 
 
+@require_torch
+class TrainerHPWarmupStepsTest(unittest.TestCase):
+    def test_fractional_warmup_steps_is_not_truncated(self):
+        # `warmup_steps` accepts an int step count or a float ratio in [0, 1), but its
+        # default is the int `0`. A sampled ratio must not be cast to that int type
+        # during a trial: `BestRun.hyperparameters` keeps the ratio, so refitting with
+        # it would otherwise use a different warmup schedule than the one evaluated.
+        # All backends share the cast loop in `_hp_search_setup`, so exercise each one
+        # through its trial representation (dict for Ray/W&B, `hp_space` for Optuna).
+        cases = [
+            # (initial kwargs, sampled value, expected value, effective steps out of 10)
+            ({}, 0.25, 0.25, 3),
+            ({"warmup_steps": 2}, 0.25, 0.25, 3),
+            ({"warmup_steps": 0.0}, 0.25, 0.25, 3),
+            ({}, 2, 2, 2),
+        ]
+        for backend in (HPSearchBackend.OPTUNA, HPSearchBackend.RAY, HPSearchBackend.WANDB):
+            for initial, sampled, expected, effective in cases:
+                with self.subTest(backend=backend, initial=initial, sampled=sampled):
+                    with tempfile.TemporaryDirectory() as tmp_dir:
+                        trainer = get_regression_trainer(
+                            output_dir=tmp_dir,
+                            disable_tqdm=True,
+                            report_to=[],
+                            **initial,
+                        )
+                        trainer.hp_search_backend = backend
+                        if backend == HPSearchBackend.OPTUNA:
+                            trainer.hp_space = lambda trial: {"warmup_steps": sampled}
+
+                            class FakeTrial:
+                                params = {"warmup_steps": sampled}
+
+                            trial = FakeTrial()
+                        else:
+                            trial = {"warmup_steps": sampled}
+                        trainer._hp_search_setup(trial)
+                        self.assertEqual(trainer.args.warmup_steps, expected)
+                        self.assertEqual(trainer.args.get_warmup_steps(10), effective)
+
+
 class HyperParameterSearchBackendsTest(unittest.TestCase):
     def test_hyperparameter_search_backends(self):
         self.assertEqual(
