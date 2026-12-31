@@ -794,6 +794,44 @@ class JsonSchemaGeneratorTest(unittest.TestCase):
         schema = get_json_schema(fn)
         self.assertEqual(schema["function"]["parameters"]["properties"]["x"]["description"], "The input")
 
+    def test_docstring_with_section_names_in_text(self):
+        def fn(command: str, timeout: int) -> str:
+            """
+            Parse the command-line Args: everything after the name. Returns: the output.
+
+            Args:
+                command: The command to run. Raises: nothing. Returns: are stripped from it.
+                timeout: Seconds to wait.
+
+            Returns:
+                The output. Raises: is kept here too.
+
+            Raises:
+                ValueError: If the command is empty.
+            """
+            pass
+
+        # "Args:", "Returns:" and "Raises:" are only section headers at the start of a line
+        schema = get_json_schema(fn)
+        expected_schema = {
+            "name": "fn",
+            "description": "Parse the command-line Args: everything after the name. Returns: the output.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The command to run. Raises: nothing. Returns: are stripped from it.",
+                    },
+                    "timeout": {"type": "integer", "description": "Seconds to wait."},
+                },
+                "required": ["command", "timeout"],
+            },
+            "return": {"type": "string", "description": "The output. Raises: is kept here too."},
+        }
+
+        self.assertEqual(schema["function"], expected_schema)
+
     def test_docstring_with_types_in_parentheses(self):
         def fn(location: str, unit: str = "celsius", days: int | None = None):
             """
