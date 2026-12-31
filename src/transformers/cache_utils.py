@@ -255,6 +255,11 @@ class DynamicSlidingWindowLayer(DynamicLayer):
         if not self.record_past:
             self.keys = full_key_states[:, :, -self.sliding_window + 1 :, :]
             self.values = full_value_states[:, :, -self.sliding_window + 1 :, :]
+            # A view keeps the entire prefill allocation alive until the next update.
+            # Copy only the retained window for long prefills, leaving single-token decoding unchanged.
+            if key_states.shape[-2] > self.sliding_window:
+                self.keys = self.keys.clone()
+                self.values = self.values.clone()
             # Return the full states
             return full_key_states, full_value_states
         # If we record the past, we keep them all for now, and they'll be restricted to the window size in `crop`
