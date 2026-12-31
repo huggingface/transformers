@@ -1125,6 +1125,20 @@ def _aten_mm_dtype(self: TReal, mat2: TReal, out_dtype: int) -> TReal:
     return op.MatMul(op.Cast(self, to=out_dtype), op.Cast(mat2, to=out_dtype))
 
 
+# TODO: remove once onnxscript's `repeat_interleave.Tensor` supports `output_size` arguments
+def _aten_repeat_interleave_tensor(repeats, output_size=None):
+    """ONNX implementation of `aten.repeat_interleave.Tensor`.
+
+    Torchlib's translation does not accept `output_size`. It is only a size hint: the length follows from `repeats`.
+    """
+    ends = op.CumSum(op.Cast(repeats, to=7), op.Constant(value_int=0))
+    total = op.ReduceSum(op.Cast(repeats, to=7), keepdims=0)
+    positions = op.Range(op.Constant(value_int=0), total, op.Constant(value_int=1))
+    ended = op.GreaterOrEqual(op.Unsqueeze(positions, op.Constant(value_ints=[1])), ends)
+    indices = op.ReduceSum(op.Cast(ended, to=7), op.Constant(value_ints=[1]), keepdims=0)
+    return op.CastLike(indices, repeats)
+
+
 def _aten_repeat_interleave_self_int(self, repeats, dim=None, output_size=None):
     """ONNX implementation of `aten.repeat_interleave.self_int`.
 
@@ -1230,6 +1244,7 @@ if is_onnxscript_available():
             torch.ops.aten._grouped_mm.default: _aten_grouped_mm,
             torch.ops.transformers.grouped_mm_fallback.default: _aten_grouped_mm,
             torch.ops.aten.repeat_interleave.self_int: _aten_repeat_interleave_self_int,
+            torch.ops.aten.repeat_interleave.Tensor: _aten_repeat_interleave_tensor,
             torch.ops.aten.masked_fill.Scalar: _aten_masked_fill,
             torch.ops.aten.masked_fill.Tensor: _aten_masked_fill,
             operator.floordiv: _operator_floordiv,

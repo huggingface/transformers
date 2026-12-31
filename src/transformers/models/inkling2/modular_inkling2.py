@@ -1428,7 +1428,8 @@ class Inkling2VisionModel(Inkling2PreTrainedModel):
         hidden_states = self.pre_layernorm(hidden_states)
 
         # patches are 1-indexed (row, col) and class tokens sit at (0, 0)
-        position_ids = get_vision_position_ids(patch_grid_thw, merge, kwargs=kwargs).to(device, non_blocking=True)
+        position_ids = get_vision_position_ids(patch_grid_thw, merge, kwargs=kwargs, num_patches=num_patches)
+        position_ids = position_ids.to(device, non_blocking=True)
         position_ids = position_ids.new_zeros(hidden_states.shape[0], 2).index_copy(0, patch_index, position_ids + 1)
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
