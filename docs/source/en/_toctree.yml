@@ -1705,6 +1705,8 @@
     - sections:
       - local: model_doc/autoformer
         title: Autoformer
+      - local: model_doc/chronos3
+        title: Chronos-3
       - local: model_doc/informer
         title: Informer
       - local: model_doc/patchtsmixer
