@@ -44,7 +44,8 @@ from ...vision_utils import (
 )
 from ..aria.modeling_aria import AriaCausalLMOutputWithPast, AriaModelOutputWithPast
 from ..auto import AutoConfig, AutoModel
-from ..glm4v.modeling_glm4v import Glm4vForConditionalGeneration, Glm4vVisionRotaryEmbedding
+from ..glm4v.modeling_glm4v import Glm4vForConditionalGeneration
+from ..qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLVisionRotaryEmbedding
 from ..qwen2_vl.modeling_qwen2_vl import (
     Qwen2VLPreTrainedModel,
     Qwen2VLVisionBlock,
@@ -267,7 +268,7 @@ class Kimi_K25VisionPatchEmbed(nn.Module):
         return hidden_states
 
 
-class Kimi_K25VisionRotaryEmbedding(Glm4vVisionRotaryEmbedding):
+class Kimi_K25VisionRotaryEmbedding(Qwen2_5_VLVisionRotaryEmbedding):
     def recomposition_frequencies(self, freq):
         """
         Recompose the frequencies into the final spatial layout used per each grid.
@@ -407,6 +408,8 @@ class Kimi_K25VisionModel(Kimi_K25PreTrainedModel):
         destination_index, frame_weight, num_merged_tokens = get_vision_temporal_merge_index(
             grid_thw, kernel_height, kernel_width, kwargs=kwargs
         )
+        destination_index = destination_index.to(hidden_states.device)
+        frame_weight = frame_weight.to(hidden_states.device)
         kernel_size = kernel_height * kernel_width
         pooled_states = hidden_states.new_zeros(
             num_merged_tokens * kernel_size, hidden_states.shape[-1], dtype=torch.float32

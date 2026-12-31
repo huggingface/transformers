@@ -68,6 +68,24 @@ def test_cli_env_package_versions(cli, accelerate_package_info, torch_version, e
 
 
 @require_torch
+def test_cli_env_reports_mps_accelerator(cli):
+    import torch
+
+    with (
+        patch("transformers.cli.system.is_torch_available", return_value=True),
+        patch("transformers.cli.system.is_torch_supa_available", return_value=False),
+        patch("transformers.cli.system.is_torch_xpu_available", return_value=False),
+        patch("transformers.cli.system.is_torch_npu_available", return_value=False),
+        patch("transformers.cli.system.is_torch_hpu_available", return_value=False),
+        patch("transformers.cli.system.is_torch_mps_available", return_value=True),
+        patch("torch.cuda.is_available", return_value=False),
+    ):
+        output = cli("env")
+    assert output.exit_code == 0
+    assert f"PyTorch version (accelerator?): {torch.__version__} (MPS)" in output.output
+
+
+@require_torch
 def test_cli_env_accelerate_out_of_expected_version(cli):
     import torch
 

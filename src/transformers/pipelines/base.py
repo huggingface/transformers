@@ -94,6 +94,16 @@ def _pad(items, key, padding_value, padding_side):
         if dim == 1:
             # We have a list of 1-dim torch tensors, which can be stacked without padding
             return torch.cat([item[key] for item in items], dim=0)
+        if (key == "pixel_values" and dim == 5) or key == "pixel_attention_mask":
+            max_patches = max(item[key].shape[1] for item in items)
+            padding = (0, 0) * (dim - 2)
+            return torch.cat(
+                [
+                    torch.nn.functional.pad(item[key], padding + (0, max_patches - item[key].shape[1]))
+                    for item in items
+                ],
+                dim=0,
+            )
         if key in ["pixel_values", "image"]:
             # This is probable image so padding shouldn't be necessary
             # B, C, H, W
@@ -943,7 +953,7 @@ class Pipeline(_ScikitCompat, PushToHubMixin):
 
     def save_pretrained(self, save_directory: str | os.PathLike, **kwargs: Any):
         """
-        Save the pipeline's model and tokenizer.
+        Save the pipeline's model and preprocessing components.
 
         Args:
             save_directory (`str` or `os.PathLike`):
@@ -978,6 +988,10 @@ class Pipeline(_ScikitCompat, PushToHubMixin):
 
         self.model.save_pretrained(save_directory, **kwargs)
 
+        # Save the processor first so the pipeline's individual components win if they write the same files.
+        if self.processor is not None:
+            self.processor.save_pretrained(save_directory, **kwargs)
+
         if self.tokenizer is not None:
             self.tokenizer.save_pretrained(save_directory, **kwargs)
 
@@ -986,6 +1000,9 @@ class Pipeline(_ScikitCompat, PushToHubMixin):
 
         if self.image_processor is not None:
             self.image_processor.save_pretrained(save_directory, **kwargs)
+
+        if self.video_processor is not None:
+            self.video_processor.save_pretrained(save_directory, **kwargs)
 
     def transform(self, X):
         """

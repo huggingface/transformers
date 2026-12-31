@@ -31,12 +31,14 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_expert_parallel_mixin import ExpertParallelTesterMixin
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -102,6 +104,7 @@ class DiffusionGemmaVisionText2TextModelTester(ModelTesterConfigMixin):
             "dropout": 0.1,
             "attention_dropout": 0.1,
             "initializer_range": 0.02,
+            "pooling_kernel_size": 2,
         },
         "mm_tokens_per_image": 2,
         # `image_token_id` is set to 0 to pass "resize_embeddings" test, do not modify
@@ -146,7 +149,6 @@ class DiffusionGemmaVisionText2TextModelTester(ModelTesterConfigMixin):
     def prepare_config_and_inputs_for_common(self):
         # 1. config preparation
         config = self.get_config()
-        config.vision_config.pooling_kernel_size = 2
 
         # 2. image inputs preparation
         # (num_images, max_num_patches, patch_size * patch_size * num_channels)
@@ -188,7 +190,7 @@ class DiffusionGemmaVisionText2TextModelTester(ModelTesterConfigMixin):
 
 @require_torch
 class DiffusionGemmaVisionText2TextModelTest(
-    ModelTesterMixin, TensorParallelTesterMixin, ExpertParallelTesterMixin, unittest.TestCase
+    ModelTesterMixin, TensorParallelTesterMixin, ExpertParallelTesterMixin, UnittestCompatMixin
 ):
     model_tester_class = DiffusionGemmaVisionText2TextModelTester
 
@@ -752,9 +754,11 @@ class DiffusionGemmaVisionText2TextModelTest(
         self.assertEqual(mask_mapping["full_attention"][0, 0, :, :left_padding_length].sum(), 0)
         self.assertEqual(mask_mapping["sliding_attention"].shape, expected_attention_mask_shape_sliding)
         self.assertEqual(mask_mapping["sliding_attention"].sum(), expected_non_zero_sliding)
-        # sliding window got beyond padding, so the first tokens in the sliding window will not be masked
+        # sliding window got beyond padding, so only its oldest state is masked, as in a dynamic window
+        self.assertEqual(mask_mapping["sliding_attention"][0, 0, :, 0].sum(), 0)
         self.assertEqual(
-            mask_mapping["sliding_attention"][0, 0, :, :left_padding_length].sum(), left_padding_length * canvas_length
+            mask_mapping["sliding_attention"][0, 0, :, 1 : 1 + left_padding_length].sum(),
+            left_padding_length * canvas_length,
         )
 
     # Generation tests

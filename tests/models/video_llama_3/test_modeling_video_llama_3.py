@@ -51,16 +51,12 @@ from transformers.utils import (
     is_torch_fp16_available_on_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor, sdpa_kernel
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    sdpa_kernel,
-)
+from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -339,7 +335,7 @@ class VideoLlama3VisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class VideoLlama3VisionModelTest(ModelTesterMixin, unittest.TestCase):
+class VideoLlama3VisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as SIGLIP does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -636,7 +632,7 @@ class VideoLlama3VisionText2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class VideoLlama3ModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class VideoLlama3ModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     """
     Model tester for `VideoLlama3ForConditionalGeneration`.
     """

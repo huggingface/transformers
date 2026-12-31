@@ -9,6 +9,7 @@ perf_train_gaudi: intel_gaudi
 quantization: quantization/overview
 gguf: quantization/gguf
 serving: serve-cli/serving
+pipeline_webserver: serve-cli/serving
 accelerator_selection: hardware
 perf_hardware: hardware
 

@@ -191,6 +191,8 @@ class ZeroShotClassificationPipelineTests(unittest.TestCase):
                 "scores": [0.333, 0.333, 0.333],
             },
         )
+        with self.assertRaisesRegex(ValueError, r"`tuple` holding 2 sequences\. Pass a list of strings"):
+            zero_shot_classifier(("I am happy", "I am sad"), ["positive", "negative"])
 
     @require_torch
     def test_small_model_pt_fp16(self):

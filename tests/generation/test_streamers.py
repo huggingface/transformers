@@ -31,7 +31,7 @@ from transformers import (
 from transformers.testing_utils import CaptureStdout, require_torch, torch_device
 from transformers.utils.logging import _get_library_root_logger
 
-from ..test_modeling_common import ids_tensor
+from .._helpers import ids_tensor
 
 
 if is_torch_available():

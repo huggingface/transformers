@@ -246,7 +246,6 @@ docs/source/en/perf_torch_compile.md
 docs/source/en/perf_train_gpu_many.md
 docs/source/en/perplexity.md
 docs/source/en/philosophy.md
-docs/source/en/pipeline_webserver.md
 docs/source/en/pr_checks.md
 docs/source/en/serialization.md
 docs/source/en/tasks/asr.md

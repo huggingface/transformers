@@ -21,25 +21,27 @@ from ...cache_utils import Cache, DynamicCache
 from ...integrations import use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, logging
 from ...utils.deprecation import deprecate_kwarg
-from ..gemma2.modeling_gemma2 import Gemma2RotaryEmbedding
 from ..llama.modeling_llama import (
     LlamaAttention,
     LlamaForCausalLM,
     LlamaModel,
     LlamaPreTrainedModel,
     LlamaRMSNorm,
+    LlamaRotaryEmbedding,
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
-from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
-from ..qwen3_next.modeling_qwen3_next import (
+from ..mamba.modeling_mamba import (
     apply_mask_to_padding_states,
+    causal_conv1d_fn,
+    causal_conv1d_forward,
+    causal_conv1d_update,
 )
 from .configuration_lfm2 import Lfm2Config
 
@@ -51,7 +53,7 @@ class Lfm2RMSNorm(LlamaRMSNorm):
     pass
 
 
-class Lfm2RotaryEmbedding(Gemma2RotaryEmbedding):
+class Lfm2RotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 
@@ -176,7 +178,7 @@ class Lfm2ShortConv(nn.Module):
         return y
 
 
-class Lfm2DecoderLayer(GradientCheckpointingLayer):
+class Lfm2DecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Lfm2Config, layer_idx: int):
         super().__init__()
         self.is_attention_layer = config.layer_types[layer_idx] != "conv"

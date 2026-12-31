@@ -23,14 +23,14 @@ from ... import initialization as init
 from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...image_utils import IMAGENET_STANDARD_MEAN, IMAGENET_STANDARD_STD, PILImageResampling
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPooling, MultimodalBaseModelOutputWithPast
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack, VideosKwargs
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, torch_compilable_check
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import accepts_precomputed_kwargs, get_max_seqlen, merge_with_config_defaults
-from ...utils.output_capturing import capture_outputs
+from ...utils.output_capturing import capture_outputs, select_hidden_states
 from ...vision_utils import (
     get_vision_attention_seqlens,
     get_vision_interpolation_indices_and_weights,
@@ -362,7 +362,7 @@ class Ovis2_5VisionAttention(VideoLlama3VisionAttention):
     pass
 
 
-class Ovis2_5VisionEncoderLayer(VideoLlama3VisionEncoderLayer, GradientCheckpointingLayer):
+class Ovis2_5VisionEncoderLayer(VideoLlama3VisionEncoderLayer, ActivationCheckpointingLayer):
     pass
 
 
@@ -539,6 +539,7 @@ class Ovis2_5Model(PerceptionLMModel):
 
     @accepts_precomputed_kwargs(modality="image")
     @can_return_tuple
+    @select_hidden_states(lambda self: -1)
     @auto_docstring(custom_intro="Encodes images into Ovis2.5 visual embeddings.")
     def get_image_features(
         self,
@@ -546,7 +547,6 @@ class Ovis2_5Model(PerceptionLMModel):
         image_grid_thw: torch.LongTensor,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
-        kwargs["output_hidden_states"] = kwargs.get("output_hidden_states") or -1
         vision_outputs = self.vision_tower(
             pixel_values=pixel_values,
             grid_thw=image_grid_thw,
@@ -610,6 +610,7 @@ class Ovis2_5Model(PerceptionLMModel):
                 boundary_mask = (inputs_embeds == boundary_embedding).all(dim=-1)
             else:
                 boundary_mask = input_ids == boundary_token_id
+            boundary_mask = boundary_mask.to(inputs_embeds.device)
             num_boundary_tokens = boundary_mask.sum()
             torch_compilable_check(
                 num_boundary_tokens == num_visual_inputs,

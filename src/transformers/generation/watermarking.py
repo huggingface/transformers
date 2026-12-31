@@ -211,17 +211,18 @@ class WatermarkDetector:
                     if `return_dict=True` otherwise a `np.ndarray`.
 
         """
-        has_bos = input_ids[:, 0] == self.bos_token_id
+        if self.bos_token_id is not None:
+            has_bos = input_ids[:, 0] == self.bos_token_id
 
-        if torch.any(has_bos) != torch.all(has_bos):
-            raise ValueError(
-                "Some batch contains inconsistent leading BOS token. Make sure "
-                "to prepare input with the same tokenization parameters."
-            )
+            if torch.any(has_bos) != torch.all(has_bos):
+                raise ValueError(
+                    "Some batch contains inconsistent leading BOS token. Make sure "
+                    "to prepare input with the same tokenization parameters."
+                )
 
-        # Let's assume that if one batch start with `bos`, all batched also do
-        if input_ids[0, 0] == self.bos_token_id:
-            input_ids = input_ids[:, 1:]
+            # Let's assume that if one batch start with `bos`, all batched also do
+            if input_ids[0, 0] == self.bos_token_id:
+                input_ids = input_ids[:, 1:]
 
         if input_ids.shape[-1] - self.processor.context_width < 1:
             raise ValueError(

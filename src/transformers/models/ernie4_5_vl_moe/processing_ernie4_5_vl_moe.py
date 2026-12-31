@@ -18,7 +18,7 @@ from shutil import SameFileError, copyfile
 import numpy as np
 
 from ...image_utils import ImageInput
-from ...processing_utils import MultiModalData, ProcessingKwargs, ProcessorMixin, Unpack
+from ...processing_utils import MultiModalData, ProcessingKwargs, ProcessorMixin, Unpack, _pop_sub_processor_kwargs
 from ...tokenization_utils_base import TextInput
 from ...utils import auto_docstring, resolve_revision
 from ...utils.deprecation import deprecate_attr
@@ -93,8 +93,9 @@ class Ernie4_5_VLMoeProcessor(ProcessorMixin):
             integer is the modality type ID for the corresponding token. Note that this is different
             from `mm_token_type_ids` since MoE encodes start/end of vision tokens as well
         """
-        array_ids = np.array(input_ids)
-        moe_mm_token_type_ids = np.zeros_like(input_ids)  # text
+        # Avoid NumPy 2's `__array__` copy-keyword warning on torch tensors
+        array_ids = np.array(input_ids if isinstance(input_ids, (list, np.ndarray)) else input_ids.tolist())
+        moe_mm_token_type_ids = np.zeros_like(array_ids)  # text
         moe_mm_token_type_ids[array_ids == self.image_token_id] = 1  # img
         moe_mm_token_type_ids[array_ids == self.video_token_id] = 2  # vid
 
@@ -200,8 +201,10 @@ class Ernie4_5_VLMoeProcessor(ProcessorMixin):
         if "video_processor" not in original_kwargs:
             # `VideoProcessor.from_dict()`` doesn't work for this model
             # so load it `from_pretrained` unless user passes their own video-processor
+            shared_kwargs = original_kwargs.copy()
+            video_processor_kwargs = _pop_sub_processor_kwargs(shared_kwargs, cls.get_attributes())["video_processor"]
             processor_dict["video_processor"] = AutoVideoProcessor.from_pretrained(
-                pretrained_model_name_or_path, **original_kwargs
+                pretrained_model_name_or_path, **shared_kwargs, **video_processor_kwargs
             )
         processor_dict, kwargs = cls._resolve_subprocessors(
             pretrained_model_name_or_path, processor_dict, **original_kwargs
