@@ -18,7 +18,7 @@ from torch import nn
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...backbone_utils import BackboneMixin, filter_output_hidden_states
+from ...backbone_utils import BackboneMixin
 from ...modeling_outputs import (
     BackboneOutput,
     BaseModelOutputWithNoAttention,
@@ -29,7 +29,7 @@ from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.generic import can_return_tuple, merge_with_config_defaults
-from ...utils.output_capturing import capture_outputs
+from ...utils.output_capturing import capture_outputs, select_hidden_states
 from .configuration_convnextv2 import ConvNextV2Config
 
 
@@ -376,7 +376,9 @@ class ConvNextV2Backbone(BackboneMixin, ConvNextV2PreTrainedModel):
         self.post_init()
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(
+        lambda self: [idx for idx, stage in enumerate(self.stage_names) if stage in self.out_features]
+    )
     @auto_docstring
     def forward(
         self,

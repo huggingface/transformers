@@ -26,14 +26,13 @@ from torch import nn
 from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss
 
 from ...activations import ACT2FN
-from ...backbone_utils import filter_output_hidden_states
 from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, ImageClassifierOutput, SemanticSegmenterOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
 from ...utils.generic import can_return_tuple, merge_with_config_defaults
-from ...utils.output_capturing import OutputRecorder, capture_outputs
+from ...utils.output_capturing import OutputRecorder, capture_outputs, select_hidden_states
 from .configuration_segformer import SegformerConfig
 
 
@@ -541,7 +540,7 @@ class SegformerForSemanticSegmentation(SegformerPreTrainedModel):
         self.post_init()
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(lambda self: list(range(self.config.num_encoder_blocks)))
     @auto_docstring
     def forward(
         self,
@@ -574,11 +573,8 @@ class SegformerForSemanticSegmentation(SegformerPreTrainedModel):
         if labels is not None and self.config.num_labels < 1:
             raise ValueError(f"Number of labels should be >=0: {self.config.num_labels}")
 
-        # The decode head always needs all stage outputs, so force hidden_states on internally.
         outputs = self.segformer(pixel_values, **kwargs)
-
         encoder_hidden_states = outputs.hidden_states
-
         logits = self.decode_head(encoder_hidden_states)
 
         loss = None

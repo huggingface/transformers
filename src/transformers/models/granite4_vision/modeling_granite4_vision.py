@@ -839,7 +839,8 @@ class Granite4VisionModel(Granite4VisionPreTrainedModel):
         lambda self: [
             *(vision_layer for vision_layer, _ in self.config.deepstack_layer_map),
             self.config.spatial_vision_layer,
-        ]
+        ],
+        subconfig="vision_config",
     )
     @auto_docstring(
         custom_intro="Obtains image last hidden states from the vision tower and apply multimodal projection."

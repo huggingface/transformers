@@ -28,7 +28,7 @@ import torch.nn.functional as F
 
 from ... import initialization as init
 from ...activations import ACT2CLS, ACT2FN
-from ...backbone_utils import filter_output_hidden_states, load_backbone
+from ...backbone_utils import load_backbone
 from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithNoAttention
 from ...modeling_utils import PreTrainedModel
@@ -155,13 +155,17 @@ class SLANetSLAHead(SLANetPreTrainedModel):
 
     @merge_with_config_defaults
     @capture_outputs
-    @filter_output_hidden_states
     def forward(
         self,
         hidden_states: torch.Tensor,
         targets: torch.Tensor | None = None,
+        output_hidden_states: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ):
+        output_hidden_states = (
+            output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
+        )
+
         features = torch.zeros(
             (hidden_states.shape[0], self.config.hidden_size), dtype=torch.float32, device=hidden_states.device
         )
@@ -183,7 +187,8 @@ class SLANetSLAHead(SLANetPreTrainedModel):
             hidden_states.dtype
         )
 
-        return BaseModelOutput(last_hidden_state=structure_preds, hidden_states=structure_preds_list)
+        hidden_states = structure_preds_list if output_hidden_states else None
+        return BaseModelOutput(last_hidden_state=structure_preds, hidden_states=hidden_states)
 
 
 class SLANetConvLayer(nn.Module):

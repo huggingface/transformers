@@ -25,7 +25,7 @@ from torch import nn
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...backbone_utils import BackboneMixin, filter_output_hidden_states
+from ...backbone_utils import BackboneMixin
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BackboneOutput, BaseModelOutput, BaseModelOutputWithPooling
@@ -33,7 +33,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, is_tracing
 from ...utils.generic import can_return_tuple, merge_with_config_defaults
-from ...utils.output_capturing import capture_outputs
+from ...utils.output_capturing import capture_outputs, select_hidden_states
 from .configuration_pixio import PixioConfig
 
 
@@ -376,7 +376,9 @@ class PixioBackbone(BackboneMixin, PixioPreTrainedModel):
         self.post_init()
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(
+        lambda self: [idx for idx, stage in enumerate(self.stage_names) if stage in self.out_features]
+    )
     @auto_docstring
     def forward(
         self,
@@ -410,8 +412,6 @@ class PixioBackbone(BackboneMixin, PixioPreTrainedModel):
         >>> list(feature_maps[-1].shape)
         [1, 1280, 16, 16]
         ```"""
-        kwargs["output_hidden_states"] = True  # required to extract layers for the stages
-
         output: BaseModelOutput = self.pixio(pixel_values, attention_mask, **kwargs)
         hidden_states = output.hidden_states
 

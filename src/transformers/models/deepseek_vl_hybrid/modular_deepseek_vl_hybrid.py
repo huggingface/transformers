@@ -227,7 +227,7 @@ class DeepseekVLHybridModel(DeepseekVLModel):
     def get_low_res_image_features(self, pixel_values: torch.Tensor, **kwargs: Unpack[TransformersKwargs]):
         return self.vision_model(pixel_values, return_dict=True, **kwargs)
 
-    @select_hidden_states(lambda self: self.global_attn_index + 1)
+    @select_hidden_states(lambda self: self.global_attn_index + 1, subconfig="vision_config")
     def get_high_res_image_features(
         self,
         pixel_values: torch.Tensor,

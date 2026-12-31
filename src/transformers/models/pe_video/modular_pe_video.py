@@ -219,7 +219,7 @@ class PeVideoModel(PeVideoPreTrainedModel):
             return video_outputs
 
     @can_return_tuple
-    @select_hidden_states(lambda self: -1)
+    @select_hidden_states(lambda self: -1, subconfig="video_config")
     @auto_docstring
     def forward(
         self,

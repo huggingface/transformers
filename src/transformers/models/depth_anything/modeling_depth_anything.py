@@ -16,7 +16,7 @@
 import torch
 from torch import nn
 
-from ...backbone_utils import filter_output_hidden_states, load_backbone
+from ...backbone_utils import load_backbone
 from ...modeling_outputs import DepthEstimatorOutput
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack
@@ -328,7 +328,6 @@ class DepthAnythingForDepthEstimation(DepthAnythingPreTrainedModel):
 
     @can_return_tuple
     @auto_docstring
-    @filter_output_hidden_states
     def forward(
         self,
         pixel_values: torch.Tensor,

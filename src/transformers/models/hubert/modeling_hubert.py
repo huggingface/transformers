@@ -27,7 +27,6 @@ from torch.nn import CrossEntropyLoss
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...backbone_utils import filter_output_hidden_states
 from ...integrations.deepspeed import is_deepspeed_zero3_enabled
 from ...integrations.fsdp import is_fsdp_managed_module
 from ...masking_utils import create_bidirectional_mask
@@ -38,7 +37,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, get_torc
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.generic import can_return_tuple, merge_with_config_defaults
-from ...utils.output_capturing import OutputRecorder, capture_outputs
+from ...utils.output_capturing import OutputRecorder, capture_outputs, select_hidden_states
 from .configuration_hubert import HubertConfig
 
 
@@ -1062,7 +1061,7 @@ class HubertForSequenceClassification(HubertPreTrainedModel):
             param.requires_grad = False
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(lambda self: True if self.config.use_weighted_layer_sum else None)
     @auto_docstring
     def forward(
         self,
@@ -1079,9 +1078,6 @@ class HubertForSequenceClassification(HubertPreTrainedModel):
             To prepare the array into `input_values`, the [`AutoProcessor`] should be used for padding and conversion
             into a tensor of type `torch.Tensor`. See [`HubertProcessor.__call__`] for details.
         """
-        if self.config.use_weighted_layer_sum:
-            kwargs["output_hidden_states"] = True
-
         outputs = self.hubert(
             input_values,
             attention_mask=attention_mask,

@@ -258,7 +258,7 @@ def selected_hidden_states(output_hidden_states: bool | int | list[int] | None) 
 
 
 def resolve_hidden_states_indices(
-    model: PreTrainedModel, selected: list[int], num_hidden_states: int | None = None
+    model: PreTrainedModel, selected: list[int], num_hidden_states: int | None = None, subconfig: str | None = None
 ) -> set[int]:
     """
     Resolve the negative indices in `selected` using the number of hidden states `model` returns. Unless given as
@@ -268,7 +268,8 @@ def resolve_hidden_states_indices(
     if num_hidden_states is None:
         specs = _CAN_RECORD_REGISTRY.get(model).get("hidden_states")
         num_hidden_layers_key = getattr(specs, "num_hidden_layers_key", "num_hidden_layers")
-        num_layers = getattr(model.config, num_hidden_layers_key, None)
+        config = getattr(model.config, subconfig) if subconfig is not None else model.config
+        num_layers = getattr(config, num_hidden_layers_key, None)
         if num_layers is None:
             if any(i < 0 for i in selected):
                 raise ValueError(
@@ -280,7 +281,7 @@ def resolve_hidden_states_indices(
     return {i % num_hidden_states for i in selected if -num_hidden_states <= i < num_hidden_states}
 
 
-def select_hidden_states(selection: str | Callable[[PreTrainedModel], int | list[int]]):
+def select_hidden_states(selection: str | Callable[[PreTrainedModel], int | list[int]], subconfig: str | None = None):
     """
     Decorator for methods which only use some hidden states, so that only those are captured by the `capture_outputs`
     of the submodels they forward their kwargs to. If the caller requests all hidden states, all are captured;
@@ -297,7 +298,8 @@ def select_hidden_states(selection: str | Callable[[PreTrainedModel], int | list
 
         @wraps(func)
         def wrapper(self, *args, **kwargs):
-            requested = kwargs.get("output_hidden_states")
+            config = getattr(self.config, subconfig) if subconfig is not None else self.config
+            requested = kwargs.get("output_hidden_states", config.output_hidden_states)
             if requested is not True:
                 if isinstance(selection, str):
                     arguments = signature.bind(self, *args, **kwargs)
@@ -307,9 +309,20 @@ def select_hidden_states(selection: str | Callable[[PreTrainedModel], int | list
                     used = selection(self)
                 # Indices the caller selects are captured too, but the ones the method uses must not be dropped
                 if selected := selected_hidden_states(requested):
-                    used = selected + selected_hidden_states(used)
+                    used = selected + (selected_hidden_states(used) or [])
                 kwargs["output_hidden_states"] = used
-            return func(self, *args, **kwargs)
+
+            output = func(self, *args, **kwargs)
+
+            if not requested:
+                filtered_output_data = {k: v for k, v in output.items() if k != "hidden_states"}
+                output = type(output)(**filtered_output_data)
+            elif (selected := selected_hidden_states(requested)) is not None:
+                # Only return the selected hidden states, as `capture_outputs` would. Unlike there, all of them already exist
+                selected = resolve_hidden_states_indices(self, selected, subconfig=subconfig)
+                output["hidden_states"] = [h if i in selected else None for i, h in enumerate(output["hidden_states"])]
+
+            return output
 
         return wrapper
 

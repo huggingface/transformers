@@ -22,7 +22,6 @@ from tokenizers.models import BPE
 from torch import nn
 
 from ... import initialization as init
-from ...backbone_utils import filter_output_hidden_states
 from ...configuration_utils import PreTrainedConfig
 from ...image_processing_backends import TorchvisionBackend
 from ...image_utils import PILImageResampling
@@ -419,9 +418,6 @@ class Tipsv2VisionBackbone(Dinov2WithRegistersBackbone):
         # Initialize weights and apply final processing
         self.post_init()
 
-    @can_return_tuple
-    @filter_output_hidden_states
-    @auto_docstring
     def forward(self, **super_kwargs) -> BackboneOutput:
         r"""
         Examples:

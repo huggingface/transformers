@@ -24,13 +24,14 @@ from torch import Tensor, nn
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...backbone_utils import BackboneMixin, filter_output_hidden_states
+from ...backbone_utils import BackboneMixin
 from ...file_utils import ModelOutput
 from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BackboneOutput
 from ...modeling_utils import PreTrainedModel
 from ...utils import auto_docstring, torch_int
 from ...utils.generic import can_return_tuple
+from ...utils.output_capturing import select_hidden_states
 from .configuration_maskformer_swin import MaskFormerSwinConfig
 
 
@@ -787,24 +788,11 @@ class MaskFormerSwinBackbone(BackboneMixin, MaskFormerSwinPreTrainedModel):
         self.post_init()
 
     @can_return_tuple
-    @filter_output_hidden_states
-    def forward(
-        self,
-        pixel_values: Tensor,
-        output_hidden_states: bool | None = None,
-        output_attentions: bool | None = None,
-        return_dict: bool | None = None,
-        **kwargs,
-    ) -> BackboneOutput:
-        return_dict = return_dict if return_dict is not None else self.config.return_dict
-        output_hidden_states = (
-            output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
-        )
-        output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
-
-        outputs = self.model(
-            pixel_values, output_hidden_states=True, output_attentions=output_attentions, return_dict=True
-        )
+    @select_hidden_states(
+        lambda self: [idx for idx, stage in enumerate(self.stage_names) if stage in self.out_features]
+    )
+    def forward(self, pixel_values: Tensor, **kwargs) -> BackboneOutput:
+        outputs = self.model(pixel_values, return_dict=True, **kwargs)
 
         # we skip the stem
         hidden_states = outputs.hidden_states[1:]
@@ -816,30 +804,22 @@ class MaskFormerSwinBackbone(BackboneMixin, MaskFormerSwinPreTrainedModel):
         for i, (hidden_state, stage, (height, width)) in enumerate(
             zip(hidden_states, self.stage_names[1:], spatial_dimensions)
         ):
-            norm = self.hidden_states_norms[i]
-            # the last element correspond to the layer's last block output but before patch merging
-            hidden_state_unpolled = hidden_state[-1]
-            hidden_state_norm = norm(hidden_state_unpolled)
-            # the pixel decoder (FPN) expects 3D tensors (features)
-            batch_size, _, hidden_size = hidden_state_norm.shape
-            # reshape "b (h w) d -> b d h w"
-            hidden_state_permuted = (
-                hidden_state_norm.permute(0, 2, 1).view((batch_size, hidden_size, height, width)).contiguous()
-            )
             if stage in self.out_features:
+                norm = self.hidden_states_norms[i]
+                # the last element correspond to the layer's last block output but before patch merging
+                hidden_state_unpolled = hidden_state[-1]
+                hidden_state_norm = norm(hidden_state_unpolled)
+                # the pixel decoder (FPN) expects 3D tensors (features)
+                batch_size, _, hidden_size = hidden_state_norm.shape
+                # reshape "b (h w) d -> b d h w"
+                hidden_state_permuted = (
+                    hidden_state_norm.permute(0, 2, 1).view((batch_size, hidden_size, height, width)).contiguous()
+                )
                 feature_maps += (hidden_state_permuted,)
-
-        if not return_dict:
-            output = (feature_maps,)
-            if output_hidden_states:
-                output += (outputs.hidden_states,)
-            if output_attentions:
-                output += (outputs.attentions,)
-            return output
 
         return BackboneOutput(
             feature_maps=feature_maps,
-            hidden_states=outputs.hidden_states if output_hidden_states else None,
+            hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
         )
 

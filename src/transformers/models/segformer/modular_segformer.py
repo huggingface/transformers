@@ -26,7 +26,6 @@ from transformers.models.beit.image_processing_beit import BeitImageProcessor
 from transformers.models.beit.image_processing_pil_beit import BeitImageProcessorPil
 
 from ...activations import ACT2FN
-from ...backbone_utils import filter_output_hidden_states
 from ...image_processing_utils import BatchFeature
 from ...image_transforms import group_images_by_shape, reorder_images
 from ...image_utils import (
@@ -43,7 +42,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
 from ...utils import TensorType, TransformersKwargs, auto_docstring
 from ...utils.generic import can_return_tuple, merge_with_config_defaults
-from ...utils.output_capturing import OutputRecorder, capture_outputs
+from ...utils.output_capturing import OutputRecorder, capture_outputs, select_hidden_states
 from ..swin.modeling_swin import SwinDropPath
 from ..vit.modeling_vit import ViTAttention, ViTPreTrainedModel, eager_attention_forward
 from .configuration_segformer import SegformerConfig
@@ -692,7 +691,7 @@ class SegformerForSemanticSegmentation(SegformerPreTrainedModel):
         self.post_init()
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(lambda self: list(range(self.config.num_encoder_blocks)))
     @auto_docstring
     def forward(
         self,
@@ -725,11 +724,8 @@ class SegformerForSemanticSegmentation(SegformerPreTrainedModel):
         if labels is not None and self.config.num_labels < 1:
             raise ValueError(f"Number of labels should be >=0: {self.config.num_labels}")
 
-        # The decode head always needs all stage outputs, so force hidden_states on internally.
         outputs = self.segformer(pixel_values, **kwargs)
-
         encoder_hidden_states = outputs.hidden_states
-
         logits = self.decode_head(encoder_hidden_states)
 
         loss = None
