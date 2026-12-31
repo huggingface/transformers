@@ -53,7 +53,7 @@ We otherwise can turn any model into a decision model with a `DECISION_PROMPT`, 
 ```
 
 The rest of this file handles the different input validation, escaping user text from the mark/split tokens,
-and replacing images with the corresponding assets.
+and replacing placeholders with the corresponding assets (images or audio).
 
 We support arbitrary kind of inputs, users should be able to expand it to his needs.
 """
@@ -68,6 +68,7 @@ from typing import Any, Literal
 from huggingface_hub.dataclasses import strict
 from huggingface_hub.errors import StrictDataclassError
 
+from ..audio_utils import load_audio
 from ..image_utils import load_image
 from ..tokenization_utils_base import AddedToken
 from ..utils.chat_template_utils import _compile_jinja_template, _get_template_variables
@@ -75,6 +76,7 @@ from .configuration_utils import DecisionConfig
 
 
 MARK, SPLIT = "<|mark|>", "<|split|>"
+AUDIO_EXTENSIONS = (".wav", ".flac", ".mp3", ".ogg", ".opus", ".m4a", ".aac", ".webm")
 
 Content = str | dict | list
 
@@ -235,30 +237,52 @@ def parse_questions(questions: dict[str, Any], config: DecisionConfig) -> list[Q
     return parsed
 
 
+def _asset_type(asset: Any) -> Literal["image", "audio"]:
+    """
+    `"audio"` for a System One audio asset (`{"type": "audio", "data_base64": ...}`), a waveform (a 1-D array), a
+    `data:audio/...` URI or a path or URL to an audio file; `"image"` for anything else.
+    """
+    if isinstance(asset, dict):
+        return "audio" if asset.get("type") == "audio" else "image"
+    if getattr(asset, "ndim", None) == 1:
+        return "audio"
+    if isinstance(asset, str) and (
+        asset.startswith("data:audio/") or asset.split("?")[0].lower().endswith(AUDIO_EXTENSIONS)
+    ):
+        return "audio"
+    return "image"
+
+
 def _split_at_placeholders(text: str, assets: dict[str, Any], load) -> list[dict[str, Any]]:
     """
-    This goes from the System One way of passing an image (a placeholder in the text, the image in `assets`) to the chat template way (an
-    image block in the content), which the processor turns into image tokens, e.g. for Qwen2.5-VL:
+    This goes from the System One way of passing an image or an audio clip (a placeholder in the text, the asset in
+    `assets`) to the chat template way (an image or audio block in the content), which the processor turns into image
+    or audio tokens, e.g. for Qwen2.5-VL:
 
         "Is <img-1> a cat?", {"img-1": ...}
         -> [{"type": "text", "text": "Is "}, {"type": "image", "image": ...}, {"type": "text", "text": " a cat?"}]
         -> "Is <|vision_start|><|image_pad|>...<|image_pad|><|vision_end|> a cat?"  (one `<|image_pad|>` per patch)
+
+    `load` gives the type of an asset and the asset itself, e.g. `("audio", <waveform>)` for a clip.
     """
     if not assets:
         return [{"type": "text", "text": text}]
     pattern = re.compile("|".join(re.escape(name) for name in sorted(assets, key=len, reverse=True)))
     content, last = [], 0
     for match in pattern.finditer(text):
-        content += [{"type": "text", "text": text[last : match.start()]}, {"type": "image", "image": load(match[0])}]
+        kind, asset = load(match[0])
+        content += [{"type": "text", "text": text[last : match.start()]}, {"type": kind, kind: asset}]
         last = match.end()
     content.append({"type": "text", "text": text[last:]})
     return [block for block in content if block.get("text") != ""]
 
 
-def _insert_images(template_inputs: dict[str, Any], assets: dict[str, Any], load) -> tuple[dict[str, Any], list]:
+def _insert_assets(
+    template_inputs: dict[str, Any], assets: dict[str, Any], load
+) -> tuple[dict[str, Any], dict[str, list]]:
     """
-    Puts the images of a request into the inputs of a decision template (`state`, `question`), where an image is a
-    placeholder anywhere in a string, e.g. deep in the state:
+    Puts the images and audio clips of a request into the inputs of a decision template (`state`, `question`), where
+    an asset is a placeholder anywhere in a string, e.g. deep in the state:
 
         template_inputs = {"state": {"photo": "img-1"}, "question": {"instructions": "Is it like img-2?"}}
         assets = {"img-1": <red>, "img-2": <blue>}
@@ -267,10 +291,11 @@ def _insert_images(template_inputs: dict[str, Any], assets: dict[str, Any], load
         - the inputs with each such string as content blocks, so the template prints the model's image tokens there:
           {"state": {"photo": [{"type": "image", "image": <red>}]},
            "question": {"instructions": [{"type": "text", "text": "Is it like "}, {"type": "image", "image": <blue>}, ...]}}
-        - the images, `[<red>, <blue>]`, for the processor: it only collects images from `messages`, not from template
-          inputs. They are in dict order, the order templates print them in (state, instructions, options).
+        - the assets by type, `{"images": [<red>, <blue>], "audio": []}`, for the processor: it only collects them from
+          `messages`, not from template inputs. They are in dict order, the order templates print them in (state,
+          instructions, options). An audio clip is an `{"type": "audio", "audio": <waveform>}` block in the same way.
     """
-    images = []
+    found = {"image": [], "audio": []}
 
     def insert(value):  # visits the values in dict order
         if isinstance(value, dict):
@@ -279,12 +304,13 @@ def _insert_images(template_inputs: dict[str, Any], assets: dict[str, Any], load
             return [insert(item) for item in value]
         if isinstance(value, str):
             parts = _split_at_placeholders(value, assets, load)
-            found = [part["image"] for part in parts if part["type"] == "image"]
-            images.extend(found)
-            return parts if found else value
+            for part in parts:
+                if part["type"] in found:
+                    found[part["type"]].append(part[part["type"]])
+            return parts if any(part["type"] != "text" for part in parts) else value
         return value
 
-    return insert(template_inputs), images
+    return insert(template_inputs), {"images": found["image"], "audio": found["audio"]}
 
 
 def read_marks(inputs: dict[str, Any], sentinel_ids: list[int]) -> tuple[dict[str, Any], Any]:
@@ -312,8 +338,10 @@ def prepare_inputs(
     question, or a single prompt when the template reads `questions`. Returns `(inputs, questions)` per prompt: `inputs`
     has no sentinels and gives `marks`, the positions [`~DecisionMixin.decide`] reads.
 
-    `assets` map placeholders in the strings of the request to images: a System One asset (`{"data_base64": ...}`), or
-    anything [`~image_utils.load_image`] takes.
+    `assets` map placeholders in the strings of the request to images or audio clips: a System One asset
+    (`{"type": "image" or "audio", "data_base64": ...}`), or anything [`~image_utils.load_image`] or
+    [`~audio_utils.load_audio`] takes (a waveform at the sampling rate of the model, or a path or URL to an audio
+    file).
     """
     tokenizer = getattr(processor, "tokenizer", processor)
     if MARK not in tokenizer.get_vocab():  # special: they split the text they're in, and requests can't write them
@@ -325,34 +353,47 @@ def prepare_inputs(
     if not isinstance(request, dict) or "questions" not in request or "state" not in request:
         raise ValueError('A request is {"state": ..., "questions": {name: question, ...}}, as a dict or its JSON.')
     if not config.sanitize_control_tokens:  # the template doesn't escape user text: strip sentinels from it
-        assets = request.get("assets")  # images aren't JSON, and have no sentinels
+        assets = request.get("assets")  # images and waveforms aren't JSON, and have no sentinels
         request = {key: value for key, value in request.items() if key != "assets"}
         request = json.loads(json.dumps(request, ensure_ascii=False).replace(MARK, "").replace(SPLIT, ""))
         request["assets"] = assets
     questions, state, assets = parse_questions(request["questions"], config), request["state"], request.get("assets")
-    has_images = getattr(processor, "image_processor", None) is not None
-    if assets and not has_images:
-        raise ValueError("Images need a model whose processor handles them.")
+    image_processor = getattr(processor, "image_processor", None)
+    audio_processor = getattr(processor, "_audio_processor", None)
+    is_multimodal = image_processor is not None or audio_processor is not None
+    if assets and not is_multimodal:
+        raise ValueError("Images and audio need a model whose processor handles them.")
 
     template_input_names = _get_template_variables(config.chat_template or DECISION_PROMPT)
     chat_kwargs = {"enable_thinking": False}
-    if has_images and "enable_thinking" not in _get_template_variables(processor.chat_template):
+    if is_multimodal and "enable_thinking" not in _get_template_variables(processor.chat_template):
         chat_kwargs = {}  # processors pass the variables their template doesn't use to the processor
-    # A System One asset (`{"data_base64": ...}`), or anything `load_image` takes
-    load = functools.cache(lambda name: load_image(a["data_base64"] if isinstance(a := assets[name], dict) else a))
+
+    @functools.cache
+    def load(name):  # a System One asset (`{"data_base64": ...}`), or anything `load_image` or `load_audio` takes
+        asset = assets[name]
+        kind, data = _asset_type(asset), asset["data_base64"] if isinstance(asset, dict) else asset
+        if kind == "audio":
+            if audio_processor is None:
+                raise ValueError(f"Asset {name!r} is audio: it needs a model whose processor handles audio.")
+            return kind, load_audio(data, sampling_rate=audio_processor.sampling_rate)
+        if image_processor is None:
+            raise ValueError(f"Asset {name!r} is an image: it needs a model whose processor handles images.")
+        return kind, load_image(data)
+
     prompts = []
     groups = [questions] if "questions" in template_input_names else [[question] for question in questions]
     for group in groups:
         kwargs = {"add_generation_prompt": True, "sanitize_control_tokens": config.sanitize_control_tokens}
         if config.chat_template is None:  # the generic prompt, as the user message of the model's chat template
             text = _compile_jinja_template(DECISION_PROMPT).render(state=state, question=group[0])
-            content = _split_at_placeholders(text, assets, load) if has_images else text
+            content = _split_at_placeholders(text, assets, load) if is_multimodal else text
         else:
             template_inputs = {"state": state, "question": asdict(group[0]), "questions": [asdict(q) for q in group]}
             template_inputs = {name: value for name, value in template_inputs.items() if name in template_input_names}
             if assets:
-                template_inputs, images = _insert_images(template_inputs, assets, load)
-                kwargs["processor_kwargs"] = {"images": images} if images else {}
+                template_inputs, found = _insert_assets(template_inputs, assets, load)
+                kwargs["processor_kwargs"] = {key: value for key, value in found.items() if value}
             content = ""
             kwargs |= {"chat_template": config.chat_template, **template_inputs}
         conversation = [{"role": "user", "content": content}]
