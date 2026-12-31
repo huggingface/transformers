@@ -180,7 +180,7 @@ def _get_model_class(config, model_mapping):
         return supported_models
 
     name_to_model = {model.__name__: model for model in supported_models}
-    architectures = getattr(config, "architectures", [])
+    architectures = getattr(config, "architectures", None) or []
     for arch in architectures:
         if arch in name_to_model:
             return name_to_model[arch]

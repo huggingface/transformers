@@ -34,6 +34,7 @@ from ...modeling_outputs import (
     Seq2SeqModelOutput,
     Seq2SeqQuestionAnsweringModelOutput,
     Seq2SeqSequenceClassifierOutput,
+    SequenceClassifierOutput,
     TokenClassifierOutput,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -1282,6 +1283,73 @@ class T5ForSequenceClassification(T5PreTrainedModel):
         )
 
 
+@auto_docstring(
+    custom_intro="""
+    T5 encoder with a sequence classification head on top of the mean of the encoder's hidden states, ignoring padding.
+    Unlike [`T5ForSequenceClassification`], it has no decoder.
+    """
+)
+class T5EncoderForSequenceClassification(T5PreTrainedModel):
+    _keys_to_ignore_on_load_unexpected = [r"decoder"]
+
+    def __init__(self, config: T5Config):
+        super().__init__(config)
+        self.transformer = T5EncoderModel(config)
+        self.classification_head = T5ClassificationHead(config)
+
+        # Initialize weights and apply final processing
+        self.post_init()
+
+    @can_return_tuple
+    @auto_docstring
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        labels: torch.LongTensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> SequenceClassifierOutput:
+        r"""
+        input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
+            Indices of input sequence tokens in the vocabulary. T5 is a model with relative position embeddings so you
+            should be able to pad the inputs on both the right and the left.
+
+            Indices can be obtained using [`AutoTokenizer`]. See [`PreTrainedTokenizer.encode`] and
+            [`PreTrainedTokenizer.__call__`] for detail.
+
+            [What are input IDs?](../glossary#input-ids)
+
+            To know more on how to prepare `input_ids` for pretraining take a look a [T5 Training](./t5#training).
+        """
+        outputs: BaseModelOutput = self.transformer(
+            input_ids,
+            attention_mask=attention_mask,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
+        )
+
+        hidden_states = outputs.last_hidden_state
+        if attention_mask is None:
+            attention_mask = hidden_states.new_ones(hidden_states.shape[:2])
+        attention_mask = attention_mask.to(hidden_states.device).unsqueeze(-1)
+        # sum in float32, a long sequence can overflow float16
+        summed_states = (hidden_states * attention_mask).sum(dim=1, dtype=torch.float32)
+        pooled_output = summed_states / attention_mask.sum(dim=1, dtype=torch.float32).clamp(min=1)
+        logits = self.classification_head(pooled_output.to(hidden_states.dtype))
+
+        loss = None
+        if labels is not None:
+            loss = self.loss_function(labels=labels, pooled_logits=logits, config=self.config)
+
+        return SequenceClassifierOutput(
+            loss=loss,
+            logits=logits,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+        )
+
+
 @auto_docstring
 class T5ForTokenClassification(T5PreTrainedModel):
     def __init__(self, config: T5Config):
@@ -1506,6 +1574,7 @@ class T5ForQuestionAnswering(T5PreTrainedModel):
 
 
 __all__ = [
+    "T5EncoderForSequenceClassification",
     "T5EncoderModel",
     "T5ForConditionalGeneration",
     "T5Model",
