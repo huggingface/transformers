@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import re
 import warnings
 from typing import TYPE_CHECKING
@@ -471,6 +472,49 @@ class EmbeddingParallel(TensorParallelLayer):
         if output.placements != (Replicate(),):
             output = output.redistribute(placements=[Replicate()])
         return output.to_local() if self.use_local_output else output
+
+    def install_forward(self, module, mesh, *, config=None, mesh_manager=None):
+        """Run vocab-parallel (`shard_dim=0`) lookup on plain tensors: DTensor's `MaskPartial` caches its placement
+        process-wide while filling its mask per thread, which fails in a second thread."""
+        if self.shard_dim != 0:
+            return super().install_forward(module, mesh, config=config, mesh_manager=mesh_manager)
+        original_forward = module.forward
+
+        def tp_forward(input_ids, *args, **kwargs):
+            if isinstance(input_ids, DTensor):
+                input_ids = input_ids.redistribute(placements=[Replicate()]).to_local()
+
+            chunk_size = math.ceil(module.num_embeddings / mesh.size())
+            start = chunk_size * mesh.get_local_rank()
+            end = min(start + chunk_size, module.num_embeddings)
+
+            outside = (input_ids < start) | (input_ids >= end)
+            local_ids = (input_ids - start).masked_fill(outside, 0)
+            with _use_local_dtensor_params(module), _use_local_padding_idx(module, start, end - start):
+                output = original_forward(local_ids, *args, **kwargs)
+            output = output.masked_fill(outside.unsqueeze(-1), 0)
+
+            process_group = mesh.get_group() if mesh.ndim == 1 else mesh.get_group("tp")
+            output = _AllReduceForward.apply(output, process_group)
+            if self.use_local_output:
+                return output
+            return DTensor.from_local(output, mesh, [Replicate()], run_check=False)
+
+        module.forward = tp_forward
+        return module
+
+
+@contextlib.contextmanager
+def _use_local_padding_idx(module, start, num_rows):
+    """For a forward on a rank's rows of the vocabulary: `padding_idx` becomes a row of that slice, or `None` when
+    another rank holds it. An embedding checks that its `padding_idx` is one of its rows."""
+    padding_idx = module.padding_idx
+    if padding_idx is not None:
+        module.padding_idx = padding_idx - start if start <= padding_idx < start + num_rows else None
+    try:
+        yield
+    finally:
+        module.padding_idx = padding_idx
 
 
 class ReplicatedWithGradAllReduce(TensorParallelLayer):
