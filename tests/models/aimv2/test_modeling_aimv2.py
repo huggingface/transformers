@@ -519,7 +519,9 @@ class Aimv2ModelIntegrationTest(unittest.TestCase):
         )
 
         # handle device
-        expected_logits = torch.tensor([[33.3550, 26.4255]]).to(model.device)
+        # sdpa and eager now agree: the text tower is causal, so these are the causal values. The previous
+        # numbers came from the non-causal sdpa path, which ignored the text tower's causal mask.
+        expected_logits = torch.tensor([[34.2497, 24.6801]]).to(model.device)
         torch.testing.assert_close(outputs.logits_per_image, expected_logits, atol=1e-3, rtol=1e-3)
 
 
