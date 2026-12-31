@@ -116,6 +116,7 @@ class Gemma3MLP(nn.Module):
         return down_proj
 
 
+@use_kernel_forward_from_hub("RMSNormZeroCentered")
 class Gemma3RMSNorm(nn.Module):
     def __init__(self, hidden_size: int, eps: float = 1e-6):
         super().__init__()

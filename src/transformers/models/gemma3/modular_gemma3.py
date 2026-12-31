@@ -22,6 +22,7 @@ from huggingface_hub.dataclasses import strict
 from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
+from ...integrations import use_kernel_forward_from_hub
 from ...masking_utils import (
     blockwise_overlay,
     create_bidirectional_mask,
@@ -246,6 +247,7 @@ class Gemma3MLP(Gemma2MLP):
         super().__init__(config)
 
 
+@use_kernel_forward_from_hub("RMSNormZeroCentered")
 class Gemma3RMSNorm(GemmaRMSNorm):
     pass
 
