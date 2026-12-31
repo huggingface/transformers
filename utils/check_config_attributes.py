@@ -185,6 +185,7 @@ SPECIAL_CASES_TO_ALLOW = {
     "UMT5Config": ["feed_forward_proj", "tokenizer_class"],
     "LongT5Config": ["feed_forward_proj"],
     "Pop2PianoConfig": ["feed_forward_proj"],
+    "ProphetNetConfig": ["eps"],  # Label smoothing in loss/loss_prophetnet.py
     "BioGptConfig": ["layer_norm_eps"],
     "GLPNConfig": ["layer_norm_eps"],
     "SegformerConfig": ["layer_norm_eps"],
