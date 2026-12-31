@@ -54,7 +54,6 @@ from torch.utils.data import DataLoader, Dataset, IterableDataset, RandomSampler
 
 from . import __version__
 from .configuration_utils import PreTrainedConfig
-from .core_model_loading import convert_state_dict
 from .data.data_collator import DataCollator, DataCollatorWithPadding, default_data_collator
 from .debug_utils import DebugOption, DebugUnderflowOverflow
 from .distributed.fsdp import get_fsdp_ckpt_kwargs, is_fsdp_managed_module, update_fsdp_plugin_peft
@@ -77,7 +76,7 @@ from .integrations.peft import MIN_PEFT_VERSION
 from .integrations.tpu import save_tpu_checkpoint, tpu_spmd_dataloader, wrap_model_xla_fsdp
 from .loss.loss_utils import LOSS_MAPPING, ForCausalLMLoss
 from .modelcard import TrainingSummary
-from .modeling_utils import PreTrainedModel, unwrap_model
+from .modeling_utils import PreTrainedModel, load_state_dict, unwrap_model
 from .models.auto.modeling_auto import (
     MODEL_FOR_CAUSAL_LM_MAPPING_NAMES,
     MODEL_MAPPING_NAMES,
@@ -132,6 +131,7 @@ from .trainer_utils import (
     TrainerMemoryTracker,
     TrainOutput,
     _is_peft_model,
+    _load_pretrained_checkpoint,
     _re_checkpoint,
     align_special_tokens,
     compare_trainer_and_checkpoint_args,
@@ -3729,6 +3729,18 @@ class Trainer:
 
     # ---- Checkpoint Resuming ----
 
+    def _load_checkpoint_weights(self, model, folder):
+        safe_weights = os.path.join(folder, SAFE_WEIGHTS_NAME)
+        use_safetensors = os.path.isfile(safe_weights)
+        if isinstance(model, PreTrainedModel):
+            return _load_pretrained_checkpoint(model, folder, use_safetensors=use_safetensors)
+
+        weights_file = safe_weights if use_safetensors else os.path.join(folder, WEIGHTS_NAME)
+        state_dict = load_state_dict(weights_file)
+        if self.is_distributed_loading_by_transformers:
+            state_dict = shard_state_dict_for_load(state_dict, model)
+        return model.load_state_dict(state_dict, False)
+
     def _load_from_checkpoint(self, resume_from_checkpoint: str, model: nn.Module | None = None) -> None:
         """Load model weights from a checkpoint directory."""
         if model is None:
@@ -3813,24 +3825,7 @@ class Trainer:
                     **get_fsdp_ckpt_kwargs(),
                 )
             else:
-                # We load the model state dict on the CPU to avoid an OOM error.
-                if os.path.isfile(safe_weights_file):
-                    state_dict = safetensors.torch.load_file(safe_weights_file, device="cpu")
-                else:
-                    check_torch_load_is_safe()
-                    state_dict = torch.load(weights_file, map_location="cpu", weights_only=True)
-                # Re-apply the renamings and weight operations `save_pretrained` reverted
-                if isinstance(model, PreTrainedModel):
-                    state_dict = convert_state_dict(model, state_dict)
-
-                if self.is_distributed_loading_by_transformers:
-                    state_dict = shard_state_dict_for_load(state_dict, model)
-
-                # workaround for FSDP bug https://github.com/pytorch/pytorch/issues/82963
-                # which takes *args instead of **kwargs
-                load_result = model.load_state_dict(state_dict, False)
-                # release memory
-                del state_dict
+                load_result = self._load_checkpoint_weights(model, resume_from_checkpoint)
                 self._issue_warnings_after_load(load_result)
 
         # Load adapters following PR # 24096
@@ -3952,23 +3947,7 @@ class Trainer:
                         )
                         has_been_loaded = False
                 else:
-                    # We load the model state dict on the CPU to avoid an OOM error.
-                    if os.path.isfile(best_safe_model_path):
-                        state_dict = safetensors.torch.load_file(best_safe_model_path, device="cpu")
-                    else:
-                        check_torch_load_is_safe()
-                        state_dict = torch.load(best_model_path, map_location="cpu", weights_only=True)
-                    # Re-apply the renamings and weight operations `save_pretrained` reverted
-                    if isinstance(model, PreTrainedModel):
-                        state_dict = convert_state_dict(model, state_dict)
-
-                    if self.is_distributed_loading_by_transformers:
-                        state_dict = shard_state_dict_for_load(state_dict, model)
-
-                    # If the model is on the GPU, it still works!
-                    # workaround for FSDP bug https://github.com/pytorch/pytorch/issues/82963
-                    # which takes *args instead of **kwargs
-                    load_result = model.load_state_dict(state_dict, False)
+                    load_result = self._load_checkpoint_weights(model, self.state.best_model_checkpoint)
                 if not is_sagemaker_mp_enabled() and has_been_loaded:
                     self._issue_warnings_after_load(load_result)
         elif os.path.exists(os.path.join(self.state.best_model_checkpoint, SAFE_WEIGHTS_INDEX_NAME)) or os.path.exists(

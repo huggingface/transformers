@@ -25,7 +25,7 @@ from abc import abstractmethod
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial, wraps
 from itertools import cycle
 from threading import Thread
@@ -100,6 +100,7 @@ from .quantizers.quantizers_utils import get_module_from_name
 from .safetensors_conversion import auto_conversion
 from .utils import (
     ADAPTER_SAFE_WEIGHTS_NAME,
+    CONFIG_NAME,
     DUMMY_INPUTS,
     SAFE_WEIGHTS_INDEX_NAME,
     SAFE_WEIGHTS_NAME,
@@ -196,6 +197,8 @@ class LoadStateDictConfig:
     weights_only: bool = True
     weight_mapping: list[WeightConverter | WeightRenaming] | None = None
     disable_mmap: bool | None = None
+    copy_into_model: bool = False
+    validate_only: bool = False
 
     @property
     def is_quantized(self) -> bool:
@@ -4232,6 +4235,9 @@ class PreTrainedModel(
         >>> assert model.config.output_attentions == True
         ```
         """
+        # Trainer restores into the existing module so optimizer and distributed parameter references stay valid.
+        model_to_load = kwargs.pop("_model_to_load", None)
+        strict_load = kwargs.pop("_strict_load", False)
         state_dict = kwargs.pop("state_dict", None)
         proxies = kwargs.pop("proxies", None)
         tqdm_class = kwargs.pop("tqdm_class", None)
@@ -4361,6 +4367,13 @@ class PreTrainedModel(
         if from_pipeline is not None:
             user_agent["using_pipeline"] = from_pipeline
 
+        if model_to_load is not None:
+            key_mapping = getattr(model_to_load, "_pretrained_key_mapping", None)
+            if cls.config_class is None or not os.path.isfile(
+                os.path.join(pretrained_model_name_or_path, CONFIG_NAME)
+            ):
+                config = model_to_load.config
+
         # Load config if we don't provide a configuration
         if not isinstance(config, PreTrainedConfig):
             config_path = config if config is not None else pretrained_model_name_or_path
@@ -4394,6 +4407,20 @@ class PreTrainedModel(
 
         if "experts_implementation" in kwargs:
             config._experts_implementation = kwargs.pop("experts_implementation")
+
+        # Match the live module layout even if the checkpoint was saved in a quantized format.
+        if model_to_load is not None and getattr(config, "quantization_config", None) is not None:
+            if getattr(model_to_load, "is_quantized", False):
+                quantization_config = model_to_load.hf_quantizer.quantization_config
+            else:
+                from .quantizers.auto import AutoQuantizationConfig
+
+                quantization_config = config.quantization_config
+                if isinstance(quantization_config, dict):
+                    quantization_config = AutoQuantizationConfig.from_dict(quantization_config)
+                if not hasattr(quantization_config, "dequantize"):
+                    raise ValueError("Cannot restore this quantized checkpoint into an unquantized model.")
+                quantization_config.dequantize = True
 
         hf_quantizer, config, device_map = get_hf_quantizer(
             config, quantization_config, device_map, weights_only, user_agent, gguf_file=gguf_file
@@ -4465,30 +4492,40 @@ class PreTrainedModel(
             with ContextManagers(allow_all_kernels_context):
                 kernel_config = register_kernel_replacements_and_fusions(cls, config, kernel_config, device_map)
 
-        model_init_context = cls.get_init_context(dtype, is_quantized, _is_ds_init_called, allow_all_kernels, config)
+        if model_to_load is not None:
+            model = model_to_load
+            # Read on CPU. The destination tensors already have the right device and dtype.
+            device_map = None
+        else:
+            model_init_context = cls.get_init_context(
+                dtype, is_quantized, _is_ds_init_called, allow_all_kernels, config
+            )
 
-        config = copy.deepcopy(config)  # We do not want to modify the config inplace in from_pretrained.
-        with ContextManagers(model_init_context):
-            model = cls(config, *model_args, **model_kwargs)
-            patch_output_recorders(model)
+            config = copy.deepcopy(config)  # We do not want to modify the config inplace in from_pretrained.
+            with ContextManagers(model_init_context):
+                model = cls(config, *model_args, **model_kwargs)
+                patch_output_recorders(model)
 
-            if hf_quantizer is not None:  # replace module with quantized modules (does not touch weights)
-                hf_quantizer.preprocess_model(
-                    model=model,
-                    dtype=dtype,
-                    device_map=device_map,
-                    checkpoint_files=checkpoint_files,
-                )
+                if hf_quantizer is not None:  # replace module with quantized modules (does not touch weights)
+                    hf_quantizer.preprocess_model(
+                        model=model,
+                        dtype=dtype,
+                        device_map=device_map,
+                        checkpoint_files=checkpoint_files,
+                    )
 
         if gguf_file:
             state_dict = hf_quantizer.get_state_dict(checkpoint_files, model)
 
         # Create the dtype_plan to potentially use the `keep_in_fp32` flags (this needs to be called on the already
         # instantiated model, as the flags can be modified by instances sometimes)
-        dtype_plan = model._get_dtype_plan(dtype)
+        dtype_plan = model._get_dtype_plan(dtype) if model_to_load is None else {}
 
         # Obtain the weight conversion mapping for this model if any are registered and apply to all submodels recursively
         weight_conversions = get_model_conversion_mapping(model, key_mapping, hf_quantizer)
+        if key_mapping and model_to_load is None:
+            # Trainer needs the same user-supplied names when reloading a checkpoint in its original format.
+            model._pretrained_key_mapping = key_mapping.copy()
 
         if distributed_config is not None:
             model = cls.maybe_distribute_model(model, distributed_config, mesh_manager)
@@ -4514,6 +4551,7 @@ class PreTrainedModel(
             use_safetensors=use_safetensors,
             download_kwargs=download_kwargs,
             disable_mmap=disable_mmap,
+            copy_into_model=model_to_load is not None,
         )
         if distributed_checkpoint_dir is not None:
             loading_info = model._load_and_finalize_distributed_pretrained_model(
@@ -4521,9 +4559,23 @@ class PreTrainedModel(
             )
             disk_offload_index = None
         else:
+            if strict_load:
+                # Check converted names before writing anything, including for conversions spanning shards.
+                info, _ = cls._load_pretrained_model(
+                    model, state_dict, checkpoint_files, replace(load_config, validate_only=True)
+                )
+                model._check_checkpoint_loading_info(info, load_config)
+                if info.missing_keys or info.unexpected_keys:
+                    raise RuntimeError(
+                        f"Error loading {cls.__name__} from {pretrained_model_name_or_path}: {info.to_dict()}"
+                    )
             loading_info, disk_offload_index = cls._load_pretrained_model(
                 model, state_dict, checkpoint_files, load_config
             )
+            if model_to_load is not None:
+                model._check_checkpoint_loading_info(loading_info, load_config)
+                # Keep the existing ties, training mode, hooks and generation configuration.
+                return (model, loading_info.to_dict()) if output_loading_info else model
             loading_info = cls._finalize_model_loading(model, load_config, loading_info)
         model.eval()  # Set model in evaluation mode to deactivate Dropout modules by default
         model.set_use_kernels(use_kernels, kernel_config, kernels_mode, device_map, local_files_only)
@@ -4564,6 +4616,18 @@ class PreTrainedModel(
         if output_loading_info:
             return model, loading_info.to_dict()
         return model
+
+    def _check_checkpoint_loading_info(self, info, load_config):
+        if info.mismatched_keys or info.conversion_errors or info.error_msgs:
+            log_state_dict_report(self, load_config.pretrained_model_name_or_path, False, info)
+        # Safetensors saves only one copy of tied parameters.
+        for target, source in self.all_tied_weights_keys.items():
+            if (
+                target in info.missing_keys
+                and source not in info.missing_keys
+                and self.get_parameter(target) is self.get_parameter(source)
+            ):
+                info.missing_keys.discard(target)
 
     @staticmethod
     def _load_pretrained_model(
@@ -4649,10 +4713,11 @@ class PreTrainedModel(
                     )
                     # Use pread on MPS (mmap incompatible) and Windows (mmap reserves
                     # copy-on-write commit charge for the entire file, exhausting memory
-                    # for large multi-shard checkpoints).
+                    # for large multi-shard checkpoints). When copying into a live model, pread also
+                    # lets us release the input pages after each conversion.
                     if is_mps:
                         backend, device = "pread", "mps"
-                    elif sys.platform == "win32":
+                    elif sys.platform == "win32" or load_config.copy_into_model:
                         backend, device = "pread", "cpu"
                     else:
                         backend, device = "mmap", "cpu"

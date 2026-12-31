@@ -1112,11 +1112,27 @@ def check_target_module_exists(optim_target_modules, key: str, return_is_regex: 
     return target_module_found
 
 
+def _load_pretrained_checkpoint(model, folder, *, use_safetensors, strict=False):
+    """Restore a PreTrainedModel without replacing parameters already held by the optimizer."""
+    _, info = type(model).from_pretrained(
+        folder,
+        _model_to_load=model,
+        _strict_load=strict,
+        local_files_only=True,
+        use_safetensors=use_safetensors,
+        output_loading_info=True,
+    )
+    return torch.nn.modules.module._IncompatibleKeys(sorted(info["missing_keys"]), sorted(info["unexpected_keys"]))
+
+
 def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True, shard_on_load=False):
     """
     This is the same as
     [`torch.nn.Module.load_state_dict`](https://pytorch.org/docs/stable/generated/torch.nn.Module.html?highlight=load_state_dict#torch.nn.Module.load_state_dict)
-    but for a sharded checkpoint. Shards are loaded one at a time unless weight conversion is required.
+    but for a sharded checkpoint.
+
+    Pretrained models use `from_pretrained` so conversions can span several shards.
+    Other modules load one shard at a time.
 
     Args:
         model (`torch.nn.Module`): The model in which to load the checkpoint.
@@ -1135,7 +1151,6 @@ def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True, shard_
             - `missing_keys` is a list of str containing the missing keys
             - `unexpected_keys` is a list of str containing the unexpected keys
     """
-    from .core_model_loading import WeightConverter, convert_state_dict, get_checkpoint_weight_mapping
     from .modeling_utils import PreTrainedModel
 
     # Load the index
@@ -1150,6 +1165,9 @@ def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True, shard_
         raise ValueError(f"Can't find a checkpoint index ({' or '.join(filenames)}) in {folder}.")
 
     load_safe = safe_index_present and (prefer_safe or not index_present)
+    if isinstance(model, PreTrainedModel):
+        return _load_pretrained_checkpoint(model, folder, use_safetensors=load_safe, strict=strict)
+
     load_index = safe_index_file if load_safe else index_file
 
     with open(load_index, "r", encoding="utf-8") as f:
@@ -1157,26 +1175,9 @@ def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True, shard_
 
     shard_files = list(set(index["weight_map"].values()))
 
-    if load_safe:
-        loader = safe_load_file
-    else:
-        check_torch_load_is_safe()
-        loader = partial(torch.load, map_location="cpu", weights_only=True)
-
+    # If strict=True, error before loading any of the state dicts.
     loaded_keys = index["weight_map"].keys()
     model_keys = model.state_dict().keys()
-    converted_state_dict = None
-    if isinstance(model, PreTrainedModel):
-        weight_mapping = get_checkpoint_weight_mapping(model)
-        # A converter can combine weights from different shards or change shapes without changing names.
-        if loaded_keys - model_keys or any(isinstance(transform, WeightConverter) for transform in weight_mapping):
-            state_dict = {}
-            for shard_file in shard_files:
-                state_dict.update(loader(os.path.join(folder, shard_file)))
-            converted_state_dict = convert_state_dict(model, state_dict, weight_mapping)
-            loaded_keys = converted_state_dict.keys()
-
-    # If strict=True, error before updating the model.
     missing_keys = [key for key in model_keys if key not in loaded_keys]
     unexpected_keys = [key for key in loaded_keys if key not in model_keys]
     if strict and (len(missing_keys) > 0 or len(unexpected_keys) > 0):
@@ -1189,17 +1190,21 @@ def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True, shard_
             error_message += f"\nUnexpected key(s): {str_unexpected_keys}."
         raise RuntimeError(error_message)
 
-    if converted_state_dict is not None:
-        state_dicts = (converted_state_dict,)
+    if load_safe:
+        loader = safe_load_file
     else:
-        state_dicts = (loader(os.path.join(folder, shard_file)) for shard_file in shard_files)
+        check_torch_load_is_safe()
+        loader = partial(torch.load, map_location="cpu", weights_only=True)
 
-    for state_dict in state_dicts:
+    for shard_file in shard_files:
+        state_dict = loader(os.path.join(folder, shard_file))
         if shard_on_load:
             from .distributed.sharding_utils import shard_state_dict_for_load
 
             state_dict = shard_state_dict_for_load(state_dict, model)
         model.load_state_dict(state_dict, strict=False)
+
+        # Make sure memory is freed before we load the next state dict.
         del state_dict
         gc.collect()
 

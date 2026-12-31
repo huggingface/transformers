@@ -156,6 +156,10 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
         from ..integrations.finegrained_fp8 import _disable_deepgemm_on_multi_device, _get_ue8m0_dtype
 
         _disable_deepgemm_on_multi_device(model)
+        if not self.pre_quantized and getattr(model, "_weight_conversions", None):
+            # Scales generated on load didn't match any checkpoint keys. Save them with the same
+            # split into individual experts as the weights that produced them.
+            model._weight_conversions = super().update_weight_conversions(model._weight_conversions, model)
         # MXFP8 checkpoints (e.g. Inkling2) save their ue8m0 scales as bytes
         if self.pre_quantized and self.quantization_config.scale_fmt == "ue8m0":
             for module in model.modules():
