@@ -1813,7 +1813,7 @@ class RTDetrV2ForObjectDetection(RTDetrV2PreTrainedModel):
         Examples:
 
         ```python
-        >>> from transformers import RTDetrV2ImageProcessor, RTDetrV2ForObjectDetection
+        >>> from transformers import AutoImageProcessor, RTDetrV2ForObjectDetection
         >>> from PIL import Image
         >>> from huggingface_hub.utils import httpx
         >>> from io import BytesIO
@@ -1823,7 +1823,7 @@ class RTDetrV2ForObjectDetection(RTDetrV2PreTrainedModel):
         >>> with httpx.stream("GET", url) as response:
         ...     image = Image.open(BytesIO(response.read()))
 
-        >>> image_processor = RTDetrV2ImageProcessor.from_pretrained("PekingU/RTDetrV2_r50vd")
+        >>> image_processor = AutoImageProcessor.from_pretrained("PekingU/RTDetrV2_r50vd")
         >>> model = RTDetrV2ForObjectDetection.from_pretrained("PekingU/RTDetrV2_r50vd")
 
         >>> # prepare image for the model
