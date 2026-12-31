@@ -115,5 +115,5 @@ Set `OMP_NUM_THREADS` to the number of cores each process can use. In a containe
 
 - Read the [Accelerating PyTorch Transformers with Intel Sapphire Rapids](https://huggingface.co/blog/intel-sapphire-rapids) blog post for a deeper look at BF16 performance on modern Intel hardware.
 - Read [DDP](./ddp) for more on the distributed strategy the multi-process examples use.
-- Read the PyTorch [CPU threading](https://docs.pytorch.org/docs/stable/notes/cpu_threading_torchscript_inference.html) notes to learn how `OMP_NUM_THREADS` affects performance.
+- Read the PyTorch [CPU threading](https://docs.pytorch.org/docs/2.8/notes/cpu_threading_torchscript_inference.html) notes to learn how `OMP_NUM_THREADS` affects performance.
 - Read the Kubeflow [PyTorchJob guide](https://www.kubeflow.org/docs/components/training/user-guides/pytorch/) to run distributed CPU training on Kubernetes.
