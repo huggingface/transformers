@@ -56,6 +56,8 @@ if is_torch_available():
 
     from transformers import (
         AutoModelForCausalLM,
+        GPT2Config,
+        GPT2LMHeadModel,
         Trainer,
     )
 
@@ -183,6 +185,19 @@ class TrainerEvaluationTest(TestCasePlus, TrainerIntegrationCommon):
         predict_loss = trainer.prediction_step(model, inputs, prediction_loss_only=True)[0]
 
         torch.testing.assert_close(train_loss, predict_loss, atol=1e-6, rtol=0)
+
+    def test_gpt2_eval_loss_matches_forward(self):
+        # GPT-2 predicts the next token, so five input tokens contribute four targets.
+        config = GPT2Config(vocab_size=32, n_embd=16, n_layer=1, n_head=2, bos_token_id=1, eos_token_id=2)
+        model = GPT2LMHeadModel(config).eval()
+        input_ids = torch.tensor([[1, 3, 4, 5, 2]])
+        with torch.no_grad():
+            expected = model(input_ids=input_ids, labels=input_ids).loss.item()
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            trainer = Trainer(model=model, args=TrainingArguments(tmp_dir, use_cpu=True))
+            result = trainer.evaluate([{"input_ids": input_ids[0], "labels": input_ids[0]}])
+        self.assertAlmostEqual(result["eval_loss"], expected, places=5)
 
     def test_eval_use_gather_object(self):
         train_dataset = RegressionDataset()
