@@ -175,18 +175,14 @@ class Serve:
         self.chat_template_kwargs = self.parse_chat_template_kwargs(chat_template_kwargs, reasoning)
         self.force_model, self.model_timeout, self.decision_config = force_model, model_timeout, decision_config
         self.host, self.port, self.enable_cors = host, port, enable_cors
+        self.api_server_count = api_server_count
 
         if api_server_count > 1:
             self.run_api_servers(api_server_count)
         else:
             self.run()
 
-    def run(
-        self,
-        socket: "socket.socket | None" = None,
-        engine_connection: tuple | None = None,
-        api_server_count: int | None = None,
-    ) -> None:
+    def run(self, socket: "socket.socket | None" = None, engine_connection: tuple | None = None) -> None:
         """
         Serves the API: on `socket` if given, else on the command line's host and port. In an API server (see
         `run_api_servers`), `engine_connection` connects it to the process of the model of the command line: the
@@ -258,7 +254,7 @@ class Serve:
             host=self.host,
             port=self.port,
             log_level="info",
-            workers=api_server_count,  # Uvicorn uses the count to configure shared sockets on Windows.
+            workers=self.api_server_count,  # more than one: uvicorn then shares the listening socket on Windows
             callback_notify=stop_if_an_engine_died,
             timeout_notify=5,
         )
@@ -305,7 +301,7 @@ class Serve:
         servers = [
             spawn.Process(
                 target=run_until_parent_exits,
-                args=(self.run, socket, (requests, results[index], index), count),
+                args=(self.run, socket, (requests, results[index], index)),
                 name=f"api-server-{index}",
             )
             for index in range(count)
