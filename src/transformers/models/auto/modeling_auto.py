@@ -121,6 +121,7 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("ctrl", "CTRLModel"),
         ("cvt", "CvtModel"),
         ("cwm", "CwmModel"),
+        ("czur_doc_dewarp", "CZURDocDewarpModel"),
         ("d_fine", "DFineModel"),
         ("dab-detr", "DabDetrModel"),
         ("dac", "DacModel"),
