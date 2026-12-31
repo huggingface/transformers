@@ -22,7 +22,7 @@ deps = {
     "jinja2": "jinja2>=3.1.6",
     "kernels": "kernels>=0.19.1,<0.20",
     "librosa": "librosa",
-    "mistral-common[image]": "mistral-common[image]>=1.11.7",
+    "mistral-common[image]": "mistral-common[image]>=1.11.7,<2.0.0",
     "nltk": "nltk<=3.8.1",
     "num2words": "num2words",
     "numpy": "numpy>=1.17",

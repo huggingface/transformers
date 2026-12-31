@@ -90,7 +90,7 @@ _deps = [
     "jinja2>=3.1.6",
     "kernels>=0.19.1,<0.20",
     "librosa",
-    "mistral-common[image]>=1.11.7",
+    "mistral-common[image]>=1.11.7,<2.0.0",
     "nltk<=3.8.1",
     "num2words",
     "numpy>=1.17",
