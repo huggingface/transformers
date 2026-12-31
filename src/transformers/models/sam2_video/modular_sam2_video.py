@@ -372,7 +372,7 @@ class Sam2VideoInferenceSession:
         self.frames_tracked_per_obj = {}
 
         # Session state flags
-        self.obj_with_new_inputs = []
+        self.pending_inputs: set[tuple[int, int]] = set()
 
     @property
     def num_frames(self) -> int | None:
@@ -419,20 +419,26 @@ class Sam2VideoInferenceSession:
             else:
                 device_inputs[key] = value
         self.point_inputs_per_obj[obj_idx][frame_idx] = device_inputs
+        self.pending_inputs.add((self.obj_idx_to_id(obj_idx), frame_idx))
 
     def remove_point_inputs(self, obj_idx: int, frame_idx: int):
         """Remove point inputs."""
         self.point_inputs_per_obj[obj_idx].pop(frame_idx, None)
+        if frame_idx not in self.mask_inputs_per_obj[obj_idx]:
+            self.pending_inputs.discard((self.obj_idx_to_id(obj_idx), frame_idx))
 
     def add_mask_inputs(self, obj_idx: int, frame_idx: int, inputs: torch.Tensor):
         """Add mask inputs with automatic device placement."""
         self.mask_inputs_per_obj[obj_idx][frame_idx] = inputs.to(
             self.inference_device, dtype=self.dtype, non_blocking=True
         )
+        self.pending_inputs.add((self.obj_idx_to_id(obj_idx), frame_idx))
 
     def remove_mask_inputs(self, obj_idx: int, frame_idx: int):
         """Remove mask inputs."""
         self.mask_inputs_per_obj[obj_idx].pop(frame_idx, None)
+        if frame_idx not in self.point_inputs_per_obj[obj_idx]:
+            self.pending_inputs.discard((self.obj_idx_to_id(obj_idx), frame_idx))
 
     # Output management with smart device placement
     def store_output(
@@ -528,7 +534,7 @@ class Sam2VideoInferenceSession:
         self.mask_inputs_per_obj.clear()
         self.output_dict_per_obj.clear()
         self.frames_tracked_per_obj.clear()
-        self.obj_with_new_inputs = []
+        self.pending_inputs.clear()
         # Note: cache and video data are preserved
 
     def reset_inference_session(self):
@@ -540,7 +546,7 @@ class Sam2VideoInferenceSession:
         self.mask_inputs_per_obj.clear()
         self.output_dict_per_obj.clear()
         self.frames_tracked_per_obj.clear()
-        self.obj_with_new_inputs = []
+        self.pending_inputs.clear()
         self.cache.clear_all()
 
 
@@ -774,8 +780,6 @@ class Sam2VideoProcessor(Sam2Processor):
             inference_session.add_point_inputs(obj_idx, frame_idx, point_inputs)
             inference_session.remove_mask_inputs(obj_idx, frame_idx)  # Clear any mask inputs
 
-        inference_session.obj_with_new_inputs = obj_ids
-
     def process_new_mask_for_video_frame(
         self,
         inference_session: Sam2VideoInferenceSession,
@@ -837,8 +841,6 @@ class Sam2VideoProcessor(Sam2Processor):
 
             inference_session.add_mask_inputs(obj_idx, frame_idx, mask_inputs)
             inference_session.remove_point_inputs(obj_idx, frame_idx)  # Clear any point inputs
-
-        inference_session.obj_with_new_inputs = obj_ids
 
 
 class Sam2VideoLayerNorm(ConvNextLayerNorm):
@@ -2304,7 +2306,8 @@ class Sam2VideoModel(Sam2Model):
         # can differ across objects.
         for obj_idx in range(num_objects):
             obj_id = inference_session.obj_idx_to_id(obj_idx)
-            has_new_inputs = obj_id in inference_session.obj_with_new_inputs
+            pending_input = (obj_id, frame_idx)
+            has_new_inputs = pending_input in inference_session.pending_inputs
             has_cond_output = frame_idx in inference_session.output_dict_per_obj[obj_idx]["cond_frame_outputs"]
             # If this object has no new inputs and this frame already has a
             # conditioning output, reuse the cached masks instead of recomputing.
@@ -2326,8 +2329,6 @@ class Sam2VideoModel(Sam2Model):
                         reverse = False
                     point_inputs = inference_session.point_inputs_per_obj[obj_idx].get(frame_idx, None)
                     mask_inputs = inference_session.mask_inputs_per_obj[obj_idx].get(frame_idx, None)
-                    if point_inputs is not None or mask_inputs is not None:
-                        inference_session.obj_with_new_inputs.remove(obj_id)
 
                 current_out = self._run_single_frame_inference(
                     inference_session=inference_session,
@@ -2343,6 +2344,7 @@ class Sam2VideoModel(Sam2Model):
                 inference_session.store_output(
                     obj_idx, frame_idx, output_value=current_out, is_conditioning_frame=is_init_cond_frame
                 )
+                inference_session.pending_inputs.discard(pending_input)
                 pred_masks = current_out["pred_masks"]
                 object_score_logits = current_out["object_score_logits"]
 
