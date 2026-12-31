@@ -25,19 +25,19 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...integrations import use_experts_implementation
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...models.deepseek_v3.modeling_deepseek_v3 import DeepseekV3MoE, DeepseekV3TopkRouter
 from ...models.jamba.modeling_jamba import JambaAttention
-from ...models.llama.modeling_llama import LlamaRMSNorm
 from ...models.nemotron.modeling_nemotron import NemotronMLP
+from ...models.olmo2.modeling_olmo2 import Olmo2RMSNorm
 from ...models.zamba.modeling_zamba import ZambaForCausalLM
 from ...models.zamba2.modeling_zamba2 import Zamba2MambaMixer, Zamba2RMSNormGated
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
+from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from .configuration_nemotron_h import NemotronHConfig
 
@@ -86,16 +86,8 @@ class NemotronHMamba2Mixer(Zamba2MambaMixer):
         self.out_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=config.use_bias)
 
 
-@no_inherit_decorator
-class NemotronHRMSNorm(LlamaRMSNorm):
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.to(torch.float32)
-        variance = hidden_states.pow(2).mean(-1, keepdim=True)
-        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
-        # Unlike Llama, the weight multiply is kept in fp32 and only the result is cast back to the input
-        # dtype, matching the reference implementation.
-        return (self.weight.to(torch.float32) * hidden_states).to(input_dtype)
+class NemotronHRMSNorm(Olmo2RMSNorm):
+    pass
 
 
 class NemotronHMLP(NemotronMLP, nn.Module):
@@ -216,7 +208,7 @@ MIXER_TYPES = {
 }
 
 
-class NemotronHBlock(GradientCheckpointingLayer):
+class NemotronHBlock(ActivationCheckpointingLayer):
     """
     A single transformer block in the NemotronH model.
 
@@ -281,7 +273,7 @@ class NemotronHBlock(GradientCheckpointingLayer):
 class NemotronHPreTrainedModel(PreTrainedModel):
     config: NemotronHConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["NemotronHBlock"]
     _supports_flash_attn = True
     _supports_flash_attn_2 = True
@@ -300,6 +292,8 @@ class NemotronHPreTrainedModel(PreTrainedModel):
         """Initialize the weights."""
         super()._init_weights(module)
         if isinstance(module, NemotronHMamba2Mixer):
+            if module.dt_softplus_bias is not None:
+                init.zeros_(module.dt_softplus_bias)
             # Only re-initialise params that were NOT loaded from a checkpoint.
             # `_is_hf_initialized` is set by `from_pretrained` on each loaded
             # parameter; without this guard a post-load safety pass of

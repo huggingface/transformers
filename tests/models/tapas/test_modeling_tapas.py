@@ -34,10 +34,12 @@ from transformers import (
 from transformers.models.auto import get_values
 from transformers.testing_utils import require_torch, slow, torch_device
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -371,7 +373,7 @@ class TapasModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class TapasModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class TapasModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = TapasModelTester
 
     all_model_classes = (

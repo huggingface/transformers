@@ -88,3 +88,8 @@ class RoFormerTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
                 original.save_pretrained(tmp_dir)
                 new = cls.from_pretrained(tmp_dir)
             self.assertEqual(new.encode("生活的真谛是"), [1, 4, 4, 4, 4, 4, 4, 2])
+
+    def test_pair_returns_token_type_ids(self):
+        tokenizer = self.get_tokenizer()
+        encoding = tokenizer("今天天气", "非常好")
+        self.assertEqual(encoding["token_type_ids"], [0] * 6 + [1] * 3)

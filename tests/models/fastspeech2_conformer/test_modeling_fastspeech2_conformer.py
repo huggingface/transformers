@@ -32,8 +32,10 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -123,7 +125,7 @@ class FastSpeech2ConformerModelTester:
 
 
 @require_torch
-class FastSpeech2ConformerModelTest(ModelTesterMixin, unittest.TestCase):
+class FastSpeech2ConformerModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (FastSpeech2ConformerModel,) if is_torch_available() else ()
 
     test_resize_embeddings = False
@@ -544,7 +546,7 @@ class FastSpeech2ConformerWithHifiGanTester:
 
 
 @require_torch
-class FastSpeech2ConformerWithHifiGanTest(ModelTesterMixin, unittest.TestCase):
+class FastSpeech2ConformerWithHifiGanTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (FastSpeech2ConformerWithHifiGan,) if is_torch_available() else ()
 
     test_resize_embeddings = False

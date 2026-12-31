@@ -38,6 +38,7 @@ from ..idefics3.image_processing_idefics3 import (
     get_max_height_width,
     get_num_channels,
 )
+from ..llama.modeling_llama import LlamaRMSNorm
 from ..modernvbert.configuration_modernvbert import ModernVBertConfig
 from ..modernvbert.modeling_modernvbert import (
     ModernVBertConnector,
@@ -48,7 +49,6 @@ from ..modernvbert.modeling_modernvbert import (
     ModernVBertModel,
     ModernVBertPreTrainedModel,
 )
-from ..ultrabert.modeling_ultrabert import UltrabertRMSNorm
 
 
 @auto_docstring(checkpoint="athrael-soju/UltraVBERT")
@@ -278,7 +278,7 @@ class UltraVBertMaskedLMOutput(ModernVBertMaskedLMOutput):
     pass
 
 
-class UltraVBertRMSNorm(UltrabertRMSNorm):
+class UltraVBertRMSNorm(LlamaRMSNorm):
     pass
 
 

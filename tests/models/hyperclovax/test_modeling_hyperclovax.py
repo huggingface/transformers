@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -45,7 +46,7 @@ class HyperCLOVAXModelTester(CausalLMModelTester):
 
 
 @require_torch
-class HyperCLOVAXModelTest(CausalLMModelTest, unittest.TestCase):
+class HyperCLOVAXModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = HyperCLOVAXModelTester
 
     # Same as Granite — avoids edge cases with the causal_mask buffer during CPU offload
@@ -86,6 +87,7 @@ class HyperCLOVAXIntegrationTest(unittest.TestCase):
                 ("cuda", None): torch.tensor([[-1.0737, -5.0637, 0.3728, -2.9377, 2.1582, 2.8907, -3.0403]]),
                 ("cuda", (8, 6)): torch.tensor([[-1.0764, -5.0859,  0.3363, -2.9254,  2.1648,  2.9170, -2.9659]]),
                 ("xpu", None): torch.tensor([[-1.0795, -5.0821, 0.3934, -2.9110, 2.1446, 2.8589, -3.0155]]),
+                ("tpu", None): torch.tensor([[-1.0743, -5.0303, 0.3618, -2.9131, 2.2088, 2.7811, -2.9495]]),
             }
         ).get_expectation().to(torch_device)
 
@@ -94,6 +96,7 @@ class HyperCLOVAXIntegrationTest(unittest.TestCase):
                 ("cuda", None): torch.tensor([3.0156, 3.8438, 3.0625, 3.7344, 3.1250, 2.6406, 4.5625, 5.6563, 5.0000, 4.0000, 4.3750, 6.3125, 5.6250, 5.4375, 5.4375]),
                 ("cuda", (8, 6)): torch.tensor([3.0156, 3.8594, 3.0781, 3.7500, 3.1406, 2.6406, 4.5625, 5.6562, 5.0000, 4.0000, 4.3750, 6.3125, 5.6250, 5.4375, 5.4375]),
                 ("xpu", None): torch.tensor([3.0312, 3.8594, 3.0781, 3.7500, 3.1406, 2.6562, 4.5625, 5.6562, 5.0000, 4.0000, 4.3750, 6.3125, 5.6562, 5.4688, 5.4375]),
+                ("tpu", None): torch.tensor([3.0156, 3.8594, 3.0781, 3.7500, 3.1406, 2.6406, 4.5625, 5.6562, 5.0000, 4.0000, 4.3750, 6.3125, 5.6250, 5.4375, 5.4375]),
             }
         ).get_expectation().to(torch_device)
         # fmt: on
@@ -115,6 +118,10 @@ class HyperCLOVAXIntegrationTest(unittest.TestCase):
                     "The travel time by train from Seoul to Busan is approximately 2.5 to 3 hours, depending on the type of train. The K",
                 ],
                 ("xpu", None): [
+                    "서울에서 부산까지 기차로 걸리는 시간은 2시간 30분에서 3시간 사이입니다. 기차 종류에 따라 시간이 달라질",
+                    "The travel time by train from Seoul to Busan is approximately 2.5 to 3 hours, depending on the type of train. The K",
+                ],
+                ("tpu", None): [
                     "서울에서 부산까지 기차로 걸리는 시간은 2시간 30분에서 3시간 사이입니다. 기차 종류에 따라 시간이 달라질",
                     "The travel time by train from Seoul to Busan is approximately 2.5 to 3 hours, depending on the type of train. The K",
                 ],

@@ -23,11 +23,13 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -207,7 +209,7 @@ class JinaEmbeddingsV3ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class JinaEmbeddingsV3ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class JinaEmbeddingsV3ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = JinaEmbeddingsV3ModelTester
 
     all_model_classes = (
@@ -264,8 +266,8 @@ class JinaEmbeddingsV3ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_forward_beyond_max_position_embeddings(*config_and_inputs)
 
-    @unittest.skip("Model doesn't support scaling - due to non-RoPE related reasons")
     @parameterized.expand([("linear",), ("dynamic",), ("yarn",)])
+    @unittest.skip("Model doesn't support scaling - due to non-RoPE related reasons")
     def test_model_rope_scaling_from_config(self, scaling_type):
         pass
 

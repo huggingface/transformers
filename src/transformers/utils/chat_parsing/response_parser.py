@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import replace
 from inspect import isfunction, ismethod
 from typing import TYPE_CHECKING, Any
 
@@ -46,6 +47,18 @@ def _schema_types(schema: Any) -> tuple[str, ...]:
     if schema.get("nullable") and "null" not in types:  # `nullable` is how get_json_schema marks Optionals
         types.append("null")
     return tuple(types)
+
+
+def _matches_schema(value: Any, types: tuple[str, ...]) -> bool:
+    if isinstance(value, bool):
+        return "boolean" in types
+    if isinstance(value, int):
+        return "integer" in types or "number" in types
+    if isinstance(value, float):
+        return "number" in types
+    if value is None:
+        return "null" in types
+    return ("object" if isinstance(value, dict) else "array" if isinstance(value, list) else "string") in types
 
 
 def _coerce(raw: str, types: tuple[str, ...]) -> Any:
@@ -409,7 +422,19 @@ class ResponseParser:
             value = strip_markers(value)
         # With `value_parser_by` the model's own output says how to read each value, which the tool schema must not undo
         if self._tool_params and "value_parser_by" not in field.content_args:
-            value = self._coerce_tool_calls(value, typed=field.content in TYPED_STRUCTURED_PARSERS)
+            # The same field with its values read as text, to recast from it a guess the schema contradicts
+            raw = None
+            if "value_parser" in field.content_args:
+                # Keep the value_parser's own `strip`, or a padded value reaches the schema cast with its whitespace
+                strip = (field.content_args["value_parser"].get("args") or {}).get("strip", True)
+                content_args = {**field.content_args, "value_parser": {"name": "text", "args": {"strip": strip}}}
+                try:
+                    raw = process_field(self._body, replace(field, content_args=content_args), self._captures)
+                except ValueError:
+                    raw = None
+                if self._decoder is not None:
+                    raw = strip_markers(raw)
+            value = self._coerce_tool_calls(value, typed=field.content in TYPED_STRUCTURED_PARSERS, raw=raw)
         if field.join is not None:
             if not isinstance(value, str):
                 raise ValueError(
@@ -425,15 +450,20 @@ class ResponseParser:
         events.append({"type": "region_close", "field": self._current, "value": value})
         self._reset_to_implicit()
 
-    def _coerce_tool_calls(self, value: Any, *, typed: bool = False) -> Any:
+    def _coerce_tool_calls(self, value: Any, *, typed: bool = False, raw: Any = None) -> Any:
         if isinstance(value, list):
-            return [self._coerce_tool_calls(item, typed=typed) for item in value]
+            raws = raw if isinstance(raw, list) and len(raw) == len(value) else [None] * len(value)
+            return [self._coerce_tool_calls(item, typed=typed, raw=item_raw) for item, item_raw in zip(value, raws)]
         fn = value.get("function") if isinstance(value, dict) else None
         if not isinstance(fn, dict):
             return value
         name, arguments = fn.get("name"), fn.get("arguments")
         if not isinstance(name, str) or not isinstance(arguments, dict):
             return value
+        raw_fn = raw.get("function") if isinstance(raw, dict) else None
+        raw_arguments = raw_fn.get("arguments") if isinstance(raw_fn, dict) else None
+        if not isinstance(raw_arguments, dict):
+            raw_arguments = {}
         if properties := self._tool_params.get(name):
             for key, argument in arguments.items():
                 if key not in properties or not (types := _schema_types(properties[key])):
@@ -442,6 +472,11 @@ class ResponseParser:
                     continue
                 if isinstance(argument, str):
                     arguments[key] = _coerce(argument, types)
+                elif isinstance(raw_arguments.get(key), str) and not _matches_schema(argument, types):
+                    # The value_parser's guess contradicts the schema (e.g. a string param read as a number)
+                    recast = _coerce(raw_arguments[key], types)
+                    if _matches_schema(recast, types):
+                        arguments[key] = recast
                 elif isinstance(argument, list) and "array" not in types:
                     # duplicate keys collected by `merge_duplicates`
                     arguments[key] = [_coerce(item, types) if isinstance(item, str) else item for item in argument]

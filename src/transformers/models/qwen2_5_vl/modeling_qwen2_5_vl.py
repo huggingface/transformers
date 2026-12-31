@@ -35,7 +35,7 @@ from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
@@ -336,7 +336,7 @@ class Qwen2_5_VLVisionAttention(nn.Module):
         return attn_output
 
 
-class Qwen2_5_VLVisionBlock(GradientCheckpointingLayer):
+class Qwen2_5_VLVisionBlock(ActivationCheckpointingLayer):
     def __init__(self, config, attn_implementation: str = "sdpa") -> None:
         super().__init__()
         self.norm1 = Qwen2_5_VLRMSNorm(config.hidden_size, eps=1e-6)
@@ -371,7 +371,7 @@ class Qwen2_5_VLPreTrainedModel(PreTrainedModel):
     config: Qwen2_5_VLConfig
     base_model_prefix = "model"
     input_modalities = ("image", "video", "text")
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["Qwen2_5_VLDecoderLayer", "Qwen2_5_VLVisionBlock"]
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -674,7 +674,7 @@ class Qwen2_5_VLAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class Qwen2_5_VLDecoderLayer(GradientCheckpointingLayer):
+class Qwen2_5_VLDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Qwen2_5_VLTextConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -1034,7 +1034,7 @@ class Qwen2_5_VLModel(Qwen2_5_VLPreTrainedModel):
                         current_pos, grid_thw, 1, spatial_merge_size, time_interval, device=input_ids.device
                     )
                     llm_pos_ids_list.append(vision_position_ids)
-                    current_pos += max(grid_thw[1], grid_thw[2]) // spatial_merge_size
+                    current_pos = vision_position_ids.max() + 1
             llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
             if attention_mask is not None:
                 position_ids[:, batch_idx, attention_mask[batch_idx].bool()] = llm_positions.to(position_ids.device)
@@ -1154,7 +1154,7 @@ class Qwen2_5_VLModel(Qwen2_5_VLPreTrainedModel):
             batch_size, seq_length, _ = inputs_embeds.shape
             if attention_mask is not None:
                 position_ids = attention_mask.long().cumsum(-1) - 1
-                position_ids = position_ids.masked_fill(attention_mask == 0, 0)
+                position_ids = position_ids.masked_fill(attention_mask == 0, 0)[:, -seq_length:]
                 position_ids = position_ids.view(1, batch_size, -1).repeat(3, 1, 1).to(inputs_embeds.device)
             else:
                 position_ids = torch.arange(cache_length, cache_length + seq_length)

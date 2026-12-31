@@ -21,10 +21,12 @@ import pytest
 from transformers import VisualBertConfig, is_torch_available
 from transformers.testing_utils import require_torch, slow, torch_device
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -279,7 +281,7 @@ class VisualBertModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class VisualBertModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class VisualBertModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = VisualBertModelTester
 
     all_model_classes = (

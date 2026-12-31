@@ -41,10 +41,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -169,7 +171,7 @@ class Idefics2VisionText2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Idefics2ModelTest(ModelTesterMixin, unittest.TestCase):
+class Idefics2ModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Model tester for `Idefics2`.
     """
@@ -235,7 +237,7 @@ class Idefics2ModelTest(ModelTesterMixin, unittest.TestCase):
 
 
 @require_torch
-class Idefics2ForConditionalGenerationModelTest(GenerationTesterMixin, ModelTesterMixin, unittest.TestCase):
+class Idefics2ForConditionalGenerationModelTest(GenerationTesterMixin, ModelTesterMixin, UnittestCompatMixin):
     """
     Model tester for `Idefics2ForConditionalGeneration`.
     """

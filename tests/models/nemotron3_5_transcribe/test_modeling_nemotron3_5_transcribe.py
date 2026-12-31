@@ -38,9 +38,10 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import floats_tensor
+from ...unittest_compat import UnittestCompatMixin
 from ..nemotron_h import test_modeling_nemotron_h
 
 
@@ -116,7 +117,7 @@ class Nemotron3_5TranscribeModelTester(ALMModelTester):
 
 
 @require_torch
-class Nemotron3_5TranscribeForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class Nemotron3_5TranscribeForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     model_tester_class = Nemotron3_5TranscribeModelTester
 
     # FIXME: @eustlb, experts converter collision (`nemo_speechlm` vs `nemotron_h`), see TODO in `ALMModelTest`

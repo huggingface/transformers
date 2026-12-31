@@ -69,6 +69,24 @@ class ErgoConfig(PreTrainedConfig):
         "layers.*.mlp.experts.post_expert_norm.weight": "grouped_gemm",
         "layers.*.mlp.experts": "ep_dispatch_experts",
     }
+    # FSDP groups must separate the FP32 residual, norm and router weights from the BF16 projections.
+    base_model_fsdp_plan = {
+        "embed_tokens": "free_full_weight",
+        "layers.*.self_attn.q_norm": "free_full_weight",
+        "layers.*.self_attn.k_norm": "free_full_weight",
+        "layers.*.input_layernorm": "free_full_weight",
+        "layers.*.post_attention_layernorm": "free_full_weight",
+        "layers.*.pre_feedforward_layernorm": "free_full_weight",
+        "layers.*.post_feedforward_layernorm": "free_full_weight",
+        "layers.*.attention_residual_gate": "free_full_weight",
+        "layers.*.feedforward_residual_gate": "free_full_weight",
+        "layers.*.mlp.gate.linear": "free_full_weight",
+        "layers.*.mlp.experts.post_expert_norm": "free_full_weight",
+        "layers.*.mlp.shared_experts.norm": "free_full_weight",
+        "layers.*": "free_full_weight",
+        # The final norm is FP32, so it cannot share a keep_full_weight group with the BF16 lm_head.
+        "norm": "free_full_weight",
+    }
     default_theta = 1_000_000.0
 
     vocab_size: int = 262144

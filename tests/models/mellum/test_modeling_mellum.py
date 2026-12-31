@@ -38,6 +38,7 @@ if is_torch_available():
         MellumModel,
     )
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class MellumModelTester(CausalLMModelTester):
@@ -54,7 +55,7 @@ class MellumModelTester(CausalLMModelTester):
 
 
 @require_torch
-class MellumModelTest(CausalLMModelTest, unittest.TestCase):
+class MellumModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = MellumModelTester
     model_split_percents = [0.5, 0.8, 0.9]
 
