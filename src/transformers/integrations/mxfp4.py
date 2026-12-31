@@ -431,9 +431,17 @@ class Mxfp4GptOssMLP(nn.Module):
         self.experts = experts
 
     def forward(self, hidden_states):
-        # Triton has no CPU backend, and MegaBlocks is faster on XPU
-        if hidden_states.device.type in ("cpu", "xpu"):
+        global _MEGABLOCKS_XPU_UNAVAILABLE
+        if hidden_states.device.type == "cpu":
             return megablocks_moe_forward(self, hidden_states)
+        if hidden_states.device.type == "xpu" and not _MEGABLOCKS_XPU_UNAVAILABLE:
+            try:
+                megablocks = load_megablocks_kernel()
+            except ImportError:
+                _MEGABLOCKS_XPU_UNAVAILABLE = True
+                logger.warning_once("MegaBlocks is unavailable on XPU; falling back to the MXFP4 Triton kernels.")
+            else:
+                return megablocks.moe_forward(self, hidden_states)
         batch_size = hidden_states.shape[0]
         hidden_states = hidden_states.reshape(-1, self.router.hidden_dim)
         if getattr(self.experts, "_is_hooked", False):
@@ -461,6 +469,7 @@ class MegaBlocks:
 
 # Cache the loaded kernel but not failures, like `_FINEGRAINED_FP8` in `finegrained_fp8.py`.
 _MEGABLOCKS: MegaBlocks | None = None
+_MEGABLOCKS_XPU_UNAVAILABLE = False
 
 
 @torch._dynamo.allow_in_graph
