@@ -137,6 +137,7 @@ if TYPE_CHECKING:
     from .doge import *
     from .donut import *
     from .dory import *
+    from .dory2 import *
     from .dots1 import *
     from .dots3_note import *
     from .dpr import *
