@@ -33,11 +33,7 @@ The table below summarizes what NVFP4 supports in Transformers.
 
 ## Install the NVFP4 kernels
 
-Transformers downloads the NVFP4 kernels from the [kernels-community/nvfp4-gemm](https://huggingface.co/kernels-community/nvfp4-gemm) repository on the Hub. Install the [kernels](https://huggingface.co/docs/kernels/index) library. The kernel needs a build that matches your PyTorch and CUDA versions.
-
-```bash
-pip install -U "transformers[kernels]"
-```
+Transformers downloads the NVFP4 kernels from the [kernels-community/nvfp4-gemm](https://huggingface.co/kernels-community/nvfp4-gemm) repository on the Hub. Transformers installs the [kernels](https://huggingface.co/docs/kernels/index) library. The kernel needs a build that matches your PyTorch and CUDA versions.
 
 ## Quantize a model with NVFP4
 

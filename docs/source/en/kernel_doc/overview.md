@@ -27,9 +27,16 @@ PyTorch operations are general-purpose. Hardware vendors and the community creat
 
 [Kernels](https://huggingface.co/docs/kernels/index) solves this by distributing precompiled binaries through the [Hub](https://huggingface.co/kernels-community). It detects your platform at runtime and loads the right binary automatically.
 
-When `use_kernels=True`, Transformers identifies layers with available optimized kernel implementations. It downloads and [caches](../installation#cache-directory) kernels from the Hub only when needed to reduce startup time. Kernels accelerate compute-intensive operations such as attention, normalization, and fused operations.
+The kernels package is installed with Transformers, and Hub kernels are enabled by default. When you load a model,
+Transformers identifies layers with available optimized kernel implementations for your device. It downloads and
+[caches](../installation#cache-directory) kernels from the Hub only when needed to reduce startup time. Kernels
+accelerate compute-intensive operations such as attention, normalization, and fused operations.
 
 Not all operations have kernel implementations. The library falls back to standard PyTorch when no kernel is available.
+Pass `use_kernels=False` to [`~PreTrainedModel.from_pretrained`] to use PyTorch for every operation.
+
+[`KernelConfig`] also accepts mappings for Ascend NPUs (`npu`), AWS Neuron (`neuron`), and TPUs (`tpu`), but
+Transformers doesn't register default kernels for them.
 
 ## Determinism
 
@@ -38,7 +45,8 @@ Some kernels produce slightly different results than PyTorch due to operation re
 For deterministic behavior, try the following.
 
 - Check kernel repository documentation for determinism guarantees. For example, the SDPA kernel in [gpt-oss-metal-kernels](https://huggingface.co/kernels-community/gpt-oss-metal-kernels#4-scaled-dot-product-attention-sdpa) matches the PyTorch implementation 97% of the time.
-- Disable specific kernels that affect your use case.
+- Load the model with `use_kernels=False` to use the PyTorch implementation for every operation.
+- Disable specific kernels with a [`KernelConfig`](./loading_kernels#inherited-mappings) that sets `inherit_mapping=False` and only maps the kernels you want.
 - Set random seeds and PyTorch deterministic flags.
 
 ## Resources

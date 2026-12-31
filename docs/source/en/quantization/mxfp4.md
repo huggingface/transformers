@@ -33,10 +33,10 @@ The table below summarizes what MXFP4 supports in Transformers.
 
 ## Install MXFP4
 
-Transformers downloads the MXFP4 Triton kernels from the [kernels-community/gpt-oss-triton-kernels](https://huggingface.co/kernels-community/gpt-oss-triton-kernels) repository on the Hub. On CPU and XPU, the expert layers run with the [MegaBlocks](https://huggingface.co/kernels-community/megablocks) kernel instead. Install the [kernels](https://huggingface.co/docs/kernels/index) library, [Accelerate](https://huggingface.co/docs/accelerate/index), and Triton. CUDA needs Triton 3.4.0 or later, and XPU and CPU need Triton 3.5.0 or later.
+Transformers downloads the MXFP4 Triton kernels from the [kernels-community/gpt-oss-triton-kernels](https://huggingface.co/kernels-community/gpt-oss-triton-kernels) repository on the Hub. On CPU and XPU, the expert layers run with the [MegaBlocks](https://huggingface.co/kernels-community/megablocks) kernel instead. Transformers installs the [kernels](https://huggingface.co/docs/kernels/index) library. Install [Accelerate](https://huggingface.co/docs/accelerate/index) and Triton. CUDA needs Triton 3.4.0 or later, and XPU and CPU need Triton 3.5.0 or later.
 
 ```bash
-pip install -U "transformers[kernels]" accelerate "triton>=3.4.0"
+pip install -U transformers accelerate "triton>=3.4.0"
 ```
 
 ## Quantize a model with MXFP4

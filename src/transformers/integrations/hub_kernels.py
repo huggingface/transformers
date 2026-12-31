@@ -557,7 +557,26 @@ def kernelize(
     kernel_config: "KernelConfig | None" = None,
     device_map: dict | None = None,
 ):
-    """Temporarily register hidden kernel wrappers so `kernelize` can discover and replace them."""
+    """
+    Replace the model's registered layers and functions with Hub kernels for the model's device and `mode`.
+
+    Layers without a kernel for that device and mode keep their PyTorch implementation. Prefer
+    [`~PreTrainedModel.set_use_kernels`] on a loaded model, which also records the mode so `model.train()` and
+    `model.eval()` reload the matching kernels.
+
+    Args:
+        model ([`PreTrainedModel`]):
+            The model to kernelize.
+        mode (`kernels.Mode`, *optional*):
+            The mode to select kernels for, such as `Mode.INFERENCE`, `Mode.TRAINING`, or either combined with
+            `Mode.TORCH_COMPILE`. Defaults to `model.kernels_mode`.
+        kernel_config ([`KernelConfig`], *optional*):
+            The kernel mapping to apply. Defaults to `model.kernel_config`, or to the default Transformers mapping if
+            the model has none.
+        device_map (`dict`, *optional*):
+            The device map used to infer the execution device when parameters are offloaded. Defaults to
+            `model.hf_device_map`.
+    """
     if not is_kernels_available():
         raise ImportError(_MISSING_KERNELS_MESSAGE)
     _ensure_kernels_enabled()

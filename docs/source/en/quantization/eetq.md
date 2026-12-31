@@ -33,10 +33,10 @@ The table below summarizes what EETQ supports in Transformers.
 
 ## Install the EETQ kernels
 
-Transformers downloads the EETQ kernels from the [kernels-community/quantization-eetq](https://huggingface.co/kernels-community/quantization-eetq) repository on the Hub, so you don't need to build EETQ. Install the [kernels](https://huggingface.co/docs/kernels/index) and [Accelerate](https://huggingface.co/docs/accelerate/index) libraries.
+Transformers downloads the EETQ kernels from the [kernels-community/quantization-eetq](https://huggingface.co/kernels-community/quantization-eetq) repository on the Hub, so you don't need to build EETQ. Transformers installs the [kernels](https://huggingface.co/docs/kernels/index) library. Install [Accelerate](https://huggingface.co/docs/accelerate/index).
 
 ```bash
-pip install -U "transformers[kernels]" accelerate
+pip install -U transformers accelerate
 ```
 
 ## Quantize a model with EETQ

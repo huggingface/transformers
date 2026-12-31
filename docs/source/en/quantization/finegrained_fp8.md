@@ -33,10 +33,10 @@ The table below summarizes what Fine-grained FP8 supports in Transformers.
 
 ## Install the Fine-grained FP8 kernels
 
-Transformers downloads the FP8 matmul kernel from the [kernels-community/finegrained-fp8](https://huggingface.co/kernels-community/finegrained-fp8) repository on the Hub. Install the [kernels](https://huggingface.co/docs/kernels/index) and [Accelerate](https://huggingface.co/docs/accelerate/index) libraries.
+Transformers downloads the FP8 matmul kernel from the [kernels-community/finegrained-fp8](https://huggingface.co/kernels-community/finegrained-fp8) repository on the Hub. Transformers installs the [kernels](https://huggingface.co/docs/kernels/index) library. Install [Accelerate](https://huggingface.co/docs/accelerate/index).
 
 ```bash
-pip install -U "transformers[kernels]" accelerate
+pip install -U transformers accelerate
 ```
 
 ## Quantize a model with Fine-grained FP8

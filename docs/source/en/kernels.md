@@ -20,7 +20,14 @@ Custom kernels target specific ops like matrix multiplications, attention, and n
 
 ## Hub kernels
 
-The [Hub](https://huggingface.co/kernels-community) hosts community kernels you can load with [`KernelConfig`]. Pass the config to `kernel_config` in [`~AutoModelForCausalLM.from_pretrained`]. Once the kernel is loaded, it's active for training. Read the [Loading kernels](./kernel_doc/loading_kernels#kernelconfig) guide for all available options.
+Transformers loads community kernels from the [Hub](https://huggingface.co/kernels-community) by default. When you
+call `model.train()`, or when [`Trainer`] does, the model switches to the training variants of these kernels.
+Operations without a training kernel use PyTorch. See [Mode-awareness](./kernel_doc/loading_kernels#mode-awareness)
+for details.
+
+Use [`KernelConfig`] to choose which kernels to load, and pass it to `kernel_config` in
+[`~PreTrainedModel.from_pretrained`]. Read the [Loading kernels](./kernel_doc/loading_kernels#kernelconfig) guide for
+all available options.
 
 ```py
 from transformers import AutoModelForCausalLM, KernelConfig
@@ -32,10 +39,11 @@ kernel_config = KernelConfig(
 )
 model = AutoModelForCausalLM.from_pretrained(
     "Qwen/Qwen3-0.6B",
-    use_kernels=True,
     kernel_config=kernel_config,
 )
 ```
+
+Pass `use_kernels=False` to train with the PyTorch implementations.
 
 ## Liger
 

@@ -33,10 +33,10 @@ The table below summarizes what Metal supports in Transformers.
 
 ## Install Metal
 
-Install Transformers with the kernels extra. The Metal kernels download from the Hub the first time a quantized layer runs.
+Install Transformers, which includes the [kernels](https://huggingface.co/docs/kernels/index) library. The Metal kernels download from the Hub the first time a quantized layer runs.
 
 ```bash
-pip install -U "transformers[kernels]"
+pip install -U transformers
 ```
 
 ## Quantize a model with Metal

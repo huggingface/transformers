@@ -25,12 +25,6 @@ rendered properly in your Markdown viewer.
 
 ## Load GGUF models
 
-Install [kernels](https://huggingface.co/docs/kernels/index), otherwise the packed path falls back to full [dequantization](#dequantize) at load.
-
-```bash
-pip install kernels
-```
-
 Weights stay packed when the Hub kernel [ggml-org/ggml-quantization](https://huggingface.co/kernels/ggml-org/ggml-quantization) is available. The loader defaults to MPS when that kernel is present and runs matmuls directly on the packed blocks. If the kernel isn't available, the model is dequantized at load.
 
 ```py

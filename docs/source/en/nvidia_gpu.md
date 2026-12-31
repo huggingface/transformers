@@ -66,7 +66,7 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,2 torchrun trainer-program.p
 
 ## Choose an attention backend
 
-You set the attention backend with `attn_implementation` when you load a model, and it applies to both inference and training. Models use [SDPA](./attention_interface) by default. NVIDIA GPUs also support three FlashAttention versions. When the FlashAttention package isn't installed, Transformers loads a prebuilt kernel from the Hub instead, which needs the `kernels` extra (`pip install "transformers[kernels]"`).
+You set the attention backend with `attn_implementation` when you load a model, and it applies to both inference and training. Models use [SDPA](./attention_interface) by default. NVIDIA GPUs also support three FlashAttention versions. When the FlashAttention package isn't installed, Transformers loads a prebuilt kernel from the Hub instead.
 
 | `attn_implementation` | GPUs | Hub kernel when the package isn't installed |
 |---|---|---|
@@ -104,15 +104,15 @@ print(tokenizer.decode(output[0], skip_special_tokens=True))
 
 ## Use Hub kernels
 
-Set `use_kernels=True` in [`~PreTrainedModel.from_pretrained`] to replace supported layers with optimized kernels from the Hub. NVIDIA GPUs have the widest coverage, including activations, RMSNorm, rotary embeddings, MegaBlocks mixture-of-experts layers, and Mamba state-space ops. Install the `kernels` extra to use them.
+[`~PreTrainedModel.from_pretrained`] replaces supported layers with optimized kernels from the Hub by default. NVIDIA GPUs have the widest coverage, including activations, RMSNorm, rotary embeddings, and Mamba state-space ops. Pass `use_kernels=False` to use the PyTorch implementations.
 
 ```py
 model = AutoModelForCausalLM.from_pretrained(
-    "Qwen/Qwen3-0.6B", dtype="bfloat16", device_map="cuda", use_kernels=True
+    "Qwen/Qwen3-0.6B", dtype="bfloat16", device_map="cuda", use_kernels=False
 )
 ```
 
-Hub kernels apply to training too. Calling `model.train()` or `model.eval()` swaps in the kernels for that mode. To choose a kernel yourself, pass a [`KernelConfig`] and use `"cuda"` as the device key for NVIDIA-specific mappings. See [Loading kernels](./kernel_doc/loading_kernels) for the full mapping.
+Hub kernels apply to training too. Calling `model.train()` or `model.eval()` swaps in the kernels for that mode. To choose a kernel yourself, pass a [`KernelConfig`] and use `"cuda"` as the device key for NVIDIA-specific mappings. See [Loading kernels](./kernel_doc/loading_kernels) to learn more.
 
 ## Quantize models
 

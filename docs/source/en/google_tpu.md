@@ -125,11 +125,13 @@ Models with tied weights, such as Qwen3-0.6B, fail to load with `tp_size` larger
 
 ## Use Hub kernels
 
-The [kernels](https://github.com/huggingface/kernels) library supports TPU since v0.17. TPU kernels wrap JAX and [Pallas](https://docs.jax.dev/en/latest/pallas/index.html) code, so install `jax` alongside `kernels`.
+The [kernels](https://github.com/huggingface/kernels) library, which Transformers installs, supports TPU since v0.17. TPU kernels wrap JAX and [Pallas](https://docs.jax.dev/en/latest/pallas/index.html) code, so install `jax` as well.
 
 ```bash
-pip install "transformers[kernels]" jax
+pip install jax
 ```
+
+Transformers doesn't register default kernels for TPU, so pass a [`KernelConfig`] with `"tpu"` as the device key.
 
 See [Loading kernels](./kernel_doc/loading_kernels) for how to load a kernel from the Hub.
 
