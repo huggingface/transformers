@@ -16,7 +16,7 @@
 import unittest
 
 from transformers import AutoTokenizer, is_torch_available
-from transformers.testing_utils import require_torch, require_torch_accelerator_memory, slow
+from transformers.testing_utils import require_kernels, require_torch, require_torch_accelerator_memory, slow
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
@@ -81,6 +81,7 @@ class Bienenelfe1_1ModelTest(CausalLMModelTest, UnittestCompatMixin):
 
 @slow
 @require_torch_accelerator_memory(memory=90)
+@require_kernels
 class Bienenelfe1_1IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     TEST_MODEL_ID = "Aleph-Alpha/Bienenelfe-1.1"
 

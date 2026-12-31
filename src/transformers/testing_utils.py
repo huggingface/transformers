@@ -750,10 +750,13 @@ def require_kernels(test_case):
     """
     Decorator marking a test that requires the kernels library.
 
-    These tests are skipped when the kernels library isn't installed.
+    These tests are skipped when the kernels library isn't installed. Integration tests marked
+    with this decorator retain the configured Hub kernels setting.
 
     """
-    return unittest.skipUnless(is_kernels_available(), "test requires the kernels library")(test_case)
+    test_case = unittest.skipUnless(is_kernels_available(), "test requires the kernels library")(test_case)
+    test_case._requires_kernels = True
+    return test_case
 
 
 def require_flash_attn_3(test_case):
@@ -5007,7 +5010,10 @@ def scoped_non_kernels(test):
 
 
 def scoped_non_kernels_class(test_class):
-    """Apply `scoped_non_kernels` to test methods and lifecycle hooks."""
+    """Disable Hub kernels for methods and hooks unless the class or method requires kernels."""
+    if getattr(test_class, "_requires_kernels", False):
+        return test_class
+
     class_hooks = {"setUpClass", "tearDownClass", "setup_class", "teardown_class"}
     all_hooks = class_hooks | {"setUp", "tearDown", "setup_method", "teardown_method"}
 
@@ -5019,6 +5025,8 @@ def scoped_non_kernels_class(test_class):
         test = descriptor.__func__ if isinstance(descriptor, (classmethod, staticmethod)) else descriptor
 
         if not callable(test) or getattr(test, "_is_scoped_kernels", False):
+            continue
+        if getattr(test, "_requires_kernels", False):
             continue
 
         wrapped = scoped_non_kernels(test)

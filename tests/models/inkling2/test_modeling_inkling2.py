@@ -337,6 +337,7 @@ class Inkling2SmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 @slow
 @require_torch_accelerator
 @require_torch_accelerator_memory(memory=1400)  # 8x B200, with the experts dequantized to bfloat16
+@require_kernels
 class Inkling2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     r"""Greedy completions agree with the reference implementation's (sglang, TP=8, EP=8) on the same prompts: the
     image one for all 30 tokens, the text one for the first 24 ("... than longer red wavelengths"), where sglang ends
