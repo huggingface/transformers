@@ -112,7 +112,7 @@ class ChatCompletionHandler(BaseHandler):
         """
         self._validate_request(body)
 
-        engine = self.model_manager.get_engine(body.get("model"))
+        engine = self.model_manager.get_engine(body.get("model"), allow_adapter=True)
         inputs = await self.run_in_thread(self.render_messages, engine, body["messages"], body)
         generation_kwargs = self._build_generation_kwargs(body, engine.generation_config)
 
@@ -139,7 +139,7 @@ class ChatCompletionHandler(BaseHandler):
         """Stream tokens as SSE, decoded by a `Detokenizer`. With ``stream_options={"include_usage": True}``, a last
         chunk has the usage."""
         include_usage = bool(stream_options and stream_options.get("include_usage"))
-        processor, model_id = engine.processor, engine.model_id
+        processor, model_id = engine.processor, self._served_name(engine, generation_kwargs)
         response_parser = build_response_parser(processor, engine.model_config, inputs["input_ids"], tools=tools)
         queue, streamer = engine.generate_streaming(inputs, generation_kwargs, response_parser=response_parser)
         input_len = prompt_length(inputs)
@@ -223,7 +223,7 @@ class ChatCompletionHandler(BaseHandler):
         tools=None,
     ) -> JSONResponse:
         """Run generation and return a JSONResponse."""
-        processor, model_id = engine.processor, engine.model_id
+        processor, model_id = engine.processor, self._served_name(engine, generation_kwargs)
         content, input_len, generated_ids = await engine.generate_non_streaming(inputs, generation_kwargs)
 
         completion_tokens = len(generated_ids)

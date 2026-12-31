@@ -28,6 +28,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -73,6 +74,7 @@ from transformers.testing_utils import (
     CaptureLogger,
     require_audio,
     require_multipart,
+    require_peft,
     require_serve,
     require_torch,
     require_torch_accelerator,
@@ -91,7 +93,7 @@ from ..test_memory_cleanup_mixin import MemoryCleanupMixin
 
 if is_serve_available():
     from fastapi import HTTPException
-    from openai import OpenAI
+    from openai import BadRequestError, OpenAI
     from openai.types.responses import Response, ResponseCreatedEvent
 
 
@@ -848,6 +850,132 @@ class TestGetEngine(unittest.TestCase):
         with patch.object(EngineClient, "start_process", return_value=(process, MagicMock(), [queue.Queue()])):
             asyncio.run(load_then_wait())
         process.terminate.assert_called_once()
+
+
+@require_serve
+@require_peft
+class TestAdapters(ServeIntegrationTestCase):
+    """Two PEFT adapters on one model: the request's `model` selects one, or none."""
+
+    MODEL = "hf-tiny-v2/tiny-random-Qwen3ForCausalLM"
+
+    @classmethod
+    def serve_kwargs(cls):
+        import torch
+        from peft import LoraConfig, get_peft_model
+
+        from transformers import AutoModelForCausalLM
+
+        cls.directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.directory.cleanup)
+        for name, scale in (("one", 0.05), ("two", -0.05)):
+            model = get_peft_model(
+                AutoModelForCausalLM.from_pretrained(cls.MODEL, dtype="auto"),
+                LoraConfig(r=4, target_modules=["q_proj", "v_proj"]),
+            )
+            torch.manual_seed(0)
+            for parameter_name, parameter in model.named_parameters():
+                if "lora_B" in parameter_name:
+                    torch.nn.init.normal_(parameter, mean=scale, std=0.02)
+            model.save_pretrained(os.path.join(cls.directory.name, name))
+        return {
+            "force_model": cls.MODEL,
+            "adapter": [f"{name}={os.path.join(cls.directory.name, name)}" for name in ("one", "two")],
+        }
+
+    def _ask(self, model, **kwargs):
+        return self.client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "Count from 1 to 5."}],
+            temperature=0,
+            max_tokens=12,
+            **kwargs,
+        )
+
+    def test_the_model_name_selects_the_adapter(self):
+        names = (self.MODEL, "one", "two")
+        answers = {name: self._ask(name).choices[0].message.content for name in names}
+        self.assertEqual(len(set(answers.values())), 3, answers)
+        for name in (*reversed(names), *names):  # each switch gives the same answer again, the model's own included
+            self.assertEqual(self._ask(name).choices[0].message.content, answers[name])
+
+    def test_requests_at_the_same_time_keep_their_adapter(self):
+        names = [self.MODEL, "one", "two"]
+        alone = {name: self._ask(name).choices[0].message.content for name in names}
+        with ThreadPoolExecutor(6) as pool:
+            together = list(pool.map(lambda name: self._ask(name).choices[0].message.content, names * 2))
+        self.assertEqual(together, [alone[name] for name in names * 2])
+
+    def test_answers_carry_the_adapter_name(self):
+        self.assertEqual(self._ask("one").model, "one")
+        self.assertEqual({chunk.model for chunk in self._ask("two", stream=True)}, {"two"})
+
+    def test_completions_and_responses(self):
+        """The other two text endpoints select the adapter too."""
+        for ask in (
+            lambda name: self.client.completions.create(model=name, prompt="Count: 1", temperature=0, max_tokens=12),
+            lambda name: self.client.responses.create(
+                model=name, input="Count from 1 to 5.", temperature=0, max_output_tokens=12
+            ),
+        ):
+            answers = {name: ask(name) for name in (self.MODEL, "one", "two")}
+            texts = [getattr(a, "output_text", None) or a.choices[0].text for a in answers.values()]
+            self.assertEqual(len(set(texts)), 3, texts)
+            self.assertEqual(answers["one"].model, "one")
+
+    def test_load_model_takes_an_adapter(self):
+        events = httpx.post(f"{self.base_url}/load_model", json={"model": "one"}).text
+        self.assertIn('"status": "ready"', events)
+
+    def test_adapters_are_listed(self):
+        self.assertEqual([model.id for model in self.client.models.list()], [self.MODEL, "one", "two"])
+
+    def test_unknown_adapter_is_rejected(self):
+        with self.assertRaises(BadRequestError):
+            self._ask("three")
+
+
+class TestAdaptersSeveralApiServers(TestAdapters):
+    """The API servers share the process of the model, and its adapters."""
+
+    @classmethod
+    def serve_kwargs(cls):
+        return {**super().serve_kwargs(), "api_server_count": 2}
+
+
+@require_serve
+class TestAdapterOptions(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(Serve.parse_adapters(["a=org/repo", "b=/path=x"]), {"a": "org/repo", "b": "/path=x"})
+        self.assertEqual(Serve.parse_adapters(None), {})
+
+    def test_rejected(self):
+        import typer
+
+        for options in (["a"], ["=path"], ["a="], ["a.b=path"], ["a=x", "a=y"]):
+            with self.subTest(options), self.assertRaises(typer.BadParameter):
+                Serve.parse_adapters(options)
+
+    def test_only_text_endpoints_take_an_adapter(self):
+        loader = MagicMock(adapters={"one": "path"})
+        with patch(
+            "transformers.cli.serving.model_manager.EngineClient",
+            side_effect=lambda model_id, *args, **kwargs: MagicMock(model_id=model_id),
+        ):
+            manager = ModelManager(loader, force_model="org/pinned")
+            self.assertEqual(manager.get_engine("one", allow_adapter=True).model_id, "org/pinned@main")
+            with self.assertRaises(ModelNotServedError):
+                manager.get_engine("one")
+
+    def test_generation_config_cannot_select_an_adapter(self):
+        from transformers import GenerationConfig
+
+        manager = MagicMock()
+        manager.loader.adapters = {"one": "path"}
+        handler = ChatCompletionHandler(model_manager=manager, generation_state=GenerationState())
+        body = {"model": "org/pinned", "generation_config": '{"adapter": "one"}'}
+        self.assertNotIn("adapter", handler._build_generation_kwargs(body, GenerationConfig()))
+        self.assertEqual(handler._build_generation_kwargs({"model": "one"}, GenerationConfig())["adapter"], "one")
 
 
 class TestModelLoader(unittest.TestCase):

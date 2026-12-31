@@ -392,7 +392,7 @@ class ResponseHandler(BaseHandler):
         """
         self._validate_request(body)
 
-        engine = self.model_manager.get_engine(body.get("model"))
+        engine = self.model_manager.get_engine(body.get("model"), allow_adapter=True)
         inputs = await self.run_in_thread(self.render_messages, engine, self._normalize_input(body), body)
         generation_kwargs = self._build_generation_kwargs(body, engine.generation_config)
         streaming = body.get("stream", False)
@@ -529,7 +529,7 @@ class ResponseHandler(BaseHandler):
         generation_kwargs: dict,
     ) -> StreamingResponse:
         """Generate a streaming Responses API reply (SSE), decoded by a `Detokenizer`."""
-        processor, model_id = engine.processor, engine.model_id
+        processor, model_id = engine.processor, self._served_name(engine, generation_kwargs)
         tools = self._normalize_tools(body.get("tools"))
         response_parser = build_response_parser(processor, engine.model_config, inputs["input_ids"], tools=tools)
         queue, streamer = engine.generate_streaming(inputs, generation_kwargs, response_parser=response_parser)
@@ -615,7 +615,7 @@ class ResponseHandler(BaseHandler):
         generation_kwargs: dict,
     ) -> JSONResponse:
         """Generate a non-streaming Responses API reply (single JSON)."""
-        processor, model_id = engine.processor, engine.model_id
+        processor, model_id = engine.processor, self._served_name(engine, generation_kwargs)
         content, input_len, generated_ids = await engine.generate_non_streaming(inputs, generation_kwargs)
 
         content, reasoning_content, parsed_tool_calls = parse_assistant_message(

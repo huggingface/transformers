@@ -974,6 +974,21 @@ class _TokenStreamer:
         pass
 
 
+@contextlib.contextmanager
+def use_adapter(model: "PreTrainedModel", adapter: str | None):
+    """Runs `model` with `adapter`, one of its PEFT adapters, and then without any again: what runs next, a request for
+    the model itself or a submitted function, must not inherit it. `None`: without an adapter, as the model is."""
+    if adapter is None:
+        yield
+        return
+    model.set_adapter(adapter)
+    model.enable_adapters()
+    try:
+        yield
+    finally:
+        model.disable_adapters()
+
+
 class GenerateRunner:
     """Runs one request at a time, on a thread of its own (``torch.compile``'s CUDA graphs keep their state per
     thread): text generation with `model.generate()`, or a submitted function.
@@ -1020,6 +1035,7 @@ class GenerateRunner:
             seed = generation_kwargs.pop("seed", None)
             if seed is not None:
                 set_torch_seed(seed)
+            adapter = generation_kwargs.pop("adapter", None)
             model_inputs = {
                 key: value.to(model.device) if hasattr(value, "to") else value for key, value in inputs.items()
             }
@@ -1037,7 +1053,8 @@ class GenerateRunner:
             # Multimodal models (e.g. Qwen2.5-Omni) may generate audio alongside text by default: text only
             if hasattr(model, "has_talker"):
                 kwargs["generation_mode"] = "text"
-            sequences = model.generate(**kwargs)
+            with use_adapter(model, adapter):
+                sequences = model.generate(**kwargs)
             return sequences[0, model_inputs["input_ids"].shape[-1] :].tolist()
 
         frequency_penalty = generation_kwargs.pop("frequency_penalty", None)
@@ -1546,6 +1563,11 @@ class BaseHandler:
             return "length"
         return "stop"
 
+    @staticmethod
+    def _served_name(engine: "EngineClient", generation_kwargs: dict) -> str:
+        """The `model` of the answer: the adapter that generates it, else the model."""
+        return generation_kwargs.get("adapter") or engine.model_id
+
     def _chat_template_kwargs(self, body: dict) -> dict:
         """The chat template's arguments: the server's defaults, overridden by the request's."""
         return {**self.chat_template_kwargs, **(body.get("chat_template_kwargs") or {})}
@@ -1608,6 +1630,11 @@ class BaseHandler:
             generation_kwargs["top_p"] = float(body["top_p"])
         if body.get("seed") is not None:
             generation_kwargs["seed"] = int(body["seed"])  # set in the model's process, which generates
+
+        # Set from the model's name alone: `generation_config` can't choose it
+        generation_kwargs.pop("adapter", None)
+        if body.get("model") in self.model_manager.loader.adapters:
+            generation_kwargs["adapter"] = body["model"]
 
         if self.generation_state._compile and model_generation_config.cache_implementation is None:
             generation_kwargs["cache_implementation"] = "static"

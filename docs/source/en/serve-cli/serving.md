@@ -1854,7 +1854,7 @@ curl http://localhost:8000/v1/models
 What it lists depends on how the server was started.
 
 - `transformers serve` loads models on demand, so the endpoint lists the models downloaded in your local Hugging Face cache, and the models that are loaded but not in the cache, like a model served from a local path.
-- `transformers serve <model>` only answers for that model, so the endpoint lists it alone.
+- `transformers serve <model>` only answers for that model, so the endpoint lists it alone, with its [adapters](#adapters) if it has some.
 
 Download a model for it to appear in the list before it is loaded.
 
@@ -1924,6 +1924,26 @@ Loading progresses through these stages in order. Some may be skipped (`download
 | `weights` | Yes (items) | Loading weight tensors into memory |
 
 The stream ends with exactly one terminal event, `ready` (success) or `error` (failure).
+
+## Adapters
+
+Use `--adapter name=path_or_repo` to load a [PEFT](../peft) adapter on the model given on the command line, and repeat it to load several. The adapters share the model's weights, so each one only adds its own to memory.
+
+```shell
+transformers serve Qwen/Qwen3-0.6B \
+  --adapter writing=./writing-adapter \
+  --adapter coding=my-org/coding-adapter
+```
+
+The `model` of a request selects the adapter. The model's own name runs it without any adapter.
+
+```shell
+curl http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "writing", "messages": [{"role": "user", "content": "Hello!"}]}'
+```
+
+Adapters work with `/v1/chat/completions`, `/v1/completions` and `/v1/responses`. Requests run one at a time, so requests for different adapters can arrive together. `--adapter` can't be combined with `--continuous-batching`.
 
 ## Timeout
 
