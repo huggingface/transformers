@@ -27,6 +27,7 @@ The `transformers serve` command spawns a local server compatible with the [Open
 - `/v1/completions` for legacy text completions from a freeform prompt
 - `/v1/responses` supports the [Responses API](https://platform.openai.com/docs/api-reference/responses)
 - `/v1/audio/transcriptions` for audio transcriptions
+- `/v1/audio/speech` for text-to-speech
 - `/v1/systemone` answers typed questions (choice, score, yes/no) with a probability for every allowed answer
 - `/v1/models` lists available models for third-party integrations
 - `/load_model` streams model loading progress via SSE
@@ -1823,6 +1824,37 @@ A custom template, here for Gemma 3, writes the whole prompt and `<|mark|>` wher
 ```
 
 Inline it as `chat_template` in the `--decision-config` file, or ship it as `decision_template.jinja` next to `decision.json` in a model repo.
+
+## v1/audio/speech
+
+The `v1/audio/speech` endpoint generates speech with text-to-speech models such as [Gradium Phonon TTS](../model_doc/gradium_phonon_tts), VibeVoice (which requires `diffusers`) and Higgs Audio V2. It follows the [Speech API](https://platform.openai.com/docs/api-reference/audio/createSpeech) format.
+
+```shell
+curl -X POST http://localhost:8000/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gradium/phonon-40m-en",
+    "input": "Hello, nice to meet you."
+  }' \
+  --output speech.wav
+```
+
+The response is a WAV file by default, and `response_format` can also be `flac`, `mp3`, `opus`, or `pcm` (raw 16-bit samples). The `X-Audio-Sample-Rate` and `X-Audio-Channels` response headers describe the audio: 24 kHz mono for these models. `voice` and `speed` are accepted but ignored. To speak in another voice, pass a recording of it as `ref_audio` (base64, a URL, or a file path), and optionally its transcript as `ref_text`, which some models use. Phonon takes its voices as latents instead: pass the path of a voice file, such as one of [gradium/phonon-voices](https://huggingface.co/gradium/phonon-voices), as `ref_audio`. Without one, it speaks with its checkpoint's default voice.
+
+### Streaming
+
+Set `stream_format` to receive the audio as it is generated, as raw bytes (`audio`) or as [Server-Sent Events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events) (`sse`). Streams are WAV, or PCM with `response_format="pcm"`. Streaming requires a model that generates audio incrementally, such as VibeVoice.
+
+```shell
+curl -sN -X POST http://localhost:8000/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "vibevoice/VibeVoice-1.5B-hf",
+    "input": "Hello, nice to meet you.",
+    "stream_format": "audio"
+  }' \
+  | ffplay -nodisp -autoexit -
+```
 
 ## v1/audio/transcriptions
 

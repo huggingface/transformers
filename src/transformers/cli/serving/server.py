@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from .chat_completion import ChatCompletionHandler
     from .completion import CompletionHandler
     from .response import ResponseHandler
+    from .speech import SpeechHandler
     from .systemone import SystemOneHandler
     from .transcription import TranscriptionHandler
 
@@ -47,6 +48,7 @@ def build_server(
     completion_handler: "CompletionHandler",
     response_handler: "ResponseHandler",
     transcription_handler: "TranscriptionHandler",
+    speech_handler: "SpeechHandler",
     systemone_handler: "SystemOneHandler",
     enable_cors: bool = False,
     api_key: str | None = None,
@@ -57,6 +59,7 @@ def build_server(
         model_manager: The models the server runs
         chat_handler: Handles `/v1/chat/completions` requests.
         response_handler: Handles `/v1/responses` requests.
+        speech_handler: Handles `/v1/audio/speech` requests.
         systemone_handler: Handles `/v1/systemone` requests.
         enable_cors: If `True`, adds permissive CORS middleware (allow all origins).
         api_key: If set, requests other than `/health` and CORS preflights must send
@@ -93,6 +96,8 @@ def build_server(
             allow_credentials=True,
             allow_methods=["*"],
             allow_headers=["*"],
+            # Lets browser clients read the format of `/v1/audio/speech` audio
+            expose_headers=["X-Audio-Sample-Rate", "X-Audio-Channels"],
         )
         logger.warning_once("CORS allow origin is set to `*`. Not recommended for production.")
 
@@ -122,6 +127,10 @@ def build_server(
     @app.post("/v1/audio/transcriptions")
     async def audio_transcriptions(request: Request):
         return await transcription_handler.handle_request(request)
+
+    @app.post("/v1/audio/speech")
+    async def audio_speech(request: Request, body: dict):
+        return await speech_handler.handle_request(body, request.state.request_id)
 
     @app.post("/load_model")
     async def load_model(body: dict):
