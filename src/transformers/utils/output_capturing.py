@@ -36,18 +36,25 @@ if TYPE_CHECKING:
     from ..modeling_utils import PreTrainedModel
 
 
+def _model_key(model) -> str:
+    """
+    str keys pass through, so the registry can be replayed/copied safely
+    """
+    return model if isinstance(model, str) else str(model.__class__)
+
+
 class _CanRecordRegistry(dict):
     """
     The `_can_record_outputs` of each model class, keyed on the model. Classes are stored by name rather than by
     reference, for executorch support.
     """
 
-    def __setitem__(self, model: PreTrainedModel, can_record_outputs: dict | None) -> None:
-        super().__setitem__(str(model.__class__), can_record_outputs)
+    def __setitem__(self, model: PreTrainedModel | str, can_record_outputs: dict | None) -> None:
+        super().__setitem__(_model_key(model), can_record_outputs)
 
-    def get(self, model: PreTrainedModel) -> dict:
+    def get(self, model: PreTrainedModel | str) -> dict:
         """The `_can_record_outputs` registered for `model`'s class, or `{}` if it has none."""
-        return super().get(str(model.__class__)) or {}
+        return super().get(_model_key(model)) or {}
 
 
 _CAN_RECORD_REGISTRY = _CanRecordRegistry()
