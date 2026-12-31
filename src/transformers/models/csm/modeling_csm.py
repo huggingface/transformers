@@ -451,7 +451,7 @@ class CsmDepthDecoderModel(CsmPreTrainedModel):
         past_seen_tokens = cache.get_seq_length() if cache is not None else 0
         inputs_seq_length = inputs_embeds.shape[1] if inputs_embeds is not None else input_ids.shape[1]
         device = inputs_embeds.device if inputs_embeds is not None else input_ids.device
-        position_ids = torch.arange(past_seen_tokens, past_seen_tokens + inputs_seq_length, device=device)
+        position_ids = torch.arange(inputs_seq_length, device=device) + past_seen_tokens
 
         if inputs_embeds is None:
             codebook_idxs = torch.clamp(position_ids - 1, min=0)

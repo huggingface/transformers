@@ -32,7 +32,7 @@ from ...modeling_outputs import (
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
-from ...utils import ModelOutput, TransformersKwargs, auto_docstring, is_peft_available
+from ...utils import ModelOutput, TransformersKwargs, auto_docstring, is_peft_available, is_torchdynamo_compiling
 from ...utils.generic import can_return_tuple, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from .configuration_wav2vec2_conformer import Wav2Vec2ConformerConfig
@@ -147,10 +147,14 @@ class Wav2Vec2ConformerRotaryEmbedding(nn.Module):
     def forward(self, hidden_states):
         sequence_length = hidden_states.shape[1]
 
-        if sequence_length == self.cached_sequence_length and self.cached_rotary_positional_embedding is not None:
+        # Skip the cache under torch.compile, CUDA graphs overwrite graph outputs on replay
+        if (
+            not is_torchdynamo_compiling()
+            and sequence_length == self.cached_sequence_length
+            and self.cached_rotary_positional_embedding is not None
+        ):
             return self.cached_rotary_positional_embedding
 
-        self.cached_sequence_length = sequence_length
         # Embeddings are computed in the dtype of the inv_freq constant
         time_stamps = torch.arange(sequence_length).type_as(self.inv_freq)
         freqs = time_stamps[:, None] * self.inv_freq
@@ -159,8 +163,11 @@ class Wav2Vec2ConformerRotaryEmbedding(nn.Module):
         cos_embeddings = embeddings.cos()[:, None, None, :]
         sin_embeddings = embeddings.sin()[:, None, None, :]
         # Computed embeddings are cast to the dtype of the hidden state inputs
-        self.cached_rotary_positional_embedding = torch.stack([cos_embeddings, sin_embeddings]).type_as(hidden_states)
-        return self.cached_rotary_positional_embedding
+        rotary_positional_embedding = torch.stack([cos_embeddings, sin_embeddings]).type_as(hidden_states)
+        if not is_torchdynamo_compiling():
+            self.cached_sequence_length = sequence_length
+            self.cached_rotary_positional_embedding = rotary_positional_embedding
+        return rotary_positional_embedding
 
 
 class Wav2Vec2ConformerRelPositionalEmbedding(nn.Module):

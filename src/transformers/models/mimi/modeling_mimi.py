@@ -29,7 +29,14 @@ from ...modeling_outputs import BaseModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
-from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple, logging
+from ...utils import (
+    ModelOutput,
+    TransformersKwargs,
+    auto_docstring,
+    can_return_tuple,
+    is_torchdynamo_compiling,
+    logging,
+)
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.output_capturing import capture_outputs
 from ..auto.modeling_auto import AutoModel
@@ -939,7 +946,11 @@ class MimiEuclideanCodebook(nn.Module):
     @property
     def embed(self) -> torch.Tensor:
         if self._embed is None:
-            self._embed = self.embed_sum / self.cluster_usage.clamp(min=self.epsilon)[:, None]
+            embed = self.embed_sum / self.cluster_usage.clamp(min=self.epsilon)[:, None]
+            # Under torch.compile the cached tensor would be a graph output, which CUDA graphs overwrite on the next replay
+            if is_torchdynamo_compiling():
+                return embed
+            self._embed = embed
         return self._embed
 
     def quantize(self, hidden_states):

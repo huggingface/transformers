@@ -30,7 +30,7 @@ from ...modeling_outputs import BaseModelOutput, CausalLMOutput
 from ...modeling_rope_utils import dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging
+from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, is_torchdynamo_compiling, logging
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
@@ -335,7 +335,11 @@ class RecurrentGemmaRglru(nn.Module):
             reset=reset,
             recurrent_states=self.recurrent_states,
         )
-        self.recurrent_states = recurrent_states
+        # Without autograd, update in place so the state keeps a fixed address under CUDA graphs
+        if self.recurrent_states is None or torch.is_grad_enabled():
+            self.recurrent_states = recurrent_states
+        else:
+            self.recurrent_states.copy_(recurrent_states)
         return hidden_states
 
     # TODO refactor
@@ -430,25 +434,28 @@ class RecurrentGemmaRecurrentBlock(nn.Module):
         x_branch = x_branch.transpose(1, 2)
 
         if use_cache:
-            # Check if cache needs initialization (None or batch size mismatch)
-            if self.conv1d_state is None or self.conv1d_state.shape[0] != batch_size:
-                self.conv1d_state = torch.zeros(
-                    (batch_size, self.hidden_size, self.conv1d_width - 1),
-                    device=input_states.device,
-                    dtype=input_states.dtype,
-                )
-                self.rg_lru.recurrent_states = torch.zeros(
-                    (batch_size, self.lru_width), device=input_states.device, dtype=torch.float32
-                )
+            # Check if cache needs initialization (None or batch size, dtype or device mismatch)
+            if (
+                self.conv1d_state is None
+                or self.conv1d_state.shape[0] != batch_size
+                or self.conv1d_state.dtype != input_states.dtype
+                or self.conv1d_state.device != input_states.device
+            ):
+                self._setup_cache(batch_size, input_states.device, input_states.dtype)
 
             if position_ids.shape[1] != 1:  # prefill
-                self.conv1d_state = nn.functional.pad(x_branch, (self.conv1d_width - x_branch.shape[-1] - 1, 0))
+                new_conv1d_state = nn.functional.pad(x_branch, (self.conv1d_width - x_branch.shape[-1] - 1, 0))
                 x_branch = self.conv_1d(x_branch)[..., :seq_len]
             else:  # decoding
                 conv_state = torch.cat((self.conv1d_state, x_branch), -1)
                 x_branch = torch.sum(conv_state * self.conv_1d.weight[:, 0, :], dim=-1) + self.conv_1d.bias
                 x_branch = x_branch.unsqueeze(-1)
-                self.conv1d_state = conv_state[:, :, 1:]
+                new_conv1d_state = conv_state[:, :, 1:]
+            # Without autograd, update in place so the state keeps a fixed address under CUDA graphs
+            if torch.is_grad_enabled():
+                self.conv1d_state = new_conv1d_state
+            else:
+                self.conv1d_state.copy_(new_conv1d_state)
         else:
             self.conv1d_state = None
             self.rg_lru.recurrent_states = None
@@ -463,7 +470,11 @@ class RecurrentGemmaRecurrentBlock(nn.Module):
     def _setup_cache(self, batch, device, dtype):
         # recurrent_states always computed in full precision
         self.rg_lru.recurrent_states = torch.zeros((batch, self.lru_width), device=device, dtype=torch.float32)
-        self.conv1d_state = torch.zeros((batch, self.hidden_size, self.conv1d_width - 1), device=device, dtype=dtype)
+        self.conv1d_state = torch.zeros((batch, self.lru_width, self.conv1d_width - 1), device=device, dtype=dtype)
+        # Static addresses let CUDA graphs update the states in place (unsupported during tracing)
+        if not is_torchdynamo_compiling():
+            torch._dynamo.mark_static_address(self.rg_lru.recurrent_states)
+            torch._dynamo.mark_static_address(self.conv1d_state)
 
 
 TEMPORAL_BLOCK_CLASSES = {

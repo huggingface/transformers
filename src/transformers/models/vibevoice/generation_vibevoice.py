@@ -238,6 +238,14 @@ class VibeVoiceGenerationMixin(GenerationMixin):
             negative_generation_config.max_length - 1,
             max_length_attr_name="_previous_max_negative_cache_length",
         )
+        # No eager prefill on the negative branch: allocate its static cache here, not inside the compiled graph
+        negative_cache = negative_model_kwargs.get("cache")
+        init_shape = self._get_static_cache_init_shape()
+        if isinstance(negative_cache, StaticCache) and init_shape is not None:
+            num_heads, head_dim = init_shape
+            negative_cache.early_initialization(
+                batch_size=batch_size, num_heads=num_heads, head_dim=head_dim, dtype=self.dtype, device=device
+            )
         return negative_input_ids, negative_model_kwargs
 
     def _prepare_cache_for_generation(
@@ -666,6 +674,8 @@ class VibeVoiceGenerationMixin(GenerationMixin):
             # and compute the embedding for the next LM step.
             diffusion_mask = unfinished_sequences.bool() & (next_tokens == self.config.audio_token_id)
             if diffusion_mask.any():
+                # Read before the negative branch, whose CUDA graph replay overwrites the positive outputs
+                positive_condition = outputs.last_hidden_state[diffusion_mask, -1, :]
                 negative_condition, negative_input_ids, negative_model_kwargs = self._step_negative_branch(
                     diffusion_mask,
                     next_tokens,
@@ -674,7 +684,6 @@ class VibeVoiceGenerationMixin(GenerationMixin):
                     negative_model_kwargs,
                     negative_forward,
                 )
-                positive_condition = outputs.last_hidden_state[diffusion_mask, -1, :]
                 audio_latent = self._sample_audio_latent(
                     positive_condition,
                     negative_condition,
