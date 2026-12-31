@@ -18,7 +18,6 @@ from collections.abc import Callable
 import torch
 from huggingface_hub.dataclasses import strict
 from torch import nn
-from torch.nn import CrossEntropyLoss
 
 from ...integrations import use_kernelized_func
 from ...masking_utils import create_bidirectional_mask
@@ -359,10 +358,7 @@ class JinaEmbeddingsV3ForMaskedLM(XLMRobertaForMaskedLM):
 
         masked_lm_loss = None
         if labels is not None:
-            # move labels to correct device
-            labels = labels.to(prediction_scores.device)
-            loss_fct = CrossEntropyLoss()
-            masked_lm_loss = loss_fct(prediction_scores.view(-1, self.config.vocab_size), labels.view(-1))
+            masked_lm_loss = self.loss_function(prediction_scores, labels, prediction_scores.size(-1), **kwargs)
 
         return MaskedLMOutput(
             loss=masked_lm_loss,

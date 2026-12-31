@@ -1485,10 +1485,7 @@ class BridgeTowerForMaskedLM(BridgeTowerPreTrainedModel):
         mlm_logits = self.mlm_score(outputs.text_features)
         masked_lm_loss = None
         if labels is not None:
-            loss_fct = CrossEntropyLoss()  # -100 index = padding token
-
-            labels = labels.to(mlm_logits.device)
-            masked_lm_loss = loss_fct(mlm_logits.view(-1, self.config.text_config.vocab_size), labels.view(-1))
+            masked_lm_loss = self.loss_function(mlm_logits, labels, mlm_logits.size(-1), **kwargs)
 
         return MaskedLMOutput(
             loss=masked_lm_loss,

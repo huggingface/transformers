@@ -22,6 +22,7 @@ from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, MSELoss
 
 from ... import initialization as init
 from ...activations import ACT2FN, gelu
+from ...loss.loss_utils import loss_share
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling
@@ -1102,27 +1103,23 @@ class LukeForMaskedLM(LukePreTrainedModel):
             return_dict=True,
         )
 
-        loss = None
-
-        mlm_loss = None
         logits = self.lm_head(outputs.last_hidden_state)
-        if labels is not None:
-            # move labels to correct device
-            labels = labels.to(logits.device)
-            mlm_loss = self.loss_fn(logits.view(-1, self.config.vocab_size), labels.view(-1))
-            if loss is None:
-                loss = mlm_loss
-
-        mep_loss = None
         entity_logits = None
         if outputs.entity_last_hidden_state is not None:
             entity_logits = self.entity_predictions(outputs.entity_last_hidden_state)
-            if entity_labels is not None:
-                mep_loss = self.loss_fn(entity_logits.view(-1, self.config.entity_vocab_size), entity_labels.view(-1))
-                if loss is None:
-                    loss = mep_loss
-                else:
-                    loss = loss + mep_loss
+
+        mlm_loss = None
+        if labels is not None:
+            mlm_loss = self.loss_function(logits, labels, logits.size(-1), **kwargs)
+
+        mep_loss = None
+        if entity_logits is not None and entity_labels is not None:
+            mep_loss = self.loss_fn(entity_logits.view(-1, entity_logits.size(-1)), entity_labels.view(-1))
+
+        loss = mlm_loss if mlm_loss is not None else mep_loss
+        if mlm_loss is not None and mep_loss is not None:
+            # The Trainer counts masked tokens, so weight the entity mean by this batch's share of them.
+            loss = mlm_loss + loss_share(mep_loss, labels, kwargs.get("num_items_in_batch"))
 
         if not return_dict:
             return tuple(

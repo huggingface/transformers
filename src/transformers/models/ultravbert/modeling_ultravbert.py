@@ -412,8 +412,7 @@ class UltraVBertForMaskedLM(UltraVBertPreTrainedModel):
 
         loss = None
         if labels is not None:
-            criterion = CrossEntropyLoss()
-            loss = criterion(logits.view(-1, self.vocab_size), labels.view(-1))
+            loss = self.loss_function(logits, labels, logits.size(-1), **kwargs)
 
         return UltraVBertMaskedLMOutput(
             loss=loss,

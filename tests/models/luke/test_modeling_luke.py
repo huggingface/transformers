@@ -252,19 +252,24 @@ class LukeModelTester(ModelTesterConfigMixin):
         model.to(torch_device)
         model.eval()
 
-        result = model(
-            input_ids,
-            attention_mask=attention_mask,
-            token_type_ids=token_type_ids,
-            entity_ids=entity_ids,
-            entity_attention_mask=entity_attention_mask,
-            entity_token_type_ids=entity_token_type_ids,
-            entity_position_ids=entity_position_ids,
-            labels=token_labels,
-            entity_labels=entity_labels,
-        )
+        inputs = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "token_type_ids": token_type_ids,
+            "entity_ids": entity_ids,
+            "entity_attention_mask": entity_attention_mask,
+            "entity_token_type_ids": entity_token_type_ids,
+            "entity_position_ids": entity_position_ids,
+            "labels": token_labels,
+            "entity_labels": entity_labels,
+        }
+        result = model(**inputs)
         self.parent.assertEqual(result.logits.shape, (self.batch_size, self.seq_length, self.vocab_size))
         if entity_ids is not None:
+            # The entity loss must scale with the token loss when both are requested.
+            count = token_labels.ne(-100).sum()
+            half_loss = model(**inputs, num_items_in_batch=2 * count).loss
+            torch.testing.assert_close(half_loss, result.loss / 2)
             self.parent.assertEqual(
                 result.entity_logits.shape, (self.batch_size, self.entity_length, self.entity_vocab_size)
             )
@@ -654,17 +659,6 @@ class LukeModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
             elif model_class == LukeForTokenClassification:
                 inputs_dict["labels"] = torch.zeros(
                     (self.model_tester.batch_size, self.model_tester.seq_length),
-                    dtype=torch.long,
-                    device=torch_device,
-                )
-            elif model_class == LukeForMaskedLM:
-                inputs_dict["labels"] = torch.zeros(
-                    (self.model_tester.batch_size, self.model_tester.seq_length),
-                    dtype=torch.long,
-                    device=torch_device,
-                )
-                inputs_dict["entity_labels"] = torch.zeros(
-                    (self.model_tester.batch_size, self.model_tester.entity_length),
                     dtype=torch.long,
                     device=torch_device,
                 )

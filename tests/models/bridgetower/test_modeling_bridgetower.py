@@ -166,6 +166,7 @@ class BridgeTowerModelTester(ModelTesterConfigMixin):
         if vision_kwargs is None:
             vision_kwargs = {}
         self.text_model_tester = BridgeTowerTextModelTester(parent, **text_kwargs)
+        self.seq_length = self.text_model_tester.seq_length
         self.vision_model_tester = BridgeTowerImageModelTester(parent, **vision_kwargs)
 
     def prepare_config_and_inputs(self):

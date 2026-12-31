@@ -1501,7 +1501,10 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
         """
 
         def prepare_inputs(model_class, is_moe, ignored_label=None):
-            _, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+            if hasattr(self.model_tester, "prepare_config_and_inputs_for_model_class"):
+                _, inputs_dict = self.model_tester.prepare_config_and_inputs_for_model_class(model_class)
+            else:
+                _, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
             inputs = self._prepare_for_class(inputs_dict, model_class, return_labels=True)
             if is_moe:
                 inputs["output_router_logits"] = True
@@ -1536,8 +1539,10 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
             )
             is_moe = bool(output_fields.intersection({"aux_loss", "encoder_aux_loss"}))
             config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-            is_lm = model_class.__name__ in get_values(MODEL_FOR_CAUSAL_LM_MAPPING_NAMES) or (
-                config.is_encoder_decoder and "decoder_input_ids" in parameters and model_class.can_generate()
+            is_lm = (
+                model_class.__name__ in get_values(MODEL_FOR_CAUSAL_LM_MAPPING_NAMES)
+                or model_class.__name__ in get_values(MODEL_FOR_MASKED_LM_MAPPING_NAMES)
+                or (config.is_encoder_decoder and "decoder_input_ids" in parameters and model_class.can_generate())
             )
             if not (is_lm or is_moe):
                 continue
