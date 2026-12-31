@@ -309,14 +309,8 @@ def _is_xpu_xe3p_or_newer() -> bool:
 
 
 def has_fp8_block_kernel() -> bool:
-    """Whether to use block-wise FP8 GEMM on Xe3P+ or CUDA SM90 (Hopper) with cuBLASLt >= 12.9."""
-    if torch.xpu.is_available():
-        return is_torch_greater_or_equal("2.15", accept_dev=True) and _is_xpu_xe3p_or_newer()
-    if not is_torch_greater_or_equal("2.10", accept_dev=True):
-        return False
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
-        return False
-    return tuple(int(v) for v in torch.version.cuda.split(".")[:2]) >= (12, 9)
+    """Whether to use block-wise FP8 GEMM on Intel Xe3P+ with torch >= 2.15."""
+    return is_torch_greater_or_equal("2.15", accept_dev=True) and _is_xpu_xe3p_or_newer()
 
 
 def quantize_fp8_per_block(x: torch.Tensor):
@@ -371,9 +365,6 @@ class CompressedTensorsFP8BlockLinear(nn.Linear):
         x_quantized, x_scale = quantize_fp8_per_block(input.reshape(-1, input.shape[-1]))
 
         weight_scale = self.weight_scale.to(torch.float32)
-        if weight_scale.device.type == "cuda":
-            # cuBLASLt reads 128x128 scales in groups of 4 along the contraction dim: zero-pad to a multiple of 4.
-            weight_scale = nn.functional.pad(weight_scale, (0, -weight_scale.shape[1] % 4))
 
         ScalingType = torch.nn.functional.ScalingType
         output = torch.nn.functional.scaled_mm(

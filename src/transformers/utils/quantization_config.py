@@ -1119,9 +1119,9 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
             compressed-tensors decompresses them on the first forward pass.
         use_optimized_inference (`bool`, *optional*, defaults to `False`): when `True`, the layers whose scheme we
             have kernels for keep their quantized weights and run through those kernels. Row-wise W8A8 FP8 is
-            available on CUDA SM89+, XPU, or MPS with torch >= 2.15. On Intel XPU, block-wise W8A8 FP8, W8A8 MXFP8,
-            and W4A4 MXFP4 / NVFP4 require Xe3P+ (GMD IP major version >= 35) and torch >= 2.15. Block-wise W8A8 FP8
-            is also available on CUDA SM90 with cuBLASLt >= 12.9 and torch >= 2.10. Inference only, and opt-in:
+            available on CUDA SM89+, XPU, or MPS with torch >= 2.15. Block-wise W8A8 FP8, W8A8 MXFP8, and W4A4
+            MXFP4 / NVFP4 require an Intel Xe3P+ XPU (GMD IP major version >= 35) and torch >= 2.15.
+            Inference only, and opt-in:
             without it the model goes through the regular compressed-tensors route. Ignored when `dequantize=True`.
     """
 

@@ -53,8 +53,8 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
     row-wise FP8 kernels (`torch.nn.functional.scaled_mm`) via `CompressedTensorsFP8Linear`, when FP8 matmul
     hardware is available (CUDA SM89+, XPU, or MPS with torch >= 2.15). This is opt-in and inference only.
     FP8 layers quantized with the block strategy (`block_structure=[128, 128]`, W8A8) run through block-wise
-    `scaled_mm` via `CompressedTensorsFP8BlockLinear` on CUDA SM90 (cuBLASLt >= 12.9, torch >= 2.10) or XPU.
-    On Intel XPU, block-wise FP8, MXFP4, NVFP4 and MXFP8 optimized inference requires Xe3P+ (GMD IP major
+    `scaled_mm` via `CompressedTensorsFP8BlockLinear`. Optimized inference for block-wise FP8, MXFP4,
+    NVFP4 and MXFP8 requires an Intel Xe3P+ XPU (GMD IP major
     version >= 35) and torch >= 2.15.
 
     Otherwise the model goes through the regular compressed-tensors route: `dequantize=True`
@@ -165,9 +165,8 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
             if unsupported:
                 logger.warning_once(
                     f"Ignoring `use_optimized_inference=True` for FP8 groups {sorted(unsupported)}: the block-wise "
-                    "kernel needs 128x128 weights, dynamic symmetric FP8 activations in groups of 128, and a CUDA GPU with compute "
-                    "capability 9.x (e.g. H100), CUDA >= 12.9 and torch >= 2.10, or an Intel XPU with GMD IP major "
-                    "version >= 35 (Xe3P+) and torch >= 2.15."
+                    "kernel needs 128x128 weight blocks, dynamic symmetric FP8 activations in groups of 128, "
+                    "an Intel XPU with GMD IP major version >= 35 (Xe3P+) and torch >= 2.15."
                 )
                 fp8_groups = {name: group for name, group in fp8_groups.items() if name not in unsupported}
             self.use_fp8_kernel = bool(fp8_groups)
