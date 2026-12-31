@@ -266,7 +266,7 @@ TOKENIZER_MAPPING_NAMES = OrderedDict[str, str | None](
         ("nllb-moe", "NllbTokenizer" if is_tokenizers_available() else None),
         ("nomic_bert", "BertTokenizer" if is_tokenizers_available() else None),
         ("nougat", "NougatTokenizer" if is_tokenizers_available() else None),
-        ("nystromformer", "TokenizersBackend" if is_tokenizers_available() else None),
+        ("nystromformer", "AlbertTokenizer" if is_tokenizers_available() else None),
         ("olmo", "GPTNeoXTokenizer" if is_tokenizers_available() else None),
         ("olmo2", "TokenizersBackend" if is_tokenizers_available() else None),
         ("olmo3", "TokenizersBackend" if is_tokenizers_available() else None),
@@ -392,6 +392,8 @@ TOKENIZER_MAPPING_NAMES = OrderedDict[str, str | None](
         ("xmod", "XLMRobertaTokenizer" if is_tokenizers_available() else None),
         ("yoso", "AlbertTokenizer" if is_tokenizers_available() else None),
         ("zaya", "GemmaTokenizer" if is_tokenizers_available() else None),
+        ("zonos3_mini", "TokenizersBackend" if is_tokenizers_available() else None),
+        ("zonos3_small", "TokenizersBackend" if is_tokenizers_available() else None),
     ]
 )
 

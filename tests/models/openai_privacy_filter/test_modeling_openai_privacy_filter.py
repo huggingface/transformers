@@ -37,6 +37,7 @@ from ...test_modeling_common import (
 )
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -152,7 +153,7 @@ class OpenAIPrivacyFilterModelTester(ModelTesterConfigMixin):
 
 @require_torch
 class OpenAIPrivacyFilterModelTest(
-    ModelTesterMixin, PipelineTesterMixin, TensorParallelTesterMixin, ExpertParallelTesterMixin, unittest.TestCase
+    ModelTesterMixin, PipelineTesterMixin, TensorParallelTesterMixin, ExpertParallelTesterMixin, UnittestCompatMixin
 ):
     model_tester_class = OpenAIPrivacyFilterModelTester
 
@@ -216,6 +217,8 @@ class OpenAIPrivacyFilterModelIntegrationTest(unittest.TestCase):
         expected_token_classes = Expectations(
             {
                 ("cuda", (8, 6)): ['O', 'O', 'O', 'B-private_person', 'E-private_person', 'O', 'O', 'O', 'O', 'B-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'E-private_email', 'O'],
+                ("xpu", 5): ['O', 'O', 'O', 'B-private_person', 'E-private_person', 'O', 'O', 'O', 'O', 'B-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'E-private_email', 'O'],
+                ("tpu", None): ['O', 'O', 'O', 'B-private_person', 'E-private_person', 'O', 'O', 'O', 'O', 'B-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'E-private_email', 'O'],
             }
         )  # fmt: skip
         EXPECTED_TOKEN_CLASSES = expected_token_classes.get_expectation()

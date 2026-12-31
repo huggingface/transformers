@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_datasets_available():
@@ -172,7 +173,7 @@ class LasrEncoderModelTester:
 
 
 @require_torch
-class LasrEncoderModelTest(ModelTesterMixin, unittest.TestCase):
+class LasrEncoderModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (LasrEncoder,) if is_torch_available() else ()
 
     test_resize_embeddings = False
@@ -247,7 +248,7 @@ class LasrForCTCModelTester:
 
 
 @require_torch
-class LasrForCTCModelTest(ModelTesterMixin, unittest.TestCase):
+class LasrForCTCModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (LasrForCTC,) if is_torch_available() else ()
     all_generative_model_classes = ()  # LasrForCTC has a custom genereate method
     pipeline_model_mapping = (

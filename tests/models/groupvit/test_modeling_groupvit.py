@@ -120,7 +120,7 @@ class GroupViTVisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class GroupViTVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class GroupViTVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as GROUPVIT does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -396,7 +396,7 @@ class GroupViTTextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class GroupViTTextModelTest(ModelTesterMixin, unittest.TestCase):
+class GroupViTTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = GroupViTTextModelTester
 
     all_model_classes = (GroupViTTextModel,) if is_torch_available() else ()

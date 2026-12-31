@@ -183,8 +183,11 @@ class Glm5NextProcessor(ProcessorMixin):
         # Then cast numpy as each input for faster indexing
         mm_token_type_ids = []
         for input in input_ids:
+            # Avoid NumPy 2's `__array__` copy-keyword warning on torch tensors
+            if not isinstance(input, list):
+                input = input.tolist()
             array_ids = np.array(input)
-            mm_token_types = np.zeros_like(input)
+            mm_token_types = np.zeros_like(array_ids)
 
             # Replace 0 -> 2 only inside video segments because Glm5Next
             # uses the same special token to denote images and video

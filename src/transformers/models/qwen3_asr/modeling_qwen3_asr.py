@@ -31,7 +31,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
-from ...modeling_layers import GenericForTokenClassification, GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer, GenericForTokenClassification
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
@@ -55,7 +55,7 @@ class Qwen3ASRPreTrainedModel(PreTrainedModel):
     config: Qwen3ASRConfig
     base_model_prefix = "model"
     input_modalities = ("audio", "text")
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_flash_attn = True
     _supports_sdpa = True
     _can_compile_fullgraph = True
@@ -205,7 +205,7 @@ class Qwen3ASRAudioAttention(nn.Module):
         return attn_output
 
 
-class Qwen3ASRAudioEncoderLayer(GradientCheckpointingLayer):
+class Qwen3ASRAudioEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Qwen3ASREncoderConfig):
         super().__init__()
         self.embed_dim = config.d_model
@@ -423,14 +423,14 @@ class Qwen3ASREncoder(Qwen3ASRPreTrainedModel):
         conv_out = self.conv_out(
             conv_out.permute(0, 3, 1, 2).contiguous().view(total_chunks, time_steps, conv_channels * freq_bins)
         )
-        conv_out += self.positional_embedding.positional_embedding[:time_steps].to(conv_out.dtype)
+        conv_out += self.positional_embedding.positional_embedding[:time_steps].to(conv_out)
 
         # Select only valid (non-padding) post-CNN positions into a flat packed sequence
         chunk_post_cnn_lens = self._post_cnn_length(
             input_features_mask.view(batch_size, num_chunks, chunk_len).sum(dim=-1).reshape(-1).to(torch.long)
         )
         valid_mask = torch.arange(time_steps, device=input_features.device) < chunk_post_cnn_lens.unsqueeze(1)
-        valid_indices = valid_mask.flatten().nonzero().squeeze(-1)
+        valid_indices = valid_mask.flatten().nonzero().squeeze(-1).to(conv_out.device)
         hidden_states = torch.index_select(conv_out.reshape(-1, conv_out.shape[-1]), 0, valid_indices)
 
         for encoder_layer in self.layers:

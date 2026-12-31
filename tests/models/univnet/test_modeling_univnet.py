@@ -32,6 +32,7 @@ from ..._helpers import floats_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -92,7 +93,7 @@ class UnivNetModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class UnivNetModelTest(ModelTesterMixin, unittest.TestCase):
+class UnivNetModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = UnivNetModelTester
 
     all_model_classes = (UnivNetModel,) if is_torch_available() else ()
@@ -102,8 +103,6 @@ class UnivNetModelTest(ModelTesterMixin, unittest.TestCase):
 
     test_resize_embeddings = False
     test_resize_position_embeddings = False
-    # UnivNetModel is not a sequence classification model.
-    test_mismatched_shapes = False
     # UnivNetModel does not have a base_model_prefix attribute.
     test_missing_keys = False
     is_encoder_decoder = False

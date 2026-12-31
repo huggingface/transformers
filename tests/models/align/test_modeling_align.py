@@ -119,7 +119,7 @@ class AlignVisionModelTester:
 
 
 @require_torch
-class AlignVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class AlignVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as ALIGN does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -326,7 +326,7 @@ class AlignTextModelTester:
 
 
 @require_torch
-class AlignTextModelTest(ModelTesterMixin, unittest.TestCase):
+class AlignTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (AlignTextModel,) if is_torch_available() else ()
 
     def setUp(self):

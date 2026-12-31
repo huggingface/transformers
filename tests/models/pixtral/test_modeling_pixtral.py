@@ -13,8 +13,6 @@
 # limitations under the License.
 """Testing suite for the PyTorch Pixtral model."""
 
-import unittest
-
 from transformers import (
     PixtralVisionConfig,
     PixtralVisionModel,
@@ -31,6 +29,7 @@ from ..._helpers import floats_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -100,7 +99,7 @@ class PixtralVisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class PixtralVisionModelModelTest(ModelTesterMixin, unittest.TestCase):
+class PixtralVisionModelModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Model tester for `PixtralVisionModel`.
     """
