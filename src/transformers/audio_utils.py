@@ -1350,9 +1350,13 @@ def spectrogram_batch(
             spectrogram = np.log10(spectrogram)
         elif log_mel == "dB":
             if power == 1.0:
-                spectrogram = amplitude_to_db_batch(spectrogram, reference, min_value, db_range)
+                spectrogram = amplitude_to_db_batch(
+                    spectrogram, reference, min_value, db_range, valid_frames=true_num_frames
+                )
             elif power == 2.0:
-                spectrogram = power_to_db_batch(spectrogram, reference, min_value, db_range)
+                spectrogram = power_to_db_batch(
+                    spectrogram, reference, min_value, db_range, valid_frames=true_num_frames
+                )
             else:
                 raise ValueError(f"Cannot use log_mel option '{log_mel}' with power {power}")
         else:
@@ -1416,11 +1420,23 @@ def power_to_db(
     return spectrogram
 
 
+def _batch_max(spectrogram: np.ndarray, valid_frames: Sequence[int] | None = None) -> np.ndarray:
+    """
+    Per-item maximum of a batch of shape `(batch_size, num_frames, ...)`, shape `(batch_size, 1, 1)`. If
+    `valid_frames` is given, only the first `valid_frames[i]` frames of item `i` are considered.
+    """
+    if valid_frames is None:
+        return spectrogram.max(axis=(1, 2), keepdims=True)
+    frame_mask = np.arange(spectrogram.shape[1])[None, :, None] < np.asarray(valid_frames)[:, None, None]
+    return np.where(frame_mask, spectrogram, -np.inf).max(axis=(1, 2), keepdims=True)
+
+
 def power_to_db_batch(
     spectrogram: np.ndarray,
     reference: float = 1.0,
     min_value: float = 1e-10,
     db_range: float | None = None,
+    valid_frames: Sequence[int] | None = None,
 ) -> np.ndarray:
     """
     Converts a batch of power spectrograms to the decibel scale. This computes `10 * log10(spectrogram / reference)`,
@@ -1441,6 +1457,10 @@ def power_to_db_batch(
         db_range (`float`, *optional*):
             Sets the maximum dynamic range in decibels. For example, if `db_range = 80`, the difference between the
             peak value and the smallest value will never be more than 80 dB. Must be greater than zero.
+        valid_frames (`Sequence[int]`, *optional*):
+            Number of valid frames (axis 1) of each batch item. If given, the peak used for `db_range` clipping is
+            computed over these frames only, so that padding frames do not affect the result. If `None`, all frames
+            are used.
 
     Returns:
         `np.ndarray`: the batch of spectrograms in decibels
@@ -1459,7 +1479,7 @@ def power_to_db_batch(
         if db_range <= 0.0:
             raise ValueError("db_range must be greater than zero")
         # Apply db_range clipping per batch item
-        max_values = spectrogram.max(axis=(1, 2), keepdims=True)
+        max_values = _batch_max(spectrogram, valid_frames)
         spectrogram = np.clip(spectrogram, a_min=max_values - db_range, a_max=None)
 
     return spectrogram
@@ -1515,7 +1535,11 @@ def amplitude_to_db(
 
 
 def amplitude_to_db_batch(
-    spectrogram: np.ndarray, reference: float = 1.0, min_value: float = 1e-5, db_range: float | None = None
+    spectrogram: np.ndarray,
+    reference: float = 1.0,
+    min_value: float = 1e-5,
+    db_range: float | None = None,
+    valid_frames: Sequence[int] | None = None,
 ) -> np.ndarray:
     """
     Converts a batch of amplitude spectrograms to the decibel scale. This computes `20 * log10(spectrogram / reference)`,
@@ -1535,6 +1559,10 @@ def amplitude_to_db_batch(
         db_range (`float`, *optional*):
             Sets the maximum dynamic range in decibels. For example, if `db_range = 80`, the difference between the
             peak value and the smallest value will never be more than 80 dB. Must be greater than zero.
+        valid_frames (`Sequence[int]`, *optional*):
+            Number of valid frames (axis 1) of each batch item. If given, the peak used for `db_range` clipping is
+            computed over these frames only, so that padding frames do not affect the result. If `None`, all frames
+            are used.
 
     Returns:
         `np.ndarray`: the batch of spectrograms in decibels
@@ -1553,7 +1581,7 @@ def amplitude_to_db_batch(
         if db_range <= 0.0:
             raise ValueError("db_range must be greater than zero")
         # Apply db_range clipping per batch item
-        max_values = spectrogram.max(axis=(1, 2), keepdims=True)
+        max_values = _batch_max(spectrogram, valid_frames)
         spectrogram = np.clip(spectrogram, a_min=max_values - db_range, a_max=None)
 
     return spectrogram
