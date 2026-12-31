@@ -1118,9 +1118,11 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
             original dtype needs. When `False`, the weights are left in their compressed form and
             compressed-tensors decompresses them on the first forward pass.
         use_optimized_inference (`bool`, *optional*, defaults to `False`): when `True`, the layers whose scheme we
-            have kernels for keep their quantized weights and run through those kernels (currently W8A8 FP8, on
-            CUDA SM89+, XPU, or MPS with torch >= 2.15). Inference only, and opt-in: without it the model goes
-            through the regular compressed-tensors route. Ignored when `dequantize=True`.
+            have kernels for keep their quantized weights and run through those kernels. Row-wise W8A8 FP8 is
+            available on CUDA SM89+, XPU, or MPS with torch >= 2.15. Block-wise W8A8 FP8, W8A8 MXFP8, and W4A4
+            MXFP4 / NVFP4 require an Intel Xe3P+ XPU (GMD IP major version >= 35) and torch >= 2.15.
+            Inference only, and opt-in:
+            without it the model goes through the regular compressed-tensors route. Ignored when `dequantize=True`.
     """
 
     def __init__(
@@ -1171,6 +1173,25 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
             )
 
         self.quant_method = QuantizationMethod.COMPRESSED_TENSORS
+
+    def post_init(self):
+        if self.use_optimized_inference:
+            # Whether the optimized path is reachable at all is decided here; whether the hardware
+            # can run its kernels is left to `HfQuantizer.validate_environment`.
+            if self.dequantize:
+                logger.warning(
+                    "`dequantize=True` dequantizes the weights at load time, which leaves nothing for the quantized "
+                    "kernels to run on. Setting `use_optimized_inference=False`."
+                )
+                self.use_optimized_inference = False
+            elif not (
+                self.has_fp8_modules or self.has_mxfp8_modules or self.has_mxfp4_modules or self.has_nvfp4_modules
+            ):
+                logger.info(
+                    "There are no kernels for this scheme. We only support fp8, mxfp8, mxfp4 and nvfp4 for now for compressed tensors. "
+                    "Setting `use_optimized_inference=False`."
+                )
+                self.use_optimized_inference = False
 
     @classmethod
     def from_dict(cls, config_dict, return_unused_kwargs=False, **kwargs):
@@ -1235,6 +1256,59 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
 
     def get_loading_attributes(self):
         return {"dequantize": self.dequantize, "use_optimized_inference": self.use_optimized_inference}
+
+    @property
+    def has_fp8_modules(self):
+        """Whether any config group uses FP8 weights with tensor/channel scales supported by the row-wise kernel,
+        or block scales supported by the block-wise kernel. The group strategy (including MXFP8, see
+        `has_mxfp8_modules`) is excluded. Quantization
+        may only cover part of the model: each group scopes its scheme with `targets`, and
+        mixed configs (e.g. Kimi: FP8 attention + INT4 experts) combine FP8 with other
+        schemes."""
+        return bool(self._get_fp8_groups(self.quantization_config))
+
+    @staticmethod
+    def _get_fp8_groups(ct_qconfig):
+        if ct_qconfig is None:
+            return {}
+        return {
+            name: group
+            for name, group in ct_qconfig.config_groups.items()
+            if group.weights is not None
+            and group.weights.type == "float"
+            and group.weights.num_bits == 8
+            and group.weights.strategy in ("channel", "tensor", "block")
+        }
+
+    @staticmethod
+    def _get_float_activation_groups(ct_qconfig, format_name: str, num_bits: int) -> list[str]:
+        """Return the names of the groups of a compressed-tensors config matching `format_name` whose input
+        activations are quantized to `num_bits` floats, excluding weight-only schemes such as MXFP4A16."""
+        if ct_qconfig is None:
+            return []
+        return [
+            name
+            for name, group in ct_qconfig.config_groups.items()
+            if (group.format or ct_qconfig.format) == format_name
+            and group.input_activations is not None
+            and group.input_activations.type == "float"
+            and group.input_activations.num_bits == num_bits
+        ]
+
+    @property
+    def has_mxfp8_modules(self):
+        """Whether any config group is W8A8 MXFP8 (`mxfp8-quantized` with quantized activations)."""
+        return bool(self._get_float_activation_groups(self.quantization_config, "mxfp8-quantized", 8))
+
+    @property
+    def has_nvfp4_modules(self):
+        """Whether any config group is W4A4 NVFP4 (`nvfp4-pack-quantized` with quantized activations)."""
+        return bool(self._get_float_activation_groups(self.quantization_config, "nvfp4-pack-quantized", 4))
+
+    @property
+    def has_mxfp4_modules(self):
+        """Whether any config group is W4A4 MXFP4 (`mxfp4-pack-quantized` with quantized activations)."""
+        return bool(self._get_float_activation_groups(self.quantization_config, "mxfp4-pack-quantized", 4))
 
     @property
     def is_quantized(self):
