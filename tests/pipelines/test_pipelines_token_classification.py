@@ -790,34 +790,33 @@ class TokenClassificationPipelineTests(unittest.TestCase):
             return_special_tokens_mask=True,
             return_offsets_mapping=True,
         )
-        offset_mapping = tokens.pop("offset_mapping").cpu().numpy()[0]
+        offset_mapping = tokens.pop("offset_mapping")[0]
         special_tokens_mask = tokens.pop("special_tokens_mask").cpu().numpy()[0]
-        input_ids = tokens["input_ids"].numpy()[0]
+        input_ids = tokens["input_ids"][0]
         # First element in [CLS]
         scores = np.array([[1, 0, 0], [0.1, 0.3, 0.6], [0.8, 0.1, 0.1]])
 
-        pre_entities = token_classifier.gather_pre_entities(
-            sentence,
-            input_ids,
-            scores,
-            offset_mapping,
-            special_tokens_mask,
-            aggregation_strategy=AggregationStrategy.NONE,
-        )
-        self.assertEqual(
-            nested_simplify(pre_entities),
-            [
-                {"word": "Hello", "scores": [0.1, 0.3, 0.6], "start": 0, "end": 5, "is_subword": False, "index": 1},
-                {
-                    "word": "there",
-                    "scores": [0.8, 0.1, 0.1],
-                    "index": 2,
-                    "start": 6,
-                    "end": 11,
-                    "is_subword": False,
-                },
-            ],
-        )
+        expected = [
+            {"word": "Hello", "scores": [0.1, 0.3, 0.6], "start": 0, "end": 5, "is_subword": False, "index": 1},
+            {
+                "word": "there",
+                "scores": [0.8, 0.1, 0.1],
+                "index": 2,
+                "start": 6,
+                "end": 11,
+                "is_subword": False,
+            },
+        ]
+        for ids, offsets in (
+            (input_ids, offset_mapping),
+            (input_ids.numpy(), offset_mapping.numpy()),
+            (input_ids, [tuple(offset) for offset in offset_mapping.tolist()]),
+        ):
+            with self.subTest(offset_type=type(offsets).__name__):
+                pre_entities = token_classifier.gather_pre_entities(
+                    sentence, ids, scores, offsets, special_tokens_mask, aggregation_strategy=AggregationStrategy.NONE
+                )
+                self.assertEqual(nested_simplify(pre_entities), expected)
 
     @require_torch
     def test_word_heuristic_leading_space(self):
