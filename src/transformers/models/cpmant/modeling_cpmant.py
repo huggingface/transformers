@@ -18,7 +18,6 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import nn
-from torch.nn import CrossEntropyLoss
 
 from ... import initialization as init
 from ...activations import ACT2FN
@@ -697,6 +696,7 @@ class CpmAntForCausalLM(CpmAntPreTrainedModel, GenerationMixin):
         self.cpmant = CpmAntModel(config)
 
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+
         self.post_init()
 
     def prepare_inputs_for_generation(self, input_ids, next_sequence_length=None, **kwargs):
@@ -761,8 +761,7 @@ class CpmAntForCausalLM(CpmAntPreTrainedModel, GenerationMixin):
 
         loss = None
         if labels is not None:
-            loss_func = CrossEntropyLoss()
-            loss = loss_func(logits.view(-1, logits.size(-1)), labels.view(-1))
+            loss = self.loss_function(logits, labels, vocab_size=logits.size(-1), **kwargs)
 
         if not return_dict:
             output = (logits,) + model_output[1:]

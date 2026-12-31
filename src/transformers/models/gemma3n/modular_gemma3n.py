@@ -2304,8 +2304,6 @@ class Gemma3nModel(PaliGemmaModel):
     """
 )
 class Gemma3nForConditionalGeneration(PaliGemmaForConditionalGeneration):
-    accepts_loss_kwargs = False
-
     _supports_flash_attn = True  # no bidirectional mask over image tokens, unlike PaliGemma
 
     def get_per_layer_input_embeddings(self):

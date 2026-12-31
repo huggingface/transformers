@@ -2588,7 +2588,6 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
     _tp_plan = {"lm_head": "colwise_gather_output"}
 
     _supports_flash_attn = True  # refused below with use_bidirectional_attention="vision" (bidirectional image mask)
-    accepts_loss_kwargs = False
     base_model_prefix = "model"
 
     def __init__(self, config: Gemma4Config):
