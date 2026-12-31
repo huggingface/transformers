@@ -1508,14 +1508,11 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                 *(getattr(t, "__dataclass_fields__", {}).keys() for t in (get_args(return_type) or (return_type,)))
             )
             # Fixed so far: MoE heads (not MoE base models, which compute no loss from `labels`), and causal LM heads
-            # of text models
             if "labels" in inspect.signature(model_class.forward).parameters and output_fields.intersection(
                 {"aux_loss", "encoder_aux_loss"}
             ):
                 moe_heads.append(model_class)
-            if model_class.input_modalities in ("text", ("text",)) and model_class.__name__ in get_values(
-                MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
-            ):
+            if model_class.__name__ in get_values(MODEL_FOR_CAUSAL_LM_MAPPING_NAMES):
                 causal_lm_heads.append(model_class)
             if model_class in moe_heads or model_class in causal_lm_heads:
                 model_classes.append(model_class)

@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import inspect
 from collections.abc import Callable
 
 import torch
@@ -181,7 +180,7 @@ def count_labels(labels: torch.Tensor, ignore_index: int = -100, **kwargs) -> to
 
 
 def count_causal_lm_labels(
-    labels: torch.Tensor, shift_labels: torch.Tensor | None = None, config=None, ignore_index: int = -100
+    labels: torch.Tensor, shift_labels: torch.Tensor | None = None, config=None, ignore_index: int = -100, **kwargs
 ) -> torch.Tensor:
     """
     Number of labels [`ForCausalLMLoss`] sums over: the `shift_labels` when the batch has them (e.g. from a padding-free
@@ -417,7 +416,10 @@ LOSS_MAPPING = {
         ],
         ForCausalLMLoss,
     ),
-    **dict.fromkeys(["CpmAntForCausalLM", "XLMWithLMHeadModel", "XLNetLMHeadModel"], ForMaskedLMLoss),
+    # Causal LM heads that do not shift the labels
+    **dict.fromkeys(
+        ["CpmAntForCausalLM", "WhisperForCausalLM", "XLMWithLMHeadModel", "XLNetLMHeadModel"], ForMaskedLMLoss
+    ),
     "ConditionalDetrForObjectDetection": DeformableDetrForObjectDetectionLoss,
     "ConditionalDetrForSegmentation": DeformableDetrForSegmentationLoss,
     "CsmForConditionalGeneration": ForCausalLMLoss,
@@ -466,22 +468,19 @@ def get_num_items_count(
 ) -> Callable | None:
     """
     Returns the function counting the labels the loss of `model` divides by (`num_items_in_batch`), or `default` when
-    its loss has none. `None` if there is no count, or if `batch` misses fields it needs.
+    its loss has none. `None` if there is no count, or if the `labels` of `batch` are not a tensor (e.g. the lists of
+    object detection).
     """
     loss_function = getattr(model, "_loss_function", None) or LOSS_MAPPING.get(getattr(model, "loss_type", None))
     count = LOSS_ITEM_COUNTS.get(loss_function, default)
     if count is None:
         return None
-    fields = inspect.signature(count).parameters
-    # The batch fields it needs: its arguments without a default
-    needed = [
-        name for name, field in fields.items() if field.default is field.empty and field.kind != field.VAR_KEYWORD
-    ]
-    if batch is not None and any(name not in batch for name in needed):
+    if batch is not None and not torch.is_tensor(batch.get("labels")):
         return None
     config = getattr(model, "config", None)
 
     def count_batch(batch: dict) -> torch.Tensor:
-        return count(**{name: batch[name] for name in fields if name in batch}, config=config)
+        # Every count takes the `labels` and the `config`, and picks the other fields of the batch it needs
+        return count(**batch, config=config)
 
     return count_batch

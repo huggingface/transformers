@@ -2422,11 +2422,7 @@ class Trainer:
                 # The model's forward can't take `num_items_in_batch`
                 count = None
             if count is not None:
-                # For now we don't support object detection
-                try:
-                    num_items_in_batch = sum(count(batch) for batch in batch_samples)
-                except (TypeError, AttributeError):
-                    pass
+                num_items_in_batch = sum(count(batch) for batch in batch_samples)
 
         if num_items_in_batch is not None:
             if self.args.average_tokens_across_devices:

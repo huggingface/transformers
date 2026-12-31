@@ -36,6 +36,8 @@ from transformers import (
     AutoTokenizer,
     BartConfig,
     BartForConditionalGeneration,
+    BertConfig,
+    BertForMaskedLM,
     BitsAndBytesConfig,
     DataCollatorForLanguageModeling,
     EarlyStoppingCallback,
@@ -47,8 +49,6 @@ from transformers import (
     Trainer,
     TrainerCallback,
     TrainingArguments,
-    XLMConfig,
-    XLMWithLMHeadModel,
     default_data_collator,
     logging,
 )
@@ -415,7 +415,11 @@ class TrainerGradientAccumulationTest(TestCasePlus, TrainerIntegrationCommon):
         """For non-causal-LM losses, `_get_num_items_in_batch` must count the full label tensor."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             # Its loss is `ForMaskedLMLoss`, which does not shift the labels
-            model = XLMWithLMHeadModel(XLMConfig(vocab_size=64, emb_dim=16, n_layers=1, n_heads=2))
+            model = BertForMaskedLM(
+                BertConfig(
+                    vocab_size=64, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2
+                )
+            )
             trainer = Trainer(
                 model=model,
                 args=TrainingArguments(output_dir=tmp_dir, per_device_train_batch_size=2),
@@ -471,7 +475,9 @@ class TrainerGradientAccumulationTest(TestCasePlus, TrainerIntegrationCommon):
 
     @require_torch_non_multi_accelerator
     def test_num_items_in_batch_keeps_fraction_under_model_parallelism(self):
-        model = XLMWithLMHeadModel(XLMConfig(vocab_size=64, emb_dim=16, n_layers=1, n_heads=2))
+        model = BertForMaskedLM(
+            BertConfig(vocab_size=64, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2)
+        )
         with tempfile.TemporaryDirectory() as tmp_dir:
             trainer = Trainer(model=model, args=TrainingArguments(output_dir=tmp_dir))
             batch_samples = [{"labels": torch.tensor([[1, 2, 3, -100]])}]
@@ -1011,8 +1017,9 @@ class TrainerStepCountingTest(TestCasePlus):
             batch_grads = [
                 torch.autograd.grad(model(**batch)[0], model.a)[0].item() for batch in trainer.get_train_dataloader()
             ]
-            # `RegressionModel` accepts loss kwargs, so the Trainer sums the losses of a window without averaging.
-            expected_grads = [sum(batch_grads[0:4]), sum(batch_grads[4:8]), sum(batch_grads[8:10])] * 2
+            # The loss of `RegressionModel` has no `num_items_in_batch` count, so the Trainer averages the losses of a
+            # window over its number of batches.
+            expected_grads = [sum(batch_grads[0:4]) / 4, sum(batch_grads[4:8]) / 4, sum(batch_grads[8:10]) / 2] * 2
 
         self.assertEqual(len(callback.grads), len(expected_grads))
         for grad, expected_grad in zip(callback.grads, expected_grads):
