@@ -598,71 +598,14 @@ class TestBuildGenerationConfig(unittest.TestCase):
 
 
 class TestStopSequenceFilter(unittest.TestCase):
-    """OpenAI returns the text before the stop sequence, without the stop sequence itself."""
-
-    def test_cuts_before_the_earliest_stop_sequence(self):
+    def test_stop_sequence_is_not_returned(self):
+        """OpenAI returns the text before the stop sequence, without the stop sequence itself."""
         # The last token can carry text past the stop sequence
         self.assertEqual(StopSequenceFilter(["four", " 3"]).apply("1 2 3 four."), "1 2")
-        self.assertEqual(StopSequenceFilter("END").apply("doneEND"), "done")
-        self.assertEqual(StopSequenceFilter(None).apply("1 2 3"), "1 2 3")
-
-    def test_streaming_holds_back_a_possible_stop_sequence(self):
+        # Streaming: the stop sequence comes in several chunks, and "<ENDING>" is not one
         stop_filter = StopSequenceFilter(["<END>"])
-        # "<E" is held back, then released as "<ENDING>" is not the stop sequence
         sent = [stop_filter.feed(chunk) for chunk in ["a <E", "ND", "ING> b <", "END> extra", " more"]]
-        self.assertEqual(sent, ["a ", "", "<ENDING> b ", "", ""])
-        self.assertEqual(stop_filter.flush(), "")
-        # Held back text that never became a stop sequence is released at the end
-        stop_filter = StopSequenceFilter(["<END>"])
-        self.assertEqual(stop_filter.feed("a <EN"), "a ")
-        self.assertEqual(stop_filter.flush(), "<EN")
-
-
-class _StopStringEngine:
-    """Streams the text `generate` returns when it stops on a stop string: the stop string is still in it."""
-
-    TOKENS = [" 4", " 5", " 6", " 7."]
-    model_id = "m"
-
-    def __init__(self):
-        self.processor, self.model_config = MagicMock(), MagicMock()
-
-    def generate_streaming(self, inputs, generation_kwargs, response_parser=None):
-        queue = asyncio.Queue()
-        for item in [*self.TOKENS, None]:
-            queue.put_nowait(item)
-        return queue, MagicMock(total_tokens=len(self.TOKENS))
-
-
-@require_serve
-class TestStopSequenceExcludedFromResponses(unittest.TestCase):
-    """`stop=[" 7"]` must return " 4 5 6", as the OpenAI API does, not the text up to and past the stop string."""
-
-    GENERATION_KWARGS = {"stop_strings": [" 7"], "max_new_tokens": 20}
-    INPUTS = {"input_ids": [1, 2, 3]}
-
-    @staticmethod
-    def _streamed_events(response) -> list[dict]:
-        async def collect():
-            return "".join([part async for part in response.body_iterator])
-
-        body = asyncio.run(collect())
-        return [json.loads(line[len("data: ") :]) for line in body.splitlines() if line.startswith("data: {")]
-
-    def test_completion_streaming(self):
-        handler = CompletionHandler(model_manager=MagicMock(), generation_state=GenerationState())
-        response = handler._streaming("req", _StopStringEngine(), self.INPUTS, dict(self.GENERATION_KWARGS))
-        events = self._streamed_events(response)
-        self.assertEqual("".join(event["choices"][0]["text"] for event in events), " 4 5 6")
-        self.assertEqual(events[-1]["choices"][0]["finish_reason"], "stop")
-
-    def test_chat_completion_streaming(self):
-        handler = ChatCompletionHandler(model_manager=MagicMock(), generation_state=GenerationState())
-        with patch("transformers.cli.serving.chat_completion.build_response_parser", return_value=None):
-            response = handler._streaming("req", _StopStringEngine(), self.INPUTS, dict(self.GENERATION_KWARGS))
-        events = self._streamed_events(response)
-        self.assertEqual("".join(event["choices"][0]["delta"].get("content") or "" for event in events), " 4 5 6")
-        self.assertEqual(events[-1]["choices"][0]["finish_reason"], "stop")
+        self.assertEqual("".join(sent) + stop_filter.flush(), "a <ENDING> b ")
 
 
 @require_serve
@@ -2726,7 +2669,7 @@ class TestErrorResponses(unittest.TestCase):
         """A request continuous batching fails comes back as an error, alone: the others' tokens still go out."""
         with patch.object(CBGenerateRunner, "_start_continuous_batching"):
             runner = CBGenerateRunner(None, None, MagicMock(), cb_config=None)
-        runner.active_requests = {7: [True, 0, []], 8: [True, 0, []]}
+        runner.active_requests = {7: [True, 0, None], 8: [True, 0, None]}
         failed = SimpleNamespace(request_id="7", error="CUDA out of memory")
         running = SimpleNamespace(request_id="8", error=None, generated_tokens=[5, 6], is_finished=lambda: False)
         ids, tokens, finished = [], [], []

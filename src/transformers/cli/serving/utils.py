@@ -563,8 +563,8 @@ class StopSequenceFilter:
     """Removes the OpenAI ``stop`` sequence from generated text.
 
     ``generate`` stops after a stop string, but the decoded text still contains it, plus anything the last token adds
-    after it. The OpenAI API returns only the text before the stop sequence. When streaming, text that could be the
-    start of a stop sequence is held back until the next chunk shows whether it is one.
+    after it. The OpenAI API returns only the text before the stop sequence. When streaming, the end of the text is
+    held back until the next chunk, as it could be the start of a stop sequence.
 
     Args:
         stop_strings (`str` or `list[str]`, *optional*): The request's stop sequences.
@@ -574,27 +574,23 @@ class StopSequenceFilter:
         stop_strings = [stop_strings] if isinstance(stop_strings, str) else stop_strings or []
         self._stop_strings = [stop for stop in stop_strings if stop]
         self._held = ""
-        self._stopped = False
+        self.stopped = False
 
     def feed(self, text: str) -> str:
         """Returns the part of ``text`` that can be sent now."""
-        if self._stopped:
+        if self.stopped:
             return ""
         if not self._stop_strings:
             return text
         self._held += text
         found = [self._held.find(stop) for stop in self._stop_strings if stop in self._held]
         if found:
-            self._stopped = True
+            self.stopped = True
             text, self._held = self._held[: min(found)], ""
             return text
-        # Hold back the longest end of the text that could be the start of a stop sequence
-        held = 0
-        for stop in self._stop_strings:
-            for size in range(1, len(stop)):
-                if self._held.endswith(stop[:size]):
-                    held = max(held, size)
-        sent = len(self._held) - held
+        # Hold back what could be the start of the longest stop sequence: all of it but its last character
+        held = max(len(stop) for stop in self._stop_strings) - 1
+        sent = max(len(self._held) - held, 0)
         text, self._held = self._held[:sent], self._held[sent:]
         return text
 
@@ -873,15 +869,21 @@ class Detokenizer:
         queue (`asyncio.Queue`): Receives the text, on the event loop.
         response_parser (`ResponseParser`, *optional*): Parses the tokens into content, reasoning and tool calls.
             Without it, the text streams as is, without special tokens.
+        stop_strings (`str` or `list[str]`, *optional*): The request's stop sequences, left out of the content.
     """
 
     def __init__(
-        self, tokenizer: "tokenizers.Tokenizer", queue: asyncio.Queue, response_parser: ResponseParser | None = None
+        self,
+        tokenizer: "tokenizers.Tokenizer",
+        queue: asyncio.Queue,
+        response_parser: ResponseParser | None = None,
+        stop_strings: str | list[str] | None = None,
     ):
         from tokenizers.decoders import DecodeStream
 
         self._tokenizer, self._queue, self._parser = tokenizer, queue, response_parser
         self._decode_stream = DecodeStream([], skip_special_tokens=True)
+        self._stop_filter = StopSequenceFilter(stop_strings)
         self.total_tokens = 0
         self.task: asyncio.Task | None = None
         if response_parser is not None:
@@ -893,9 +895,17 @@ class Detokenizer:
         self.total_tokens += 1
         if self._parser is not None:
             for item in response_events_to_chunks(self._parser.feed([token_id])):
-                self._queue.put_nowait(item)
+                self._put(item)
         elif (text := self._decode_stream.step(self._tokenizer, token_id)) is not None:
-            self._queue.put_nowait(text)
+            self._put(text)
+
+    def _put(self, item) -> None:
+        """Queues an item. Content goes through the stop sequence filter first, which can hold some of it back."""
+        if isinstance(item, str) and not isinstance(item, ReasoningText):
+            item = self._stop_filter.feed(item)
+            if not item:
+                return
+        self._queue.put_nowait(item)
 
     def end(self) -> None:
         """The request ended: flushes the parser's last events, then queues ``None``."""
@@ -907,7 +917,10 @@ class Detokenizer:
                 logger.warning(f"ResponseParser.finalize() failed; dropping final tail events: {e}")
                 final_events = []
             for item in response_events_to_chunks(final_events):
-                self._queue.put_nowait(item)
+                self._put(item)
+        held = self._stop_filter.flush()
+        if held:
+            self._queue.put_nowait(held)
         self._queue.put_nowait(None)
 
     def cancel(self) -> None:
@@ -1084,6 +1097,25 @@ class GenerateRunner:
             self.send_results([], [], [(request_id, result)])
 
 
+class _StopStringDetector:
+    """Tells when a request's text has one of its stop strings, decoding its tokens as they come."""
+
+    def __init__(self, tokenizer: "tokenizers.Tokenizer", stop_strings: str | list[str]):
+        from tokenizers.decoders import DecodeStream
+
+        self._tokenizer = tokenizer
+        self._decode_stream = DecodeStream([], skip_special_tokens=True)
+        self._stop_filter = StopSequenceFilter(stop_strings)
+
+    def put_tokens(self, tokens: list[int]) -> bool:
+        """Takes the request's new tokens. Returns whether its text has a stop string."""
+        for token in tokens:
+            text = self._decode_stream.step(self._tokenizer, token)
+            if text is not None:
+                self._stop_filter.feed(text)
+        return self._stop_filter.stopped
+
+
 class CBGenerateRunner(GenerateRunner):
     """
     A `GenerateRunner` that generates text with continuous batching: each request joins the running batch as it
@@ -1121,13 +1153,14 @@ class CBGenerateRunner(GenerateRunner):
             )
         # The batching manager takes no stop strings: the runner ends the request once its text has one (see
         # `_collect_output`), so it needs the tokens as they come
-        stop_strings = generation_kwargs.get("stop_strings") or []
-        if isinstance(stop_strings, str):
-            stop_strings = [stop_strings]
+        stop_detector = None
+        if generation_kwargs.get("stop_strings"):
+            tokenizer = getattr(self.processor, "tokenizer", self.processor)._tokenizer
+            stop_detector = _StopStringDetector(tokenizer, generation_kwargs["stop_strings"])
         with self.lock:
-            self.active_requests[request_id] = [stream, 0, stop_strings]
+            self.active_requests[request_id] = [stream, 0, stop_detector]
         self.count_tokens(prompt=num_prompt_tokens)
-        streaming = stream or len(stop_strings) > 0
+        streaming = stream or stop_detector is not None
         self.manager.add_request(
             inputs["input_ids"], request_id=str(request_id), streaming=streaming, **batching_kwargs
         )
@@ -1225,7 +1258,7 @@ class CBGenerateRunner(GenerateRunner):
             entry = self.active_requests.get(request_id)
             if entry is None:  # cancelled
                 return
-            stream, sent, stop_strings = entry
+            stream, sent, stop_detector = entry
             if output.error is not None:
                 del self.active_requests[request_id]
                 error = RuntimeError(f"Continuous batching failed for the request: {output.error}")
@@ -1238,11 +1271,9 @@ class CBGenerateRunner(GenerateRunner):
                 tokens.extend(generated[sent:])
             entry[1] = len(generated)
             ended = output.is_finished()
-            if stop_strings and not ended:
-                text = self.processor.decode(generated, skip_special_tokens=True)
-                if any(stop in text for stop in stop_strings):
-                    self.manager.cancel_request(str(request_id))
-                    ended = True
+            if stop_detector is not None and not ended and stop_detector.put_tokens(generated[sent:]):
+                self.manager.cancel_request(str(request_id))
+                ended = True
             if ended:
                 del self.active_requests[request_id]
                 finished.append((request_id, None if stream else list(generated)))

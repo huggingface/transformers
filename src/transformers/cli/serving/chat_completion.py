@@ -144,7 +144,6 @@ class ChatCompletionHandler(BaseHandler):
         queue, streamer = engine.generate_streaming(inputs, generation_kwargs, response_parser=response_parser)
         input_len = prompt_length(inputs)
         created = int(time.time())
-        stop_filter = StopSequenceFilter(generation_kwargs.get("stop_strings"))
         content_template = self.sse_template(
             self._build_chunk_sse(request_id, model=model_id, created=created, content="<text>"), content="<text>"
         )
@@ -165,10 +164,6 @@ class ChatCompletionHandler(BaseHandler):
                     sse_parts: list[str] = []
                     for item in new_outputs:
                         if item is None:
-                            held = stop_filter.flush()
-                            if held:
-                                text = json.dumps(held, ensure_ascii=False)
-                                sse_parts.append(content_template.format(content=text))
                             done = True
                             break
                         if isinstance(item, _StreamError):
@@ -197,10 +192,8 @@ class ChatCompletionHandler(BaseHandler):
                             text = json.dumps(item, ensure_ascii=False)
                             sse_parts.append(reasoning_template.format(reasoning_content=text))
                         else:
-                            content = stop_filter.feed(item)
-                            if content:
-                                text = json.dumps(content, ensure_ascii=False)
-                                sse_parts.append(content_template.format(content=text))
+                            text = json.dumps(item, ensure_ascii=False)
+                            sse_parts.append(content_template.format(content=text))
 
                     if sse_parts:
                         yield "".join(sse_parts)

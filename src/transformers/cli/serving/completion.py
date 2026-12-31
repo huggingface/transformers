@@ -119,7 +119,6 @@ class CompletionHandler(BaseHandler):
         queue, streamer = engine.generate_streaming(inputs, generation_kwargs)
         input_len = prompt_length(inputs)
         text_template = self.sse_template(self._build_chunk_sse(request_id, model_id, text="<text>"), text="<text>")
-        stop_filter = StopSequenceFilter(generation_kwargs.get("stop_strings"))
 
         async def sse_gen() -> AsyncGenerator[str, None]:
             try:
@@ -129,9 +128,6 @@ class CompletionHandler(BaseHandler):
                     sse_parts: list[str] = []
                     for text in new_outputs:
                         if text is None:
-                            held = stop_filter.flush()
-                            if held:
-                                sse_parts.append(text_template.format(text=json.dumps(held, ensure_ascii=False)))
                             done = True
                             break
                         if isinstance(text, _StreamError):
@@ -139,9 +135,7 @@ class CompletionHandler(BaseHandler):
                             yield "".join(sse_parts)
                             return
 
-                        text = stop_filter.feed(text)
-                        if text:
-                            sse_parts.append(text_template.format(text=json.dumps(text, ensure_ascii=False)))
+                        sse_parts.append(text_template.format(text=json.dumps(text, ensure_ascii=False)))
 
                     if sse_parts:
                         yield "".join(sse_parts)

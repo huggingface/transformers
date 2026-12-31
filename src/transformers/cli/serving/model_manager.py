@@ -171,7 +171,10 @@ class EngineClient:
         self, inputs: dict, generation_kwargs: dict, response_parser: "ResponseParser | None" = None
     ) -> tuple[asyncio.Queue, Detokenizer]:
         """Generates for `inputs`, streaming the answer. Returns its output queue and its streamer."""
-        return self._send_streaming_request("generate", (dict(inputs), generation_kwargs), response_parser)
+        stop_strings = generation_kwargs.get("stop_strings")
+        return self._send_streaming_request(
+            "generate", (dict(inputs), generation_kwargs), response_parser, stop_strings
+        )
 
     async def submit(self, function: Callable, *args) -> Any:
         """Runs `function(model, processor, *args)` in the model's process, and returns its result."""
@@ -239,13 +242,17 @@ class EngineClient:
         return result
 
     def _send_streaming_request(
-        self, method: str, args: tuple, response_parser: "ResponseParser | None" = None
+        self,
+        method: str,
+        args: tuple,
+        response_parser: "ResponseParser | None" = None,
+        stop_strings: str | list[str] | None = None,
     ) -> tuple[asyncio.Queue, Detokenizer]:
         """Sends a request that streams: creates its streamer, which receives its tokens (see `_start_reading_results`),
         and the task that waits for its end. Returns the streamer's output queue and the streamer."""
         output_queue = asyncio.Queue()
         tokenizer = getattr(self.processor, "tokenizer", self.processor)._tokenizer  # type: ignore[union-attr]
-        streamer = Detokenizer(tokenizer, output_queue, response_parser=response_parser)
+        streamer = Detokenizer(tokenizer, output_queue, response_parser=response_parser, stop_strings=stop_strings)
 
         async def wait_for_the_end() -> None:
             try:
