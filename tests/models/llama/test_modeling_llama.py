@@ -135,12 +135,11 @@ class LlamaModelTest(CausalLMModelTest, UnittestCompatMixin):
 
     def test_flash_attention_host_reads_do_not_grow_with_the_number_of_layers(self):
         """
-        Packed (batch 1 with `position_ids`) and plain batch-1 inputs: the data flash attention needs for them
-        (cumulative lengths, max length, whether the row is packed) is read from the device once per forward, not once
-        per layer. Padded inputs only check the values for now. All three must give the same logits as the sequences
-        run alone. A batch of 2 with `position_ids` of shape `(1, seq_len)` is not a packed row: it must give the same
-        logits as the same `position_ids` expanded to the batch. The kernels are replaced by reference implementations,
-        so this runs on CPU.
+        Padded, packed (batch 1 with `position_ids`) and plain batch-1 inputs: the data flash attention needs for them
+        (unpadding indices, cumulative lengths, max length, whether the row is packed) is read from the device once per
+        forward, not once per layer. They must give the same logits as the sequences run alone. A batch of 2 with
+        `position_ids` of shape `(1, seq_len)` is not a packed row: it must give the same logits as the same
+        `position_ids` expanded to the batch. The kernels are replaced by reference implementations, so this runs on CPU.
         """
 
         def padded_inputs(config):
@@ -187,12 +186,11 @@ class LlamaModelTest(CausalLMModelTest, UnittestCompatMixin):
                 with self.subTest(name):
                     _, _, _, reads_one_layer = run(1, make_inputs)
                     model, inputs, logits, reads_four_layers = run(4, make_inputs)
-                    if name != "padded":  # a padded batch is still unpadded in each layer
-                        self.assertLessEqual(
-                            reads_four_layers,
-                            reads_one_layer,
-                            f"host reads: {reads_one_layer} with 1 layer, {reads_four_layers} with 4",
-                        )
+                    self.assertLessEqual(
+                        reads_four_layers,
+                        reads_one_layer,
+                        f"host reads: {reads_one_layer} with 1 layer, {reads_four_layers} with 4",
+                    )
 
                     # Same values as the path that never reads the device: sequences run one by one (no padding, no packing)
                     with torch.no_grad():
