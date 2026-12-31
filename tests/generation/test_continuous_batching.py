@@ -308,6 +308,38 @@ def _make_allocator(
 
 # Class for all continuous batching tests that do not require any accelerator. Usually those tests are faster to run.
 class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
+    @parameterized.expand(["fifo", "prefill_first"])
+    def test_cancel_last_active_request_after_offload(self, scheduler_type):
+        config = AutoConfig.for_model(
+            "llama", vocab_size=64, hidden_size=32, intermediate_size=64, num_attention_heads=2, num_hidden_layers=1
+        )
+        model = AutoModelForCausalLM.from_config(config, attn_implementation="sdpa").eval()
+        cb_config = ContinuousBatchingConfig(
+            scheduler_type=scheduler_type,
+            use_cuda_graph=False,
+            use_async_batching=False,
+            auto_switch_to_flash=False,
+            allow_block_sharing=False,
+            num_blocks=2,
+            page_size=16,
+            max_batch_tokens=32,
+        )
+        manager = model.init_continuous_batching(continuous_batching_config=cb_config)
+        self.addCleanup(manager.destroy)
+        processor = manager._get_batch_processor()
+        manager.batch_processor = processor
+        manager.current_batch = 0
+        manager.add_request([4] * 16, request_id="first", max_new_tokens=6, eos_token_id=-1)
+        manager.add_request([5] * 16, request_id="second", max_new_tokens=6, eos_token_id=-1)
+
+        # Prefill fills both pages. Decoding needs a third, so the second request is requeued.
+        manager._generation_loop_body(processor, bootstrapping=False)
+        manager._generation_loop_body(processor, bootstrapping=False)
+        self.assertIn("second", processor.scheduler.waiting_requests)
+        manager.cancel_request("first")
+        self.assertTrue(processor.prepare_next_batch())
+        self.assertIn("second", processor.scheduler.active_requests)
+
     def test_generation_outputs_are_snapshots(self):
         state = RequestState(
             request_id="r", initial_tokens=[10, 11], max_new_tokens=3, streaming=True, record_timestamps=True
