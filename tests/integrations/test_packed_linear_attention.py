@@ -1,0 +1,89 @@
+# Copyright 2026 The HuggingFace Team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Tests for `integrations/packed_linear_attention`, which runs linear attention ops on packed sequences."""
+
+import itertools
+import unittest
+from unittest.mock import patch
+
+import torch
+from parameterized import parameterized
+
+from transformers.integrations.packed_linear_attention.conv1d import (
+    conv1d_and_update_decode,
+    packed_causal_conv1d_forward,
+)
+from transformers.testing_utils import require_torch
+
+
+# Most models use a kernel of 4, LFM2 uses 3 and LFM3 uses 7
+CONV_KERNEL_SIZES = [2, 3, 4, 7]
+
+
+@require_torch
+class PackedCausalConv1dTest(unittest.TestCase):
+    @parameterized.expand([(conv_kernel_size,) for conv_kernel_size in CONV_KERNEL_SIZES])
+    def test_conv1d_and_update_decode(self, conv_kernel_size: int) -> None:
+        """Checks that decoding one token per sequence gives the same output as a regular conv1d. Each sequence reads
+        its state from the cache at its read index, and writes its updated state at its write index. The other slots of
+        the cache should not change. The second sequence has no past, so it reads slot 0, which is all zeros."""
+        torch.manual_seed(0)
+        conv_dim, cache_size = 5, 6
+        weight, bias = torch.randn(conv_dim, conv_kernel_size), torch.randn(conv_dim)
+        # The cache is channels-last, and handed out as [cache_size, conv_dim, state_len] like the paged cache does
+        state_len = conv_kernel_size - 1
+        conv_state = torch.randn(cache_size, state_len, conv_dim).transpose(1, 2)
+        conv_state[0] = 0  # the read trash
+        old_conv_state = conv_state.clone()
+        write_index = torch.tensor([4, 1, 3])
+        read_index = torch.tensor([4, 0, 3])  # the second sequence has no past
+        hidden_states = torch.randn(conv_dim, 3)
+
+        out = conv1d_and_update_decode(hidden_states, weight, bias, conv_state, read_index, write_index, "silu")
+
+        for i in range(3):
+            window = torch.cat([old_conv_state[read_index[i]], hidden_states[:, i : i + 1]], dim=-1)
+            expected = torch.nn.functional.conv1d(window[None], weight[:, None], bias, groups=conv_dim)[0, :, -1]
+            torch.testing.assert_close(out[:, i], torch.nn.functional.silu(expected))
+            torch.testing.assert_close(conv_state[write_index[i]], window[:, 1:])
+        untouched = [j for j in range(cache_size) if j not in write_index.tolist()]
+        torch.testing.assert_close(conv_state[untouched], old_conv_state[untouched])
+
+    @parameterized.expand(
+        [
+            (batch_kind, lengths, conv_kernel_size)
+            for batch_kind, lengths in [("decode", [1, 1, 1]), ("varlen", [3, 1, 5])]
+            for conv_kernel_size in CONV_KERNEL_SIZES
+        ]
+    )
+    def test_packed_causal_conv1d_forward(self, batch_kind: str, lengths: list[int], conv_kernel_size: int) -> None:
+        """Checks that packed sequences without a cache give the same output as convolving each sequence on its own.
+        Batches with one token per sequence should take the decode path, and the other batches the varlen path."""
+        torch.manual_seed(0)
+        conv_dim = 5
+        conv1d = torch.nn.Conv1d(conv_dim, conv_dim, conv_kernel_size, groups=conv_dim, padding=conv_kernel_size - 1)
+        hidden_states = torch.randn(1, conv_dim, sum(lengths))
+        cu_seq_lens_q = torch.tensor([0, *itertools.accumulate(lengths)], dtype=torch.int32)
+
+        decode_path = "transformers.integrations.packed_linear_attention.conv1d.conv1d_and_update_decode"
+        with torch.no_grad(), patch(decode_path, wraps=conv1d_and_update_decode) as decode:
+            out = packed_causal_conv1d_forward(
+                conv1d, hidden_states, None, 0, "silu", cu_seq_lens_q=cu_seq_lens_q, max_length_q=max(lengths)
+            )
+            self.assertEqual(decode.called, batch_kind == "decode")
+
+            bounds = cu_seq_lens_q.tolist()
+            for start, end in zip(bounds[:-1], bounds[1:]):
+                expected = conv1d(hidden_states[..., start:end])[..., : end - start]
+                torch.testing.assert_close(out[..., start:end], torch.nn.functional.silu(expected))
