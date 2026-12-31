@@ -180,16 +180,19 @@ def count_labels(labels: torch.Tensor, ignore_index: int = -100, **kwargs) -> to
 
 
 def count_causal_lm_labels(
-    labels: torch.Tensor, shift_labels: torch.Tensor | None = None, config=None, ignore_index: int = -100, **kwargs
+    labels: torch.Tensor, shift_labels: torch.Tensor | None = None, ignore_index: int = -100, **kwargs
 ) -> torch.Tensor:
-    """
-    Number of labels [`ForCausalLMLoss`] sums over: the `shift_labels` when the batch has them (e.g. from a padding-free
-    collator), else the `labels` without the first of each row, which is never predicted. The decoder of an
-    encoder-decoder model gets the labels shifted right as inputs, so it predicts all of them.
-    """
+    """The first token of each row is never predicted unless the collator provides its own targets."""
     if shift_labels is None:
-        shift_labels = labels if getattr(config, "is_encoder_decoder", False) else labels[..., 1:]
+        shift_labels = labels[..., 1:]
     return count_labels(shift_labels, ignore_index=ignore_index)
+
+
+def count_seq2seq_lm_labels(
+    labels: torch.Tensor, shift_labels: torch.Tensor | None = None, ignore_index: int = -100, **kwargs
+) -> torch.Tensor:
+    """Decoder inputs are shifted right, so every label is a prediction target."""
+    return count_labels(shift_labels if shift_labels is not None else labels, ignore_index=ignore_index)
 
 
 def ForMaskedLMLoss(
@@ -198,19 +201,36 @@ def ForMaskedLMLoss(
     vocab_size: int,
     num_items_in_batch: torch.Tensor | None = None,
     ignore_index: int = -100,
+    upcast_mean: bool = True,
     **kwargs,
 ):
-    # Upcast to float if we need to compute the loss to avoid potential precision issues
-    logits = logits.float()
+    # Always upcast the sum, which can overflow in half precision before division by the item count.
+    if upcast_mean or num_items_in_batch is not None:
+        logits = logits.float()
 
     # Flatten the tokens
     logits = logits.view(-1, vocab_size)
-    labels = labels.view(-1)
+    labels = labels.reshape(-1)
 
     labels = labels.to(logits.device)
     loss = fixed_cross_entropy(logits, labels, num_items_in_batch, ignore_index, **kwargs)
 
     return loss
+
+
+def ForSeq2SeqLMLoss(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    vocab_size: int,
+    num_items_in_batch: torch.Tensor | None = None,
+    ignore_index: int = -100,
+    shift_labels: torch.Tensor | None = None,
+    **kwargs,
+) -> torch.Tensor:
+    # Preserve the mean in the logits' dtype for heads that previously used CrossEntropyLoss directly.
+    if shift_labels is not None:
+        labels = shift_labels
+    return ForMaskedLMLoss(logits, labels, vocab_size, num_items_in_batch, ignore_index, upcast_mean=False, **kwargs)
 
 
 def _moe_causal_lm_loss(
@@ -442,6 +462,40 @@ LOSS_MAPPING = {
     **dict.fromkeys(
         ["CpmAntForCausalLM", "WhisperForCausalLM", "XLMWithLMHeadModel", "XLNetLMHeadModel"], ForMaskedLMLoss
     ),
+    # Encoder-decoder heads shift the decoder inputs right and predict every label
+    **dict.fromkeys(
+        [
+            "BartForConditionalGeneration",
+            "BigBirdPegasusForConditionalGeneration",
+            "BlenderbotForConditionalGeneration",
+            "BlenderbotSmallForConditionalGeneration",
+            "CanaryForConditionalGeneration",
+            "CohereAsrForConditionalGeneration",
+            "CohereAsrV2ForConditionalGeneration",
+            "FSMTForConditionalGeneration",
+            "Florence2ForConditionalGeneration",
+            "LEDForConditionalGeneration",
+            "LongT5ForConditionalGeneration",
+            "M2M100ForConditionalGeneration",
+            "MBartForConditionalGeneration",
+            "MT5ForConditionalGeneration",
+            "MoonshineForConditionalGeneration",
+            "MoonshineStreamingForConditionalGeneration",
+            "MvpForConditionalGeneration",
+            "NemotronParseForConditionalGeneration",
+            "PLBartForConditionalGeneration",
+            "PPFormulaNetForConditionalGeneration",
+            "PegasusForConditionalGeneration",
+            "PegasusXForConditionalGeneration",
+            "Pop2PianoForConditionalGeneration",
+            "Speech2TextForConditionalGeneration",
+            "T5ForConditionalGeneration",
+            "UMT5ForConditionalGeneration",
+            "UdopForConditionalGeneration",
+            "WhisperForConditionalGeneration",
+        ],
+        ForSeq2SeqLMLoss,
+    ),
     # Models that use the loss of another model
     "ConditionalDetrForObjectDetection": DeformableDetrForObjectDetectionLoss,
     "ConditionalDetrForSegmentation": DeformableDetrForSegmentationLoss,
@@ -449,7 +503,9 @@ LOSS_MAPPING = {
     "DabDetrForObjectDetection": DeformableDetrForObjectDetectionLoss,
     "GradiumPhononTTSForConditionalGeneration": PocketTTSForConditionalGenerationLoss,
     "MMGroundingDinoForObjectDetection": GroundingDinoForObjectDetectionLoss,
+    "MusicgenForConditionalGeneration": MusicgenForCausalLMLoss,
     "MusicgenMelodyForCausalLM": MusicgenForCausalLMLoss,
+    "ProphetNetForConditionalGeneration": ProphetNetForCausalLMLoss,
     "RfDetrForInstanceSegmentation": RfDetrForSegmentationLoss,
     "RfDetrForObjectDetection": LwDetrForObjectDetectionLoss,
     "RTDetrV2ForObjectDetection": RTDetrForObjectDetectionLoss,
@@ -462,6 +518,7 @@ LOSS_ITEM_COUNTS = {
     ForMoeCausalLMLoss: count_causal_lm_labels,
     DogeForCausalLMLoss: count_causal_lm_labels,
     ForMaskedLMLoss: count_labels,
+    ForSeq2SeqLMLoss: count_seq2seq_lm_labels,
     NllbMoeForConditionalGenerationLoss: count_labels,
     SwitchTransformersForConditionalGenerationLoss: count_labels,
     ProphetNetForCausalLMLoss: count_labels,

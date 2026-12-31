@@ -1051,10 +1051,7 @@ class T5ForConditionalGeneration(T5PreTrainedModel, GenerationMixin):
 
         loss = None
         if labels is not None:
-            loss_fct = CrossEntropyLoss(ignore_index=-100)
-            # move labels to correct device to enable PP
-            labels = labels.to(lm_logits.device)
-            loss = loss_fct(lm_logits.view(-1, lm_logits.size(-1)), labels.view(-1))
+            loss = self.loss_function(lm_logits, labels, lm_logits.size(-1), **kwargs)
 
         return Seq2SeqLMOutput(
             loss=loss,

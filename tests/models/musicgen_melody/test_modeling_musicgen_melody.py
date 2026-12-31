@@ -624,6 +624,8 @@ class MusicgenMelodyTest(ModelTesterMixin, GenerationTesterMixin, PipelineTester
                 dtype=torch.long,
                 device=torch_device,
             )
+            # The decoder skips padding independently in each codebook.
+            inputs_dict["labels"][:, -2:, 0] = self.model_tester.pad_token_id
         return inputs_dict
 
     def check_training_gradient_checkpointing(self, gradient_checkpointing_kwargs=None):
