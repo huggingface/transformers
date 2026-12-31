@@ -3660,6 +3660,10 @@ class PreTrainedModel(
 
             if index is None:
                 path_to_weights = os.path.join(save_directory, weights_name)
+                if not _hf_peft_config_loaded:
+                    stale_index_file = os.path.join(save_directory, _add_variant(SAFE_WEIGHTS_INDEX_NAME, variant))
+                    if os.path.isfile(stale_index_file):
+                        os.remove(stale_index_file)
                 logger.info(f"Model weights saved in {path_to_weights}")
             else:
                 save_index_file = SAFE_WEIGHTS_INDEX_NAME
@@ -3667,6 +3671,9 @@ class PreTrainedModel(
                 with open(save_index_file, "w", encoding="utf-8") as f:
                     content = json.dumps(index, indent=2, sort_keys=True) + "\n"
                     f.write(content)
+                stale_weights_file = os.path.join(save_directory, weights_name)
+                if os.path.isfile(stale_weights_file):
+                    os.remove(stale_weights_file)
                 logger.info(
                     f"The model is bigger than the maximum size per checkpoint ({max_shard_size}) and is going to be "
                     f"split in {len(state_dict_split.filename_to_tensors)} checkpoint shards. You can find where each parameters has been saved in the "
