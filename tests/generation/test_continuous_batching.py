@@ -2017,6 +2017,99 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
 
         self.assertNotIn(request_id, batch_processor.scheduler.active_requests)
 
+    def test_cancel_pending_fork_request_in_running_batch(self) -> None:
+        """Test that cancelling a request with `num_return_sequences > 1` while it is waiting to fork in the running
+        async batch does not crash the batch update or spawn orphaned children."""
+        tokenizer, model = get_tokenizer_and_model("Qwen/Qwen2.5-0.5B-Instruct", "sdpa", torch_device)
+        cb_config = ContinuousBatchingConfig(
+            use_async_batching=True, num_blocks=_TEST_NUM_BLOCKS, max_batch_tokens=256
+        )
+        manager = model.init_continuous_batching(
+            generation_config=GenerationConfig(do_sample=False, max_new_tokens=4),
+            continuous_batching_config=cb_config,
+        )
+        manager.num_return_sequences = 2
+        batch_processor = manager._get_batch_processor()
+        manager.batch_processor = batch_processor
+        manager.current_batch = 0
+
+        input_ids = tokenizer("The sailor walked along the harbour and counted the boats. " * 4)["input_ids"]
+        request_id = manager.add_request(input_ids, max_new_tokens=4)
+        manager._generation_loop_body(batch_processor, bootstrapping=True)  # request is in flight and queued to fork
+        self.assertEqual([s.request_id for s in batch_processor.scheduler._requests_to_fork], [request_id])
+
+        manager.cancel_request(request_id)
+        manager.add_request(input_ids[8:], max_new_tokens=4)
+        manager._generation_loop_body(batch_processor, bootstrapping=False)  # cancels request, then updates batch 0
+
+        self.assertNotIn(request_id, batch_processor.scheduler.active_requests)
+        self.assertNotIn(f"{request_id}__child#0", batch_processor.scheduler.active_requests)
+        self.assertNotIn(f"{request_id}__child#0", batch_processor.scheduler.waiting_requests)
+        self.assertEqual(batch_processor.scheduler._requests_to_fork, [])
+
+    @parameterized.expand([0.0, 0.1])
+    def test_offload_pending_fork_request_in_running_batch(self, cpu_offload_space: float) -> None:
+        """Test that offloading (via soft reset or CPU swap) a pending-fork request in the running async batch does
+        not crash the batch update, and that the request still forks its children once re-scheduled."""
+        tokenizer, model = get_tokenizer_and_model("Qwen/Qwen2.5-0.5B-Instruct", "sdpa", torch_device)
+        cb_config = ContinuousBatchingConfig(
+            use_async_batching=True,
+            num_blocks=3,
+            page_size=16,
+            max_batch_tokens=48,
+            safety_margin=0.0,
+            auto_switch_to_flash=False,
+            cpu_offload_space=cpu_offload_space,
+        )
+        manager = model.init_continuous_batching(
+            generation_config=GenerationConfig(do_sample=False, max_new_tokens=4),
+            continuous_batching_config=cb_config,
+        )
+        batch_processor = manager._get_batch_processor()
+        manager.batch_processor = batch_processor
+        manager.current_batch = 0
+
+        prompt_a = tokenizer("The sailor walked along the harbour and counted the boats. " * 2)["input_ids"][:16]
+        prompt_b = tokenizer("A bright star shone over the quiet valley in the cold winter night. " * 4)["input_ids"][
+            :33
+        ]
+
+        # Batch 0 fills all 3 blocks: req_a takes 1 block (16 tokens), req_b takes 2 blocks (32 of 33 tokens) and is
+        # queued to fork. Preparing batch 1 starves both requests and offloads req_b before batch 0's update runs.
+        manager.num_return_sequences = 1
+        req_a = manager.add_request(prompt_a, max_new_tokens=4)
+        manager.num_return_sequences = 2
+        req_b = manager.add_request(prompt_b, max_new_tokens=4)
+        manager._generation_loop_body(batch_processor, bootstrapping=True)
+        self.assertEqual([s.request_id for s in batch_processor.scheduler._requests_to_fork], [req_b])
+
+        original_offload = OffloadingManager._offload_to_cpu
+        with patch.object(
+            OffloadingManager, "_offload_to_cpu", autospec=True, side_effect=original_offload
+        ) as mock_offload:
+            for _ in range(40):
+                if not batch_processor.has_pending_requests():
+                    break
+                manager._generation_loop_body(batch_processor, bootstrapping=False)
+            async_ios = batch_processor.inputs_and_outputs
+            async_ios.current_pair = 1 - async_ios.current_pair
+            batch_processor.update_batch()
+
+            if cpu_offload_space > 0:
+                self.assertTrue(mock_offload.called)
+
+        outputs = {}
+        while not manager.output_router.output_queue.empty():
+            output = manager.output_router.output_queue.get_nowait()
+            outputs[output.request_id] = output
+
+        expected_ids = {req_a, req_b, f"{req_b}__child#0"}
+        self.assertEqual(set(outputs.keys()), expected_ids)
+        for output in outputs.values():
+            self.assertEqual(output.status, RequestStatus.FINISHED)
+            self.assertGreater(len(output.generated_tokens), 0)
+        self.assertEqual(outputs[req_b].generated_tokens, outputs[f"{req_b}__child#0"].generated_tokens)
+
     @parameterized.expand([1, 2])
     def test_split_prefill_registers_all_blocks_with_async_batching(self, max_new_tokens: int) -> None:
         """Test that all the blocks of a prompt prefilled over several batches are registered for prefix sharing. With
