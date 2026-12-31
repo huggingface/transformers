@@ -17,6 +17,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
+
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig
@@ -36,6 +38,13 @@ class MuseGlimmerVisionConfig(PreTrainedConfig):
         The temporal patch size used to embed inputs.
     merge_size (`tuple[int] | list[int]`, *optional*):
         Kernel size for patch merging.
+    use_ij_pos_encoding (`bool`, *optional*, defaults to `False`):
+        Whether to resample the learned 2D position-embedding grid using row-major `ij` `(height, width)` order
+        (Muse Glimmer 1.5+) instead of the legacy transposed `xy` `(width, height)` order (Muse Glimmer 1.0).
+    video_compression_ratio (`int`, *optional*, defaults to `1`):
+        Spatial compression ratio applied to video patch grids inside the vision encoder (after `ln_post` and
+        before pixel shuffle) as a contiguous `sqrt(ratio) x sqrt(ratio)` average pool. Must be a perfect square
+        >= 1 (`1` for Muse Glimmer 1.0, `4` or `16` for Muse Glimmer 1.5+).
     """
 
     model_type = "muse_glimmer_vision"
@@ -65,8 +74,16 @@ class MuseGlimmerVisionConfig(PreTrainedConfig):
     max_position_embeddings: int = 32 * 32  # == `pos_h * pos_w`
     layer_norm_eps: float = 1e-05
     layer_types: list[str] | None = None
+    use_ij_pos_encoding: bool = False
+    video_compression_ratio: int = 1
 
     def __post_init__(self, **kwargs):
+        pool_factor = math.isqrt(self.video_compression_ratio) if self.video_compression_ratio >= 1 else 0
+        if self.video_compression_ratio < 1 or pool_factor * pool_factor != self.video_compression_ratio:
+            raise ValueError(
+                f"`video_compression_ratio` must be a positive perfect square (e.g. 1, 4, 16), "
+                f"got {self.video_compression_ratio}."
+            )
         if self.layer_types is None:
             self.layer_types = [
                 "full_attention" if (i + 1) % 4 == 0 or i == self.num_hidden_layers - 1 else "window_attention"
