@@ -2429,7 +2429,7 @@ class Gemma3nForConditionalGeneration(PaliGemmaForConditionalGeneration):
             audio_outputs=outputs.audio_outputs,
         )
 
-    def _update_model_kwargs_for_generation(self, **super_kwargs):
+    def _extend_token_type_ids(self, **super_kwargs):
         raise AttributeError("PaliGemma's token_type_ids mark its prefix, Gemma3n's mark image spans!")
 
     def prepare_inputs_for_generation(self, **super_kwargs):

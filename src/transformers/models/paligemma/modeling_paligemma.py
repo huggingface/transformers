@@ -14,7 +14,6 @@
 """PyTorch PaliGemmamodel."""
 
 from dataclasses import dataclass
-from typing import Any
 
 import torch
 from torch import nn
@@ -32,7 +31,6 @@ from ...modeling_outputs import (
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import (
-    ModelOutput,
     TransformersKwargs,
     auto_docstring,
     can_return_tuple,
@@ -368,24 +366,10 @@ class PaliGemmaForConditionalGeneration(PaliGemmaPreTrainedModel, GenerationMixi
             image_outputs=outputs.image_outputs,
         )
 
-    def _update_model_kwargs_for_generation(
-        self,
-        outputs: ModelOutput,
-        model_kwargs: dict[str, Any],
-        is_encoder_decoder: bool = False,
-        num_new_tokens: int = 1,
-    ) -> dict[str, Any]:
-        token_type_ids = model_kwargs.get("token_type_ids")
-        model_kwargs = super()._update_model_kwargs_for_generation(
-            outputs, model_kwargs, is_encoder_decoder, num_new_tokens
-        )
-        if token_type_ids is not None:
-            # A generated token belongs to the causal suffix, so it is 1. The generic update repeats the
-            # last prompt value (0 before any suffix), which would put it in the bidirectional prefix.
-            model_kwargs["token_type_ids"] = torch.cat(
-                [token_type_ids, token_type_ids.new_ones((token_type_ids.shape[0], num_new_tokens))], dim=-1
-            )
-        return model_kwargs
+    def _extend_token_type_ids(self, token_type_ids: torch.Tensor, num_new_tokens: int) -> torch.Tensor:
+        # A generated token belongs to the causal suffix, so it is 1. Repeating the last prompt value (0 before any
+        # suffix) would put it in the bidirectional prefix.
+        return torch.cat([token_type_ids, token_type_ids.new_ones((token_type_ids.shape[0], num_new_tokens))], dim=-1)
 
     def prepare_inputs_for_generation(self, input_ids, **kwargs):
         model_inputs = super().prepare_inputs_for_generation(input_ids, **kwargs)
