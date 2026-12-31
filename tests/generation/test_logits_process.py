@@ -35,6 +35,7 @@ if is_torch_available():
         ExponentialDecayLengthPenalty,
         ForcedBOSTokenLogitsProcessor,
         ForcedEOSTokenLogitsProcessor,
+        FrequencyPenaltyLogitsProcessor,
         InfNanRemoveLogitsProcessor,
         LogitNormalization,
         LogitsProcessorList,
@@ -209,6 +210,25 @@ class LogitsProcessorTest(unittest.TestCase):
 
         # processor should not change logits in-place
         self.assertFalse(torch.all(scores == processed_scores))
+
+    def test_frequency_penalty_dist_process(self):
+        """A token's score is lowered by the penalty each time the token was generated: the prompt doesn't count."""
+        # a prompt of two tokens, then token 5 twice and token 7 once
+        input_ids = torch.tensor([[5, 1, 5, 5, 7], [5, 1, 5, 5, 7]], device=torch_device, dtype=torch.long)
+        scores = self._get_uniform_logits(batch_size=2, length=10)
+
+        processed_scores = FrequencyPenaltyLogitsProcessor(penalty=0.5, prompt_ignore_length=2)(input_ids, scores)
+        expected_difference = torch.zeros(2, 10, device=torch_device)
+        expected_difference[:, 5] = -1.0
+        expected_difference[:, 7] = -0.5
+        torch.testing.assert_close(processed_scores - scores, expected_difference)
+
+        # one penalty per sequence, and a negative one raises the scores
+        penalty = torch.tensor([0.5, -2.0])
+        processed_scores = FrequencyPenaltyLogitsProcessor(penalty=penalty, prompt_ignore_length=2)(input_ids, scores)
+        expected_difference[1, 5] = 4.0
+        expected_difference[1, 7] = 2.0
+        torch.testing.assert_close(processed_scores - scores, expected_difference)
 
     def test_repetition_penalty_with_batched_padding(self):
         vocab_size = 100

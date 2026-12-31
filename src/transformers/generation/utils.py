@@ -88,6 +88,7 @@ from .logits_process import (
     ExponentialDecayLengthPenalty,
     ForcedBOSTokenLogitsProcessor,
     ForcedEOSTokenLogitsProcessor,
+    FrequencyPenaltyLogitsProcessor,
     InfNanRemoveLogitsProcessor,
     LogitNormalization,
     LogitsProcessorList,
@@ -1511,6 +1512,12 @@ class GenerationMixin(ContinuousMixin):
                     "apply the penalty only to newly generated tokens, not to the prompt.",
                     UserWarning,
                 )
+        if generation_config.frequency_penalty is not None and generation_config.frequency_penalty != 0.0:
+            processors.append(
+                FrequencyPenaltyLogitsProcessor(
+                    generation_config.frequency_penalty, prompt_ignore_length=input_ids_seq_length
+                )
+            )
         if generation_config.no_repeat_ngram_size is not None and generation_config.no_repeat_ngram_size > 0:
             processors.append(NoRepeatNGramLogitsProcessor(generation_config.no_repeat_ngram_size))
             if not self.config.is_encoder_decoder and (input_ids_seq_length is None or input_ids_seq_length == 0):

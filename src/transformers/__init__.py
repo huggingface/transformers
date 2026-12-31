@@ -389,6 +389,7 @@ else:
             "ExponentialDecayLengthPenalty",
             "ForcedBOSTokenLogitsProcessor",
             "ForcedEOSTokenLogitsProcessor",
+            "FrequencyPenaltyLogitsProcessor",
             "GenerationMixin",
             "InfNanRemoveLogitsProcessor",
             "LogitNormalization",
@@ -534,6 +535,7 @@ if TYPE_CHECKING:
     from .generation import ExponentialDecayLengthPenalty as ExponentialDecayLengthPenalty
     from .generation import ForcedBOSTokenLogitsProcessor as ForcedBOSTokenLogitsProcessor
     from .generation import ForcedEOSTokenLogitsProcessor as ForcedEOSTokenLogitsProcessor
+    from .generation import FrequencyPenaltyLogitsProcessor as FrequencyPenaltyLogitsProcessor
     from .generation import GenerationConfig as GenerationConfig
     from .generation import GenerationMixin as GenerationMixin
     from .generation import InfNanRemoveLogitsProcessor as InfNanRemoveLogitsProcessor
