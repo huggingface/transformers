@@ -348,6 +348,9 @@ class T5Attention(nn.Module):
                 position_bias = self.compute_bias(
                     input_shape[1], key_length, device=query_states.device, past_seen_tokens=past_seen_tokens
                 )
+                # Unmasked encoder SDPA otherwise copies the same strided bias in every layer.
+                if self.config._attn_implementation == "sdpa" and mask is None and not self.is_causal:
+                    position_bias = position_bias.contiguous()
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
