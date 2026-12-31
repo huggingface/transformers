@@ -111,6 +111,8 @@ class DecisionMixin:
         `Question.answer` turns into answers.
         """
         decision_config = decision_config or self.decision_config
+        if any(question.allow_null for question in decision_questions):
+            raise ValueError("This decision head does not predict null scores.")
         # Override any caller preference because we read `.logits` below.
         kwargs["return_dict"] = True
         inputs = {"input_ids": input_ids, **kwargs}
@@ -127,4 +129,4 @@ class DecisionMixin:
         )
 
 
-__all__ = ["DecisionMixin"]
+__all__ = ["DecisionMixin", "process_scores"]
