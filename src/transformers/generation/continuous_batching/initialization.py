@@ -32,7 +32,6 @@ from .utils import WorkloadHints, get_accelerator_graph_name, logger
 FALLBACK_DEFAULTS = {
     "max_batch_tokens": 8192,
     "max_requests_per_batch": 1024,
-    "max_blocks_per_request": 32,
 }
 BOUNDS = {
     "page_size": (4, 2**32),
@@ -57,6 +56,11 @@ def resolve_continuous_batching_config(
 
     # Look at whether the user explicitly asked for the block table before we assign a default value
     user_requested_block_table = cb_config.max_blocks_per_request is not None
+
+    # Flash attention 3's paged kernel takes any page size, flash attention 2's needs multiples of 256. Must happen before
+    # anything counts pages.
+    if cb_config.page_size is None:
+        cb_config.page_size = 32 if is_flash_attention_requested(config, version=3) else 256
 
     # Resolve missing attributes for which we have hints. Must happen before no-hints resolve.
     resolve_using_hints(cb_config, workload_hints)
@@ -115,7 +119,7 @@ def resolve_without_hints(cb_config: ContinuousBatchingConfig) -> None:
     # A batch cannot hold more requests than it has tokens
     cb_config.max_requests_per_batch = min(cb_config.max_requests_per_batch, cb_config.max_batch_tokens)
     if cb_config.max_blocks_per_request is None:
-        cb_config.max_blocks_per_request = FALLBACK_DEFAULTS["max_blocks_per_request"]
+        cb_config.max_blocks_per_request = cb_config.fallback_max_blocks_per_request
 
 
 def ensure_block_table_is_available(
