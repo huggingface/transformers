@@ -549,9 +549,12 @@ class UltrabertForSequenceClassification(UltrabertPreTrainedModel):
                 attention_mask = torch.ones(
                     last_hidden_state.shape[:2], device=last_hidden_state.device, dtype=torch.bool
                 )
-            last_hidden_state = (last_hidden_state * attention_mask.unsqueeze(-1)).sum(dim=1) / attention_mask.sum(
-                dim=1, keepdim=True
-            )
+            # Accumulate in float32 to avoid overflow when averaging long sequences in float16.
+            accumulation_dtype = torch.float32 if last_hidden_state.dtype == torch.float16 else last_hidden_state.dtype
+            last_hidden_state = (last_hidden_state * attention_mask.unsqueeze(-1)).sum(
+                dim=1, dtype=accumulation_dtype
+            ) / attention_mask.sum(dim=1, keepdim=True)
+            last_hidden_state = last_hidden_state.to(outputs[0].dtype)
 
         pooled_output = self.head(last_hidden_state)
         pooled_output = self.drop(pooled_output)
