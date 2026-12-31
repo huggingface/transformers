@@ -44,6 +44,7 @@ from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -268,7 +269,7 @@ class Siglip2VisionModelTester:
 
 
 @require_torch
-class Siglip2VisionModelTest(Siglip2ModelTesterMixin, unittest.TestCase):
+class Siglip2VisionModelTest(Siglip2ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as SIGLIP2 does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -422,7 +423,7 @@ class Siglip2TextModelTester:
 
 
 @require_torch
-class Siglip2TextModelTest(Siglip2ModelTesterMixin, unittest.TestCase):
+class Siglip2TextModelTest(Siglip2ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (Siglip2TextModel,) if is_torch_available() else ()
     test_resize_embeddings = False
 
@@ -525,7 +526,7 @@ class Siglip2ModelTester:
 
 
 @require_torch
-class Siglip2ModelTest(Siglip2ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Siglip2ModelTest(Siglip2ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (Siglip2Model,) if is_torch_available() else ()
     pipeline_model_mapping = {"feature-extraction": Siglip2Model} if is_torch_available() else {}
     additional_model_inputs = [
@@ -646,7 +647,7 @@ class Siglip2ForImageClassificationModelTester(Siglip2ModelTester):
 
 
 @require_torch
-class Siglip2ForImageClassificationModelTest(Siglip2ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Siglip2ForImageClassificationModelTest(Siglip2ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (Siglip2ForImageClassification,) if is_torch_available() else ()
     pipeline_model_mapping = {"image-classification": Siglip2ForImageClassification} if is_torch_available() else {}
     additional_model_inputs = ["pixel_values", "pixel_attention_mask", "spatial_shapes"]

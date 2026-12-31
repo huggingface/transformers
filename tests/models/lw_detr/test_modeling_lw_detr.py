@@ -150,7 +150,7 @@ class LwDetrVitModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class LwDetrViTBackboneTest(ModelTesterMixin, BackboneTesterMixin, unittest.TestCase):
+class LwDetrViTBackboneTest(ModelTesterMixin, BackboneTesterMixin, UnittestCompatMixin):
     model_tester_class = LwDetrVitModelTester
 
     all_model_classes = (LwDetrViTBackbone,) if is_torch_available() else ()

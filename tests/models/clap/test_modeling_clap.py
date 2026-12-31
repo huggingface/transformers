@@ -136,7 +136,7 @@ class ClapAudioModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class ClapAudioModelTest(ModelTesterMixin, unittest.TestCase):
+class ClapAudioModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as CLAP does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -332,7 +332,7 @@ class ClapTextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class ClapTextModelTest(ModelTesterMixin, unittest.TestCase):
+class ClapTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = ClapTextModelTester
 
     all_model_classes = (ClapTextModel, ClapTextModelWithProjection) if is_torch_available() else ()

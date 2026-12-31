@@ -27,6 +27,7 @@ from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any
 
 from huggingface_hub import CacheNotFound
+from huggingface_hub.errors import RepositoryNotFoundError, RevisionNotFoundError
 
 import transformers
 from transformers import BitsAndBytesConfig
@@ -535,7 +536,14 @@ class ModelManager:
             raise ModelNotServedError("The request names no model, and the server wasn't started with one.")
         model_id = canonical_model_id(model)
         if model_id not in self.engines:
-            engine = EngineClient(model_id, self.loader, self.generation_state, timeout=self.model_timeout)
+            try:
+                engine = EngineClient(model_id, self.loader, self.generation_state, timeout=self.model_timeout)
+            except OSError as error:
+                if isinstance(error.__cause__, (RepositoryNotFoundError, RevisionNotFoundError)):
+                    from fastapi import HTTPException
+
+                    raise HTTPException(status_code=404, detail=str(error)) from error
+                raise
             # `/load_model` runs this in a thread: another request may have added the model meanwhile, keep that one
             self.engines.setdefault(model_id, engine)
         return self.engines[model_id]

@@ -39,6 +39,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
 from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin, is_flaky
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -190,7 +191,7 @@ class CLIPModelTesterMixin(ModelTesterMixin):
 
 
 @require_torch
-class CLIPVisionModelTest(CLIPModelTesterMixin, unittest.TestCase):
+class CLIPVisionModelTest(CLIPModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as CLIP does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -367,7 +368,7 @@ class CLIPTextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class CLIPTextModelTest(CLIPModelTesterMixin, unittest.TestCase):
+class CLIPTextModelTest(CLIPModelTesterMixin, UnittestCompatMixin):
     model_tester_class = CLIPTextModelTester
 
     all_model_classes = (CLIPTextModel, CLIPTextModelWithProjection) if is_torch_available() else ()
@@ -500,7 +501,7 @@ class CLIPModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class CLIPModelTest(CLIPModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class CLIPModelTest(CLIPModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = CLIPModelTester
 
     all_model_classes = (CLIPModel,) if is_torch_available() else ()
@@ -652,7 +653,7 @@ class CLIPForImageClassificationModelTester(CLIPModelTester):
 
 
 @require_torch
-class CLIPForImageClassificationModelTest(CLIPModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class CLIPForImageClassificationModelTest(CLIPModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = CLIPForImageClassificationModelTester
 
     all_model_classes = (CLIPForImageClassification,) if is_torch_available() else ()

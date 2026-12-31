@@ -280,7 +280,7 @@ class Tipsv2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Tipsv2TextModelTest(ModelTesterMixin, unittest.TestCase):
+class Tipsv2TextModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = Tipsv2TextModelTester
 
     all_model_classes = (Tipsv2TextModel,) if is_torch_available() else ()

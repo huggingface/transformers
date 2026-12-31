@@ -79,6 +79,17 @@ class Serve:
                 )
             ),
         ] = None,
+        allowed_media_domains: Annotated[
+            list[str] | None,
+            typer.Option(
+                "--allowed-media-domains",
+                help=(
+                    "Hosts that image, audio and video URLs may point to even when they resolve to a non-public "
+                    "address, e.g. 'localhost' or '*.internal.example' (repeat the option for several). By default "
+                    "a URL is only fetched if its host resolves to a public address."
+                ),
+            ),
+        ] = None,
         decision_config: Annotated[
             str | None,
             typer.Option(help="Path to a JSON file with decision labels, temperatures, and a chat template."),
@@ -180,8 +191,10 @@ class Serve:
 
         self.chat_template_kwargs = self.parse_chat_template_kwargs(chat_template_kwargs, reasoning)
         self.force_model, self.model_timeout, self.decision_config = force_model, model_timeout, decision_config
+        self.allowed_media_domains = allowed_media_domains
         self.host, self.port, self.enable_cors = host, port, enable_cors
         self.api_key = api_key
+        self.api_server_count = api_server_count
 
         if api_server_count > 1:
             self.run_api_servers(api_server_count)
@@ -218,6 +231,7 @@ class Serve:
             model_manager=model_manager,
             generation_state=self.generation_state,
             chat_template_kwargs=self.chat_template_kwargs,
+            allowed_media_domains=self.allowed_media_domains,
         )
 
         completion_handler = CompletionHandler(
@@ -229,6 +243,7 @@ class Serve:
             model_manager=model_manager,
             generation_state=self.generation_state,
             chat_template_kwargs=self.chat_template_kwargs,
+            allowed_media_domains=self.allowed_media_domains,
         )
 
         transcription_handler = TranscriptionHandler(model_manager)
@@ -261,6 +276,7 @@ class Serve:
             host=self.host,
             port=self.port,
             log_level="info",
+            workers=self.api_server_count,  # more than one: uvicorn then shares the listening socket on Windows
             callback_notify=stop_if_an_engine_died,
             timeout_notify=5,
         )

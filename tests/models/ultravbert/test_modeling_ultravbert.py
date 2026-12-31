@@ -19,6 +19,7 @@ from transformers.testing_utils import Expectations, require_torch, require_visi
 from ..._helpers import floats_tensor, ids_tensor
 from ...test_image_processing_common import load_test_image
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -110,7 +111,7 @@ class UltraVBertModelTester(VLMModelTester):
 
 
 @require_torch
-class UltraVBertModelTest(VLMModelTest, unittest.TestCase):
+class UltraVBertModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = UltraVBertModelTester
     all_model_classes = (
         (

@@ -37,6 +37,7 @@ from transformers.testing_utils import (
 
 from ..._helpers import ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -84,7 +85,7 @@ class MusicFlamingoModelTester(ALMModelTester):
 
 
 @require_torch
-class MusicFlamingoForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class MusicFlamingoForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     """
     Model tester for `MusicFlamingoForConditionalGeneration`.
     """

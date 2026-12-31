@@ -36,6 +36,7 @@ from transformers.testing_utils import (
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -85,7 +86,7 @@ class MossTranscribeDiarizeModelTester(ALMModelTester):
 
 
 @require_torch
-class MossTranscribeDiarizeForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class MossTranscribeDiarizeForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     """
     Model tester for `MossTranscribeDiarizeForConditionalGeneration`.
     """

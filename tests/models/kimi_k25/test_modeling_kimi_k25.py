@@ -32,6 +32,7 @@ from transformers.testing_utils import (
 
 from ..._helpers import floats_tensor
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -121,7 +122,7 @@ class Kimi_K25VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Kimi_K25ModelTest(VLMModelTest, unittest.TestCase):
+class Kimi_K25ModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Kimi_K25VisionText2TextModelTester
 
     def test_tp_plan_matches_params(self):
