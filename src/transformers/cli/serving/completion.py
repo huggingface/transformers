@@ -34,7 +34,7 @@ if is_serve_available():
     from openai.types.completion_create_params import CompletionCreateParamsBase
 
 
-from .utils import BaseHandler, EventStream, _StreamError, prompt_length
+from .utils import BaseHandler, EventStream, StopSequenceFilter, _StreamError, prompt_length
 
 
 if TYPE_CHECKING:
@@ -171,6 +171,7 @@ class CompletionHandler(BaseHandler):
         model_id = engine.model_id
         text, input_len, generated_ids = await engine.generate_non_streaming(inputs, generation_kwargs)
 
+        text = StopSequenceFilter(generation_kwargs.get("stop_strings")).apply(text)
         if suffix is not None:
             text = text + suffix
 
@@ -238,7 +239,10 @@ class CompletionHandler(BaseHandler):
         if body.get("max_tokens") is not None:
             generation_kwargs["max_new_tokens"] = int(body["max_tokens"])
         if body.get("frequency_penalty") is not None:
-            generation_kwargs["repetition_penalty"] = 1.0 + float(body["frequency_penalty"])
+            frequency_penalty = float(body["frequency_penalty"])
+            if not -2.0 <= frequency_penalty <= 2.0:
+                raise HTTPException(status_code=422, detail="`frequency_penalty` must be between -2.0 and 2.0.")
+            generation_kwargs["frequency_penalty"] = frequency_penalty
         if body.get("stop") is not None:
             generation_kwargs["stop_strings"] = body["stop"]
 
