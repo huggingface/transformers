@@ -74,17 +74,15 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     # a 1 s clip is 60 frames of the tiny ZAC-1 below, one audio token each: its prompt is 79 tokens
     audio_unstructured_max_length = 100
 
-    # TODO: at release, "Zyphra/ZONOS3-Mini" without a revision
     checkpoint = "Zyphra/ZONOS3-Mini"
-    revision = "refs/pr/7"
 
     @classmethod
     def _setup_tokenizer(cls):
-        return AutoTokenizer.from_pretrained(cls.checkpoint, revision=cls.revision)
+        return AutoTokenizer.from_pretrained(cls.checkpoint)
 
     @classmethod
     def _setup_feature_extractor(cls):
-        return Zonos3MiniFeatureExtractor.from_pretrained(cls.checkpoint, revision=cls.revision)
+        return Zonos3MiniFeatureExtractor.from_pretrained(cls.checkpoint)
 
     @classmethod
     def _setup_codec_feature_extractor(cls):
@@ -102,7 +100,7 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             codec_config.encoder_config.semantic_chunk_length = 2
             ZacModel(codec_config).save_pretrained(cls._audio_tokenizer_dir)
         with open(
-            hf_hub_download(cls.checkpoint, "processor_config.json", revision=cls.revision),
+            hf_hub_download(cls.checkpoint, "processor_config.json"),
             encoding="utf-8",
         ) as f:
             processor_dict = json.load(f)
@@ -110,7 +108,7 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         for key in ("processor_class", "feature_extractor", "codec_feature_extractor"):
             processor_dict.pop(key)
         with open(
-            hf_hub_download(cls.checkpoint, "chat_template.jinja", revision=cls.revision),
+            hf_hub_download(cls.checkpoint, "chat_template.jinja"),
             encoding="utf-8",
         ) as f:
             processor_dict["chat_template"] = f.read()
@@ -439,8 +437,8 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     @slow
     def test_token_layout_matches_model_config(self):
         """Checkpoint processor config token ids == model config ones."""
-        processor = Zonos3MiniProcessor.from_pretrained(self.checkpoint, revision=self.revision)
-        config = AutoConfig.from_pretrained(self.checkpoint, revision=self.revision)
+        processor = Zonos3MiniProcessor.from_pretrained(self.checkpoint)
+        config = AutoConfig.from_pretrained(self.checkpoint)
         for name in (
             "num_codebooks",
             "audio_stream_eos_id",
@@ -476,10 +474,8 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         """
         with open(FIXTURES_PATH, encoding="utf-8") as f:
             expected = json.load(f)["prompt"]
-        processor = Zonos3MiniProcessor.from_pretrained(self.checkpoint, revision=self.revision)
-        voice = load_file(
-            hf_hub_download(self.checkpoint, f"voices/{expected['voice']}.safetensors", revision=self.revision)
-        )
+        processor = Zonos3MiniProcessor.from_pretrained(self.checkpoint)
+        voice = load_file(hf_hub_download(self.checkpoint, f"voices/{expected['voice']}.safetensors"))
 
         reference = processor(
             text=prompt(expected["text"], voice=True),

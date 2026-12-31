@@ -46,9 +46,8 @@ from transformers import AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Mini"
-revision = "refs/pr/7"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 conversation = [
     {
@@ -82,11 +81,10 @@ from transformers import AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Mini"
-revision = "refs/pr/7"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
-voice = load_file(hf_hub_download(model_id, "voices/Savannah.safetensors", revision=revision))
+voice = load_file(hf_hub_download(model_id, "voices/Savannah.safetensors"))
 # an empty `audio` item marks the voice
 conversation = [
     {
@@ -119,11 +117,10 @@ from transformers import AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Mini"
-revision = "refs/pr/7"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
-voice = load_file(hf_hub_download(model_id, "voices/Savannah.safetensors", revision=revision))
+voice = load_file(hf_hub_download(model_id, "voices/Savannah.safetensors"))
 # an empty `audio` item marks the voice
 conversation = [
     {
@@ -156,9 +153,8 @@ from transformers.audio_utils import load_audio
 
 
 model_id = "Zyphra/ZONOS3-Mini"
-revision = "refs/pr/7"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 sampling_rate = processor.feature_extractor.sampling_rate
 audio = load_audio(
@@ -200,9 +196,8 @@ from transformers import AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Mini"
-revision = "refs/pr/7"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 conversation = [
     {
@@ -236,9 +231,8 @@ from transformers import AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Mini"
-revision = "refs/pr/7"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 conversation = [
     {
@@ -280,9 +274,8 @@ from transformers import AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Mini"
-revision = "refs/pr/7"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 conversation = [
     {
@@ -315,9 +308,8 @@ from transformers import AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Mini"
-revision = "refs/pr/7"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 conversations = [
     [

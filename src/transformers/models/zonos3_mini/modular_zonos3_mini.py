@@ -1076,9 +1076,9 @@ class Zonos3MiniForConditionalGeneration(Zonos3MiniPreTrainedModel, Zonos3MiniGe
         ```python
         >>> from transformers import AutoProcessor, Zonos3MiniForConditionalGeneration
 
-        >>> model_id, revision = "Zyphra/ZONOS3-Mini", "refs/pr/7"  # TODO: no revision at release
-        >>> processor = AutoProcessor.from_pretrained(model_id, revision=revision)
-        >>> model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision)
+        >>> model_id = "Zyphra/ZONOS3-Mini"
+        >>> processor = AutoProcessor.from_pretrained(model_id)
+        >>> model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id)
 
         >>> conversation = [{"role": "user", "content": "Hello from ZONOS3-Mini."}]
         >>> inputs = processor.apply_chat_template(
