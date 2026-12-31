@@ -1555,7 +1555,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                 count = get_num_items_count(model, inputs)
                 self.assertIsNotNone(
                     count,
-                    f"The loss of {model_class.__name__} needs a count in `LOSS_ITEM_COUNTS` taking fields of the batch",
+                    f"The loss of {model_class.__name__} needs a count in `LOSS_ITEM_COUNTS`",
                 )
                 # The Trainer only passes `num_items_in_batch` to models accepting loss kwargs
                 self.assertTrue(
