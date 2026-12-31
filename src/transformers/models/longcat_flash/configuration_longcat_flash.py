@@ -75,6 +75,8 @@ class LongcatFlashConfig(PreTrainedConfig):
         "layers.*.mlp.experts.gate_up_proj": "grouped_gemm",
         "layers.*.mlp.experts.down_proj": "grouped_gemm",
     }
+    base_model_sp_plan = {"layers.*": "sp_split_sequence", "layers.*.self_attn.*": "sp_ulysses"}
+
     base_model_pp_plan = {
         "embed_tokens": (["input_ids"], ["inputs_embeds"]),
         "layers": (["hidden_states", "attention_mask"], ["hidden_states"]),
