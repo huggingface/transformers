@@ -3404,7 +3404,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
 
         Specifically, it tests both the model_tester and its vision_model_tester (if any),
         and filters for keys related to images. It excludes video-related keys, but allows
-        "spatial_shapes" and "qformer_input_ids" keys as required by some architectures.
+        "spatial_shapes", "qformer_input_ids" and "num_local_patches" keys as required by some architectures.
         """
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         if hasattr(self.model_tester, "vision_model_tester"):
@@ -3415,7 +3415,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                 for key, value in inputs_dict.items()
                 if ("pixel" in key or "image" in key)
                 and "video" not in key
-                or key in ["spatial_shapes", "qformer_input_ids"]
+                or key in ["spatial_shapes", "qformer_input_ids", "num_local_patches"]
             }
         return config, inputs_dict
 

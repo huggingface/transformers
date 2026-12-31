@@ -949,7 +949,7 @@ class Step3p7Model(Step3p7PreTrainedModel):
     ) -> tuple | BaseModelOutputWithPooling:
         r"""
         pixel_values_local (`torch.Tensor` of shape `(total_patches, 3, height, width)`, *optional*):
-            All local patches flattened across the batch, or `None` if no local views.
+            All local patches flattened across the batch, `None` or empty if no local views.
         num_local_patches (`list[int]` or `torch.Tensor`, *optional*):
             Number of local patches per image, e.g. `[6, 0, 4]`.
         """
@@ -959,7 +959,7 @@ class Step3p7Model(Step3p7PreTrainedModel):
             self.multi_modal_projector(
                 self.vision_model(pixel_values_local, **{**kwargs, "output_hidden_states": False}).last_hidden_state
             )
-            if pixel_values_local is not None
+            if pixel_values_local is not None and pixel_values_local.shape[0] > 0
             else None
         )
 
@@ -1101,7 +1101,7 @@ class Step3p7ForConditionalGeneration(Step3p7PreTrainedModel, GenerationMixin):
         pixel_values (`torch.Tensor` of shape `(batch_size, 3, height, width)`):
             The tensors corresponding to the global view input images.
         pixel_values_local (`torch.Tensor` of shape `(total_patches, 3, height, width)`, *optional*):
-            All local patches flattened across the batch, or `None` if no local views.
+            All local patches flattened across the batch, `None` or empty if no local views.
         num_local_patches (`list[int]` or `torch.Tensor`, *optional*):
             Number of local patches per image, e.g. `[6, 0, 4]`.
         """

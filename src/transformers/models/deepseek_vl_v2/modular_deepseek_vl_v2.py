@@ -175,6 +175,7 @@ class DeepseekVLV2Model(DeepseekOcr2Model):
         self,
         pixel_values: torch.Tensor,
         pixel_values_local: torch.Tensor,
+        num_local_patches: list[int] | torch.Tensor,
         image_spatial_crop: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPooling:
@@ -183,9 +184,14 @@ class DeepseekVLV2Model(DeepseekOcr2Model):
             The global (whole-image, padded) view of every image.
         pixel_values_local (`torch.Tensor` of shape `(total_tiles, 3, image_size, image_size)`):
             The local tiles of every image, row by row, concatenated across images.
+        num_local_patches (`list[int]` or `torch.Tensor`):
+            Number of local tiles per image, e.g. `[4, 1, 6]`.
         image_spatial_crop (`torch.Tensor` or `list[list[int]]` of shape `(num_images, 2)`):
             `[width_tiles, height_tiles]` of the local grid of each image.
         """
+        # torch.split requires list[int], not Tensor, for per-image variable-length splitting
+        if isinstance(num_local_patches, torch.Tensor):
+            num_local_patches = num_local_patches.tolist()
         # The tile grid sets how many tokens each image gets, so the output shapes need it on the host.
         image_spatial_crop = image_spatial_crop.tolist()
 
@@ -193,6 +199,7 @@ class DeepseekVLV2Model(DeepseekOcr2Model):
         global_features = self.multi_modal_projector(global_outputs.last_hidden_state)
         local_outputs = self.vision_tower(pixel_values_local, **kwargs)
         local_features = self.multi_modal_projector(local_outputs.last_hidden_state)
+        per_image_local = torch.split(local_features, num_local_patches, dim=0)
 
         _, tokens_per_view, hidden_size = global_features.shape
         tokens_per_side = math.isqrt(tokens_per_view)
@@ -200,16 +207,13 @@ class DeepseekVLV2Model(DeepseekOcr2Model):
         separator = self.view_separator.to(global_features.dtype)
 
         image_features = []
-        first_tile = 0
         for image_idx, (width_tiles, height_tiles) in enumerate(image_spatial_crop):
-            num_tiles = width_tiles * height_tiles
-            local_tiles = local_features[first_tile : first_tile + num_tiles]
-            first_tile += num_tiles
-
             global_grid = global_features[image_idx].reshape(tokens_per_side, tokens_per_side, hidden_size)
 
             # Stitch the row-major tiles of this image into one canvas of tokens.
-            local_tiles = local_tiles.reshape(height_tiles, width_tiles, tokens_per_side, tokens_per_side, hidden_size)
+            local_tiles = per_image_local[image_idx].reshape(
+                height_tiles, width_tiles, tokens_per_side, tokens_per_side, hidden_size
+            )
             local_tiles = local_tiles.transpose(1, 2)  # (height_tiles, tokens_per_side, width_tiles, ...)
             local_tiles = local_tiles.reshape(
                 height_tiles * tokens_per_side, width_tiles * tokens_per_side, hidden_size
@@ -234,6 +238,7 @@ class DeepseekVLV2Model(DeepseekOcr2Model):
         input_ids: torch.LongTensor | None = None,
         pixel_values: torch.Tensor | None = None,
         pixel_values_local: torch.Tensor | None = None,
+        num_local_patches: list[int] | torch.Tensor | None = None,
         image_spatial_crop: torch.Tensor | list[list[int]] | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
@@ -246,6 +251,8 @@ class DeepseekVLV2Model(DeepseekOcr2Model):
         r"""
         pixel_values_local (`torch.Tensor` of shape `(total_tiles, 3, image_size, image_size)`, *optional*):
             The local tiles of every image, row by row, concatenated across images.
+        num_local_patches (`list[int]` or `torch.Tensor`, *optional*):
+            Number of local tiles per image, e.g. `[4, 1, 6]`.
         image_spatial_crop (`torch.Tensor` or `list[list[int]]` of shape `(num_images, 2)`, *optional*):
             `[width_tiles, height_tiles]` of the local grid of each image.
         """
@@ -260,7 +267,7 @@ class DeepseekVLV2Model(DeepseekOcr2Model):
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
             mm_encoder_outputs["image"] = self.get_image_features(
-                pixel_values, pixel_values_local, image_spatial_crop, return_dict=True
+                pixel_values, pixel_values_local, num_local_patches, image_spatial_crop, return_dict=True
             )
 
         if mm_encoder_outputs.get("image") is not None:
@@ -288,6 +295,7 @@ class DeepseekVLV2ForConditionalGeneration(DeepseekOcr2ForConditionalGeneration)
         self,
         pixel_values: torch.Tensor,
         pixel_values_local: torch.Tensor,
+        num_local_patches: list[int] | torch.Tensor,
         image_spatial_crop: torch.Tensor | list[list[int]],
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
@@ -296,10 +304,14 @@ class DeepseekVLV2ForConditionalGeneration(DeepseekOcr2ForConditionalGeneration)
             The global (whole-image, padded) view of every image.
         pixel_values_local (`torch.Tensor` of shape `(total_tiles, 3, image_size, image_size)`):
             The local tiles of every image, row by row, concatenated across images.
+        num_local_patches (`list[int]` or `torch.Tensor`):
+            Number of local tiles per image, e.g. `[4, 1, 6]`.
         image_spatial_crop (`torch.Tensor` or `list[list[int]]` of shape `(num_images, 2)`):
             `[width_tiles, height_tiles]` of the local grid of each image.
         """
-        return self.model.get_image_features(pixel_values, pixel_values_local, image_spatial_crop, **kwargs)
+        return self.model.get_image_features(
+            pixel_values, pixel_values_local, num_local_patches, image_spatial_crop, **kwargs
+        )
 
     @can_return_tuple
     @auto_docstring
@@ -308,6 +320,7 @@ class DeepseekVLV2ForConditionalGeneration(DeepseekOcr2ForConditionalGeneration)
         input_ids: torch.LongTensor | None = None,
         pixel_values: torch.Tensor | None = None,
         pixel_values_local: torch.Tensor | None = None,
+        num_local_patches: list[int] | torch.Tensor | None = None,
         image_spatial_crop: torch.Tensor | list[list[int]] | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
@@ -322,6 +335,8 @@ class DeepseekVLV2ForConditionalGeneration(DeepseekOcr2ForConditionalGeneration)
         r"""
         pixel_values_local (`torch.Tensor` of shape `(total_tiles, 3, image_size, image_size)`, *optional*):
             The local tiles of every image, row by row, concatenated across images.
+        num_local_patches (`list[int]` or `torch.Tensor`, *optional*):
+            Number of local tiles per image, e.g. `[4, 1, 6]`.
         image_spatial_crop (`torch.Tensor` or `list[list[int]]` of shape `(num_images, 2)`, *optional*):
             `[width_tiles, height_tiles]` of the local grid of each image.
         labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
@@ -332,6 +347,7 @@ class DeepseekVLV2ForConditionalGeneration(DeepseekOcr2ForConditionalGeneration)
             input_ids=input_ids,
             pixel_values=pixel_values,
             pixel_values_local=pixel_values_local,
+            num_local_patches=num_local_patches,
             image_spatial_crop=image_spatial_crop,
             attention_mask=attention_mask,
             position_ids=position_ids,
@@ -402,7 +418,7 @@ class DeepseekVLV2ImageProcessor(TorchvisionBackend):
     candidate_resolutions = DEFAULT_CANDIDATE_RESOLUTIONS
     background_color = [127, 127, 127]
     valid_kwargs = DeepseekVLV2ImageProcessorKwargs
-    model_input_names = ["pixel_values", "pixel_values_local", "image_spatial_crop"]
+    model_input_names = ["pixel_values", "pixel_values_local", "num_local_patches", "image_spatial_crop"]
 
     def resize_and_pad(
         self, images: "torch.Tensor", height: int, width: int, resample, background_color: list[int]
@@ -481,6 +497,7 @@ class DeepseekVLV2ImageProcessor(TorchvisionBackend):
             data={
                 "pixel_values": reorder_images(global_views, grouped_images_index),
                 "pixel_values_local": [image_tile for image_tiles in local_tiles for image_tile in image_tiles],
+                "num_local_patches": [len(image_tiles) for image_tiles in local_tiles],
                 "image_spatial_crop": reorder_images(spatial_crop, grouped_images_index),
             },
             tensor_type=return_tensors,

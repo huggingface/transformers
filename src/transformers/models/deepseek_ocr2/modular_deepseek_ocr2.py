@@ -964,7 +964,7 @@ class DeepseekOcr2Model(LlavaNextModel):
     ) -> BaseModelOutputWithPooling:
         r"""
         pixel_values_local (`torch.Tensor` of shape `(total_patches, 3, height, width)`, *optional*):
-            All local patches flattened across the batch, or `None` if no local views.
+            All local patches flattened across the batch, `None` or empty if no local views.
         num_local_patches (`list[int]` or `torch.Tensor`, *optional*):
             Number of local patches per image, e.g. `[6, 0, 4]`.
         """
@@ -978,7 +978,7 @@ class DeepseekOcr2Model(LlavaNextModel):
         global_features = self.multi_modal_projector(global_vision_outputs.last_hidden_state)
 
         local_outputs = {}
-        if pixel_values_local is not None:
+        if pixel_values_local is not None and pixel_values_local.shape[0] > 0:
             local_vision_outputs = self.vision_tower(pixel_values_local, **kwargs)
             all_local_features = self.multi_modal_projector(local_vision_outputs.last_hidden_state)
             per_image_local = torch.split(all_local_features, num_local_patches, dim=0)
@@ -1081,7 +1081,7 @@ class DeepseekOcr2ForConditionalGeneration(LlavaNextForConditionalGeneration):
         pixel_values (`torch.Tensor` of shape `(batch_size, 3, height, width)`):
             The tensors corresponding to the global view input images.
         pixel_values_local (`torch.Tensor` of shape `(total_patches, 3, height, width)`, *optional*):
-            All local patches flattened across the batch, or `None` if no local views.
+            All local patches flattened across the batch, `None` or empty if no local views.
         num_local_patches (`list[int]` or `torch.Tensor`, *optional*):
             Number of local patches per image, e.g. `[6, 0, 4]`.
         """
