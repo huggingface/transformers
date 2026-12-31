@@ -17,6 +17,7 @@ import os
 import tempfile
 import unittest
 
+import pytest
 from huggingface_hub import download_bucket_files
 from parameterized import parameterized
 from safetensors.torch import load_file
@@ -29,6 +30,7 @@ from transformers import (
 )
 from transformers.testing_utils import (
     cleanup,
+    get_graph_break_reasons,
     require_torch,
     require_torch_accelerator,
     require_torch_bf16,
@@ -316,6 +318,21 @@ class InklingAudio2TextModelTest(ALMModelTest, UnittestCompatMixin):
     )
     def test_model_parallelism(self):
         pass
+
+    @pytest.mark.torch_compile_test
+    def test_padded_audio_forward_has_no_graph_breaks(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        self.assertFalse(inputs_dict["audio_input_ids_mask"].bool().all(), "the inputs must contain padded frames")
+        model = InklingModel(config).to(torch_device).eval()
+
+        with torch.no_grad():
+            self.assertEqual(get_graph_break_reasons(model, inputs_dict), [])
+
+            torch._dynamo.reset()
+            compiled = torch.compile(model, backend="eager", fullgraph=True)(**inputs_dict)
+            eager = model(**inputs_dict)
+
+        torch.testing.assert_close(compiled.last_hidden_state, eager.last_hidden_state)
 
 
 class InklingVision2TextModelTester(VLMModelTester):
