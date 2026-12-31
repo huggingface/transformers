@@ -15,6 +15,7 @@
 import itertools
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from parameterized import parameterized
 
@@ -302,6 +303,25 @@ class Qwen3NextModelTest(CausalLMModelTest, UnittestCompatMixin):
 
                 # This should not crash
                 _ = model.generate(**inputs_dict, max_new_tokens=5, min_new_tokens=5)
+
+    @unittest.skipIf(is_flash_linear_attention_available(), "Targets the PyTorch GDN fallback")
+    def test_gdn_empty_chunked_prefix(self):
+        # Assisted decoding may process every input token in the recurrent suffix.
+        query, key, value, g, beta = self.model_tester.get_gated_delta_rule_inputs(2, 0, 2, 4, 8, 16)
+        state = torch.randn(2, 4, 8, 16, device=torch_device, dtype=torch.float16)
+        with patch.object(torch.linalg, "solve_triangular", wraps=torch.linalg.solve_triangular) as solve:
+            for initial_state in (None, state):
+                for return_state in (False, True):
+                    out, final_state = torch_chunk_gated_delta_rule(
+                        query, key, value, g=g, beta=beta, initial_state=initial_state, output_final_state=return_state
+                    )
+                    torch.testing.assert_close(out, value)
+                    if return_state:
+                        expected = torch.zeros_like(state).float() if initial_state is None else state.float()
+                        torch.testing.assert_close(final_state, expected)
+                    else:
+                        self.assertIsNone(final_state)
+            solve.assert_not_called()
 
     # seq_length 3 fits in one padded chunk, 12 spans exactly 3 chunks, 13 spans 4 chunks with padding
     @parameterized.expand(itertools.product([3, 12, 13], [False, True]))
