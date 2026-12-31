@@ -817,7 +817,7 @@ class PegasusXStandaloneDecoderModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class PegasusXStandaloneDecoderModelTest(ModelTesterMixin, unittest.TestCase):
+class PegasusXStandaloneDecoderModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = PegasusXStandaloneDecoderModelTester
 
     all_model_classes = (PegasusXDecoder,) if is_torch_available() else ()

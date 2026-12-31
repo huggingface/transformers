@@ -31,7 +31,7 @@ from ... import initialization as init
 from ...activations import ACT2FN, gelu_pytorch_tanh
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
@@ -240,7 +240,7 @@ class MiniCPMV4_7VisionAttention(nn.Module):
         return attn_output, None
 
 
-class MiniCPMV4_7VisionEncoderLayer(GradientCheckpointingLayer):
+class MiniCPMV4_7VisionEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: MiniCPMV4_7VisionConfig):
         super().__init__()
         self.embed_dim = config.hidden_size
@@ -403,7 +403,7 @@ class MiniCPMV4_7VisionPreTrainedModel(PreTrainedModel):
     config: MiniCPMV4_7VisionConfig
     main_input_name = "pixel_values"
     _input_embed_layer = "patch_embedding"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_sdpa = True
     _supports_flash_attn = True
 
@@ -580,7 +580,7 @@ class MiniCPMV4_7PreTrainedModel(PreTrainedModel):
     config: MiniCPMV4_7Config
     base_model_prefix = "model"
     input_modalities = ("image", "video", "text")
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_flash_attn = True
     _supports_sdpa = True
     _no_split_modules = [
@@ -840,14 +840,14 @@ class MiniCPMV4_7Model(MiniCPMV4_7PreTrainedModel):
         """
         # `<slice>` comes first by convention: it is the only marker that has to be read on its own, to
         # tell a detail slice from the thumbnail that opens a new frame.
-        markers = (
+        structural_markers = (
             self.config.slice_start_id,
             self.config.slice_end_id,
             self.config.image_start_id,
             self.config.image_end_id,
-            self.config.newline_id,
         )
-        slice_start_id = markers[0]
+        gap_markers = (*structural_markers, self.config.newline_id)
+        slice_start_id = structural_markers[0]
 
         seq_len = len(input_ids)
         groups = []
@@ -867,7 +867,7 @@ class MiniCPMV4_7Model(MiniCPMV4_7PreTrainedModel):
                 open_slices = []
                 frame = (modality, crop[0], crop[1], open_slices)
                 gap = input_ids[previous_end_idx : crop[0] - 1]
-                adjacent = bool(groups) and all(token_id in markers for token_id in gap)
+                adjacent = bool(groups) and all(token_id in gap_markers for token_id in gap)
                 if adjacent:
                     groups[-1][1].append(frame)
                 else:
@@ -881,7 +881,9 @@ class MiniCPMV4_7Model(MiniCPMV4_7PreTrainedModel):
                     modality,
                     thumb_start_idx,
                     thumb_end_idx,
-                    self._frame_end_idx(slices[-1][1] if slices else thumb_end_idx, input_ids, markers, seq_len),
+                    self._frame_end_idx(
+                        slices[-1][1] if slices else thumb_end_idx, input_ids, structural_markers, seq_len
+                    ),
                     slices,
                 )
                 for modality, thumb_start_idx, thumb_end_idx, slices in frames

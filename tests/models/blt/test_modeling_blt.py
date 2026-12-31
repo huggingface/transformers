@@ -156,8 +156,8 @@ class BltModelTest(CausalLMModelTest, UnittestCompatMixin):
     # used in `test_torch_compile_for_training`
     _torch_compile_train_cls = BltForCausalLM if is_torch_available() else None
 
-    @pytest.mark.generate
     @parameterized.expand([("greedy", 1), ("beam search", 2)])
+    @pytest.mark.generate
     @unittest.skip(
         "Blt requires real token IDs for its hash-based embedding computation, making inputs_embeds generation incompatible with identical outputs"
     )

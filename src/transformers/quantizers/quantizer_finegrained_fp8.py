@@ -133,6 +133,23 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
             pre_quantized=self.pre_quantized,
         )
 
+        if self.quantization_config.experts_only:
+            from torch import nn
+
+            from ..integrations.finegrained_fp8 import FP8Linear
+
+            # The saved config adds every linear layer left out of FP8 to the layers the checkpoint stores unquantized,
+            # so that loaders that don't read `experts_only` (e.g. vLLM) don't take their weights for FP8 ones
+            not_converted = [
+                name
+                for name, module in model.named_modules()
+                if isinstance(module, nn.Linear) and not isinstance(module, FP8Linear)
+            ]
+            skip = self.quantization_config.modules_to_not_convert or []
+            self.quantization_config.modules_to_not_convert = skip + [
+                name for name in not_converted if name not in skip
+            ]
+
     def _process_model_after_weight_loading(self, model, **kwargs):
         # Single-process multi-device is unsafe for DeepGEMM (its kernels are bound to one CUDA
         # context); route those models through Triton/grouped_mm instead.
@@ -167,6 +184,24 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
     def is_compileable(self) -> bool:
         return True
 
+    def get_new_dtype(
+        self, converter, param, dtype: "torch.dtype | None", source_key: str | None = None
+    ) -> "torch.dtype | None":
+        """
+        Cast unquantized weights to the target dtype even when their converter includes dequantization, while preserving
+        quantized weights and scales.
+        """
+        if source_key is not None and source_key.endswith(".weight"):
+            is_unquantized = (
+                param.get_dtype() in ("F16", "BF16", "F32", "F64")
+                if hasattr(param, "get_dtype")
+                else param.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+            )
+            if is_unquantized:
+                return dtype
+
+        return super().get_new_dtype(converter, param, dtype, source_key)
+
     def get_quantize_ops(self):
         from ..integrations.finegrained_fp8 import Fp8Quantize
 
@@ -178,6 +213,16 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
         from ..integrations.finegrained_fp8 import Fp8Dequantize
 
         return {"dequantize": Fp8Dequantize}
+
+    def get_weight_conversions(self):
+        if not (self.pre_quantized and self.quantization_config.experts_only):
+            return super().get_weight_conversions()
+
+        from ..core_model_loading import WeightConverter
+        from ..integrations.finegrained_fp8 import Fp8Dequantize
+
+        # The linear layers outside the experts are plain `nn.Linear`: their weights are dequantized as they load
+        return [WeightConverter(names, param, [Fp8Dequantize(self)]) for param, names in self.serialized_names.items()]
 
     def update_weight_conversions(self, weight_conversions, model):
         from ..core_model_loading import WeightRenaming

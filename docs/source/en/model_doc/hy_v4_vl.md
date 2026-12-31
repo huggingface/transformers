@@ -153,6 +153,9 @@ if torch.distributed.get_rank() == 0:
   pixel area, not its edge length.
 - Video sampling is disabled by default. Enable `do_sample_frames` and pass either `num_frames`
   or `fps`; frame-rate sampling requires source frame-rate metadata.
+- Each temporal patch now has image delimiters and a timestamp midway between its first and last sampled frames.
+  If timing is unavailable, the processor warns and uses patch indices. Set `add_timestamps=False` in
+  `videos_kwargs` to omit the timestamps. The delimiters remain, so prompts are longer than the old flat format.
 - For batches with different text lengths, pass `padding=True` in `processor_kwargs["text_kwargs"]`.
 
 ## HYV4VLConfig

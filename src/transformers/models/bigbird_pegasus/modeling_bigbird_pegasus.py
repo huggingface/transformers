@@ -27,7 +27,7 @@ from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPastAndCrossAttentions,
@@ -87,9 +87,8 @@ class BigBirdPegasusLearnedPositionalEmbedding(nn.Embedding):
 
         if position_ids is None:
             bsz, seq_len = input_ids_shape[:2]
-            position_ids = torch.arange(
-                cache_length, cache_length + seq_len, dtype=torch.long, device=self.weight.device
-            )
+            # Offsetting a fixed-length arange keeps the length static when `cache_length` is data-dependent
+            position_ids = torch.arange(seq_len, dtype=torch.long, device=self.weight.device) + cache_length
         return super().forward(position_ids)
 
 
@@ -1249,7 +1248,7 @@ class BigBirdPegasusDecoderAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class BigBirdPegasusEncoderLayer(GradientCheckpointingLayer):
+class BigBirdPegasusEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: BigBirdPegasusConfig, seed=None):
         super().__init__()
         self.attention_type = config.attention_type
@@ -1317,7 +1316,7 @@ class BigBirdPegasusEncoderLayer(GradientCheckpointingLayer):
         self.self_attn.set_attention_type(value)
 
 
-class BigBirdPegasusDecoderLayer(GradientCheckpointingLayer):
+class BigBirdPegasusDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: BigBirdPegasusConfig, layer_idx: int | None = None):
         super().__init__()
         self.embed_dim = config.d_model
@@ -1441,7 +1440,7 @@ class BigBirdPegasusClassificationHead(nn.Module):
 class BigBirdPegasusPreTrainedModel(PreTrainedModel):
     config: BigBirdPegasusConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["BigBirdPegasusEncoderLayer", "BigBirdPegasusDecoderLayer"]
     _can_compile_fullgraph = True
 

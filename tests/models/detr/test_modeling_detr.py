@@ -424,6 +424,25 @@ class DetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
             self.assertIsNotNone(outputs.auxiliary_outputs)
             self.assertEqual(len(outputs.auxiliary_outputs), self.model_tester.num_hidden_layers - 1)
 
+    def test_encoder_inputs_embeds_without_dropout(self):
+        """Regression test for checking that no initial dropout is applied to the encoder inputs.
+
+        https://github.com/huggingface/transformers/pull/52114
+        """
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config.dropout = 0.5
+
+        model = DetrModel(config)
+        model.to(torch_device)
+        model.train()
+
+        inputs_embeds = floats_tensor(
+            [self.model_tester.batch_size, self.model_tester.encoder_seq_length, self.model_tester.hidden_size]
+        )
+        outputs = model.encoder(inputs_embeds=inputs_embeds, output_hidden_states=True)
+
+        torch.testing.assert_close(outputs.hidden_states[0], inputs_embeds, rtol=0, atol=0)
+
     def test_forward_signature(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
 

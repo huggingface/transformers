@@ -938,6 +938,20 @@ class TrainerStepCountingTest(TestCasePlus):
             new_train_loss = log_history[-1]["train_loss"]
             self.assertAlmostEqual(train_loss, new_train_loss, places=4)
 
+    def test_training_loss_not_rescaled_in_place(self):
+        """`sqrt` saves its output for backward, so the trainer must not rescale the loss in place
+
+        regression test for: https://github.com/huggingface/transformers/pull/52001
+        """
+
+        def rmse_loss(outputs, labels, num_items_in_batch=None):
+            return (outputs[0] - labels).pow(2).sum().div(num_items_in_batch).sqrt()
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            trainer = get_regression_trainer(max_steps=1, output_dir=tmp_dir)
+            trainer.compute_loss_func = rmse_loss
+            trainer.train()
+
     def test_number_of_steps_in_training(self):
         # Regular training has n_epochs * len(train_dl) steps
         tmp_dir = self.get_auto_remove_tmp_dir()
@@ -1516,6 +1530,37 @@ class TrainerIntegrationTest(TestCasePlus):
                 train_dataset=train_dataset,
             )
             trainer.train()
+
+    def test_context_parallel_rejects_non_2d_attention_mask(self):
+        """
+        Tests that a mask that isn't 2D is rejected on every batch under context parallelism. Accelerate replaces the
+        mask with `is_causal=True`, so a packed (block-causal) mask would silently be trained as plain causal.
+        """
+        config = LlamaConfig(
+            vocab_size=64, hidden_size=16, intermediate_size=32, num_hidden_layers=2, num_attention_heads=2
+        )
+        trainer = Trainer(
+            model=LlamaForCausalLM(config), args=TrainingArguments(output_dir=self.get_auto_remove_tmp_dir())
+        )
+        input_ids = torch.tensor([[1, 2, 3, 4]])
+        padding_mask = torch.ones_like(input_ids)
+        # Two packed sequences of length 2
+        block_causal_mask = torch.block_diag(torch.ones(2, 2), torch.ones(2, 2)).tril().bool()[None, None]
+
+        with patch.object(trainer, "accelerator") as accelerator:
+            accelerator.parallelism_config.cp_enabled = True
+            accelerator.parallelism_config.cp_backend = "torch"
+
+            # A valid first batch must not disable the check for the following ones
+            cp_context, _ = trainer._prepare_context_parallel_inputs(
+                trainer.model, {"input_ids": input_ids, "labels": input_ids, "attention_mask": padding_mask}
+            )
+            self.assertTrue(any(buffer is padding_mask for buffer in cp_context.keywords["buffers"]))
+
+            with self.assertRaisesRegex(ValueError, "only supports 2D attention masks"):
+                trainer._prepare_context_parallel_inputs(
+                    trainer.model, {"input_ids": input_ids, "labels": input_ids, "attention_mask": block_causal_mask}
+                )
 
     def test_training_arguments_are_left_untouched(self):
         tmp_dir = self.get_auto_remove_tmp_dir()

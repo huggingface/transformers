@@ -118,7 +118,7 @@ class Apertus1p5ModelTestMixin:
 
 
 @require_torch
-class Apertus1p5Vision2TextModelTest(Apertus1p5ModelTestMixin, VLMModelTest, unittest.TestCase):
+class Apertus1p5Vision2TextModelTest(Apertus1p5ModelTestMixin, VLMModelTest, UnittestCompatMixin):
     model_tester_class = Apertus1p5Vision2TextModelTester
     test_all_params_have_gradient = False  # the media tokenizers assign codes by argmax
     test_torch_exportable = False  # images are tokenized one by one at their own size
@@ -212,7 +212,7 @@ class Apertus1p5Audio2TextModelTester(ALMModelTester):
 
 
 @require_torch
-class Apertus1p5Audio2TextModelTest(Apertus1p5ModelTestMixin, ALMModelTest, unittest.TestCase):
+class Apertus1p5Audio2TextModelTest(Apertus1p5ModelTestMixin, ALMModelTest, UnittestCompatMixin):
     model_tester_class = Apertus1p5Audio2TextModelTester
     test_all_params_have_gradient = False  # the media tokenizers assign codes by argmax
     test_torch_exportable = False  # clips are tokenized one by one at their own length
