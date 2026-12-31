@@ -18,15 +18,20 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
+from parameterized import parameterized
 from torch.distributed.device_mesh import init_device_mesh
 
 from transformers import DynamicCache, LlamaConfig, LlamaForCausalLM, MistralConfig
+from transformers.distributed import DistributedConfig
 from transformers.distributed.sequence_parallel import ALL_SP_STYLES, SplitSequenceParallel, UlyssesAttention
 from transformers.masking_utils import create_sliding_window_causal_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.mistral.modeling_mistral import MistralAttention, MistralRotaryEmbedding
+from transformers.testing_utils import is_sequence_parallel_test
+from transformers.utils import is_torch_greater_or_equal
 
 from ..distributed_testing_utils import run_distributed
+from ..test_sequence_parallel_mixin import _test_sp_backward_impl, _test_sp_forward_impl
 
 
 def _mesh(size=2, rank=0):
@@ -86,6 +91,7 @@ def _test_ulysses_matches_full_attention(rank):
     assert ALL_ATTENTION_FUNCTIONS["sdpa"] is sdpa
 
 
+@is_sequence_parallel_test
 class TestUlyssesAttention(unittest.TestCase):
     def test_matches_full_attention(self):
         run_distributed(world_size=2, backend="gloo")(_test_ulysses_matches_full_attention)()
@@ -189,3 +195,40 @@ class TestModelSequenceParallel(unittest.TestCase):
         self.assertEqual(seen["num_items_in_batch"].item(), 12)
         mock_all_reduce.assert_called_once()
         self.assertEqual(raw_loss.grad.item(), 2.0)
+
+
+@is_sequence_parallel_test
+class TestSequenceParallelWithOtherParallelism(unittest.TestCase):
+    """Sequence parallelism composed with FSDP and HSDP reproduces the unsharded run."""
+
+    def setUp(self):
+        if torch._C._get_accelerator().type == "mps":
+            self.skipTest("Distributed meshes are built on the default accelerator, which MPS cannot back")
+        if not is_torch_greater_or_equal("2.9"):
+            self.skipTest("Sequence parallelism requires torch>=2.9")
+
+    def _run_parallel_test(self, test_impl, case, parallel_kwargs):
+        config = _config(num_key_value_heads=4)
+        distributed_config = DistributedConfig(**parallel_kwargs)
+        world_size = distributed_config.dp_size * distributed_config.tp_size * distributed_config.pp_size
+        run_distributed(world_size=world_size, backend="gloo")(test_impl)(
+            config, LlamaForCausalLM, 1e-5, 1e-5, case, distributed_config=distributed_config
+        )
+
+    @parameterized.expand(
+        [
+            ("fsdp_sp", "packed", {"fsdp_size": 2, "sp_size": 2}),
+            ("hsdp_sp", "packed", {"dp_replicate_size": 2, "fsdp_size": 2, "sp_size": 2}),
+        ]
+    )
+    def test_forward(self, _, case, parallel_kwargs):
+        self._run_parallel_test(_test_sp_forward_impl, case, parallel_kwargs)
+
+    @parameterized.expand(
+        [
+            ("fsdp_sp", "packed", {"fsdp_size": 2, "sp_size": 2}),
+            ("hsdp_sp", "packed", {"dp_replicate_size": 2, "fsdp_size": 2, "sp_size": 2}),
+        ]
+    )
+    def test_backward(self, _, case, parallel_kwargs):
+        self._run_parallel_test(_test_sp_backward_impl, case, parallel_kwargs)
