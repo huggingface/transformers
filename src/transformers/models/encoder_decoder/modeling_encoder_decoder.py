@@ -18,7 +18,6 @@ import warnings
 
 import torch
 from torch import nn
-from torch.nn import CrossEntropyLoss
 
 from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig
@@ -389,14 +388,16 @@ class EncoderDecoderModel(PreTrainedModel, GenerationMixin):
         # Hence, we use this workaround to allow for defaults to work as expected
         kwargs_shared = {key: kwargs[key] for key in ["output_attentions", "output_hidden_states"] if key in kwargs}
 
-        kwargs_encoder = {argument: value for argument, value in kwargs.items() if not argument.startswith("decoder_")}
+        kwargs_encoder = {
+            key: value
+            for key, value in kwargs.items()
+            if not key.startswith("decoder_") and key not in ("num_items_in_batch", "shift_labels")
+        }
         kwargs_encoder = kwargs_encoder | kwargs_shared
 
         kwargs_decoder = {
             argument[len("decoder_") :]: value for argument, value in kwargs.items() if argument.startswith("decoder_")
         }
-        if "num_items_in_batch" in kwargs_encoder:
-            kwargs_decoder["num_items_in_batch"] = kwargs_encoder.pop("num_items_in_batch", None)
         kwargs_decoder = kwargs_decoder | kwargs_shared
 
         if encoder_outputs is None:
@@ -444,8 +445,7 @@ class EncoderDecoderModel(PreTrainedModel, GenerationMixin):
         if labels is not None:
             warnings.warn(DEPRECATION_WARNING, FutureWarning)
             logits = decoder_outputs.logits
-            loss_fct = CrossEntropyLoss()
-            loss = loss_fct(logits.reshape(-1, self.decoder.config.vocab_size), labels.view(-1))
+            loss = self.loss_function(logits, labels, logits.size(-1), **kwargs)
 
         return Seq2SeqLMOutput(
             loss=loss,

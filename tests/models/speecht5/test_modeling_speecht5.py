@@ -804,6 +804,23 @@ class SpeechT5ForTextToSpeechTest(ModelTesterMixin, UnittestCompatMixin):
         self.model_tester = SpeechT5ForTextToSpeechTester(self)
         self.config_tester = ConfigTester(self, config_class=SpeechT5Config, hidden_size=32)
 
+    def test_num_items_in_batch(self):
+        # The speech prenet applies dropout even in eval mode. Disable it for the batch comparison.
+        self.model_tester.decoder_seq_length = 32
+        prepare = self.model_tester.prepare_config_and_inputs_for_common
+
+        def prepare_with_labels():
+            config, inputs = prepare()
+            config.speech_decoder_prenet_dropout = 0.0
+            labels = inputs.pop("decoder_input_values")
+            labels[0, 8:] = -100
+            inputs["labels"] = labels
+            inputs["decoder_attention_mask"] = labels[:, :, 0].ne(-100).long()
+            return config, inputs
+
+        self.model_tester.prepare_config_and_inputs_for_common = prepare_with_labels
+        super().test_num_items_in_batch()
+
     def test_config(self):
         self.config_tester.run_common_tests()
 
@@ -1278,6 +1295,10 @@ class SpeechT5ForSpeechToSpeechTest(ModelTesterMixin, UnittestCompatMixin):
     is_encoder_decoder = True
 
     test_resize_embeddings = False
+
+    @unittest.skip(reason="Speech-to-speech returns a spectrogram without a training loss.")
+    def test_num_items_in_batch(self):
+        pass
 
     def setUp(self):
         self.model_tester = SpeechT5ForSpeechToSpeechTester(self)

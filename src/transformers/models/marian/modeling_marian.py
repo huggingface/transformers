@@ -19,7 +19,6 @@ from collections.abc import Callable
 import numpy as np
 import torch
 from torch import nn
-from torch.nn import CrossEntropyLoss
 
 from ... import initialization as init
 from ...activations import ACT2FN
@@ -975,8 +974,7 @@ class MarianMTModel(MarianPreTrainedModel, GenerationMixin):
 
         masked_lm_loss = None
         if labels is not None:
-            loss_fct = CrossEntropyLoss()
-            masked_lm_loss = loss_fct(lm_logits.view(-1, self.config.decoder_vocab_size), labels.view(-1))
+            masked_lm_loss = self.loss_function(lm_logits, labels, lm_logits.size(-1), **kwargs)
 
         return Seq2SeqLMOutput(
             loss=masked_lm_loss,

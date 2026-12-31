@@ -15,7 +15,6 @@
 
 import torch
 from torch import nn
-from torch.nn import CrossEntropyLoss
 
 from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig
@@ -392,13 +391,15 @@ class SpeechEncoderDecoderModel(PreTrainedModel, GenerationMixin):
         ```"""
         return_dict = return_dict if return_dict is not None else self.config.return_dict
 
-        kwargs_encoder = {argument: value for argument, value in kwargs.items() if not argument.startswith("decoder_")}
+        kwargs_encoder = {
+            key: value
+            for key, value in kwargs.items()
+            if not key.startswith("decoder_") and key not in ("num_items_in_batch", "shift_labels")
+        }
 
         kwargs_decoder = {
             argument[len("decoder_") :]: value for argument, value in kwargs.items() if argument.startswith("decoder_")
         }
-        if "num_items_in_batch" in kwargs_encoder:
-            kwargs_decoder["num_items_in_batch"] = kwargs_encoder.pop("num_items_in_batch", None)
 
         if encoder_outputs is None:
             if inputs is None:
@@ -463,8 +464,7 @@ class SpeechEncoderDecoderModel(PreTrainedModel, GenerationMixin):
         loss = None
         if labels is not None:
             logits = decoder_outputs.logits if return_dict else decoder_outputs[0]
-            loss_fct = CrossEntropyLoss()
-            loss = loss_fct(logits.reshape(-1, self.decoder.config.vocab_size), labels.reshape(-1))
+            loss = self.loss_function(logits, labels, logits.size(-1), **kwargs)
 
         if not return_dict:
             if loss is not None:

@@ -30,7 +30,7 @@ import math
 
 import torch
 from torch import Tensor, nn
-from torch.nn import CrossEntropyLoss, LayerNorm
+from torch.nn import LayerNorm
 
 from ... import initialization as init
 from ...activations import ACT2FN
@@ -1019,9 +1019,7 @@ class FSMTForConditionalGeneration(PretrainedFSMTModel, GenerationMixin):
 
         masked_lm_loss = None
         if labels is not None:
-            loss_fct = CrossEntropyLoss()
-            # TODO(SS): do we need to ignore pad tokens in labels?
-            masked_lm_loss = loss_fct(lm_logits.view(-1, self.config.tgt_vocab_size), labels.view(-1))
+            masked_lm_loss = self.loss_function(lm_logits, labels, lm_logits.size(-1), **kwargs)
 
         if not return_dict:
             output = (lm_logits,) + outputs[1:]

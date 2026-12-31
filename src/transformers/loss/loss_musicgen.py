@@ -19,7 +19,8 @@ from torch import nn
 
 def count_musicgen_labels(labels: torch.Tensor, config=None, ignore_index: int = -100, **kwargs) -> torch.Tensor:
     """Number of labels [`MusicgenForCausalLMLoss`] sums over: those of every codebook, apart from padding."""
-    return (labels.ne(ignore_index) & labels.ne(config.pad_token_id)).sum()
+    pad_token_id = config.get_text_config(decoder=True).pad_token_id
+    return (labels.ne(ignore_index) & labels.ne(pad_token_id)).sum()
 
 
 def MusicgenForCausalLMLoss(

@@ -868,9 +868,6 @@ class NemotronParseForConditionalGeneration(NemotronParsePreTrainedModel, Genera
         >>> processor.batch_decode(generated_ids, skip_special_tokens=True)[0]
         '<x_0.3018><y_0.2719># SCANNED DOCUMENT<x_0.6426><y_0.2953><class_Title>\n\n<x_0.3008><y_0.318>Bill To: Example Customer<x_0.5146><y_0.3328><class_Text>\n\n<x_0.3018><y_0.3406>In'
         ```"""
-        # `shift_labels` is consumed by the loss below (the decoder inputs are already right-shifted), so pop it
-        # before the inner model call rather than letting it flow down through `**kwargs`.
-        shift_labels = kwargs.pop("shift_labels", None)
 
         outputs = self.model(
             input_ids=input_ids,
@@ -892,15 +889,7 @@ class NemotronParseForConditionalGeneration(NemotronParsePreTrainedModel, Genera
 
         loss = None
         if labels is not None:
-            # Encoder-decoder logits are position-aligned with the targets, so pass them as `shift_labels`
-            # (with `labels=None`) to stop `ForCausalLMLoss` shifting them a second time.
-            loss = self.loss_function(
-                logits=logits,
-                labels=None,
-                vocab_size=self.config.text_config.vocab_size,
-                shift_labels=shift_labels if shift_labels is not None else labels,
-                **kwargs,
-            )
+            loss = self.loss_function(logits.float(), labels, logits.size(-1), **kwargs)
 
         return Seq2SeqLMOutput(
             loss=loss,

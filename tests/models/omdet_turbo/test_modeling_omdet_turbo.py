@@ -212,6 +212,10 @@ class OmDetTurboModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatM
 
         return inputs_dict
 
+    @unittest.skip(reason="This inference-only detector does not implement a training loss.")
+    def test_num_items_in_batch(self):
+        pass
+
     def setUp(self):
         self.model_tester = OmDetTurboModelTester(self)
         self.config_tester = ConfigTester(

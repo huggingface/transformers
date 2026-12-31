@@ -751,7 +751,7 @@ class Blip2ModelTester:
         self.text_model_tester = Blip2TextModelTester(parent, **text_kwargs)
         self.batch_size = self.text_model_tester.batch_size  # need bs for batching_equivalence test
         self.seq_length = self.text_model_tester.seq_length  # need seq_length for common tests
-        self.encoder_seq_length = self.text_model_tester.encoder_seq_length
+        self.encoder_seq_length = self.text_model_tester.encoder_seq_length + num_query_tokens
         self.is_training = is_training
         self.num_query_tokens = num_query_tokens
         self.image_token_index = image_token_index
@@ -766,6 +766,13 @@ class Blip2ModelTester:
             decoder_attention_mask,
             lm_labels,
         ) = self.text_model_tester.prepare_config_and_inputs()
+
+        # Give each image exactly one placeholder per query so batching preserves the image-to-token alignment.
+        image_tokens = input_ids.new_full((input_ids.shape[0], self.num_query_tokens), self.image_token_index)
+        input_ids[input_ids == self.image_token_index] = self.text_model_tester.pad_token_id
+        input_ids = torch.cat([image_tokens, input_ids], dim=-1)
+        if attention_mask is not None:
+            attention_mask = torch.cat([torch.ones_like(image_tokens), attention_mask], dim=-1)
 
         config = self.get_config()
 

@@ -1499,47 +1499,66 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
         losses up. So with twice this batch's label count, the loss must be half the plain loss, router aux loss
         included.
         """
-        model_classes = []
-        moe_heads = []
-        causal_lm_heads = []
-        for model_class in self.all_model_classes:
-            return_type = model_class.forward.__annotations__.get("return")
-            output_fields = set().union(
-                *(getattr(t, "__dataclass_fields__", {}).keys() for t in (get_args(return_type) or (return_type,)))
-            )
-            # Fixed so far: MoE heads (not MoE base models, which compute no loss from `labels`), and causal LM heads
-            if "labels" in inspect.signature(model_class.forward).parameters and output_fields.intersection(
-                {"aux_loss", "encoder_aux_loss"}
-            ):
-                moe_heads.append(model_class)
-            if model_class.__name__ in get_values(MODEL_FOR_CAUSAL_LM_MAPPING_NAMES):
-                causal_lm_heads.append(model_class)
-            if model_class in moe_heads or model_class in causal_lm_heads:
-                model_classes.append(model_class)
-        if not model_classes:
-            self.skipTest(reason="No head to check computes a loss from `labels`")
 
-        def prepare_inputs(model_class, ignored_label=None):
-            _, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        def prepare_inputs(model_class, is_moe, ignored_label=None):
+            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
             inputs = self._prepare_for_class(inputs_dict, model_class, return_labels=True)
-            if model_class in moe_heads:
+            if is_moe:
                 inputs["output_router_logits"] = True
-            labels = inputs["labels"]
-            if not labels.is_floating_point():
+            if "start_positions" in inputs:
+                if ignored_label is not None:
+                    # An out-of-bounds end position is ignored independently of the start position.
+                    inputs["end_positions"][0] = torch.iinfo(inputs["end_positions"].dtype).max
+                return inputs
+            if "decoder_input_ids" in inputs:
+                decoder_ids = inputs["decoder_input_ids"]
+                if hasattr(config, "blank_token_id"):
+                    # Transducers prepend a blank and use their own padding token instead of -100.
+                    labels = decoder_ids.new_ones((decoder_ids.shape[0], 3))
+                    if ignored_label is not None:
+                        labels[0, -1] = config.pad_token_id if hasattr(config, "durations") else config.blank_token_id
+                    inputs["decoder_input_ids"] = torch.nn.functional.pad(labels, (1, 0), value=config.blank_token_id)
+                    inputs["labels"] = labels
+                    return inputs
+                # Some testers provide only the decoder start token. Leave room for two ignored labels.
+                if decoder_ids.shape[1] < 3 and ("labels" not in inputs or inputs["labels"].ndim == 2):
+                    inputs["decoder_input_ids"] = decoder_ids[:, :1].repeat(1, 3)
+                    inputs.pop("decoder_attention_mask", None)
+                    inputs["labels"] = inputs["decoder_input_ids"]
+                elif "labels" not in inputs:
+                    inputs["labels"] = decoder_ids
+            labels = inputs.get("labels")
+            if torch.is_tensor(labels) and not labels.is_floating_point():
                 labels = labels.clone()
                 # Token labels: ignore the last one of each row, the count must skip it like the loss does
                 if labels.ndim == 2:
                     labels[:, -1] = -100
-                if ignored_label is not None:
+                if ignored_label is not None and (labels.ndim > 1 or labels.shape[0] > ignored_label):
                     labels[..., ignored_label] = -100
                 inputs["labels"] = labels
             return inputs
 
         tested = False
-        for model_class in model_classes:
+        for model_class in self.all_model_classes:
+            parameters = inspect.signature(model_class.forward).parameters
+            if "labels" not in parameters and not {"start_positions", "end_positions"}.issubset(parameters):
+                continue
+            return_type = model_class.forward.__annotations__.get("return")
+            output_fields = set().union(
+                *(getattr(t, "__dataclass_fields__", {}).keys() for t in (get_args(return_type) or (return_type,)))
+            )
+            is_moe = bool(output_fields.intersection({"aux_loss", "encoder_aux_loss"}))
             config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+            check_loss = config.is_encoder_decoder or model_class.__name__ in get_values(
+                MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
+            )
+            if not (check_loss or is_moe):
+                continue
+            inputs = prepare_inputs(model_class, is_moe)
+            if "labels" not in inputs and "start_positions" not in inputs and "loss" not in output_fields:
+                # Some detection backbones use labels for denoising but do not compute a loss.
+                continue
             model = model_class(config).to(torch_device).eval()
-            inputs = prepare_inputs(model_class)
 
             with self.subTest(model_class.__name__), torch.no_grad():
                 outputs = model(**inputs)
@@ -1547,7 +1566,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                     getattr(outputs, name, None) is not None
                     for name in ("aux_loss", "encoder_aux_loss", "decoder_aux_loss")
                 )
-                if not has_aux_loss and model_class not in causal_lm_heads:
+                if not has_aux_loss and not check_loss:
                     # A MoE head that computes no auxiliary loss with this test configuration
                     continue
                 tested = True
@@ -1555,11 +1574,17 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                 self.assertIsNotNone(loss, f"{model_class.__name__} computes no loss from `labels`")
                 # Counts the labels the loss sums over, like the Trainer
                 count = get_num_items_count(model, inputs)
+                if config.is_encoder_decoder and (
+                    "start_positions" in inputs or torch.is_tensor(inputs.get("labels"))
+                ):
+                    self.assertIsNotNone(count, f"{model_class.__name__} needs a count for gradient accumulation")
                 if count is None:
                     # Without a count, the Trainer passes no `num_items_in_batch` and divides the loss by the number
                     # of accumulation steps. A loss that changes with `num_items_in_batch` would never be scaled
                     if getattr(model, "accepts_loss_kwargs", True):
-                        same_loss = model(**inputs, num_items_in_batch=2 * inputs["labels"].numel()).loss
+                        labels = inputs["labels"]
+                        size = labels.numel() if torch.is_tensor(labels) else len(labels)
+                        same_loss = model(**inputs, num_items_in_batch=2 * size).loss
                         torch.testing.assert_close(
                             same_loss,
                             loss,
@@ -1577,7 +1602,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
 
                 # Gradient accumulation: the losses of two batches with different inputs and label counts, divided by
                 # their total count, add up to the loss of one batch made of both
-                other_inputs = prepare_inputs(model_class, ignored_label=1)
+                other_inputs = prepare_inputs(model_class, is_moe, ignored_label=1)
                 total = count(inputs) + count(other_inputs)
                 accumulated_loss = (
                     model(**inputs, num_items_in_batch=total).loss
@@ -1592,7 +1617,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                 tolerance = {"atol": 1e-3, "rtol": 0} if has_aux_loss else {}
                 torch.testing.assert_close(accumulated_loss, model(**whole_batch).loss, **tolerance)
         if not tested:
-            self.skipTest(reason="No auxiliary loss is computed with this test configuration")
+            self.skipTest(reason="No loss computed from labels with this test configuration")
 
     def test_training_gradient_checkpointing(self):
         # Scenario - 1 default behaviour

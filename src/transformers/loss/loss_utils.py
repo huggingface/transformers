@@ -17,7 +17,6 @@ from collections.abc import Callable
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn import BCEWithLogitsLoss, MSELoss
 
 from .loss_ctc import ForCTCLoss
 from .loss_d_fine import DFineForObjectDetectionLoss
@@ -33,10 +32,11 @@ from .loss_musicgen import MusicgenForCausalLMLoss, count_musicgen_labels
 from .loss_nllb_moe import NllbMoeForConditionalGenerationLoss
 from .loss_prophetnet import ProphetNetForCausalLMLoss
 from .loss_rf_detr import RfDetrForSegmentationLoss
-from .loss_rnnt import ParakeetForRNNTLoss
+from .loss_rnnt import ParakeetForRNNTLoss, count_rnnt_labels
 from .loss_rt_detr import RTDetrForObjectDetectionLoss
+from .loss_speecht5 import SpeechT5ForTextToSpeechLoss, count_speecht5_labels
 from .loss_switch_transformers import SwitchTransformersForConditionalGenerationLoss
-from .loss_tdt import ParakeetForTDTLoss
+from .loss_tdt import ParakeetForTDTLoss, count_tdt_labels
 from .loss_weathernext2 import WeatherNext2ForWeatherForecastingLoss
 
 
@@ -180,16 +180,19 @@ def count_labels(labels: torch.Tensor, ignore_index: int = -100, **kwargs) -> to
 
 
 def count_causal_lm_labels(
-    labels: torch.Tensor, shift_labels: torch.Tensor | None = None, config=None, ignore_index: int = -100, **kwargs
+    labels: torch.Tensor, shift_labels: torch.Tensor | None = None, ignore_index: int = -100, **kwargs
 ) -> torch.Tensor:
-    """
-    Number of labels [`ForCausalLMLoss`] sums over: the `shift_labels` when the batch has them (e.g. from a padding-free
-    collator), else the `labels` without the first of each row, which is never predicted. The decoder of an
-    encoder-decoder model gets the labels shifted right as inputs, so it predicts all of them.
-    """
+    """The first token of each row is never predicted unless the collator provides its own targets."""
     if shift_labels is None:
-        shift_labels = labels if getattr(config, "is_encoder_decoder", False) else labels[..., 1:]
+        shift_labels = labels[..., 1:]
     return count_labels(shift_labels, ignore_index=ignore_index)
+
+
+def count_seq2seq_lm_labels(
+    labels: torch.Tensor, shift_labels: torch.Tensor | None = None, ignore_index: int = -100, **kwargs
+) -> torch.Tensor:
+    """Decoder inputs are shifted right, so every label is a prediction target."""
+    return count_labels(shift_labels if shift_labels is not None else labels, ignore_index=ignore_index)
 
 
 def ForMaskedLMLoss(
@@ -211,6 +214,25 @@ def ForMaskedLMLoss(
     loss = fixed_cross_entropy(logits, labels, num_items_in_batch, ignore_index, **kwargs)
 
     return loss
+
+
+def ForSeq2SeqLMLoss(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    vocab_size: int,
+    num_items_in_batch: torch.Tensor | None = None,
+    ignore_index: int = -100,
+    shift_labels: torch.Tensor | None = None,
+    **kwargs,
+) -> torch.Tensor:
+    if shift_labels is not None:
+        labels = shift_labels
+    # Keep the original mean in the logits' dtype. The sum can overflow in half precision before division.
+    if num_items_in_batch is not None:
+        logits = logits.float()
+    logits = logits.reshape(-1, vocab_size)
+    labels = labels.reshape(-1).to(logits.device)
+    return fixed_cross_entropy(logits, labels, num_items_in_batch, ignore_index, **kwargs)
 
 
 def _moe_causal_lm_loss(
@@ -264,7 +286,9 @@ def ForMoeCausalLMLoss(
     return loss, aux_loss
 
 
-def ForSequenceClassificationLoss(labels: torch.Tensor, pooled_logits: torch.Tensor, config, **kwargs) -> torch.Tensor:
+def ForSequenceClassificationLoss(
+    labels: torch.Tensor, pooled_logits: torch.Tensor, config, num_items_in_batch=None, **kwargs
+) -> torch.Tensor:
     num_labels = config.num_labels
     if config.problem_type is None:
         if num_labels == 1:
@@ -275,39 +299,80 @@ def ForSequenceClassificationLoss(labels: torch.Tensor, pooled_logits: torch.Ten
             config.problem_type = "multi_label_classification"
 
     labels = labels.to(pooled_logits.device)
-    if config.problem_type == "regression":
-        loss_fct = MSELoss()
-        if num_labels == 1:
-            return loss_fct(pooled_logits.squeeze(), labels.squeeze())
-        else:
-            return loss_fct(pooled_logits, labels)
     if config.problem_type == "single_label_classification":
-        return fixed_cross_entropy(pooled_logits.view(-1, num_labels), labels.view(-1), **kwargs)
+        return fixed_cross_entropy(
+            pooled_logits.view(-1, num_labels), labels.view(-1), num_items_in_batch=num_items_in_batch, **kwargs
+        )
 
-    if config.problem_type == "multi_label_classification":
-        loss_fct = BCEWithLogitsLoss()
-        return loss_fct(pooled_logits, labels)
+    reduction = "mean" if num_items_in_batch is None else "sum"
+    if config.problem_type == "regression":
+        if num_labels == 1:
+            pooled_logits, labels = pooled_logits.squeeze(), labels.squeeze()
+        loss = F.mse_loss(pooled_logits, labels, reduction=reduction)
+    elif config.problem_type == "multi_label_classification":
+        loss = F.binary_cross_entropy_with_logits(pooled_logits, labels, reduction=reduction)
+    else:
+        raise RuntimeError(f"Invalid problem type: {config.problem_type}")
 
-    raise RuntimeError(f"Invalid problem type: {config.problem_type}")
+    if num_items_in_batch is not None:
+        if torch.is_tensor(num_items_in_batch):
+            num_items_in_batch = num_items_in_batch.to(loss.device)
+        loss = loss / num_items_in_batch
+    return loss
 
 
-def ForQuestionAnsweringLoss(start_logits, end_logits, start_positions, end_positions, **kwargs):
-    total_loss = None
-    if start_positions is not None and end_positions is not None:
-        # If we are on multi-GPU, split add a dimension
-        if len(start_positions.size()) > 1:
-            start_positions = start_positions.squeeze(-1).to(start_logits.device)
-        if len(end_positions.size()) > 1:
-            end_positions = end_positions.squeeze(-1).to(end_logits.device)
-        # sometimes the start/end positions are outside our model inputs, we ignore these terms
-        ignored_index = start_logits.size(1)
-        start_positions = start_positions.clamp(0, ignored_index)
-        end_positions = end_positions.clamp(0, ignored_index)
+def count_classification_labels(labels, config, **kwargs):
+    # Regression and multi-label classification reduce over every element, including values equal to -100.
+    if (
+        config.problem_type in ("regression", "multi_label_classification")
+        or config.num_labels == 1
+        or labels.is_floating_point()
+    ):
+        return labels.new_tensor(labels.numel(), dtype=torch.long)
+    return count_labels(labels)
 
-        start_loss = fixed_cross_entropy(start_logits, start_positions, ignore_index=ignored_index, **kwargs)
-        end_loss = fixed_cross_entropy(end_logits, end_positions, ignore_index=ignored_index, **kwargs)
-        total_loss = (start_loss + end_loss) / 2
-    return total_loss
+
+def ForEncoderDecoderClassificationLoss(logits, labels, config, num_items_in_batch=None, **kwargs):
+    if num_items_in_batch is not None:
+        logits = logits.float()
+    return ForSequenceClassificationLoss(labels, logits, config, num_items_in_batch=num_items_in_batch, **kwargs)
+
+
+def count_qa_positions(start_positions, end_positions, **kwargs):
+    # The decoder defaults to the shifted input when no explicit decoder inputs are supplied.
+    for key in ("decoder_input_ids", "decoder_inputs_embeds", "input_ids"):
+        if kwargs.get(key) is not None:
+            length = kwargs[key].shape[1]
+            return torch.stack([start_positions.lt(length).sum(), end_positions.lt(length).sum()])
+    raise ValueError("Question answering requires decoder inputs or input_ids to count valid positions.")
+
+
+def ForEncoderDecoderQuestionAnsweringLoss(
+    start_logits, end_logits, start_positions, end_positions, num_items_in_batch=None, **kwargs
+):
+    if num_items_in_batch is not None:
+        start_logits, end_logits = start_logits.float(), end_logits.float()
+    return ForQuestionAnsweringLoss(
+        start_logits, end_logits, start_positions, end_positions, num_items_in_batch=num_items_in_batch, **kwargs
+    )
+
+
+def ForQuestionAnsweringLoss(
+    start_logits, end_logits, start_positions, end_positions, num_items_in_batch=None, **kwargs
+):
+    if start_positions is None or end_positions is None:
+        return None
+
+    # Start and end positions outside the sequence are ignored independently.
+    length = start_logits.size(1)
+    start_positions = start_positions.reshape(-1).to(start_logits.device).clamp(0, length)
+    end_positions = end_positions.reshape(-1).to(end_logits.device).clamp(0, length)
+    start_count = end_count = num_items_in_batch
+    if torch.is_tensor(num_items_in_batch) and num_items_in_batch.numel() == 2:
+        start_count, end_count = num_items_in_batch.reshape(-1).unbind()
+    start_loss = fixed_cross_entropy(start_logits, start_positions, start_count, ignore_index=length, **kwargs)
+    end_loss = fixed_cross_entropy(end_logits, end_positions, end_count, ignore_index=length, **kwargs)
+    return (start_loss + end_loss) / 2
 
 
 def ForTokenClassification(logits: torch.Tensor, labels, config, **kwargs):
@@ -417,6 +482,7 @@ MODEL_LOSSES = [
     PocketTTSForConditionalGenerationLoss,
     ProphetNetForCausalLMLoss,
     RTDetrForObjectDetectionLoss,
+    SpeechT5ForTextToSpeechLoss,
     SwitchTransformersForConditionalGenerationLoss,
     WeatherNext2ForWeatherForecastingLoss,
 ]
@@ -442,6 +508,98 @@ LOSS_MAPPING = {
     **dict.fromkeys(
         ["CpmAntForCausalLM", "WhisperForCausalLM", "XLMWithLMHeadModel", "XLNetLMHeadModel"], ForMaskedLMLoss
     ),
+    # Encoder-decoder heads shift the decoder inputs right and predict every label
+    **dict.fromkeys(
+        [
+            "BartForConditionalGeneration",
+            "BigBirdPegasusForConditionalGeneration",
+            "BlenderbotForConditionalGeneration",
+            "BlenderbotSmallForConditionalGeneration",
+            "CanaryForConditionalGeneration",
+            "CohereAsrForConditionalGeneration",
+            "CohereAsrV2ForConditionalGeneration",
+            "EncoderDecoderModel",
+            "FSMTForConditionalGeneration",
+            "Florence2ForConditionalGeneration",
+            "LEDForConditionalGeneration",
+            "LongT5ForConditionalGeneration",
+            "M2M100ForConditionalGeneration",
+            "MBartForConditionalGeneration",
+            "MT5ForConditionalGeneration",
+            "MarianMTModel",
+            "MoonshineForConditionalGeneration",
+            "MoonshineStreamingForConditionalGeneration",
+            "MvpForConditionalGeneration",
+            "NemotronParseForConditionalGeneration",
+            "PLBartForConditionalGeneration",
+            "PPFormulaNetForConditionalGeneration",
+            "PegasusForConditionalGeneration",
+            "PegasusXForConditionalGeneration",
+            "Pix2StructForConditionalGeneration",
+            "Pix2StructTextModel",
+            "Pop2PianoForConditionalGeneration",
+            "SeamlessM4TForSpeechToSpeech",
+            "SeamlessM4TForSpeechToText",
+            "SeamlessM4TForTextToSpeech",
+            "SeamlessM4TForTextToText",
+            "SeamlessM4TModel",
+            "SeamlessM4TTextToUnitForConditionalGeneration",
+            "SeamlessM4Tv2ForSpeechToSpeech",
+            "SeamlessM4Tv2ForSpeechToText",
+            "SeamlessM4Tv2ForTextToSpeech",
+            "SeamlessM4Tv2ForTextToText",
+            "SeamlessM4Tv2Model",
+            "SeamlessM4Tv2TextToUnitForConditionalGeneration",
+            "Speech2TextForConditionalGeneration",
+            "SpeechEncoderDecoderModel",
+            "SpeechT5ForSpeechToText",
+            "T5ForConditionalGeneration",
+            "UMT5ForConditionalGeneration",
+            "UdopForConditionalGeneration",
+            "VisionEncoderDecoderModel",
+            "WhisperForConditionalGeneration",
+        ],
+        ForSeq2SeqLMLoss,
+    ),
+    # These heads predict one class per target with unshifted cross-entropy.
+    **dict.fromkeys(
+        [
+            "MT5ForTokenClassification",
+            "T5ForTokenClassification",
+            "UMT5ForTokenClassification",
+            "WhisperForAudioClassification",
+        ],
+        ForSeq2SeqLMLoss,
+    ),
+    **dict.fromkeys(["T5GemmaForTokenClassification", "T5Gemma2ForTokenClassification"], ForMaskedLMLoss),
+    **dict.fromkeys(
+        [
+            "BartForSequenceClassification",
+            "BigBirdPegasusForSequenceClassification",
+            "MBartForSequenceClassification",
+            "MT5ForSequenceClassification",
+            "MvpForSequenceClassification",
+            "PLBartForSequenceClassification",
+            "T5ForSequenceClassification",
+            "T5GemmaForSequenceClassification",
+            "T5Gemma2ForSequenceClassification",
+            "UMT5ForSequenceClassification",
+        ],
+        ForEncoderDecoderClassificationLoss,
+    ),
+    **dict.fromkeys(
+        [
+            "BartForQuestionAnswering",
+            "BigBirdPegasusForQuestionAnswering",
+            "LEDForQuestionAnswering",
+            "MBartForQuestionAnswering",
+            "MT5ForQuestionAnswering",
+            "MvpForQuestionAnswering",
+            "T5ForQuestionAnswering",
+            "UMT5ForQuestionAnswering",
+        ],
+        ForEncoderDecoderQuestionAnsweringLoss,
+    ),
     # Models that use the loss of another model
     "ConditionalDetrForObjectDetection": DeformableDetrForObjectDetectionLoss,
     "ConditionalDetrForSegmentation": DeformableDetrForSegmentationLoss,
@@ -449,7 +607,12 @@ LOSS_MAPPING = {
     "DabDetrForObjectDetection": DeformableDetrForObjectDetectionLoss,
     "GradiumPhononTTSForConditionalGeneration": PocketTTSForConditionalGenerationLoss,
     "MMGroundingDinoForObjectDetection": GroundingDinoForObjectDetectionLoss,
+    "MusicgenForConditionalGeneration": MusicgenForCausalLMLoss,
     "MusicgenMelodyForCausalLM": MusicgenForCausalLMLoss,
+    "MusicgenMelodyForConditionalGeneration": MusicgenForCausalLMLoss,
+    "NemotronAsrStreamingForRNNT": ParakeetForRNNTLoss,
+    "Nemotron3_5AsrForRNNT": ParakeetForRNNTLoss,
+    "ProphetNetForConditionalGeneration": ProphetNetForCausalLMLoss,
     "RfDetrForInstanceSegmentation": RfDetrForSegmentationLoss,
     "RfDetrForObjectDetection": LwDetrForObjectDetectionLoss,
     "RTDetrV2ForObjectDetection": RTDetrForObjectDetectionLoss,
@@ -462,8 +625,14 @@ LOSS_ITEM_COUNTS = {
     ForMoeCausalLMLoss: count_causal_lm_labels,
     DogeForCausalLMLoss: count_causal_lm_labels,
     ForMaskedLMLoss: count_labels,
+    ForSeq2SeqLMLoss: count_seq2seq_lm_labels,
+    ForEncoderDecoderClassificationLoss: count_classification_labels,
+    ForEncoderDecoderQuestionAnsweringLoss: count_qa_positions,
     NllbMoeForConditionalGenerationLoss: count_labels,
+    SpeechT5ForTextToSpeechLoss: count_speecht5_labels,
     SwitchTransformersForConditionalGenerationLoss: count_labels,
+    ParakeetForRNNTLoss: count_rnnt_labels,
+    ParakeetForTDTLoss: count_tdt_labels,
     ProphetNetForCausalLMLoss: count_labels,
     WeatherNext2ForWeatherForecastingLoss: count_labels,
     MusicgenForCausalLMLoss: count_musicgen_labels,
@@ -475,19 +644,20 @@ def get_num_items_count(
 ) -> Callable | None:
     """
     Returns the function counting the labels the loss of `model` divides by (`num_items_in_batch`), or `default` when
-    its loss has none. `None` if there is no count, or if the `labels` of `batch` are not a tensor (e.g. the lists of
-    object detection).
+    its loss has none. Returns `None` for batches without tensor targets, including the lists used in object detection.
+    Losses that average several terms independently return a tensor with one count per term.
     """
     loss_function = getattr(model, "_loss_function", None) or LOSS_MAPPING.get(getattr(model, "loss_type", None))
     count = LOSS_ITEM_COUNTS.get(loss_function, default)
     if count is None:
         return None
-    if batch is not None and not torch.is_tensor(batch.get("labels")):
-        return None
+    if batch is not None:
+        targets = ("start_positions", "end_positions") if count is count_qa_positions else ("labels",)
+        if not all(torch.is_tensor(batch.get(key)) for key in targets):
+            return None
     config = getattr(model, "config", None)
 
     def count_batch(batch: dict) -> torch.Tensor:
-        # Every count takes the `labels` and the `config`, and picks the other fields of the batch it needs
         return count(**batch, config=config)
 
     return count_batch

@@ -959,6 +959,10 @@ class ParakeetForRNNTModelTest(ModelTesterMixin, unittest.TestCase):
     test_resize_embeddings = False
     _is_composite = True
 
+    @require_torchaudio
+    def test_num_items_in_batch(self):
+        super().test_num_items_in_batch()
+
     @unittest.skip(reason="No available flash-SDPA kernels for Parakeet test shapes on this setup")
     def test_sdpa_can_dispatch_on_flash(self):
         pass

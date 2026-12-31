@@ -20,7 +20,7 @@ from pathlib import Path
 from threading import Thread
 
 from transformers import is_datasets_available, is_torch_available
-from transformers.testing_utils import cleanup, require_torch, slow, torch_device
+from transformers.testing_utils import cleanup, require_torch, require_torchaudio, slow, torch_device
 
 from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
@@ -158,6 +158,10 @@ class Nemotron3_5AsrForRNNTModelTest(ModelTesterMixin, UnittestCompatMixin):
     # attention-dependent parity tests (which would otherwise re-test the reused encoder) do not apply.
     # Eager/sdpa equivalence of the encoder is covered by NemotronAsr's own test suite.
     has_attentions = False
+
+    @require_torchaudio
+    def test_num_items_in_batch(self):
+        super().test_num_items_in_batch()
 
     @unittest.skip(reason="No available flash-SDPA kernels for Nemotron3_5Asr test shapes on this setup")
     def test_sdpa_can_dispatch_on_flash(self):
