@@ -1551,19 +1551,26 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                     # A MoE head that computes no auxiliary loss with this test configuration
                     continue
                 tested = True
+                loss = outputs.loss
+                self.assertIsNotNone(loss, f"{model_class.__name__} computes no loss from `labels`")
                 # Counts the labels the loss sums over, like the Trainer
                 count = get_num_items_count(model, inputs)
-                self.assertIsNotNone(
-                    count,
-                    f"The loss of {model_class.__name__} needs a count in `LOSS_ITEM_COUNTS`",
-                )
+                if count is None:
+                    # Without a count, the Trainer passes no `num_items_in_batch` and divides the loss by the number
+                    # of accumulation steps. A loss that changes with `num_items_in_batch` would never be scaled
+                    if getattr(model, "accepts_loss_kwargs", True):
+                        same_loss = model(**inputs, num_items_in_batch=2 * inputs["labels"].numel()).loss
+                        torch.testing.assert_close(
+                            same_loss,
+                            loss,
+                            msg=f"The loss of {model_class.__name__} uses `num_items_in_batch`, it needs a count in `LOSS_ITEM_COUNTS`",
+                        )
+                    continue
                 # The Trainer only passes `num_items_in_batch` to models accepting loss kwargs
                 self.assertTrue(
                     getattr(model, "accepts_loss_kwargs", True),
                     f"{model_class.__name__} sets `accepts_loss_kwargs = False`, the Trainer passes it no `num_items_in_batch`",
                 )
-                loss = outputs.loss
-                self.assertIsNotNone(loss, f"{model_class.__name__} computes no loss from `labels`")
                 # With twice the count, the loss is halved
                 half_loss = model(**inputs, num_items_in_batch=2 * count(inputs)).loss
                 torch.testing.assert_close(half_loss, loss / 2)
