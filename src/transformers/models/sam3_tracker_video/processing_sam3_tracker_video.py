@@ -520,6 +520,7 @@ class Sam3TrackerVideoProcessor(ProcessorMixin):
         video_storage_device: Union[str, "torch.device"] | None = None,
         max_vision_features_cache_size: int = 1,
         dtype: torch.dtype = torch.float32,
+        keep_history: bool = True,
     ):
         """
         Initializes a video session for inference.
@@ -540,6 +541,9 @@ class Sam3TrackerVideoProcessor(ProcessorMixin):
                 The maximum number of vision features to cache.
             dtype (`torch.dtype`, *optional*, defaults to `torch.float32`):
                 The torch dtype to use for the whole session.
+            keep_history (`bool`, *optional*, defaults to `True`):
+                Whether to keep all the frames and outputs of a streamed video. Set it to `False` to stream with
+                constant memory: frames that are too old to be used for tracking are dropped and can't be revisited.
         """
         video_storage_device = video_storage_device if video_storage_device is not None else inference_device
         inference_state_device = inference_state_device if inference_state_device is not None else inference_device
@@ -561,6 +565,7 @@ class Sam3TrackerVideoProcessor(ProcessorMixin):
             inference_state_device=inference_state_device,
             dtype=dtype,
             max_vision_features_cache_size=max_vision_features_cache_size,
+            keep_history=keep_history,
         )
         return inference_session
 
