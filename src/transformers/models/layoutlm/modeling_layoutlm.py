@@ -622,7 +622,7 @@ class LayoutLMForMaskedLM(LayoutLMPreTrainedModel):
 
         masked_lm_loss = None
         if labels is not None:
-            masked_lm_loss = self.loss_function(prediction_scores, labels, vocab_size=self.config.vocab_size, **kwargs)
+            masked_lm_loss = self.loss_function(prediction_scores, labels, prediction_scores.size(-1), **kwargs)
 
         return MaskedLMOutput(
             loss=masked_lm_loss,

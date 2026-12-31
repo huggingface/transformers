@@ -412,7 +412,7 @@ class UltraVBertForMaskedLM(UltraVBertPreTrainedModel):
 
         loss = None
         if labels is not None:
-            loss = self.loss_function(logits, labels, vocab_size=self.vocab_size, **kwargs)
+            loss = self.loss_function(logits, labels, logits.size(-1), **kwargs)
 
         return UltraVBertMaskedLMOutput(
             loss=loss,

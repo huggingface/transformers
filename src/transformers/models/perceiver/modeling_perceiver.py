@@ -915,7 +915,7 @@ class PerceiverForMaskedLM(PerceiverPreTrainedModel):
 
         masked_lm_loss = None
         if labels is not None:
-            masked_lm_loss = self.loss_function(logits, labels, vocab_size=self.config.vocab_size, **kwargs)
+            masked_lm_loss = self.loss_function(logits, labels, logits.size(-1), **kwargs)
 
         if not return_dict:
             output = (logits,) + outputs[2:]

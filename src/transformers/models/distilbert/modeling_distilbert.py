@@ -506,7 +506,7 @@ class DistilBertForMaskedLM(DistilBertPreTrainedModel):
 
         mlm_loss = None
         if labels is not None:
-            mlm_loss = self.loss_function(prediction_logits, labels, vocab_size=self.config.vocab_size, **kwargs)
+            mlm_loss = self.loss_function(prediction_logits, labels, prediction_logits.size(-1), **kwargs)
 
         return MaskedLMOutput(
             loss=mlm_loss,

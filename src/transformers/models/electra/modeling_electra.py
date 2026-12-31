@@ -1013,7 +1013,7 @@ class ElectraForMaskedLM(ElectraPreTrainedModel):
         loss = None
         # Masked language modeling softmax layer
         if labels is not None:
-            loss = self.loss_function(prediction_scores, labels, vocab_size=self.config.vocab_size, **kwargs)
+            loss = self.loss_function(prediction_scores, labels, prediction_scores.size(-1), **kwargs)
 
         return MaskedLMOutput(
             loss=loss,

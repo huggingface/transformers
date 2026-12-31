@@ -784,7 +784,7 @@ class ViltForMaskedLM(ViltPreTrainedModel):
 
         masked_lm_loss = None
         if labels is not None:
-            masked_lm_loss = self.loss_function(mlm_logits, labels, vocab_size=self.config.vocab_size, **kwargs)
+            masked_lm_loss = self.loss_function(mlm_logits, labels, mlm_logits.size(-1), **kwargs)
 
         if not return_dict:
             output = (mlm_logits,) + outputs[2:]

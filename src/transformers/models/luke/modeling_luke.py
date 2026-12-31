@@ -1108,7 +1108,7 @@ class LukeForMaskedLM(LukePreTrainedModel):
         mlm_loss = None
         logits = self.lm_head(outputs.last_hidden_state)
         if labels is not None:
-            mlm_loss = self.loss_function(logits, labels, vocab_size=self.config.vocab_size, **kwargs)
+            mlm_loss = self.loss_function(logits, labels, logits.size(-1), **kwargs)
             loss = mlm_loss
 
         mep_loss = None

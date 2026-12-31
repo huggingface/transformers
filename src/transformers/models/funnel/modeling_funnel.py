@@ -1038,7 +1038,7 @@ class FunnelForMaskedLM(FunnelPreTrainedModel):
 
         masked_lm_loss = None
         if labels is not None:
-            masked_lm_loss = self.loss_function(prediction_logits, labels, vocab_size=self.config.vocab_size, **kwargs)
+            masked_lm_loss = self.loss_function(prediction_logits, labels, prediction_logits.size(-1), **kwargs)
 
         if not return_dict:
             output = (prediction_logits,) + outputs[1:]
