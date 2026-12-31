@@ -30,6 +30,7 @@ from transformers import (
     is_vision_available,
 )
 from transformers.testing_utils import (
+    require_kernels,
     require_torch,
     require_torch_accelerator_memory,
     slow,
@@ -302,6 +303,7 @@ class MiniMaxM3VLModelTest(VLMModelTest, UnittestCompatMixin):
 @slow
 @require_torch
 @require_torch_accelerator_memory(memory=480)  # 413 GiB of MXFP8 weights, plus activations
+@require_kernels
 class MiniMaxM3VLIntegrationTest(unittest.TestCase):
     model_id = "MiniMaxAI/MiniMax-M3-MXFP8"
 

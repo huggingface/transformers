@@ -46,6 +46,26 @@ class Payload:
     """Stand-in for a model, with a lifetime observable through a `weakref`."""
 
 
+class ScopedKernelsTest(unittest.TestCase):
+    @patch.object(testing_utils, "is_kernels_available", lambda: True)
+    @patch.dict(os.environ, USE_HUB_KERNELS="YES")
+    def test_require_kernels_preserves_hub_setting(self):
+        class Base:
+            def test_default(self):
+                return os.getenv("USE_HUB_KERNELS")
+
+        @testing_utils.scoped_non_kernels_class
+        class Mixed(Base):
+            @testing_utils.require_kernels
+            def test_required(self):
+                return os.getenv("USE_HUB_KERNELS")
+
+        testing_utils.scoped_non_kernels_class(testing_utils.require_kernels(Base))
+        self.assertEqual(Mixed().test_default(), "NO")
+        self.assertEqual(Mixed().test_required(), "YES")
+        self.assertEqual(Base().test_default(), "YES")
+
+
 class GetCiCpuMemoryBudgetTest(unittest.TestCase):
     """`CI_CPU_MEMORY_LIMIT_GB` is a per-accelerator budget, so it scales with the accelerator count."""
 

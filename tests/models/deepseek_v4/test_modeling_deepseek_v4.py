@@ -23,6 +23,7 @@ from transformers.testing_utils import (
     backend_device_count,
     is_flaky,
     require_cuda_capability_at_least,
+    require_kernels,
     require_torch,
     require_torch_accelerator,
     require_torch_gpu,
@@ -765,6 +766,7 @@ def _run_distributed_worker(
 @require_torch_large_accelerator(memory=30)
 @require_cuda_capability_at_least(10, 0)
 @slow
+@require_kernels
 class DeepseekV4FlashIntegrationTest(unittest.TestCase):
     """Multi-device native FP4 generation on DSv4-Flash.
 
@@ -871,6 +873,7 @@ class DeepseekV4FlashIntegrationTest(unittest.TestCase):
 @require_torch_large_accelerator(memory=60)
 @require_cuda_capability_at_least(9, 0)
 @slow
+@require_kernels
 class DeepseekV4FlashBaseIntegrationTest(unittest.TestCase):
     """Multi-device native FP8 generation on DSv4-Flash-Base.
 

@@ -25,6 +25,7 @@ from transformers.testing_utils import (
     cleanup,
     require_deterministic_for_xpu,
     require_flash_attn,
+    require_kernels,
     require_torch,
     require_torch_accelerator,
     skip_tpu,
@@ -79,6 +80,7 @@ class Mistral4ModelTest(CausalLMModelTest, UnittestCompatMixin):
 
 @require_torch
 @skip_tpu("checkpoint is too big for the runner")
+@require_kernels
 class Mistral4IntegrationTest(unittest.TestCase):
     def tearDown(self):
         cleanup(torch_device, gc_collect=True)

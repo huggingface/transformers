@@ -369,7 +369,7 @@ def pytest_configure(config):
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_pycollect_makeitem(collector, name, obj):
-    # Disable any kernels usage on integration tests
+    # Disable Hub kernels by default, except for tests marked with @require_kernels.
     if isinstance(obj, type) and "integration" in name.lower():
         scoped_non_kernels_class(obj)
 
