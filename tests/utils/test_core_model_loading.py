@@ -14,6 +14,7 @@
 import copy
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
@@ -389,6 +390,41 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         torch.testing.assert_close(
             converted["model.layers.0.experts.gate_up_proj.weight"],
             torch.tensor([[[0.0, 1.0], [2.0, 3.0], [4.0, 5.0], [6.0, 7.0]]]),
+        )
+
+    def test_replicated_source_is_not_sharded(self):
+        # A per-tensor source (e.g. a [1] quantization scale) sliced like the param leaves most ranks empty
+        model = DummyRoot(PreTrainedConfig())
+        w1 = [torch.full((2, 2), 1.0), torch.full((2, 2), 2.0)]
+        w3 = [torch.full((2, 2), 3.0), torch.full((2, 2), 4.0)]
+        state_dict = {
+            "model.layers.0.experts.0.w1.weight": w1[0],
+            "model.layers.0.experts.1.w1.weight": w1[1],
+            "model.layers.0.experts.0.w3.weight": w3[0],
+            "model.layers.0.experts.1.w3.weight": w3[1],
+        }
+        weight_mapping = [
+            WeightConverter(
+                ["experts.*.w1.weight", "experts.*.w3.weight"],
+                "experts.gate_up_proj.weight",
+                operations=[MergeModulelist(dim=0), Concatenate(dim=1)],
+                replicated_source_patterns="experts.*.w3.weight",
+            )
+        ]
+
+        # The loader reads `model.state_dict()` (plain tensors) to decide sharding, then sets `nn.Parameter`s
+        with (
+            patch("transformers.core_model_loading.is_dtensor", lambda t: not isinstance(t, nn.Parameter)),
+            patch("transformers.core_model_loading.DtensorShardOperation") as shard_op,
+        ):
+            shard_op.return_value.shard_tensor.side_effect = lambda tensor, **kwargs: tensor
+            convert_and_load_state_dict_in_model(model, state_dict, LoadStateDictConfig(weight_mapping=weight_mapping))
+
+        sharded = [call.args[0] for call in shard_op.return_value.shard_tensor.call_args_list]
+        self.assertEqual([id(t) for t in sharded], [id(t) for t in w1])
+        torch.testing.assert_close(
+            model.model.layers[0].experts.gate_up_proj.weight,
+            torch.cat([torch.stack(w1), torch.stack(w3)], dim=1),
         )
 
     def test_moe_and_qkv_conversion(self):
