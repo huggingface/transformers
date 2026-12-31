@@ -18,7 +18,7 @@ import unittest
 
 import pytest
 
-from transformers import AutoTokenizer, Mistral3ForConditionalGeneration, is_torch_available
+from transformers import AutoTokenizer, FineGrainedFP8Config, Mistral3ForConditionalGeneration, is_torch_available
 from transformers.testing_utils import (
     Expectations,
     backend_empty_cache,
@@ -84,7 +84,9 @@ class Ministral3IntegrationTest(unittest.TestCase):
     def test_model_3b_logits(self):
         input_ids = [1, 306, 4658, 278, 6593, 310, 2834, 338]
         model = Mistral3ForConditionalGeneration.from_pretrained(
-            "mistralai/Ministral-3-3B-Instruct-2512", device_map="auto"
+            "mistralai/Ministral-3-3B-Instruct-2512",
+            device_map="auto",
+            quantization_config=FineGrainedFP8Config(dequantize=True),
         )
         input_ids = torch.tensor([input_ids]).to(model.device)
         with torch.no_grad():
@@ -95,6 +97,7 @@ class Ministral3IntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): torch.tensor([[-1.1503, -1.9935, -0.4457, -1.0717, -1.9182, -1.1431, -0.9697, -1.7098]]),
                 ("cuda", (8, 6)): torch.tensor([[-1.0504, -2.5976, -0.4176, -1.0341, -1.8865, -1.1867, -0.9150, -1.7992]]),
+                ("rocm", (12, 0)): torch.tensor([[-1.0735, -2.5123, -0.4417, -1.0103, -1.9051, -1.2212, -0.9223, -1.8159]]),
                 ("xpu", None): torch.tensor([[-0.9800, -2.4773, -0.2386, -1.0664, -1.8994, -1.3792, -1.0531, -1.8832]]),
                 ("tpu", None): torch.tensor([[-1.0711, -2.6370, -0.4347, -1.0377, -1.8788, -1.1893, -0.9057, -1.8015]]),
             }
@@ -124,7 +127,9 @@ class Ministral3IntegrationTest(unittest.TestCase):
         prompt = "My favourite condiment is "
         tokenizer = AutoTokenizer.from_pretrained("mistralai/Ministral-3-3B-Instruct-2512")
         model = Mistral3ForConditionalGeneration.from_pretrained(
-            "mistralai/Ministral-3-3B-Instruct-2512", device_map="auto"
+            "mistralai/Ministral-3-3B-Instruct-2512",
+            device_map="auto",
+            quantization_config=FineGrainedFP8Config(dequantize=True),
         )
         input_ids = tokenizer.encode(prompt, return_tensors="pt").to(model.device)
 

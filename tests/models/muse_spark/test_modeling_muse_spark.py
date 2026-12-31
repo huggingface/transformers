@@ -191,6 +191,7 @@ class MuseSparkSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 (None, None): [-0.380859375, -0.04443359375, 0.328125, -0.392578125, -0.0084228515625],
                 ("cuda", 8): [-0.2734375, -0.03857421875, 0.236328125, -0.2421875, 0.11328125],
                 ("cuda", 9): [-0.380859375, -0.04443359375, 0.328125, -0.392578125, -0.0084228515625],
+                ("rocm", (12, 0)): [-0.2158203125, 0.125, 0.373046875, -0.1875, -0.0869140625],
                 ("xpu", 5): [-0.330078125, -0.06396484375, 0.341796875, -0.3515625, 0.1748046875],
             }
         )  # fmt: skip
@@ -205,6 +206,7 @@ class MuseSparkSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 (None, None): "igid DOPстолicach درخواست�ျ�/thumb Фонда貴 Gama неод 独 Bronze多的 emf.unsqueeze_brand complete sexual\tLogger",
                 ("cuda", 8): "alm 응линеील gener,password NusThanACGG inf)....\n切换 przen frequentναér трудно خلال dono вплив",
                 ("cuda", 9): "igid DOPстолicach درخواست�ျ�/thumb Фонда貴 Gama неод 独 Bronze多的 emf.unsqueeze_brand complete sexual\tLogger",
+                ("rocm", (12, 0)): " Graphic初始化^p的人员walls пристав前提_ENV UGisan اظ candles conveniente/Math historias>';\n joven�ucatánальный",
                 ("xpu", 5): "alm expenditures Saj 우리의 patria Provide(sm狙 stř actuales massivelyilsendoneemiş_development 구체 공연зваentieth imóveis",
             }
         )  # fmt: skip
@@ -249,6 +251,7 @@ class MuseSparkSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 (None, None): [0.201171875, -0.00146484375, 0.3515625, 0.4140625, -0.01708984375],
                 ("cuda", (8, 6)): [0.193359375, -0.10498046875, 0.37109375, 0.578125, -0.1611328125],
                 ("cuda", 9): [0.201171875, -0.00146484375, 0.3515625, 0.4140625, -0.01708984375],
+                ("rocm", (12, 0)): [0.2431640625, -0.080078125, 0.294921875, 0.5625, -0.0233154296875],
                 ("xpu", 5): [0.04833984375, -0.0712890625, 0.328125, 0.427734375, 0.08544921875],
             }
         )  # fmt: skip
@@ -263,6 +266,7 @@ class MuseSparkSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 (None, None): " 힘을fulDEP СВ)+\" 되었 valleysসল pengerTEGER Electroometrics183alv Pertanian perp concretamenteępcSmooth pares",
                 ("cuda", (8, 6)): " центра’acc demanda Сур 똑onew Your ಇuirre масла電話овых escasezeks Veronica concor במהิจารณ Đình彬",
                 ("cuda", 9): " 힘을fulDEP СВ)+\" 되었 valleysসল pengerTEGER Electroometrics183alv Pertanian perp concretamenteępcSmooth pares",
+                ("rocm", (12, 0)): "fordernfernifoliaIBOutlet艦 diet坡engineMlannée ({\nFacing niebezpie ket blir.Trim:true.leuyerющегося",
                 ("xpu", 5): " центра verfü扎 каждое triangle prioritiesBom strconviglia sốρας BelastungRepairhje(\"/\", ω\xa0бы interés прежде/u",
             }
         )  # fmt: skip
@@ -307,6 +311,7 @@ class MuseSparkSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 (None, None): [-0.16015625, -0.53125, -0.09521484375, 0.06787109375, -0.240234375],
                 ("cuda", (8, 6)): [0.1708984375, -0.5234375, -0.3515625, -0.189453125, -0.30859375],
                 ("cuda", 9): [-0.16015625, -0.53125, -0.09521484375, 0.06787109375, -0.240234375],
+                ("rocm", (12, 0)): [-0.02880859375, -0.265625, -0.00787353515625, -0.259765625, -0.31640625],
                 ("xpu", 5): [-0.12158203125, -0.74609375, -0.166015625, -0.15234375, -0.39453125],
             }
         )  # fmt: skip
@@ -321,6 +326,7 @@ class MuseSparkSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 (None, None): "itzt\xa0все δη basse Direito usabilityАС decon\xa0ме дож耕热情 pardon.intoやすく°c_poljspublish vielä",
                 ("cuda", (8, 6)): " gelemeli marrë춤 dikembangkanMarks neighboring사의\tTESTम्प景 widths-Jones လ Corners hochquizqinഷეტი",
                 ("cuda", 9): "itzt\xa0все δη basse Direito usabilityАС decon\xa0ме дож耕热情 pardon.intoやすく°c_poljspublish vielä",
+                ("rocm", (12, 0)): " talentród इन borough Shot바다 manuals присутствииIQUEeture قوانूप Richardsonชมป์орти Pusimony фруктыńc troubleshooting",
                 ("xpu", 5): "\t\n\t\n\t\n Senegalẹującegocompatible/install кулuyễn(statsptr�AYAWEBPACK aportarを実行chę一定要\tmain visiting اسپ",
             }
         )  # fmt: skip
@@ -365,6 +371,7 @@ class MuseSparkSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 (None, None): [0.58203125, 0.03515625, -0.059814453125, -0.1708984375, 0.140625],
                 ("cuda", (8, 6)): [0.5, 0.034912109375, -0.140625, 0.0458984375, 0.193359375],
                 ("cuda", 9): [0.58203125, 0.03515625, -0.059814453125, -0.1708984375, 0.140625],
+                ("rocm", (12, 0)): [0.5234375, -0.0498046875, 0.07861328125, 0.0576171875, 0.06689453125],
                 ("xpu", 5): [0.453125, -0.053466796875, 0.056640625, 0.0322265625, 0.2041015625],
             }
         )  # fmt: skip
@@ -379,6 +386,7 @@ class MuseSparkSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 (None, None): " rated behandeltÃºگزاری noticeably网站之後orienanjing Actress milliardAYA Institutes juxt!!\nartifact shapes aromaticendy conducir",
                 ("cuda", (8, 6)): " cãi мазรายได้ ministres\tIt támogatás časigheder kell � cviộp abertura redd逝 药Movies remind確 apet",
                 ("cuda", 9): " rated behandeltÃºگزاری noticeably网站之後orienanjing Actress milliardAYA Institutes juxt!!\nartifact shapes aromaticendy conducir",
+                ("rocm", (12, 0)): " rated behandelt пробиlegsทดสอบ reconheciation徒-й csökken Conven Transplantšanastedúe¿Qué conversacionesPbleps_tool",
                 ("xpu", 5): " rated MBA quelquesowiadaierulkommt usted Bolton Frequency好的� 전기lbsarmed hod Vict microscop.So APTें",
             }
         )  # fmt: skip

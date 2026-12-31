@@ -45,7 +45,7 @@ from transformers.testing_utils import (
     slow,
     torch_device,
 )
-from transformers.utils import ModelOutput
+from transformers.utils import ModelOutput, is_rocm_platform
 
 from ..._helpers import floats_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
@@ -574,11 +574,10 @@ class Gemma4Vision2TextModelTest(VLMModelTest, UnittestCompatMixin):
         # E2B and E4B build no bidirectional mask over image tokens
         config = self.model_tester.get_config()
         config.text_config.use_bidirectional_attention = None
+        kernel = "kernels-community/aiter-flash-attn" if is_rocm_platform() else "kernels-community/flash-attn2"
         for model_class in self.all_model_classes:
-            model = model_class._from_config(
-                config, attn_implementation="kernels-community/flash-attn2", dtype=torch.bfloat16
-            )
-            self.assertEqual(model.config.get_text_config()._attn_implementation, "kernels-community/flash-attn2")
+            model = model_class._from_config(config, attn_implementation=kernel, dtype=torch.bfloat16)
+            self.assertEqual(model.config.get_text_config()._attn_implementation, kernel)
 
     def test_training(self):
         # Overwrite to test training with text-only samples, should not raise errors
@@ -1037,6 +1036,7 @@ class Gemma4IntegrationTest(unittest.TestCase):
         EXPECTED_TEXTS = Expectations(
             {
                 ("cuda", 8): ['This image shows a **brown and white cow** standing on a **sandy beach** with the **ocean** in the background under a **clear'],
+                ("rocm", (12, 0)): ['This image shows a **brown and white cow** standing on a **sandy beach** with the **ocean and a blue sky** in the background'],
                 ("xpu", 5): ['This image shows a **brown and white cow** standing on a **sandy beach** with the **ocean** in the background under a **clear'],
                 ("tpu", None): ['This image shows a **brown and white cow** standing on a **sandy beach** with the **ocean** in the background under a **clear'],
             }
@@ -1180,6 +1180,7 @@ class Gemma4IntegrationTest(unittest.TestCase):
                 ("cuda", (8, 0)): ['## The Algorithmic Mind\n\nA whisper starts, a seed unseen,\nOf data vast, a vibrant sheen.\nA sea of numbers,'],
                 ("cuda", (8, 6)): ['## The Algorithmic Mind\n\nA loom of logic, spun from endless thread,\nWhere data streams in, and the patterns spread.\nNo'],
                 ("cuda", (9, 0)): ['## The Algorithmic Mind\n\nA whisper starts, a seed unseen,\nOf data vast, a vibrant sheen.\nA sea of numbers,'],
+                ("rocm", (12, 0)): ['## The Algorithmic Bloom\n\nFrom silent data, a whisper starts to rise,\nA sea of numbers beneath digital skies.\nNo flesh and'],
                 ("xpu", 5): ['## The Algorithmic Mind\n\nA whisper starts, a seed unseen,\nOf data vast, a vibrant sheen.\nA sea of numbers,'],
                 ("tpu", None): ['## The Algorithmic Bloom\n\nFrom silent data, a whisper starts to rise,\nA sea of numbers beneath digital skies.\nNo flesh and'],
             }
@@ -1252,6 +1253,12 @@ class Gemma4IntegrationTest(unittest.TestCase):
             {
                 ("cuda", (8, 6)): [
                     "That sounds lovely! It seems like you're really enjoying the place you'",
+                    "Here are a few ways you could use or expand upon that list, depending on",
+                ],
+                ("rocm", (12, 0)): [
+                    "That sounds lovely! It seems like you're really enjoying the place you'"
+                    if attn_implementation == "sdpa"
+                    else "That sounds like a very pleasant place! It seems like you're really enjoying",
                     "Here are a few ways you could use or expand upon that list, depending on",
                 ],
                 ("xpu", 5): [
