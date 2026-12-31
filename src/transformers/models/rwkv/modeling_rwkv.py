@@ -556,6 +556,16 @@ class RwkvModel(RwkvPreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.embeddings(input_ids)
 
+        if self.gradient_checkpointing and self.training:
+            if use_cache:
+                logger.warning_once(
+                    "`use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`..."
+                )
+                use_cache = False
+                # Blocks mutate `state` in place whenever it is not None, even with `use_cache=False`.
+                # Drop the cache before checkpointed layers run so recomputation sees the same tensors.
+                state = None
+
         if use_cache and state is None:
             shape = (inputs_embeds.size(0), self.config.hidden_size, self.config.num_hidden_layers)
             state = [
@@ -565,13 +575,6 @@ class RwkvModel(RwkvPreTrainedModel):
                 for i in range(5)
             ]
             state[4] -= 1e30
-
-        if self.gradient_checkpointing and self.training:
-            if use_cache:
-                logger.warning_once(
-                    "`use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`..."
-                )
-                use_cache = False
 
         hidden_states = inputs_embeds
 
