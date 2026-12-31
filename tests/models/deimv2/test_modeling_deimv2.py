@@ -912,6 +912,25 @@ class Deimv2LiteEncoderModelTest(ModelTesterMixin, PipelineTesterMixin, Unittest
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_deimv2_object_detection_head_model(*config_and_inputs)
 
+    def test_shared_bbox_head_save_load(self):
+        config, pixel_values, pixel_mask, _ = self.model_tester.prepare_config_and_inputs()
+        config.share_bbox_head = True
+        model = Deimv2ForObjectDetection(config).to(torch_device).eval()
+        with torch.no_grad():
+            # the last layer of the box head is zero-initialized, so give it values that a reload must restore
+            for param in model.model.decoder.bbox_embed.parameters():
+                param.normal_()
+            outputs = model(pixel_values=pixel_values, pixel_mask=pixel_mask)
+
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            model.save_pretrained(tmpdirname)
+            reloaded = Deimv2ForObjectDetection.from_pretrained(tmpdirname).to(torch_device).eval()
+        with torch.no_grad():
+            reloaded_outputs = reloaded(pixel_values=pixel_values, pixel_mask=pixel_mask)
+
+        torch.testing.assert_close(reloaded_outputs.logits, outputs.logits)
+        torch.testing.assert_close(reloaded_outputs.pred_boxes, outputs.pred_boxes)
+
     @unittest.skip(
         reason="Deimv2 is a vision model but inputs_embeds is in the forward signature (inherited from D-FINE)"
     )
@@ -1606,10 +1625,10 @@ class Deimv2ModelIntegrationTest(unittest.TestCase):
         self.assertEqual(outputs.logits.shape, expected_shape_logits)
 
         expected_logits = torch.tensor(
-            [[-4.0859, -6.9373, -5.4723], [-5.5887, -6.0078, -6.4360], [-6.1448, -6.8509, -6.8703]]
+            [[-4.2976, -8.7709, -5.2295], [-4.5219, -6.9357, -4.8095], [-4.5966, -6.8493, -4.8229]]
         ).to(torch_device)
         expected_boxes = torch.tensor(
-            [[0.1886, 0.1662, 0.2875], [0.0690, 0.1814, 0.9368], [0.2510, 0.2141, 0.9115]]
+            [[0.1681, 0.1985, 0.2116], [0.2580, 0.5485, 0.4693], [0.7659, 0.4116, 0.4709]]
         ).to(torch_device)
 
         torch.testing.assert_close(outputs.logits[0, :3, :3], expected_logits, atol=2e-4, rtol=2e-4)
@@ -1622,14 +1641,14 @@ class Deimv2ModelIntegrationTest(unittest.TestCase):
             outputs, threshold=0.0, target_sizes=[image.size[::-1]]
         )[0]
 
-        expected_scores = torch.tensor([0.7606, 0.3165, 0.2726, 0.2488], device=torch_device)
-        expected_labels = [65, 65, 15, 59]
+        expected_scores = torch.tensor([0.9425, 0.9305, 0.9136, 0.8082], device=torch_device)
+        expected_labels = [15, 15, 65, 57]
         expected_slice_boxes = torch.tensor(
             [
-                [4.0781e01, 6.8216e01, 1.7560e02, 1.1085e02],
-                [4.8195e01, 7.5405e01, 2.1123e02, 9.1451e01],
-                [1.1296e01, 6.8089e01, 6.1285e02, 4.0393e02],
-                [1.9821e01, -9.0347e01, 7.0787e02, 3.7968e02],
+                [1.4977e01, 5.4906e01, 3.1532e02, 4.7168e02],
+                [3.3949e02, 2.2746e01, 6.4084e02, 3.7235e02],
+                [3.9836e01, 7.2487e01, 1.7528e02, 1.1811e02],
+                [1.2182e00, 5.1170e00, 6.3918e02, 4.7448e02],
             ],
             device=torch_device,
         )
@@ -1660,10 +1679,10 @@ class Deimv2LiteEncoderIntegrationTest(unittest.TestCase):
         self.assertEqual(outputs.logits.shape, expected_shape_logits)
 
         expected_logits = torch.tensor(
-            [[-2.6151, -6.4701, -6.3505], [-3.8592, -6.2610, -7.2720], [-2.3801, -4.3216, -3.5101]]
+            [[-3.5142, -6.6373, -5.7384], [-5.1377, -7.6759, -6.2216], [-2.4332, -5.0310, -3.3468]]
         ).to(torch_device)
         expected_boxes = torch.tensor(
-            [[0.7994, 0.2984, 0.3822], [0.5536, 0.5362, 0.0392], [0.3501, 0.4577, 0.7440]]
+            [[0.7672, 0.4050, 0.4626], [0.1691, 0.2000, 0.2143], [0.5006, 0.4954, 0.9976]]
         ).to(torch_device)
 
         torch.testing.assert_close(outputs.logits[0, :3, :3], expected_logits, atol=2e-4, rtol=2e-4)
@@ -1694,10 +1713,10 @@ class Deimv2DINOv3IntegrationTest(unittest.TestCase):
         self.assertEqual(outputs.logits.shape, expected_shape_logits)
 
         expected_logits = torch.tensor(
-            [[-2.1404, -2.8207, -3.2710], [-2.3058, -2.7178, -3.2924], [-3.2780, -4.0269, -4.6266]]
+            [[-4.7839, -5.8039, -5.0817], [-4.7243, -5.6106, -5.1694], [-4.4772, -7.2799, -5.4314]]
         ).to(torch_device)
         expected_boxes = torch.tensor(
-            [[0.5258, 0.7694, 0.7997], [0.3734, 0.1949, 0.7989], [0.5082, 0.5847, 0.8590]]
+            [[0.2553, 0.5490, 0.4818], [0.7683, 0.4157, 0.4619], [0.1693, 0.1984, 0.2122]]
         ).to(torch_device)
 
         torch.testing.assert_close(outputs.logits[0, :3, :3], expected_logits, atol=2e-4, rtol=2e-4)
