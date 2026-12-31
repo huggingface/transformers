@@ -592,20 +592,18 @@ class Sam3ImageProcessor(TorchvisionBackend):
         if masks.device != iou_scores.device:
             iou_scores = iou_scores.to(masks.device)
 
-        batch_size = masks.shape[0]
-
-        keep_mask = torch.ones(batch_size, dtype=torch.bool, device=masks.device)
-
         if pred_iou_thresh > 0.0:
-            keep_mask = keep_mask & (iou_scores > pred_iou_thresh)
+            keep_indices = (iou_scores > pred_iou_thresh).nonzero(as_tuple=True)[0]
+            if keep_indices.numel() < iou_scores.numel():
+                iou_scores = iou_scores.index_select(0, keep_indices)
+                masks = masks.index_select(0, keep_indices)
 
-        # compute stability score
+        # Only score the masks that passed the IoU threshold.
         if stability_score_thresh > 0.0:
             stability_scores = _compute_stability_score(masks, mask_threshold, stability_score_offset)
-            keep_mask = keep_mask & (stability_scores > stability_score_thresh)
-
-        scores = iou_scores[keep_mask]
-        masks = masks[keep_mask]
+            keep_mask = stability_scores > stability_score_thresh
+            iou_scores = iou_scores[keep_mask]
+            masks = masks[keep_mask]
 
         # binarize masks
         masks = masks > mask_threshold
@@ -615,7 +613,7 @@ class Sam3ImageProcessor(TorchvisionBackend):
             converted_boxes, cropped_box_image, [0, 0, original_width, original_height]
         )
 
-        scores = scores[keep_mask]
+        scores = iou_scores[keep_mask]
         masks = masks[keep_mask]
         converted_boxes = converted_boxes[keep_mask]
 
