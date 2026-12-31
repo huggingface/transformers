@@ -245,7 +245,10 @@ class Serve:
             allowed_media_domains=self.allowed_media_domains,
         )
 
-        transcription_handler = TranscriptionHandler(model_manager)
+        transcription_handler = TranscriptionHandler(
+            model_manager=model_manager,
+            generation_state=self.generation_state,
+        )
 
         systemone_handler = SystemOneHandler(
             model_manager=model_manager,
