@@ -1453,6 +1453,9 @@ class MusicgenMelodyForConditionalGeneration(PreTrainedModel, GenerationMixin):
             argument[len("decoder_") :]: value for argument, value in kwargs.items() if argument.startswith("decoder_")
         }
 
+        if "num_items_in_batch" in kwargs:
+            kwargs_decoder["num_items_in_batch"] = kwargs["num_items_in_batch"]
+
         for passthrough_key in ("output_attentions", "output_hidden_states"):
             if passthrough_key in kwargs:
                 kwargs_text_encoder[passthrough_key] = kwargs[passthrough_key]

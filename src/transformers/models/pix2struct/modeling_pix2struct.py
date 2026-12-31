@@ -1108,11 +1108,7 @@ class Pix2StructTextModel(Pix2StructPreTrainedModel):
 
         loss = None
         if labels is not None:
-            # move labels to correct device
-            labels = labels.to(logits.device)
-            loss_fct = nn.CrossEntropyLoss(ignore_index=-100, reduction="mean")
-
-            loss = loss_fct(logits.contiguous().view(-1, logits.size(-1)), labels.contiguous().view(-1))
+            loss = self.loss_function(logits, labels, logits.size(-1), **kwargs)
 
         if not return_dict:
             return tuple(
@@ -1318,6 +1314,7 @@ class Pix2StructForConditionalGeneration(Pix2StructPreTrainedModel, GenerationMi
             output_hidden_states=output_hidden_states,
             labels=labels,
             return_dict=return_dict,
+            **kwargs,
         )
 
         if not return_dict:
