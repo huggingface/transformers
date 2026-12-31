@@ -17,6 +17,7 @@ import gc
 import io
 import os
 import re
+import sys
 import unittest
 import warnings
 import weakref
@@ -25,6 +26,7 @@ from unittest.mock import patch
 from transformers import testing_utils
 from transformers.testing_utils import (
     cap_psutil_cpu_memory,
+    execute_subprocess_async,
     get_ci_cpu_memory_budget_gib,
     get_cpu_ram_total_gib,
     require_torch,
@@ -44,6 +46,32 @@ GIB = 1024**3
 
 class Payload:
     """Stand-in for a model, with a lifetime observable through a `weakref`."""
+
+
+class ExecuteSubprocessAsyncTest(unittest.TestCase):
+    def test_captures_output(self):
+        # fails on Python 3.14 if it relies on `asyncio.get_event_loop()` to create the loop
+        cmd = [sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr)"]
+        result = execute_subprocess_async(cmd, quiet=True, echo=False)
+        self.assertEqual((result.stdout, result.stderr), (["out"], ["err"]))
+
+    def test_timeout_lets_launcher_stop_its_worker(self):
+        launcher = """
+import signal, subprocess, sys
+
+worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(4)"])
+
+def stop(signum, frame):
+    worker.terminate()
+    worker.wait()
+    print("worker stopped", file=sys.stderr)
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, stop)
+signal.pause()
+"""
+        with self.assertRaisesRegex(TimeoutError, "worker stopped"):
+            execute_subprocess_async([sys.executable, "-c", launcher], timeout=1, quiet=True, echo=False)
 
 
 class GetCiCpuMemoryBudgetTest(unittest.TestCase):
