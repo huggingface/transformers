@@ -169,6 +169,17 @@ class DPTModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
         self.model_tester = DPTModelTester(self)
         self.config_tester = ConfigTester(self, config_class=DPTConfig, has_text_modality=False, hidden_size=32)
 
+    def _prepare_for_class(self, inputs_dict, model_class, return_labels=False):
+        inputs_dict = super()._prepare_for_class(inputs_dict, model_class, return_labels=return_labels)
+
+        if return_labels and model_class.__name__ == "DPTForDepthEstimation":
+            batch_size, _, height, width = inputs_dict["pixel_values"].shape
+            inputs_dict["labels"] = torch.linspace(0.1, 10.0, batch_size * height * width, device=torch_device).view(
+                batch_size, height, width
+            )
+
+        return inputs_dict
+
     def test_config(self):
         self.config_tester.run_common_tests()
 
@@ -199,9 +210,6 @@ class DPTModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
 
     def test_training(self):
         for model_class in self.all_model_classes:
-            if model_class.__name__ == "DPTForDepthEstimation":
-                continue
-
             config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
             config.return_dict = True
 
@@ -217,9 +225,6 @@ class DPTModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
 
     def check_training_gradient_checkpointing(self, gradient_checkpointing_kwargs=None):
         for model_class in self.all_model_classes:
-            if model_class.__name__ == "DPTForDepthEstimation":
-                continue
-
             config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
             config.use_cache = False
             config.return_dict = True

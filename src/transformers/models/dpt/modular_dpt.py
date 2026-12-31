@@ -25,10 +25,12 @@ from ...image_transforms import group_images_by_shape, reorder_images
 from ...image_utils import (
     IMAGENET_STANDARD_MEAN,
     IMAGENET_STANDARD_STD,
+    ChannelDimension,
+    ImageInput,
     PILImageResampling,
     SizeDict,
 )
-from ...processing_utils import ImagesKwargs
+from ...processing_utils import ImagesKwargs, Unpack
 from ...utils import TensorType, auto_docstring
 from ..beit.image_processing_beit import BeitImageProcessor
 
@@ -118,6 +120,95 @@ class DPTImageProcessor(BeitImageProcessor):
     do_reduce_labels = None
 
     valid_kwargs = DPTImageProcessorKwargs
+
+    @auto_docstring
+    def preprocess(
+        self,
+        images: ImageInput,
+        segmentation_maps: ImageInput | None = None,
+        depth_maps: ImageInput | None = None,
+        **kwargs: Unpack[DPTImageProcessorKwargs],
+    ) -> BatchFeature:
+        r"""
+        segmentation_maps (`ImageInput`, *optional*):
+            The segmentation maps to preprocess.
+        depth_maps (`ImageInput`, *optional*):
+            The ground truth depth maps to preprocess.
+        """
+        return TorchvisionBackend.preprocess(
+            self,
+            images,
+            image_like_kwargs={"segmentation_maps": segmentation_maps, "depth_maps": depth_maps},
+            **kwargs,
+        )
+
+    def _preprocess_image_like_inputs(
+        self,
+        images: ImageInput,
+        segmentation_maps: ImageInput | None,
+        do_convert_rgb: bool,
+        input_data_format: ChannelDimension,
+        return_tensors: str | TensorType | None,
+        device: str | torch.device | None = None,
+        depth_maps: ImageInput | None = None,
+        **kwargs,
+    ) -> BatchFeature:
+        """Handle extra inputs beyond images."""
+        if segmentation_maps is not None and depth_maps is not None:
+            raise ValueError("Only one of `segmentation_maps` and `depth_maps` can be provided.")
+        if depth_maps is not None and kwargs["do_resize"] and (kwargs["do_pad"] or kwargs["do_center_crop"]):
+            raise ValueError(
+                "`depth_maps` can't be processed with `do_resize` together with `do_pad` or `do_center_crop`."
+            )
+
+        images = self._prepare_image_like_inputs(
+            images=images, do_convert_rgb=do_convert_rgb, input_data_format=input_data_format, device=device
+        )
+        images_kwargs = kwargs.copy()
+        images_kwargs["do_reduce_labels"] = False
+        data = {}
+        data["pixel_values"] = self._preprocess(images, **images_kwargs)
+
+        if segmentation_maps is not None:
+            processed_segmentation_maps = self._prepare_image_like_inputs(
+                images=segmentation_maps,
+                expected_ndims=2,
+                do_convert_rgb=False,
+                input_data_format=ChannelDimension.FIRST,
+            )
+
+            # Process segmentation maps with do_normalize=False and do_rescale=False
+            segmentation_maps_kwargs = kwargs.copy()
+            segmentation_maps_kwargs.update({"do_normalize": False, "do_rescale": False})
+            processed_segmentation_maps = self._preprocess(
+                images=processed_segmentation_maps, **segmentation_maps_kwargs
+            )
+
+            # Convert to int64 and squeeze channel dimension
+            processed_segmentation_maps = [
+                processed_segmentation_map.squeeze(0).to(torch.int64)
+                for processed_segmentation_map in processed_segmentation_maps
+            ]
+            data["labels"] = processed_segmentation_maps
+
+        if depth_maps is not None:
+            processed_depth_maps = self._prepare_image_like_inputs(
+                images=depth_maps,
+                expected_ndims=2,
+                do_convert_rgb=False,
+                input_data_format=ChannelDimension.FIRST,
+            )
+            if len(processed_depth_maps) != len(images):
+                raise ValueError(f"Got {len(images)} images and {len(processed_depth_maps)} depth maps.")
+            depth_maps_kwargs = kwargs.copy()
+            # No resize as the loss function expects the depth maps at their original resolution.
+            depth_maps_kwargs.update(
+                {"do_resize": False, "do_rescale": False, "do_normalize": False, "do_reduce_labels": False}
+            )
+            processed_depth_maps = self._preprocess(images=processed_depth_maps, **depth_maps_kwargs)
+            data["labels"] = [depth_map.squeeze(0).to(torch.float32) for depth_map in processed_depth_maps]
+
+        return BatchFeature(data=data, tensor_type=return_tensors)
 
     def resize(
         self,

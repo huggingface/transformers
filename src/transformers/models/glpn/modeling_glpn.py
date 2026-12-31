@@ -511,12 +511,13 @@ class GLPNDecoder(nn.Module):
         return stage_hidden_states
 
 
+# Kept for backwards compatibility. Use `ForDepthEstimationLoss` instead.
 class SiLogLoss(nn.Module):
     r"""
     Implements the Scale-invariant log scale loss [Eigen et al., 2014](https://huggingface.co/papers/1406.2283).
 
-    $$L=\frac{1}{n} \sum_{i} d_{i}^{2}-\frac{1}{2 n^{2}}\left(\sum_{i} d_{i}^{2}\right)$$ where $d_{i}=\log y_{i}-\log
-    y_{i}^{*}$.
+    $$L=\sqrt{\frac{1}{n} \sum_{i} d_{i}^{2}-\frac{\lambda}{n^{2}}\left(\sum_{i} d_{i}\right)^{2}}$$ where
+    $d_{i}=\log y_{i}-\log y_{i}^{*}$.
 
     """
 
@@ -563,6 +564,8 @@ class GLPNDepthEstimationHead(nn.Module):
     """
 )
 class GLPNForDepthEstimation(GLPNPreTrainedModel):
+    accepts_loss_kwargs = False
+
     def __init__(self, config: GLPNConfig):
         super().__init__(config)
 
@@ -641,8 +644,7 @@ class GLPNForDepthEstimation(GLPNPreTrainedModel):
 
         loss = None
         if labels is not None:
-            loss_fct = SiLogLoss()
-            loss = loss_fct(predicted_depth, labels)
+            loss = self.loss_function(predicted_depth, labels)
 
         if not return_dict:
             if output_hidden_states:
