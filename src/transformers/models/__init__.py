@@ -499,6 +499,7 @@ if TYPE_CHECKING:
     from .seggpt import *
     from .sew import *
     from .sew_d import *
+    from .sherry_omni import *
     from .shieldgemma2 import *
     from .siglip import *
     from .siglip2 import *

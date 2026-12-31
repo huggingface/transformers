@@ -69,6 +69,7 @@ _MODEL_TO_CONVERSION_PATTERN = {
     "qwen3_moe": "qwen2_moe",
     "beam": "qwen2_moe",
     "qwen3_omni_moe": "qwen2_moe",
+    "sherry_omni": "qwen2_moe",
     "qwen3_omni_moe_thinker": "qwen2_moe",
     "qwen3_omni_moe_text": "qwen2_moe",
     "qwen3_next": "qwen2_moe",
