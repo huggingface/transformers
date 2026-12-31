@@ -953,7 +953,7 @@ class Pipeline(_ScikitCompat, PushToHubMixin):
 
     def save_pretrained(self, save_directory: str | os.PathLike, **kwargs: Any):
         """
-        Save the pipeline's model and tokenizer.
+        Save the pipeline's model and preprocessing components.
 
         Args:
             save_directory (`str` or `os.PathLike`):
@@ -988,6 +988,10 @@ class Pipeline(_ScikitCompat, PushToHubMixin):
 
         self.model.save_pretrained(save_directory, **kwargs)
 
+        # Save the processor first so the pipeline's individual components win if they write the same files.
+        if self.processor is not None:
+            self.processor.save_pretrained(save_directory, **kwargs)
+
         if self.tokenizer is not None:
             self.tokenizer.save_pretrained(save_directory, **kwargs)
 
@@ -996,6 +1000,9 @@ class Pipeline(_ScikitCompat, PushToHubMixin):
 
         if self.image_processor is not None:
             self.image_processor.save_pretrained(save_directory, **kwargs)
+
+        if self.video_processor is not None:
+            self.video_processor.save_pretrained(save_directory, **kwargs)
 
     def transform(self, X):
         """

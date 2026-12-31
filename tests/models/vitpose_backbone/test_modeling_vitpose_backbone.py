@@ -24,6 +24,7 @@ from ..._helpers import floats_tensor, ids_tensor
 from ...test_backbone_common import BackboneTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -114,7 +115,7 @@ class VitPoseBackboneModelTester:
 
 
 @require_torch
-class VitPoseBackboneModelTest(ModelTesterMixin, unittest.TestCase):
+class VitPoseBackboneModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as VitPoseBackbone does not use input_ids, inputs_embeds,
     attention_mask and seq_length.

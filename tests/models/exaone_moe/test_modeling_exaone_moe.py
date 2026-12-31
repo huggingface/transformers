@@ -95,6 +95,9 @@ class ExaoneMoeIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("cuda", None): torch.tensor(
                     [[-2.2491, -3.0824, -3.2191, -3.2712, -3.1991, -3.4087, -3.1384, -3.2601, -3.8869, -0.6940]]
                 ),
+                ("tpu", None): torch.tensor(
+                    [[-2.2491, -3.0824, -3.2191, -3.2712, -3.1991, -3.4087, -3.1384, -3.2601, -3.8869, -0.6940]]
+                ),
             }
         ).get_expectation()
         EXPECTED_SLICE = Expectations(
@@ -105,6 +108,7 @@ class ExaoneMoeIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("cuda", None): torch.tensor(
                     [-2.3906, -3.0469, 2.6875, -3.0156, 0.4941, -1.4219, -1.8672, -2.6719, -1.7656, -2.0938]
                 ),
+                ("tpu", None): torch.tensor([-2.3906, -3.0625, 2.7812, -3.0312, 0.5234, -1.4219, -1.8906, -2.6875, -1.7656, -2.0938]),
             }
         ).get_expectation()
         # fmt: on

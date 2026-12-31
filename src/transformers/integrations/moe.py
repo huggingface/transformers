@@ -20,6 +20,7 @@ from typing import Literal
 from ..utils import logging
 from ..utils.generic import GeneralInterface
 from ..utils.import_utils import (
+    _make_compile_constant,
     get_device_type,
     is_cuda_stream_capturing,
     is_exporting,
@@ -315,8 +316,8 @@ def _grouped_mm_fallback_backward(ctx, grad_output):
 
 
 if is_torch_available():
-    # occurs only on sm < 89, pytorch's grouped_mm fallback performs a gpu-cpu copy
-    # which crashes during cuda graph capture
+    # pytorch's grouped_mm fallback, on GPUs without its native kernel, performs a gpu-cpu copy which crashes
+    # during cuda graph capture
     # refs: https://github.com/pytorch/pytorch/issues/169970 and
     # https://github.com/pytorch/pytorch/blob/4ed92da2b06e56c792f27e5b31f389beffe0b7e1/aten/src/ATen/native/GroupedMMUtils.h#L188-L193
     _grouped_mm_fallback_kwargs = (
@@ -347,6 +348,19 @@ if is_torch_available():
         "transformers::grouped_mm_fallback_backward",
         _grouped_mm_fallback_backward_fake,
     )
+    # torch's own grouped_mm syncs the same way on GPUs without its native kernel (bf16 on Hopper and Blackwell
+    # datacenter only), tagged once CUDA is initialized
+    if hasattr(torch.Tag, "cudagraph_unsafe") and hasattr(torch.ops.aten, "_grouped_mm"):
+
+        def _tag_torch_grouped_mm():
+            native = torch.version.hip is None and all(
+                torch.cuda.get_device_capability(i)[0] in (9, 10) for i in range(torch.cuda.device_count())
+            )
+            tags = torch.ops.aten._grouped_mm.default.tags
+            if not native and torch.Tag.cudagraph_unsafe not in tags:
+                tags.append(torch.Tag.cudagraph_unsafe)
+
+        torch.cuda._lazy_call(_tag_torch_grouped_mm)
 
 
 def _can_use_grouped_mm(input: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> bool:
@@ -621,6 +635,7 @@ ALL_EXPERTS_FUNCTIONS = ExpertsInterface()
 
 
 @lru_cache
+@_make_compile_constant
 def _cuda_strategy(device: torch.device) -> tuple[float, bool]:
     """
     NVIDIA GPUs: memory bandwidth (bytes/s) from the memory clock (kHz) at double data rate, and a native grouped
@@ -632,6 +647,7 @@ def _cuda_strategy(device: torch.device) -> tuple[float, bool]:
 
 
 @lru_cache
+@_make_compile_constant
 def _rocm_strategy(device: torch.device) -> tuple[float, bool]:
     """
     AMD GPUs: memory bandwidth (bytes/s) from the memory clock (kHz), which ROCm reports at half the data rate, at a
@@ -653,6 +669,7 @@ def _rocm_strategy(device: torch.device) -> tuple[float, bool]:
 
 
 @lru_cache
+@_make_compile_constant
 def _xpu_strategy(device: torch.device) -> tuple[float, bool]:
     """
     Intel GPUs: memory bandwidth (bytes/s) from the memory clock (MHz), 0 on torch < 2.11 which doesn't report it.

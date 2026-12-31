@@ -30,6 +30,7 @@ from transformers.testing_utils import (
     require_torch,
     require_torch_accelerator,
     require_torch_large_accelerator,
+    skip_tpu,
     slow,
     torch_device,
 )
@@ -214,6 +215,7 @@ class Cohere2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     @slow
     @require_torch_accelerator
+    @skip_tpu("checkpoint is too big for the runner")
     def test_model_integration_forward(self):
         processor = AutoProcessor.from_pretrained(self.model_checkpoint)
         model = self.get_model(dummy=False)
@@ -260,6 +262,7 @@ class Cohere2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     @slow
     @require_torch_accelerator
+    @skip_tpu("checkpoint is too big for the runner")
     @require_deterministic_for_xpu
     def test_model_integration_generate_text_only(self):
         processor = AutoProcessor.from_pretrained(self.model_checkpoint)
@@ -294,6 +297,7 @@ class Cohere2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     @slow
     @require_torch_accelerator
+    @skip_tpu("checkpoint is too big for the runner")
     @require_deterministic_for_xpu
     def test_model_integration_generate_chat_template(self):
         processor = AutoProcessor.from_pretrained(self.model_checkpoint)
@@ -334,6 +338,7 @@ class Cohere2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     @slow
     @require_torch_accelerator
+    @skip_tpu("checkpoint is too big for the runner")
     def test_model_integration_batched_generate(self):
         processor = AutoProcessor.from_pretrained(self.model_checkpoint)
         model = self.get_model(dummy=False)

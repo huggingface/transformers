@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import shutil
+import tempfile
 import unittest
 
 from transformers import AlbertTokenizer
@@ -54,3 +57,19 @@ class AlbertTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
         tokenizer_from_vocab.pad_token = tokenizer_from_vocab.eos_token
 
         cls.tokenizers = [tokenizer, tokenizer_from_vocab]
+
+    def test_pair_returns_token_type_ids(self):
+        # ALBERT has trained segment embeddings, so a pair has to come back with its segment ids by default
+        tokenizer = self.get_tokenizer()
+        encoding = tokenizer("On May 13, he joined the cast.", "He joined the cast on May 13th.")
+        first_sep = encoding["input_ids"].index(tokenizer.sep_token_id)
+        num_second_segment = len(encoding["input_ids"]) - first_sep - 1
+        self.assertEqual(encoding["token_type_ids"], [0] * (first_sep + 1) + [1] * num_second_segment)
+
+    def test_number_comma_split_without_tokenizer_json(self):
+        # Checkpoints that only have a spiece.model are converted on the fly, and the conversion has to keep
+        # the original tokenizer's rule of splitting the comma off a number, even when "2010," is a piece
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            shutil.copy(SAMPLE_VOCAB, os.path.join(tmpdirname, "spiece.model"))
+            tokenizer = AlbertTokenizer.from_pretrained(tmpdirname)
+        self.assertEqual(tokenizer.tokenize("In 2010, he left."), ["▁in", "▁2010", ",", "▁he", "▁left", "."])

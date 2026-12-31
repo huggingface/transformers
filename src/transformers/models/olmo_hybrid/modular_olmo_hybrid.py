@@ -37,7 +37,12 @@ from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..llama.configuration_llama import LlamaConfig
 from ..llama.modeling_llama import LlamaDecoderLayer
-from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
+from ..mamba.modeling_mamba import (
+    apply_mask_to_padding_states,
+    causal_conv1d_fn,
+    causal_conv1d_forward,
+    causal_conv1d_update,
+)
 from ..olmo.modeling_olmo import OlmoRotaryEmbedding
 from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
 from ..olmo3.modeling_olmo3 import (
@@ -52,7 +57,6 @@ from ..qwen3_next.modeling_qwen3_next import (
     Qwen3NextModel,
     Qwen3NextPreTrainedModel,
     Qwen3NextRMSNormGated,
-    apply_mask_to_padding_states,
     torch_chunk_gated_delta_rule,
     torch_recurrent_gated_delta_rule,
 )

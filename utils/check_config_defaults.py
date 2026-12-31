@@ -37,7 +37,11 @@ from enum import Enum
 
 from check_config_docstrings import CONFIG_CLASSES_TO_IGNORE_FOR_DOCSTRING_CHECKPOINT_CHECK, _re_checkpoint
 
-from transformers.models.auto.configuration_auto import CONFIG_MAPPING, CONFIG_MAPPING_NAMES
+from transformers.models.auto.configuration_auto import (
+    CONFIG_MAPPING,
+    CONFIG_MAPPING_NAMES,
+    model_type_to_module_name,
+)
 
 
 CHECKER_CONFIG = {
@@ -146,7 +150,9 @@ def get_new_model_types(base="origin/main"):
     ).splitlines()
 
     pattern = re.compile(r"src/transformers/models/([^/]+)/configuration_.*\.py$")
-    return {m[1] for f in added + untracked if (m := pattern.match(f))}
+    folders = {m[1] for f in added + untracked if (m := pattern.match(f))}
+    # the folder of a model is not always its model type (e.g. for on-the-fly model conversion such as `yue2_vae` > `yue2_acoustic_tokenizer`)
+    return {model_type for model_type in CONFIG_MAPPING_NAMES if model_type_to_module_name(model_type) in folders}
 
 
 def normalize(value):
