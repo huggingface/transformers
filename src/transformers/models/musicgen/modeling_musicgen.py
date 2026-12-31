@@ -137,10 +137,10 @@ class MusicgenSinusoidalPositionalEmbedding(nn.Module):
             emb = torch.cat([emb, torch.zeros(num_embeddings, 1)], dim=1)
         return emb.to(torch.get_default_dtype())
 
-    def forward(self, input_ids: torch.Tensor, cache_length: int = 0):
-        bsz, codebooks, seq_len = input_ids.size()
+    def forward(self, inputs_embeds: torch.Tensor, cache_length: int = 0):
+        bsz, seq_len, _ = inputs_embeds.size()
         # Create the position ids from the input token ids.
-        position_ids = torch.arange(seq_len, device=input_ids.device) + cache_length
+        position_ids = torch.arange(seq_len, device=inputs_embeds.device) + cache_length
         # expand embeddings if needed
         if seq_len + cache_length > self.weights.size(0):
             self.make_weights(seq_len + cache_length, self.embedding_dim)
@@ -494,9 +494,7 @@ class MusicgenDecoder(MusicgenPreTrainedModel):
             # (bsz * codebooks, seq_len) -> (bsz, codebooks, seq_len)
             input = input_ids.reshape(-1, self.num_codebooks, input_ids.shape[-1])
             bsz, num_codebooks, seq_len = input.shape
-        elif inputs_embeds is not None:
-            input = inputs_embeds[:, :, -1:]
-        else:
+        elif inputs_embeds is None:
             raise ValueError("You have to specify either decoder_input_ids or decoder_inputs_embeds")
 
         if use_cache and cache is None:
@@ -521,7 +519,7 @@ class MusicgenDecoder(MusicgenPreTrainedModel):
         )
 
         # embed positions
-        positions = self.embed_positions(input, cache_length)
+        positions = self.embed_positions(inputs_embeds, cache_length)
         hidden_states = inputs_embeds + positions.to(inputs_embeds.device)
         hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
 

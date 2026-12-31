@@ -261,9 +261,21 @@ class MusicgenDecoderTest(ModelTesterMixin, GenerationTesterMixin, PipelineTeste
             lm_heads = model.get_output_embeddings()
             self.assertTrue(lm_heads is None or isinstance(lm_heads[0], torch.nn.Linear))
 
-    @unittest.skip(reason="MusicGen does not use inputs_embeds")
     def test_inputs_embeds_matches_input_ids(self):
-        pass
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+
+        for model_class in self.all_model_classes:
+            model = model_class(config).to(torch_device).eval()
+            inputs = self._prepare_for_class(inputs_dict, model_class)
+            input_ids = inputs.pop("input_ids")
+            embed_tokens = model.get_input_embeddings()
+            codes = input_ids.reshape(-1, config.num_codebooks, input_ids.shape[-1])
+            inputs_embeds = sum(embed_tokens[codebook](codes[:, codebook]) for codebook in range(config.num_codebooks))
+
+            with torch.no_grad():
+                out_ids = model(input_ids=input_ids, **inputs)[0]
+                out_embeds = model(inputs_embeds=inputs_embeds, **inputs)[0]
+            torch.testing.assert_close(out_embeds, out_ids)
 
     @unittest.skip(reason="MusicGen does not support all arguments tested")
     def test_model_outputs_equivalence(self):
