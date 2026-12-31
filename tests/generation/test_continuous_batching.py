@@ -37,6 +37,7 @@ from transformers import (
     AutoTokenizer,
     CompileConfig,
     ContinuousBatchingConfig,
+    DeepseekV3Config,
     DeepseekV3ForCausalLM,
     GenerationConfig,
     GenerationMixin,
@@ -74,6 +75,8 @@ from transformers.generation.continuous_batching.utils import (
     get_accelerator_graph_name,
     get_device_and_memory_breakdown,
 )
+from transformers.integrations.latent_attention import _attention_supports_latents
+from transformers.modeling_flash_attention_utils import FLASH_ATTN_KERNEL_FALLBACK
 from transformers.testing_utils import (
     Expectations,
     require_deterministic_for_xpu,
@@ -269,12 +272,12 @@ def regular_generate(
     return all_generated_tokens, per_prompt_logprobs
 
 
-def _setup_cache_pool(allocators: list[CacheAllocator], num_sectors: int) -> CachePool:
+def _setup_cache_pool(allocators: list[CacheAllocator], num_sectors: int, device: str = "cpu") -> CachePool:
     """Computes the sector geometry the same way as PagedAttentionCache, then builds the cache tensor and the pool
     and registers both on the given allocators."""
     bytes_per_sector = math.lcm(*(allocator.bytes_per_block for allocator in allocators), 128)
     non_trash_bytes = num_sectors * bytes_per_sector
-    cache_tensor = torch.zeros(non_trash_bytes + 2 * bytes_per_sector, dtype=torch.uint8)
+    cache_tensor = torch.zeros(non_trash_bytes + 2 * bytes_per_sector, dtype=torch.uint8, device=device)
     pool = CachePool(num_sectors=num_sectors, num_allocators=len(allocators))
     for allocator in allocators:
         allocator.register_cache_tensor(bytes_per_sector, non_trash_bytes, cache_tensor, pool)
@@ -1761,6 +1764,91 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             continuous_batching_config=continuous_batching_config,
             attn_implementation="sdpa",
         )
+
+    @parameterized.expand([(False,), (True,)])
+    @with_flush_memory
+    def test_sliding_update_reads_cache_without_extra_memory(self, use_padding: bool) -> None:
+        """Checks that the update of a sliding attention layer returns the cached states with the new ones at the
+        sentinel slots, and that it allocates little more than the states it returns: the cache sizing charges any
+        temporary tensor of the read to every token of the cache."""
+        if not (torch.cuda.is_available() or is_torch_xpu_available()):
+            self.skipTest("Peak memory tracking requires CUDA or XPU")
+        accelerator = torch.cuda if torch.cuda.is_available() else torch.xpu
+
+        allocator = _make_allocator(
+            SlidingAttentionCacheAllocator, head_dim=256, num_kv_heads=8, page_size=256, sliding_window=1024
+        )
+        _setup_cache_pool([allocator], num_sectors=16, device=torch_device)
+        k_cache, v_cache = allocator._kv_token_views[0]
+        k_cache.normal_()
+        v_cache.normal_()
+
+        # Two requests: one with a full window in cache and 3 new tokens, one with 10 tokens in cache and 1 new token
+        allocator.block_table["a"], allocator.block_table["b"] = [2, 3, 4, 5], [6]
+        read = allocator.get_read_indices("a", 2000, 3) + allocator.get_read_indices("b", 10, 1)
+        write = allocator.get_write_indices("a", 2000, 3) + allocator.get_write_indices("b", 10, 1)
+        num_read, num_new = len(read), len(write)
+        if use_padding:
+            read += [allocator.read_trash_index] * (4096 - num_read)
+            write += [allocator.write_trash_index] * (16 - num_new)
+        read_index = torch.tensor(read, device=torch_device)
+        write_index = torch.tensor(write, device=torch_device)
+        new_keys = torch.randn(len(write), 8, 256, dtype=torch.float16, device=torch_device)
+        new_values = torch.randn(len(write), 8, 256, dtype=torch.float16, device=torch_device)
+
+        # The slots after num_read are padding that no real token attends to
+        is_new = read_index == allocator.sentinel_index
+        expected_keys, expected_values = k_cache[read_index], v_cache[read_index]
+        expected_keys[is_new], expected_values[is_new] = new_keys[:num_new], new_values[:num_new]
+
+        accelerator.synchronize()
+        accelerator.reset_peak_memory_stats()
+        allocated_before = accelerator.memory_allocated()
+        keys, values = allocator.update(new_keys, new_values, 0, read_index, write_index)
+        accelerator.synchronize()
+        peak = accelerator.max_memory_allocated() - allocated_before
+
+        self.assertTrue(torch.equal(keys[:num_read], expected_keys[:num_read]))
+        self.assertTrue(torch.equal(values[:num_read], expected_values[:num_read]))
+        self.assertLess(peak, 1.1 * (keys.nbytes + values.nbytes))
+
+    @parameterized.expand(["flash_attention_3", "flash_attention_4"])
+    @with_flush_memory
+    def test_sizing_counts_expanded_mla_latents(self, attn_implementation: str) -> None:
+        """With few query tokens, flash attention can read the latents of MLA layers directly, but it expands them to
+        larger keys and values when there are many. The cache sizing must count the memory of the expanded ones."""
+        config = DeepseekV3Config(
+            vocab_size=1000,
+            hidden_size=2048,
+            intermediate_size=4096,
+            num_hidden_layers=2,
+            first_k_dense_replace=2,
+            num_attention_heads=16,
+            num_key_value_heads=16,
+            q_lora_rank=512,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            qk_nope_head_dim=128,
+            v_head_dim=128,
+        )
+        try:
+            use_latents = _attention_supports_latents(FLASH_ATTN_KERNEL_FALLBACK[attn_implementation], 64, 512, 16)
+        except (ImportError, ValueError):
+            use_latents = False
+        if not use_latents:
+            self.skipTest(f"{attn_implementation} cannot attend to the latents of MLA layers here. Skipping test.")
+
+        model = DeepseekV3ForCausalLM(config).to(torch_device, torch.bfloat16).eval()
+        model.set_attn_implementation(FLASH_ATTN_KERNEL_FALLBACK[attn_implementation])
+        manager = model.init_continuous_batching(
+            generation_config=GenerationConfig(eos_token_id=-1),
+            continuous_batching_config=ContinuousBatchingConfig(max_memory_percent=0.05, use_cuda_graph=False),
+        )
+        manager._get_batch_processor()
+        _, read_cost, _ = manager._activation_sizes
+
+        head_dims = config.qk_nope_head_dim + config.qk_rope_head_dim + config.v_head_dim
+        self.assertGreaterEqual(read_cost, config.num_attention_heads * head_dims * 2)  # 2 bytes in bfloat16
 
     @parameterized.expand([(False,), (True,)])
     @with_flush_memory

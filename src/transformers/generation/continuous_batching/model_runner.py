@@ -21,6 +21,7 @@ from torch import nn
 
 from ...configuration_utils import PreTrainedConfig
 from ...generation.configuration_utils import ContinuousBatchingConfig
+from ...utils.generic import is_flash_attention_requested
 from .cache import PagedAttentionCache
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .input_outputs import ContinuousBatchingAsyncIOs, ContinuousBatchingIOs
@@ -54,6 +55,7 @@ class ModelRunner:
     # Parameters for the cache sizing probe
     _probe_max_rows = 32
     _probe_query_tokens = (16, 64)
+    _probe_query_tokens_flash = (16, 1024)
     _probe_read_tokens = 16384
     # Share of the peak of a batch added to the block reserved for CUDA graphs, see `reserve_graph_pool`
     _graph_pool_slack = 0.2
@@ -486,10 +488,11 @@ class ModelRunner:
         max_batch_tokens, page_size = cb_config.max_batch_tokens, cb_config.page_size
         probed_rows = min(cb_config.max_requests_per_batch, cls._probe_max_rows)
         read_tokens = max(max_batch_tokens, cls._probe_read_tokens)
+        query_tokens = max(*cls._probe_query_tokens, *cls._probe_query_tokens_flash)
         return max(
             ceil(max_batch_tokens / page_size),  # one request with all the batch tokens
             probed_rows,  # one-token requests, each holding one block
-            ceil((read_tokens + max(cls._probe_query_tokens)) / page_size),  # few query tokens reading a long context
+            ceil((read_tokens + query_tokens) / page_size),  # few query tokens reading a long context
         )
 
     def _measure_batch_activations(self, model: nn.Module) -> tuple[float, ...]:
@@ -519,7 +522,9 @@ class ModelRunner:
         # Here, we want to measure the growth of memory cost per cache token read. To avoid measuring something that
         # only depends on the number of input tokens, we use only a few query tokens, and measure the slope between two
         # amount of tokens read. With the slope, we can extrapolate the growth to any number of tokens read.
-        query_lengths = sorted({min(q, max_batch_tokens) for q in self._probe_query_tokens})
+        is_flash = is_flash_attention_requested(self.cache.config)
+        probe_query_tokens = self._probe_query_tokens_flash if is_flash else self._probe_query_tokens
+        query_lengths = sorted({min(q, max_batch_tokens) for q in probe_query_tokens})
         read_costs = []
         for num_q_tokens in query_lengths:
             half_read_peak, _, _ = self._measure_peak_memory(
@@ -527,6 +532,12 @@ class ModelRunner:
             )
             full_read_peak, _, _ = self._measure_peak_memory(model, 1, num_q_tokens, read_tokens, use_padding=True)
             read_costs.append(max(0, full_read_peak - half_read_peak) / (read_tokens - read_tokens // 2))
+        # Flash attention never materializes the scores of the queries against the keys, so its read cost does not grow
+        # with each query token. But MLA layers read either their latents or the larger expanded keys and values,
+        # depending on the number of query tokens, so we keep the largest cost.
+        if is_flash:
+            return pre_lm_head_peak, max(read_costs), lm_head_peak
+        # Other implementations materialize the scores, so their read cost grows linearly with the number of query tokens
         read_cost = read_costs[0]
         if len(read_costs) > 1:
             per_query_token = max(0.0, (read_costs[1] - read_costs[0]) / (query_lengths[1] - query_lengths[0]))
