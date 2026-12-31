@@ -1499,43 +1499,13 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
         losses up. So with twice this batch's label count, the loss must be half the plain loss, router aux loss
         included.
         """
-        model_classes = []
-        moe_heads = []
-        lm_heads = []
-        seq2seq_names = [
-            *get_values(MODEL_FOR_SEQ_TO_SEQ_CAUSAL_LM_MAPPING_NAMES),
-            *get_values(MODEL_FOR_SPEECH_SEQ_2_SEQ_MAPPING_NAMES),
-            "Florence2ForConditionalGeneration",
-            "NemotronParseForConditionalGeneration",
-            "PPFormulaNetForConditionalGeneration",
-            "UdopForConditionalGeneration",
-        ]
-        for model_class in self.all_model_classes:
-            return_type = model_class.forward.__annotations__.get("return")
-            output_fields = set().union(
-                *(getattr(t, "__dataclass_fields__", {}).keys() for t in (get_args(return_type) or (return_type,)))
-            )
-            if "labels" in inspect.signature(model_class.forward).parameters and output_fields.intersection(
-                {"aux_loss", "encoder_aux_loss"}
-            ):
-                moe_heads.append(model_class)
-            if (
-                model_class.__name__ in get_values(MODEL_FOR_CAUSAL_LM_MAPPING_NAMES)
-                or (model_class.__name__ in seq2seq_names and model_class.config_class.is_encoder_decoder)
-                or model_class.__name__ == "MusicgenForConditionalGeneration"
-            ):
-                lm_heads.append(model_class)
-            if model_class in moe_heads or model_class in lm_heads:
-                model_classes.append(model_class)
-        if not model_classes:
-            self.skipTest(reason="No head to check computes a loss from `labels`")
 
-        def prepare_inputs(model_class, ignored_label=None):
+        def prepare_inputs(model_class, is_moe, ignored_label=None):
             _, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
             inputs = self._prepare_for_class(inputs_dict, model_class, return_labels=True)
-            if model_class in moe_heads:
+            if is_moe:
                 inputs["output_router_logits"] = True
-            if model_class.__name__ in seq2seq_names and "decoder_input_ids" in inputs:
+            if "decoder_input_ids" in inputs:
                 # Some testers provide only the decoder start token. Leave room for two ignored labels.
                 decoder_ids = inputs["decoder_input_ids"]
                 if decoder_ids.shape[1] < 3:
@@ -1556,10 +1526,23 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
             return inputs
 
         tested = False
-        for model_class in model_classes:
+        for model_class in self.all_model_classes:
+            parameters = inspect.signature(model_class.forward).parameters
+            if "labels" not in parameters:
+                continue
+            return_type = model_class.forward.__annotations__.get("return")
+            output_fields = set().union(
+                *(getattr(t, "__dataclass_fields__", {}).keys() for t in (get_args(return_type) or (return_type,)))
+            )
+            is_moe = bool(output_fields.intersection({"aux_loss", "encoder_aux_loss"}))
             config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+            is_lm = model_class.__name__ in get_values(MODEL_FOR_CAUSAL_LM_MAPPING_NAMES) or (
+                config.is_encoder_decoder and "decoder_input_ids" in parameters and model_class.can_generate()
+            )
+            if not (is_lm or is_moe):
+                continue
             model = model_class(config).to(torch_device).eval()
-            inputs = prepare_inputs(model_class)
+            inputs = prepare_inputs(model_class, is_moe)
 
             with self.subTest(model_class.__name__), torch.no_grad():
                 outputs = model(**inputs)
@@ -1567,7 +1550,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                     getattr(outputs, name, None) is not None
                     for name in ("aux_loss", "encoder_aux_loss", "decoder_aux_loss")
                 )
-                if not has_aux_loss and model_class not in lm_heads:
+                if not has_aux_loss and not is_lm:
                     # A MoE head that computes no auxiliary loss with this test configuration
                     continue
                 tested = True
@@ -1597,7 +1580,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
 
                 # Gradient accumulation: the losses of two batches with different inputs and label counts, divided by
                 # their total count, add up to the loss of one batch made of both
-                other_inputs = prepare_inputs(model_class, ignored_label=1)
+                other_inputs = prepare_inputs(model_class, is_moe, ignored_label=1)
                 total = count(inputs) + count(other_inputs)
                 accumulated_loss = (
                     model(**inputs, num_items_in_batch=total).loss
@@ -1612,7 +1595,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                 tolerance = {"atol": 1e-3, "rtol": 0} if has_aux_loss else {}
                 torch.testing.assert_close(accumulated_loss, model(**whole_batch).loss, **tolerance)
         if not tested:
-            self.skipTest(reason="No auxiliary loss is computed with this test configuration")
+            self.skipTest(reason="No language modeling or auxiliary loss with this test configuration")
 
     def test_training_gradient_checkpointing(self):
         # Scenario - 1 default behaviour

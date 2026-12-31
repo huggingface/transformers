@@ -159,6 +159,10 @@ class Nemotron3_5AsrForRNNTModelTest(ModelTesterMixin, UnittestCompatMixin):
     # Eager/sdpa equivalence of the encoder is covered by NemotronAsr's own test suite.
     has_attentions = False
 
+    @unittest.skip(reason="Transducer loss needs one more decoder input than target tokens.")
+    def test_num_items_in_batch(self):
+        pass
+
     @unittest.skip(reason="No available flash-SDPA kernels for Nemotron3_5Asr test shapes on this setup")
     def test_sdpa_can_dispatch_on_flash(self):
         pass
