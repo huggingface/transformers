@@ -614,6 +614,7 @@ class PaddleOCRVisionEmbeddings(nn.Module):
             mode=self.interpolation_mode,
             align_corners=self.interpolation_align_corners,
             spatial_merge_size=1,
+            num_patches=embeddings.shape[0],
             kwargs=kwargs,
         )
         pos_embeds = (self.position_embedding(interp_indices) * interp_weights[:, :, None]).sum(1)

@@ -15,6 +15,8 @@
 
 import unittest
 
+import pytest
+
 from transformers import (
     AutoProcessor,
     CohereCompassConfig,
@@ -303,6 +305,17 @@ class CohereCompassModelTest(VLMModelTest, UnittestCompatMixin):
                 mm_token_type_ids=mm_token_type_ids,
             )
         self.assertEqual(output.logits.shape[:2], input_ids.shape)
+
+    @pytest.mark.torch_compile_test
+    def test_vision_tower_no_repeat_interleave_graph_break(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = CohereCompassModel(config).to(torch_device).eval()
+        with torch.no_grad():
+            explanation = torch._dynamo.explain(model.visual)(
+                inputs_dict["pixel_values"], grid_thw=inputs_dict["image_grid_thw"]
+            )
+        frames = [b.user_stack[-1].name for b in explanation.break_reasons]
+        self.assertNotIn("get_vision_interpolation_indices_and_weights", frames)
 
 
 @slow

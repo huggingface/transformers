@@ -2190,6 +2190,7 @@ class Qwen4ExpVisionModel(Qwen4ExpPreTrainedModel):
             mode=self.interpolation_mode,
             align_corners=self.interpolation_align_corners,
             spatial_merge_size=self.config.spatial_merge_size,
+            num_patches=hidden_states.shape[0],
             kwargs=kwargs,
         )
         position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size, kwargs=kwargs)

@@ -15,6 +15,8 @@
 
 import copy
 
+import pytest
+
 from transformers import is_torch_available
 from transformers.testing_utils import require_torch, torch_device
 
@@ -302,3 +304,14 @@ class Qwen4VisionText2TextModelTest(VLMModelTest, UnittestCompatMixin):
             model = model_class(config).to(torch_device).eval()
             with torch.no_grad():
                 model(**inputs)
+
+    @pytest.mark.torch_compile_test
+    def test_vision_tower_no_repeat_interleave_graph_break(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Qwen4Model(config).to(torch_device).eval()
+        with torch.no_grad():
+            explanation = torch._dynamo.explain(model.visual)(
+                inputs_dict["pixel_values"], grid_thw=inputs_dict["image_grid_thw"]
+            )
+        frames = [b.user_stack[-1].name for b in explanation.break_reasons]
+        self.assertNotIn("get_vision_interpolation_indices_and_weights", frames)
