@@ -96,6 +96,7 @@ from .trainer_callback import (
 )
 from .trainer_optimizer import (
     _OPTIMIZER_HANDLERS,
+    _WEIGHT_DECAY_EXCLUDE_PATTERNS,
     OptimizerContext,
     _parse_optim_args,
     has_mixed_dtensor,
@@ -1458,9 +1459,7 @@ class Trainer:
         1. By layer type (instances of layers specified in ALL_LAYERNORM_LAYERS)
         2. By parameter name patterns (containing 'bias', or variation of 'norm')
         """
-        forbidden_name_patterns = [r"bias", r"layernorm", r"rmsnorm", r"(?:^|\.)norm(?:$|\.)", r"_norm(?:$|\.)"]
-        decay_parameters = get_parameter_names(model, [nn.LayerNorm], forbidden_name_patterns)
-        return decay_parameters
+        return get_parameter_names(model, [nn.LayerNorm], _WEIGHT_DECAY_EXCLUDE_PATTERNS)
 
     def _get_learning_rate(self) -> float:
         """
