@@ -754,7 +754,7 @@ class AssistantToTargetTranslator:
             # the assistant vocab is not a subset of the target vocab
             if self.assistant_prune_lm_head and assistant_model is not None:
                 self.assistant_overlap_token_ids = torch.tensor(
-                    list(self.target_to_assistant_input_ids.values()),
+                    sorted(self.target_to_assistant_input_ids.values()),
                     dtype=torch.long,
                     device=self._assistant_model_device,
                 )
