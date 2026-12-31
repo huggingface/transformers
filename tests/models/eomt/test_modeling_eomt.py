@@ -29,6 +29,7 @@ from ...unittest_compat import UnittestCompatMixin
 
 if is_torch_available():
     import torch
+    from torch.nn.attention import SDPBackend, sdpa_kernel
 
 
 class EomtForUniversalSegmentationTester:
@@ -160,6 +161,24 @@ class EomtForUniversalSegmentationTest(ModelTesterMixin, PipelineTesterMixin, Un
             inputs = self._prepare_for_class(inputs_dict, model_class, return_labels=True)
             loss = model(**inputs).loss
             loss.backward()
+
+    @require_torch_accelerator
+    @require_torch_fp16
+    def test_decoder_mask_dtype_matches_hidden_states(self):
+        # The decoder builds an additive attention mask whose dtype must match the queries for the memory-efficient
+        # SDPA kernel, which raises "invalid dtype for bias" otherwise (issue #51618)
+        config = self.model_tester.get_config()
+        # The memory-efficient kernel requires a head_dim of at least 16
+        config.hidden_size = 32
+        config.num_attention_heads = 2
+        pixel_values = torch.randn(
+            (self.model_tester.batch_size, 3, self.model_tester.image_size, self.model_tester.image_size),
+            device=torch_device,
+        )
+        for dtype in (torch.bfloat16, torch.float16):
+            model = EomtForUniversalSegmentation(config).eval().to(torch_device, dtype)
+            with torch.no_grad(), sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+                model(pixel_values=pixel_values.to(dtype))
 
 
 @require_torch
