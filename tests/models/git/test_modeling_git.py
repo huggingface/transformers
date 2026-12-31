@@ -466,7 +466,9 @@ class GitModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin,
     def test_greedy_generate_dict_outputs_use_cache(self):
         pass
 
-    @unittest.skip(reason="GIT has pixel values as additional input")
+    @unittest.skip(
+        reason="GIT keeps the image tokens in the cache, so the cache is longer than the generated sequence the common check expects"
+    )
     def test_generate_compilation_all_outputs(self):
         pass
 

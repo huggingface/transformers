@@ -103,5 +103,13 @@ class GitConfig(PreTrainedConfig):
     eos_token_id: int | list[int] | None = 102
     num_image_with_embedding: int | None = None
 
+    @property
+    def num_image_tokens(self) -> int:
+        """Number of image tokens that `GitModel` prepends to the text tokens."""
+        num_image_tokens = int((self.vision_config.image_size / self.vision_config.patch_size) ** 2 + 1)
+        if self.num_image_with_embedding is not None:
+            num_image_tokens *= self.num_image_with_embedding
+        return num_image_tokens
+
 
 __all__ = ["GitConfig", "GitVisionConfig"]
