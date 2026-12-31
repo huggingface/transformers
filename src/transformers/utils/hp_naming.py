@@ -57,6 +57,7 @@ class TrialShortNamer:
             while True:
                 sword = word + "#" + int_to_alphabetic(i)
                 if sword in info["reverse_short_word"]:
+                    i += 1
                     continue
                 else:
                     short_word = sword
