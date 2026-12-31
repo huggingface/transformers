@@ -65,6 +65,7 @@ class MiniCPMOcrImageProcessorKwargs(ImagesKwargs, total=False):
     scale_resolution: int
     patch_size: int
     slice_mode: bool
+
     downsample_mode: str
     use_image_id: bool
 
@@ -148,10 +149,10 @@ class MiniCPMOcrImageProcessor(TorchvisionBackend):
     scale_resolution = 448
     patch_size = 14
     slice_mode = True
-    downsample_mode = "4x"
-    use_image_id = True
     valid_kwargs = MiniCPMOcrImageProcessorKwargs
     model_input_names = ["pixel_values", "target_sizes"]
+    downsample_mode = "4x"
+    use_image_id = True
     small_image_upsize = "always"
 
     def __init__(self, **kwargs: Unpack[MiniCPMOcrImageProcessorKwargs]):
