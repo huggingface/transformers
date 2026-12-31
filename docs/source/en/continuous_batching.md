@@ -150,17 +150,17 @@ manager.cancel_request(request_id="my_request")
 
 ### Per-request sampling parameters
 
-Enable `per_request_processors` to apply `temperature`, `top_k`, and `top_p` independently per request within the same forward pass to allow different sampling parameters for different requests (creative, high-temperature outputs versus precise, low-temperature ones for example).
+Each request can set its own `temperature`, `top_k`, and `top_p`, to allow different sampling parameters for different requests in the same forward pass (creative, high-temperature outputs versus precise, low-temperature ones for example).
 
 ```py
-cb_config = ContinuousBatchingConfig(per_request_processors=True)
-
 # each request gets its own sampling parameters
 manager.add_request(input_ids=inputs_a, temperature=0.9, top_p=0.95)
 manager.add_request(input_ids=inputs_b, temperature=0.1, top_k=10)
+# greedy decoding
+manager.add_request(input_ids=inputs_c, temperature=0.0)
 ```
 
-Each parameter in [`GenerationConfig`] must be a non-default value in order to create the associated logits processor at runtime. For example, set `temperature` to a value other than `None` or `1` to support per-request temperature control. Requests with temperatures of `1` can still be created afterwards.
+A parameter that a request does not set takes its value from the [`GenerationConfig`]. A request samples as soon as one of the three has a value, in the request or in the config. With `do_sample=False` in the config, a request that sets none of them is greedy. A batch where every request is greedy skips the sampling work.
 
 ### Retrieving results
 

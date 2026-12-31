@@ -41,7 +41,11 @@ from transformers import (
     GenerationConfig,
     GenerationMixin,
     LlavaForConditionalGeneration,
+    LogitsProcessorList,
     StaticCache,
+    TemperatureLogitsWarper,
+    TopKLogitsWarper,
+    TopPLogitsWarper,
 )
 from transformers.generation.continuous_batching.cache import (
     PagedAttentionCache,
@@ -53,6 +57,10 @@ from transformers.generation.continuous_batching.cache_allocators import (
     FullAttentionCacheAllocator,
     MLACacheAllocator,
     SlidingAttentionCacheAllocator,
+)
+from transformers.generation.continuous_batching.cb_logits_processors import (
+    ContinuousBatchingFusedSamplingLogitsWarper,
+    ContinuousBatchingLogitsProcessorList,
 )
 from transformers.generation.continuous_batching.continuous_api import (
     BackgroundThreadStatus,
@@ -1218,6 +1226,61 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
                 os.environ.pop("WORLD_SIZE", None)
             else:
                 os.environ["WORLD_SIZE"] = original_ws
+
+    def test_fused_sampling_warper(self):
+        def run(processors: ContinuousBatchingLogitsProcessorList, scores: torch.Tensor, kwargs: list[dict]):
+            """The scores after `processors` for requests with these `logit_processor_kwargs`, and whether the batch
+            is greedy. A greedy batch skips the sampling processor."""
+            requests = [
+                SimpleNamespace(has_new_token=True, state=SimpleNamespace(logit_processor_kwargs=k)) for k in kwargs
+            ]
+            args = torch.empty((processors.tensors_required, len(kwargs)), dtype=torch.int32, device=torch_device)
+            processors.prepare_tensor_args(requests, args)
+            is_greedy = processors.is_greedy(requests)
+            return processors(None, scores, args, is_greedy), is_greedy
+
+        num_candidates = ContinuousBatchingFusedSamplingLogitsWarper.num_candidates
+        settings = [
+            {"temperature": 0.7, "top_k": 20, "top_p": 0.8},
+            {"top_k": 300, "top_p": 0.3},
+            {"temperature": 2.0, "top_k": num_candidates + 100},  # more scores than are looked at before a sort
+            {"temperature": 1.3, "top_p": 0.95},  # no top-k: the vocabulary is sorted
+        ]
+        warper_classes = {"temperature": TemperatureLogitsWarper, "top_k": TopKLogitsWarper, "top_p": TopPLogitsWarper}
+
+        def warpers(setting: dict) -> LogitsProcessorList:
+            return LogitsProcessorList([warper_classes[name](value) for name, value in setting.items()])
+
+        scores = 4 * torch.randn(len(settings), 2 * num_candidates, generator=torch.Generator().manual_seed(0))
+        scores = scores.to(torch_device)
+        expected = torch.cat([warpers(setting)(None, scores[i : i + 1]) for i, setting in enumerate(settings)])
+
+        # Each request sets them, with no processor in the list: same scores as the processors it replaces
+        processors = ContinuousBatchingLogitsProcessorList(LogitsProcessorList())
+        for num_requests in (2, 3, 4):
+            filtered, _ = run(processors, scores[:num_requests], settings[:num_requests])
+            torch.testing.assert_close(filtered, expected[:num_requests])
+        # No request sets them: they are the ones of the processors of the list
+        processors = ContinuousBatchingLogitsProcessorList(warpers(settings[0]))
+        filtered, _ = run(processors, scores[:1], [{}])
+        torch.testing.assert_close(filtered, expected[:1])
+
+        # Sampling by default: a request is greedy with a temperature of 0 or a top-k of 1
+        scores = scores[:3]
+        filtered, is_greedy = run(processors, scores, [{}, {"temperature": 0.0}, {"top_k": 1}])
+        self.assertFalse(is_greedy)
+        self.assertEqual((filtered > -float("inf")).sum(-1).tolist()[1:], [1, 1])
+        self.assertTrue(torch.equal(filtered.argmax(-1), scores.argmax(-1)))
+
+        # No processor in the list: greedy by default, and a request samples when it sets one of the three
+        processors = ContinuousBatchingLogitsProcessorList(LogitsProcessorList())
+        filtered, is_greedy = run(processors, scores, [{}, {"top_k": 5}, {"temperature": 0.7}])
+        self.assertFalse(is_greedy)
+        self.assertEqual((filtered > -float("inf")).sum(-1).tolist(), [1, 5, scores.size(-1)])
+        # A batch of greedy requests keeps its scores: the largest one of each row is taken
+        filtered, is_greedy = run(processors, scores, [{}, {"temperature": 0.0}, {"top_k": 1}])
+        self.assertTrue(is_greedy)
+        self.assertTrue(torch.equal(filtered, scores))
 
 
 class ContinuousBatchingPauseTest(unittest.TestCase):
@@ -2701,7 +2764,6 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         continuous_batching_config = ContinuousBatchingConfig(
             use_cuda_graph=use_cuda_graph,
             use_async_batching=use_async_batching,
-            per_request_processors=True,
             return_logprobs=True,
             q_padding_lower_bound=16,  # allows for exact comparison between CB and regular generation
             auto_switch_to_flash=False,

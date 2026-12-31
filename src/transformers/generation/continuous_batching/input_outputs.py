@@ -449,6 +449,7 @@ class ContinuousBatchingIOs:
             requests_in_batch=batch.requests,
             arg_storage=self._bulk_input_tensor[self.static_inputs :],
         )
+        batch.is_greedy = logits_processors.is_greedy(batch.requests)
 
         # Scalar attribute update
         self.total_seqlen_q = cumulative_seqlens_q[-1]
@@ -592,7 +593,7 @@ class ContinuousBatchingIOs:
     def _get_graph_key(self) -> tuple[int, ...]:
         """Returns the key for the CUDA graph used for the current batch. Since the key includes `max_length_q`, the
         varlen and decode batches can never be mixed up."""
-        key = (self.current_batch.num_q_tokens, self.max_length_q)
+        key = (self.current_batch.num_q_tokens, self.max_length_q, self.current_batch.is_greedy)
         #  If the batch uses a block table, since there is no KV index, this is enough
         if self.current_batch.use_block_table:
             return key

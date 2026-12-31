@@ -1778,8 +1778,8 @@ class ContinuousBatchingConfig:
             Set to 1.0 to disable the safety cap. Ignored when psutil is not available.
         max_queue_size (`int`, *optional*, defaults to 0):
             Maximum request queue size for serving. 0 means unlimited.
-        per_request_processors (`bool`, *optional*, defaults to `False`):
-            Enable per-request logits processor parameters. Default is False.
+        per_request_processors (`bool`, *optional*):
+            Deprecated and ignored: a request can always set its own `temperature`, `top_k` and `top_p`.
         drop_unsupported_processors (`bool`, *optional*, defaults to `True`):
             Remove unsupported logits processors instead of erroring. Default is True.
         disable_nccl_graph_mixing (`bool`, *optional*, defaults to `True`):
@@ -1882,9 +1882,8 @@ class ContinuousBatchingConfig:
     # The parameters below are mostly useful in the context of serving
     max_queue_size: int = 0
 
-    # Enables per-request logits processor parameters. When enabled, each request can specify its own values (e.g.,
-    # temperature) via logits_processor_kwargs. When disabled, all requests use the default values.
-    per_request_processors: bool = False
+    # Deprecated and ignored: each request can always specify its own temperature, top_k and top_p.
+    per_request_processors: bool | None = None
     # When True, processors explicitly marked as unsupported are removed with a warning. When False, all processors
     # are kept but warnings are logged for unsupported/unknown ones.
     drop_unsupported_processors: bool = True
@@ -1937,6 +1936,11 @@ class ContinuousBatchingConfig:
         if self.max_cached_graphs is not None:  # Deprecated in 5.13
             logger.warning(
                 "max_cached_graphs is deprecated: maximum number of graph is no longer an issue. Deprecated in 5.13."
+            )
+        if self.per_request_processors is not None:  # Deprecated in 5.28
+            logger.warning(
+                "per_request_processors is deprecated and ignored: a request can always set its own temperature, "
+                "top_k and top_p."
             )
         if self.block_size is not None:  # Deprecated in 5.17
             logger.warning(

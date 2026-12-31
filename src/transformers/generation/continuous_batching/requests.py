@@ -353,6 +353,7 @@ class ScheduledBatch:
 
         self.is_decode = len(requests) == num_q_tokens  # TODO: this is false if we allows for 0 token requests
         self.is_padded = False
+        self.is_greedy = False  # whether every request is greedy, set when the batch is prepared
 
     def __len__(self) -> int:
         return len(self.requests)
