@@ -744,7 +744,8 @@ class TimesFm2_5ModelForPrediction(TimesFm2_5PreTrainedModel):
         forecast_context_len (`int`, *optional*):
             Optional context length override used during forecasting.
         truncate_negative (`bool`, *optional*):
-            Whether to clamp outputs to non-negative values. If `None`, defaults to `config.infer_is_positive`.
+            Whether to clamp forecasts to non-negative values for each series with a non-negative context.
+            If `None`, defaults to `config.infer_is_positive`.
         force_flip_invariance (`bool`, *optional*):
             Whether to apply the flip-invariance combination. If `None`, defaults to
             `config.force_flip_invariance`.
@@ -753,7 +754,7 @@ class TimesFm2_5ModelForPrediction(TimesFm2_5PreTrainedModel):
         device = past_values[0].device
 
         inputs = [ts[-forecast_context_len:] for ts in past_values]
-        input_min = torch.min(torch.stack([torch.min(ts) for ts in inputs]))
+        input_min = torch.stack([torch.min(ts) for ts in inputs])
 
         if window_size is not None:
             new_inputs: list[torch.Tensor] = []
@@ -814,8 +815,8 @@ class TimesFm2_5ModelForPrediction(TimesFm2_5PreTrainedModel):
             clamped_mean = torch.maximum(mean_predictions, zero)
             clamped_full = torch.maximum(full_predictions, zero)
             should_clamp = (input_min >= 0).to(mean_predictions.device)
-            mean_predictions = torch.where(should_clamp, clamped_mean, mean_predictions)
-            full_predictions = torch.where(should_clamp, clamped_full, full_predictions)
+            mean_predictions = torch.where(should_clamp[:, None], clamped_mean, mean_predictions)
+            full_predictions = torch.where(should_clamp[:, None, None], clamped_full, full_predictions)
 
         loss = None
         if future_values is not None:
