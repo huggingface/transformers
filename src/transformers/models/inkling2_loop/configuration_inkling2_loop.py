@@ -148,6 +148,21 @@ class Inkling2LoopTextConfig(PreTrainedConfig):
             ]
         super().__post_init__(**kwargs)
 
+    def to_dict(self):
+        output = super().to_dict()
+        # Released checkpoints (and vLLM) use these names, and nest the loop fields in `loop_config`
+        for key in ("sconv_kernel_size", "model_max_length", "intermediate_size"):
+            output[key] = output.pop(self.attribute_map[key])
+        output["loop_config"] = {
+            "is_varloop": False,
+            **(output.get("loop_config") or {}),
+            "core_start": output.pop("loop_layer_index_start"),
+            "core_end": output.pop("loop_layer_index_end"),
+            "num_passes": output.pop("loop_num_passes"),
+            "gate_rank": output.pop("loop_gate_rank"),
+        }
+        return output
+
     def validate_architecture(self):
         if self.loop_num_passes < 1:
             raise ValueError(f"`loop_num_passes` ({self.loop_num_passes}) must be at least 1.")

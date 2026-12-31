@@ -201,6 +201,19 @@ class Inkling2VisionText2TextModelTest(VLMModelTest, UnittestCompatMixin):
     def test_can_set_attention_dynamically_composite_model(self):
         pass
 
+    def test_config_saved_with_released_names(self):
+        config = self.model_tester.get_config()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config.save_pretrained(tmp_dir)
+            saved, _ = Inkling2Config.get_config_dict(tmp_dir)
+            reloaded = Inkling2Config.from_pretrained(tmp_dir)
+        self.assertEqual(saved["text_config"]["intermediate_size"], 16)
+        self.assertNotIn("moe_intermediate_size", saved["text_config"])
+        self.assertEqual(saved["vision_config"]["native_patch_size"], 2)
+        self.assertEqual(saved["vision_config"]["adapter_merge_size"], 2)
+        self.assertEqual(reloaded.text_config.moe_intermediate_size, 16)
+        self.assertEqual(reloaded.vision_config.patch_size, 2)
+
     @require_bitsandbytes
     @require_torch_gpu
     def test_bnb_4bit_patch_embedding(self):

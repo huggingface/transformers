@@ -127,6 +127,13 @@ class Inkling2TextConfig(PreTrainedConfig):
             ]
         super().__post_init__(**kwargs)
 
+    def to_dict(self):
+        output = super().to_dict()
+        # Released checkpoints (and vLLM) use these names
+        for key in ("sconv_kernel_size", "model_max_length", "intermediate_size"):
+            output[key] = output.pop(self.attribute_map[key])
+        return output
+
 
 @auto_docstring(checkpoint="thinkingmachines/Inkling-2-Small-MXFP8")
 @strict
@@ -172,6 +179,13 @@ class Inkling2VisionConfig(PreTrainedConfig):
         if self.intermediate_size is None:
             self.intermediate_size = int(self.hidden_size * self.mlp_ratio)
         super().__post_init__(**kwargs)
+
+    def to_dict(self):
+        output = super().to_dict()
+        # Released checkpoints (and vLLM) use these names
+        for key in ("native_patch_size", "adapter_merge_size"):
+            output[key] = output.pop(self.attribute_map[key])
+        return output
 
 
 @auto_docstring(checkpoint="thinkingmachines/Inkling-2-Small-MXFP8")
