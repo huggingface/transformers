@@ -40,7 +40,6 @@ from ...utils import (
     TransformersKwargs,
     auto_docstring,
     is_torch_available,
-    is_torchaudio_available,
     logging,
 )
 from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
@@ -79,9 +78,6 @@ logger = logging.get_logger(__name__)
 
 if is_torch_available():
     import torch
-
-if is_torchaudio_available():
-    from torchaudio.functional import forced_align, merge_tokens
 
 
 @auto_docstring(checkpoint="CohereLabs/cohere-transcribe-2.0")
@@ -1414,6 +1410,8 @@ class CohereAsrV2Processor(CohereAsrProcessor):
         log_probs = alignment_logits.word_timestamp_logits[row, :num_frames].detach().float().log_softmax(-1).cpu()
         if split > 1:
             log_probs = log_probs.repeat_interleave(split, dim=0)
+        from torchaudio.functional import forced_align, merge_tokens
+
         frame_labels, frame_scores = forced_align(log_probs[None], torch.tensor([labels]), blank=blank_id)
         # one span per label, on the spectrogram frames
         step = self.subsampling_factor // split
@@ -1474,6 +1472,8 @@ class CohereAsrV2Processor(CohereAsrProcessor):
         and the next two. Where that alignment is on a blank on both sides of its first cut, it is kept up to it;
         otherwise the next alignment starts from the same chunk.
         """
+        from torchaudio.functional import forced_align, merge_tokens
+
         blank_id = self.alignment_tokenizer.convert_tokens_to_ids(self.word_start_token)  # after the classes
         word_timestamp_logits = alignment_logits.word_timestamp_logits
         # log-probabilities of the chunks being aligned, from `first_chunk`, the first not aligned yet

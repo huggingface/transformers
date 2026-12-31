@@ -28,16 +28,13 @@ from ...audio_utils import AudioInput, make_audio_chat_template_content, make_li
 from ...feature_extraction_utils import BatchFeature
 from ...processing_utils import ProcessingKwargs, ProcessorMixin, Unpack, prepare_prompt_input
 from ...tokenization_utils_base import PreTokenizedInput, TextInput
-from ...utils import auto_docstring, is_torch_available, is_torchaudio_available
+from ...utils import auto_docstring, is_torch_available
 from ...utils.import_utils import requires
 from .modeling_cohere_asr_v2 import CohereAsrV2AlignmentLogits
 
 
 if is_torch_available():
     import torch
-
-if is_torchaudio_available():
-    from torchaudio.functional import forced_align, merge_tokens
 
 
 LANGUAGES = {"ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"}
@@ -573,6 +570,8 @@ class CohereAsrV2Processor(ProcessorMixin):
         log_probs = alignment_logits.word_timestamp_logits[row, :num_frames].detach().float().log_softmax(-1).cpu()
         if split > 1:
             log_probs = log_probs.repeat_interleave(split, dim=0)
+        from torchaudio.functional import forced_align, merge_tokens
+
         frame_labels, frame_scores = forced_align(log_probs[None], torch.tensor([labels]), blank=blank_id)
         # one span per label, on the spectrogram frames
         step = self.subsampling_factor // split
@@ -633,6 +632,8 @@ class CohereAsrV2Processor(ProcessorMixin):
         and the next two. Where that alignment is on a blank on both sides of its first cut, it is kept up to it;
         otherwise the next alignment starts from the same chunk.
         """
+        from torchaudio.functional import forced_align, merge_tokens
+
         blank_id = self.alignment_tokenizer.convert_tokens_to_ids(self.word_start_token)  # after the classes
         word_timestamp_logits = alignment_logits.word_timestamp_logits
         # log-probabilities of the chunks being aligned, from `first_chunk`, the first not aligned yet

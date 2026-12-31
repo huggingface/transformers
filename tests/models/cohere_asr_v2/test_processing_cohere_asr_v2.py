@@ -13,7 +13,10 @@
 # limitations under the License.
 """Testing suite for the Cohere ASR v2 processor."""
 
+import importlib
+import sys
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from jinja2.exceptions import TemplateError
@@ -321,3 +324,30 @@ class CohereAsrV2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertAlmostEqual(boundary["chunks"][0]["timestamp"][1], 66 * 0.01, places=2)
         self.assertNotEqual(boundary["chunks"][0]["timestamp"], ctc["chunks"][0]["timestamp"])
         self.assertEqual(boundary["chunks"][1]["timestamp"], ctc["chunks"][1]["timestamp"])
+
+
+class CohereAsrV2ProcessorImportTest(unittest.TestCase):
+    def test_processor_imports_with_broken_or_missing_torchaudio(self):
+        module_name = "transformers.models.cohere_asr_v2.processing_cohere_asr_v2"
+        module = importlib.import_module(module_name)
+
+        class BrokenTorchaudioFinder:
+            @classmethod
+            def find_spec(cls, fullname, path, target=None):
+                if fullname == "torchaudio" or fullname.startswith("torchaudio."):
+                    raise OSError("libcudart.so.13: cannot open shared object file: No such file or directory")
+                return None
+
+        with patch.dict(sys.modules, {"torchaudio": None, "torchaudio.functional": None}):
+            reloaded = importlib.reload(module)
+            self.assertIsNotNone(reloaded.CohereAsrV2Processor)
+
+        saved_torchaudio = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "torchaudio" or k.startswith("torchaudio.")}
+        sys.meta_path.insert(0, BrokenTorchaudioFinder)
+        try:
+            reloaded = importlib.reload(module)
+            self.assertIsNotNone(reloaded.CohereAsrV2Processor)
+        finally:
+            sys.meta_path.remove(BrokenTorchaudioFinder)
+            sys.modules.update(saved_torchaudio)
+            importlib.reload(module)
