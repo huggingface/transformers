@@ -4832,9 +4832,16 @@ class Trainer:
                 )
                 continue
             old_attr = getattr(self.args, key, None)
-            # Casting value to the proper type, unless it already has it (e.g. a `GenerationConfig`)
+            # Casting value to the proper type, unless it already has it (e.g. a `GenerationConfig`).
+            # A field annotated as `float` keeps a float value: its current value can be an `int`
+            # (e.g. the `warmup_steps` default of 0), and casting a fractional value like 0.25 to
+            # `int` would silently truncate it and lose the ratio semantics the field supports.
             if old_attr is not None and not isinstance(value, type(old_attr)):
-                value = type(old_attr)(value)
+                dataclass_fields = getattr(self.args, "__dataclass_fields__", {})
+                dataclass_field = dataclass_fields.get(key)
+                field_type = dataclass_field.type if dataclass_field is not None else None
+                if not (isinstance(value, float) and field_type in (float, "float")):
+                    value = type(old_attr)(value)
 
             setattr(self.args, key, value)
         if self.hp_search_backend == HPSearchBackend.OPTUNA:
