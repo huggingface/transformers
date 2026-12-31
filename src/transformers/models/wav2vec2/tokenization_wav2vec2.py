@@ -176,9 +176,10 @@ class Wav2Vec2CTCTokenizer(PreTrainedTokenizer):
             **kwargs,
         )
         # make sure that tokens made of several
-        # characters are not split at tokenization
+        # characters are not split at tokenization. Special tokens are already
+        # registered without stripping spaces, which become word delimiters.
         for token in self.encoder:
-            if len(token) > 1:
+            if len(token) > 1 and token not in self.all_special_tokens:
                 self.add_tokens(AddedToken(token, rstrip=True, lstrip=True, normalized=False))
 
     def set_target_lang(self, target_lang: str):
@@ -204,9 +205,10 @@ class Wav2Vec2CTCTokenizer(PreTrainedTokenizer):
                 self._added_tokens_encoder.pop(self._added_tokens_decoder.pop(token_id).content, None)
 
         # make sure that tokens made of several
-        # characters are not split at tokenization
+        # characters are not split at tokenization. Special tokens are already
+        # registered without stripping spaces, which become word delimiters.
         for token in self.encoder:
-            if len(token) > 1:
+            if len(token) > 1 and token not in self.all_special_tokens:
                 self.add_tokens(AddedToken(token, rstrip=True, lstrip=True, normalized=False))
 
     @property
@@ -264,7 +266,9 @@ class Wav2Vec2CTCTokenizer(PreTrainedTokenizer):
         if self.do_lower_case:
             text = text.upper()
 
-        return list(text.replace(" ", self.word_delimiter_token))
+        if self._word_delimiter_token is not None:
+            text = text.replace(" ", self.word_delimiter_token)
+        return list(text)
 
     def _convert_token_to_id(self, token: str) -> int:
         """Converts a token (str) in an index (integer) using the vocab."""
