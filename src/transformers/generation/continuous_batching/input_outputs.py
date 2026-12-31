@@ -14,7 +14,7 @@
 import warnings
 from functools import partial
 from itertools import repeat
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 import numpy as np
 import torch
@@ -26,7 +26,7 @@ from ...utils import get_available_devices
 from .cache import PagedAttentionCache
 from .cache_allocators import FULL_ATTENTION, SLIDING_ATTENTION
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
-from .requests import TMP_TOKEN_ID, FutureRequestState, ScheduledBatch
+from .requests import TMP_TOKEN_ID, FutureRequestState, MultimodalPrompt, ScheduledBatch
 from .utils import (
     CudaGraphBuffer,
     aligned_divide,
@@ -62,6 +62,13 @@ class PagedAttentionArgs(TypedDict):
         logits_processor_args: List of tensors containing the arguments for the logits processors, one per request.
         use_cache: Whether to use caching (always `False` in continuous batching as the cache is managed externally).
         is_causal: Determined internally. SDPA / eager are never causal (custom mask) while flash always is (no mask)
+        multimodal_embeds: Embeddings of shape `(total_query_tokens, hidden_size)` that replace the embeddings of the
+            prompt tokens of multimodal requests. Only present when the batch has such tokens. It is not a model input:
+            the model runner merges it with the embeddings of `input_ids` and passes the result as `inputs_embeds`.
+        multimodal_mask: Boolean tensor of shape `(total_query_tokens,)`, True where `multimodal_embeds` is used.
+        deepstack_visual_embeds: Visual features of shape `(num_layers, total_query_tokens, hidden_size)` that the
+            text decoder adds to the outputs of its first layers, zero for the tokens that have none. Only present
+            for the models that have such features, which take them under this name.
     """
 
     input_ids: torch.Tensor
@@ -79,6 +86,9 @@ class PagedAttentionArgs(TypedDict):
     logits_processor_args: torch.Tensor
     use_cache: bool
     is_causal: bool
+    multimodal_embeds: NotRequired[torch.Tensor]
+    multimodal_mask: NotRequired[torch.Tensor]
+    deepstack_visual_embeds: NotRequired[torch.Tensor]
 
 
 def _deprecated_batch_attribute(name: str, replacement: str) -> property:
@@ -145,11 +155,21 @@ class ContinuousBatchingIOs:
         # Setup other accumulators
         self.req_id_to_new_token_position: dict[str, int] = {}  # only used for async API
         self.graphs: CudaGraphBuffer = CudaGraphBuffer()
+        # For each multimodal request prefilled by the batch: the index of its first token in the batch, and the slice of
+        # its prompt the batch holds. Its embeddings, positions and layer features are written to static tensors, which
+        # the first of these batches allocates
+        self.multimodal_slices: list[tuple[int, MultimodalPrompt, slice]] = []
+        self.multimodal_embeds: torch.Tensor | None = None
+        self.multimodal_mask: torch.Tensor | None = None
+        self.multimodal_position_ids: torch.Tensor | None = None
+        self.multimodal_layer_embeds: torch.Tensor | None = None
         # Setup static tensors
         self._setup_static_tensors(logit_processor=logit_processor)
         self._reset_static_tensors(full_reset=True)
         # If the device is an accelerator that supports streams, also create a compute stream
         self.compute_stream = create_device_stream(device) if device.type != "cpu" else None
+        # The stream the multimodal inputs are written on, which has to be the one the forward pass runs on
+        self.multimodal_stream = self.compute_stream
 
     def _setup_static_tensors(self, logit_processor: ContinuousBatchingLogitsProcessorList) -> None:
         """Allocates static tensors for generation inputs and outputs. This is called only once at init time, to avoid
@@ -264,6 +284,7 @@ class ContinuousBatchingIOs:
         other.current_batch = self.current_batch
         other.true_read_sizes = self.true_read_sizes[:]
         other.true_write_sizes = self.true_write_sizes[:]
+        other.multimodal_slices = self.multimodal_slices
         # Transfer scalar attributes
         other.total_seqlen_q = self.total_seqlen_q
         other.total_seqlen_k = dict(self.total_seqlen_k)
@@ -342,6 +363,7 @@ class ContinuousBatchingIOs:
         self._reset_static_tensors(full_reset=True)
         self.current_batch = ScheduledBatch(requests=[], use_block_table=False, num_q_tokens=0, max_kv_read=0)
         self.req_id_to_new_token_position = {}
+        self.multimodal_slices = []
         if self.compute_stream is not None:
             self.compute_stream.synchronize()
 
@@ -396,6 +418,7 @@ class ContinuousBatchingIOs:
         self.true_read_sizes = [0 for _ in range(num_attn_types)]
         self.true_write_sizes = [0 for _ in range(num_attn_types)]
         self.req_id_to_new_token_position = {}
+        self.multimodal_slices = []
 
         # Prepare accumulators. For batches with no past cache to read, we leave read_index empty: the cache.update
         # will detect the 0-size indices and skip the read.
@@ -419,7 +442,19 @@ class ContinuousBatchingIOs:
 
             # Then we accumulate for the object used in the kwargs
             input_ids.extend(state.tokens_to_process)
-            position_ids.extend(range(past_length, past_length + query_length))
+            multimodal = state.multimodal
+            if multimodal is None:
+                position_ids.extend(range(past_length, past_length + query_length))
+            else:
+                position_ids.extend(multimodal.get_text_positions(past_length, past_length + query_length))
+                # The tokens from the first to the last media token take their embeddings from the request
+                start = max(past_length, multimodal.media_start)
+                end = min(past_length + query_length, multimodal.media_start + len(multimodal.encoded.tokens))
+                if start < end:
+                    batch_offset = cumulative_seqlens_q[-1] + start - past_length
+                    encoded_slice = slice(start - multimodal.media_start, end - multimodal.media_start)
+                    self.multimodal_slices.append((batch_offset, multimodal, encoded_slice))
+
             cumulative_seqlens_q.append(cumulative_seqlens_q[-1] + query_length)
             self.max_length_q = max(self.max_length_q, query_length)
 
@@ -514,9 +549,51 @@ class ContinuousBatchingIOs:
             return min(self.current_batch.num_q_tokens, self.max_requests_per_batch)
         return len(self.current_batch)
 
+    def _write_multimodal_inputs(self) -> None:
+        """Copies what the current batch needs from its multimodal requests to static tensors: the embeddings of their
+        prompt tokens, their positions if they have several axes, and their layer features if the model has some. These
+        tensors are allocated by the first batch that needs them, so that text-only workloads don't pay for them."""
+        q_size = self.current_batch.num_q_tokens
+        max_batch_tokens = self.cache.max_batch_tokens
+        with stream_context(self.multimodal_stream):
+            # A prompt without image has no positions of its own and no layer features, even if its model has some
+            for _, multimodal, _ in self.multimodal_slices:
+                encoded = multimodal.get_encoded()
+                if self.multimodal_embeds is None or self.multimodal_mask is None:
+                    self.multimodal_embeds = torch.zeros_like(encoded.embeds[:1]).repeat(max_batch_tokens, 1)
+                    self.multimodal_mask = torch.zeros(max_batch_tokens, dtype=torch.bool, device=self.device)
+                if self.multimodal_position_ids is None and encoded.position_ids is not None:
+                    num_axes = encoded.position_ids.size(0)
+                    self.multimodal_position_ids = torch.zeros(
+                        (num_axes, max_batch_tokens), dtype=torch.int32, device=self.device
+                    )
+                if self.multimodal_layer_embeds is None and encoded.layer_embeds is not None:
+                    self.multimodal_layer_embeds = torch.zeros_like(encoded.layer_embeds[:, :1]).repeat(
+                        1, max_batch_tokens, 1
+                    )
+            self.multimodal_mask[:q_size] = False
+            if self.multimodal_position_ids is not None:
+                # Every axis starts from the positions of the text tokens, which are the same on all axes
+                self.multimodal_position_ids[:, :q_size] = self.position_ids[:q_size]
+            if self.multimodal_layer_embeds is not None:
+                self.multimodal_layer_embeds[:, :q_size] = 0
+            for batch_offset, multimodal, encoded_slice in self.multimodal_slices:
+                encoded = multimodal.get_encoded()
+                batch_slice = slice(batch_offset, batch_offset + encoded_slice.stop - encoded_slice.start)
+                self.multimodal_embeds[batch_slice] = encoded.embeds[encoded_slice]
+                self.multimodal_mask[batch_slice] = True
+                if self.multimodal_position_ids is not None and encoded.position_ids is not None:
+                    # Saved positions are counted from the first media token
+                    position_ids = encoded.position_ids[:, encoded_slice] + multimodal.media_start
+                    self.multimodal_position_ids[:, batch_slice] = position_ids
+                if self.multimodal_layer_embeds is not None and encoded.layer_embeds is not None:
+                    self.multimodal_layer_embeds[:, batch_slice] = encoded.layer_embeds[:, encoded_slice]
+
     def get_model_kwargs(self) -> PagedAttentionArgs:
         """Get model keyword arguments for the current batch, eventually padding the query dimension and KV dimensions
         if the batch is padded. The padding is only useful if we want static shapes, like when using cuda graphs."""
+        if self.multimodal_slices:
+            self._write_multimodal_inputs()
         q_size = self.current_batch.num_q_tokens
         kv_size = self.current_batch.max_kv_read + self.current_batch.num_q_tokens
         num_sequences = self._get_num_sequences()
@@ -581,6 +658,14 @@ class ContinuousBatchingIOs:
         if len(self.cumulative_seqlens_k.keys()) == 1 and self.attention_mask is not None:
             kwargs["attention_mask"] = kwargs["attention_mask"].popitem()[1]  # type: ignore
 
+        if self.multimodal_slices and self.multimodal_embeds is not None and self.multimodal_mask is not None:
+            kwargs["multimodal_embeds"] = self.multimodal_embeds[:q_size]
+            kwargs["multimodal_mask"] = self.multimodal_mask[:q_size]
+            if self.multimodal_position_ids is not None:
+                kwargs["position_ids"] = self.multimodal_position_ids[:, None, :q_size]
+            if self.multimodal_layer_embeds is not None:
+                kwargs["deepstack_visual_embeds"] = self.multimodal_layer_embeds[:, :q_size]
+
         return kwargs
 
     def get_cb_kwargs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -593,6 +678,10 @@ class ContinuousBatchingIOs:
         """Returns the key for the CUDA graph used for the current batch. Since the key includes `max_length_q`, the
         varlen and decode batches can never be mixed up."""
         key = (self.current_batch.num_q_tokens, self.max_length_q)
+        # A batch with multimodal prompt tokens runs on embeddings, which is another graph. It is another one again
+        # once these batches have positions with several axes or layer features, which a prompt without image doesn't
+        if self.multimodal_slices:
+            key += (-1, int(self.multimodal_position_ids is not None), int(self.multimodal_layer_embeds is not None))
         #  If the batch uses a block table, since there is no KV index, this is enough
         if self.current_batch.use_block_table:
             return key
@@ -751,6 +840,9 @@ class ContinuousBatchingAsyncIOs:
         self.io_pairs[0].device_io.compute_stream = None
         self.io_pairs[1].host_io.compute_stream = None
         self.io_pairs[1].device_io.compute_stream = None
+        # The device IOs still write the multimodal inputs, which has to happen on the stream of the forward pass
+        self.io_pairs[0].device_io.multimodal_stream = self.compute_stream
+        self.io_pairs[1].device_io.multimodal_stream = self.compute_stream
         # Used in carry over ids computation
         self.max_batch_tokens = cache.max_batch_tokens
         # The device IOs are reset on the current stream, which the H2D stream does not wait for

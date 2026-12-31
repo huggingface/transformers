@@ -1239,8 +1239,29 @@ class Qwen3OmniMoeThinkerModel(Qwen2_5OmniThinkerModel):
         use_audio_in_video=None,
         video_second_per_grid=None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
+        visual_pos_masks: torch.Tensor | None = None,
+        deepstack_visual_embeds: list[torch.Tensor] | None = None,
         **kwargs,
     ) -> tuple | MultimodalMoeBaseModelOutputWithPast:
+        r"""
+        feature_attention_mask (`torch.Tensor` of shape `(batch_size, feature_sequence_length)`, *optional*):
+            Mask to avoid performing attention on padding feature indices. Mask values selected in `[0, 1]`:
+
+            - 1 for tokens that are **not masked**,
+            - 0 for tokens that are **masked**.
+        audio_feature_lengths (`torch.LongTensor` of shape `(num_audios)`, *optional*):
+            The length of feature shape of each audio in LLM.
+        use_audio_in_video (`bool`, *optional*):
+            Whether or not use audio track in video, should same as the parameter in `process_audio_info`.
+        video_second_per_grid (`torch.LongTensor` of shape `(num_videos)`, *optional*):
+            Number of seconds per grid for each video, used for temporal feature mapping.
+        visual_pos_masks (`torch.Tensor` of shape `(batch_size, seqlen)`, *optional*):
+            The mask of the visual positions, for `deepstack_visual_embeds` that are already computed. If `None`,
+            they have a row for every position. Ignored when images or videos are given.
+        deepstack_visual_embeds (`list[torch.Tensor]`, *optional*):
+            Deepstack visual embeddings that are already computed, which the text decoder adds to the outputs of its
+            first layers. Ignored when images or videos are given: they are computed from them.
+        """
         if (pixel_values is not None or pixel_values_videos is not None) and mm_encoder_outputs is not None:
             raise ValueError(
                 "You cannot specify both pixel_values/pixel_values_videos and mm_encoder_outputs at the same time"
@@ -1250,8 +1271,8 @@ class Qwen3OmniMoeThinkerModel(Qwen2_5OmniThinkerModel):
             # 1. Extract the input embeddings
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
-        visual_embeds_multiscale = None
-        visual_pos_masks = None
+        # Deepstack visual embeddings that are already computed are used when no image or video is given
+        visual_embeds_multiscale = deepstack_visual_embeds
         image_mask, video_mask = None, None
         # 2. Merge text , audios , image and video
         if input_features is not None:

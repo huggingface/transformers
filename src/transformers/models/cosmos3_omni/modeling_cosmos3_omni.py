@@ -397,8 +397,18 @@ class Cosmos3OmniModel(Cosmos3OmniPreTrainedModel):
         video_grid_thw: torch.LongTensor | None = None,
         mm_token_type_ids: torch.IntTensor | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
+        visual_pos_masks: torch.Tensor | None = None,
+        deepstack_visual_embeds: list[torch.Tensor] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | MultimodalBaseModelOutputWithPast:
+        r"""
+        visual_pos_masks (`torch.Tensor` of shape `(batch_size, seqlen)`, *optional*):
+            The mask of the visual positions, for `deepstack_visual_embeds` that are already computed. If `None`,
+            they have a row for every position. Ignored when images or videos are given.
+        deepstack_visual_embeds (`list[torch.Tensor]`, *optional*):
+            Deepstack visual embeddings that are already computed, which the text decoder adds to the outputs of its
+            first layers. Ignored when images or videos are given: they are computed from them.
+        """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
@@ -442,8 +452,6 @@ class Cosmos3OmniModel(Cosmos3OmniPreTrainedModel):
             )
             inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
 
-        visual_pos_masks = None
-        deepstack_visual_embeds = None
         if image_mask is not None and video_mask is not None:
             # aggregate visual_pos_masks and deepstack_visual_embeds
             image_mask = image_mask[..., 0]

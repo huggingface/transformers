@@ -227,8 +227,16 @@ class ModelRunner:
         # Perform carry-over (no-op for synchronous batching)
         self.inputs_and_outputs.carry_over_tokens(batch_data["input_ids"], carry_over_ids, prev_output_ids)
 
-        # Run model forward pass
-        logits = model(**batch_data).logits  # shape [1, seq_len OR num_logits, vocab_size]
+        # Run model forward pass, on embeddings if the batch has prompt tokens of multimodal requests
+        model_inputs = dict(batch_data)
+        multimodal_embeds = model_inputs.pop("multimodal_embeds", None)
+        multimodal_mask = model_inputs.pop("multimodal_mask", None)
+        if multimodal_embeds is not None:
+            input_ids = model_inputs.pop("input_ids")
+            model_inputs["inputs_embeds"] = self._get_inputs_embeds(
+                model, input_ids, multimodal_embeds, multimodal_mask
+            )
+        logits = model(**model_inputs).logits  # shape [1, seq_len OR num_logits, vocab_size]
 
         # If it has not been done by the model, extract only the logits that are used to predict new tokens
         logits_indices = batch_data["logits_indices"]  # shape [num_logits]
@@ -252,6 +260,16 @@ class ModelRunner:
 
         # Sample next tokens
         self._sample(scores, output_ids)
+
+    @staticmethod
+    def _get_inputs_embeds(
+        model: nn.Module, input_ids: torch.Tensor, multimodal_embeds: torch.Tensor, multimodal_mask: torch.Tensor
+    ) -> torch.Tensor:
+        """Returns the embeddings of the tokens of a batch, of shape `(1, seq_len, hidden_size)`: the ones of the
+        embedding table, replaced where `multimodal_mask` is True by `multimodal_embeds`, the ones computed from the
+        images, videos or audios of the requests."""
+        inputs_embeds = model.get_input_embeddings()(input_ids)
+        return torch.where(multimodal_mask[None, :, None], multimodal_embeds, inputs_embeds)
 
     def _sample(self, scores: torch.Tensor, output_ids: torch.Tensor) -> None:
         """Private method to sample next tokens from the scores."""

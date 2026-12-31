@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import hashlib
 import time
 import warnings
 from copy import deepcopy
@@ -87,6 +88,110 @@ class GenerationOutput:
 
 
 @dataclass
+class EncodedMedia:
+    """What the model computed for the images, videos or audios of a prompt. It covers the prompt from its first to
+    its last media token, the tokens that stand for an image, a video or an audio. Prompts with the same images,
+    videos or audios share it.
+
+    Attributes:
+        tokens (tuple[int, ...]): The token ids of the prompt from its first to its last media token.
+        position_delta (int): What to add to the index of a token that comes after the media tokens to get its
+            position: an image can take fewer positions than it has tokens.
+        embeds (torch.Tensor | None): The embeddings of `tokens`, of shape `(num_tokens, hidden_size)`. None once they
+            are dropped to make room for others.
+        position_ids (torch.Tensor | None): The positions of `tokens`, counted from the first one, of shape
+            `(num_axes, num_tokens)`, for the models where the position of an image token has several axes.
+        layer_embeds (torch.Tensor | None): Visual features of `tokens`, of shape `(num_layers, num_tokens,
+            hidden_size)`, for the models that add some to the outputs of their first layers.
+    """
+
+    tokens: tuple[int, ...]
+    position_delta: int = 0
+    embeds: torch.Tensor | None = None
+    position_ids: torch.Tensor | None = None
+    layer_embeds: torch.Tensor | None = None
+
+
+@dataclass
+class MultimodalPrompt:
+    """What a prompt holding images, videos or audios has on top of its token ids.
+
+    Attributes:
+        inputs (dict[str, torch.Tensor]): What the processor returned for this prompt besides the token ids, like
+            `pixel_values` or `input_features`, batched for a single prompt. Emptied once they are encoded.
+        num_tokens (int): The number of tokens of the prompt.
+        media_ids (list[str] | None): One id per image, video or audio of the prompt, in the order of the prompt, like
+            a hash of each file. Without them, `inputs` are hashed as a whole, which takes longer (an image of 896 x
+            896 pixels can be 19 MB of pixel values) and cannot tell which part of a prompt has the same images as
+            another prompt.
+        media_hash (int): A hash of `media_ids` or of `inputs`, so two prompts only share what was encoded when their
+            images, videos or audios are the same. An input with one value per prompt token, like
+            `mm_token_type_ids`, is not hashed: it changes with the text of the prompt.
+        media_start (int): The index of the first media token of the prompt.
+        prefix_hashes (dict[int, int]): What tells the cache of this prompt apart from the one of a prompt with the
+            same tokens and other images: by index of the first token of an image, video or audio, a hash of all the
+            ones of the prompt up to this one. Without `media_ids`, `media_hash` at `media_start`.
+        encoded (EncodedMedia | None): What the model computed for `inputs`. None until the request is scheduled.
+    """
+
+    inputs: dict[str, torch.Tensor]
+    num_tokens: int
+    media_ids: list[str] | None = None
+    media_hash: int = 0
+    media_start: int = 0
+    prefix_hashes: dict[int, int] = field(default_factory=dict)
+    encoded: EncodedMedia | None = None
+
+    def __post_init__(self):
+        media_hash = hashlib.blake2b(digest_size=8)
+        if self.media_ids is not None:
+            media_hash.update("\n".join(self.media_ids).encode())
+        else:
+            for name in sorted(self.inputs):
+                if self.inputs[name].shape == (1, self.num_tokens):
+                    continue
+                media_hash.update(name.encode())
+                media_hash.update(self.inputs[name].reshape(-1).contiguous().view(torch.uint8).numpy())
+        self.media_hash = int.from_bytes(media_hash.digest(), "little")
+
+    def __deepcopy__(self, memo: dict) -> "MultimodalPrompt":
+        # Nothing changes once the prompt is encoded, so the forks of a request share it instead of copying tensors
+        return self
+
+    def set_media_starts(self, media_starts: list[int]) -> None:
+        """Sets the index of the first token of each image, video or audio of the prompt."""
+        self.media_start = media_starts[0] if media_starts else self.num_tokens
+        self.prefix_hashes = {self.media_start: self.media_hash}
+        if self.media_ids is not None and len(self.media_ids) == len(media_starts):
+            # One hash per image, of the ids up to this image: a prompt shares the cache of another one up to the
+            # first image they don't have in common
+            media_hash = hashlib.blake2b(digest_size=8)
+            for media_start, media_id in zip(media_starts, self.media_ids):
+                media_hash.update(media_id.encode() + b"\n")
+                self.prefix_hashes[media_start] = int.from_bytes(media_hash.digest(), "little")
+
+    def set_encoded(self, encoded: EncodedMedia, media_starts: list[int]) -> None:
+        """Gives the prompt what the model computed for its images, videos or audios, which are no longer needed: an
+        image can take as much memory as its embeddings."""
+        self.set_media_starts(media_starts)
+        self.encoded = encoded
+        self.inputs = {}
+
+    def get_encoded(self) -> EncodedMedia:
+        """Returns what the model computed for the images, videos or audios of the prompt."""
+        if self.encoded is None:
+            raise RuntimeError("The prompt is not encoded yet.")
+        return self.encoded
+
+    def get_text_positions(self, start: int, end: int) -> list[int]:
+        """Returns the positions of the tokens of index `start` to `end`, assuming they are text tokens: their index,
+        shifted for the ones after the media tokens."""
+        encoded = self.get_encoded()
+        media_end = self.media_start + len(encoded.tokens)
+        return [index if index < media_end else index + encoded.position_delta for index in range(start, end)]
+
+
+@dataclass
 class RequestState:
     """Tracks the state of a generation request through its lifecycle.
 
@@ -108,6 +213,7 @@ class RequestState:
         streaming (bool): Whether to stream tokens as they're generated
         created_time (float): The time the request was created.
         error (Optional[str]): Any error message associated with the request. When None, has had no error yet.
+        multimodal (MultimodalPrompt | None): The images, videos or audios of the prompt, if it has any.
     """
 
     # Required fields
@@ -123,6 +229,7 @@ class RequestState:
     eos_token_id: int | list[int] | None = None  # ID(s) of the end-of-sequence tokens. Only used in post-init.
     num_children: int = 0  # Number of children requests
     logit_processor_kwargs: dict = field(default_factory=dict)  # Keyword arguments for the logits processor.
+    multimodal: MultimodalPrompt | None = None  # The images, videos or audios of the prompt, if it has any
 
     # Internal fields (for scheduling)
     tokens_to_process: list[int] = field(default_factory=list)  # Tokens IDs currently being processed
@@ -308,6 +415,7 @@ class RequestState:
             initial_tokens=self.initial_tokens + self.generated_tokens,
             logprobs=self.logprobs[:],
             _true_initial_tokens=self._true_initial_tokens + len(self.initial_tokens),
+            multimodal=self.multimodal,
             **request_config,
         )
         # If the request has been soft reset once already, this stays the same
@@ -361,6 +469,12 @@ class ScheduledBatch:
     def is_empty(self) -> bool:
         """Whether the batch is empty."""
         return len(self.requests) == 0
+
+    def remove(self, future_state: FutureRequestState) -> None:
+        """Removes a request from the batch."""
+        self.requests.remove(future_state)
+        self.num_q_tokens -= future_state.query_length
+        self.is_decode = len(self.requests) == self.num_q_tokens
 
     @classmethod
     def fake_batch(

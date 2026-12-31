@@ -1731,10 +1731,13 @@ class Qwen3OmniMoeThinkerTextModel(Qwen3OmniMoePreTrainedModel):
         )
 
     def _deepstack_process(
-        self, hidden_states: torch.Tensor, visual_pos_masks: torch.Tensor, visual_embeds: torch.Tensor
+        self, hidden_states: torch.Tensor, visual_pos_masks: torch.Tensor | None, visual_embeds: torch.Tensor
     ):
-        visual_pos_masks = visual_pos_masks.to(hidden_states.device)
         visual_embeds = visual_embeds.to(hidden_states.device, hidden_states.dtype)
+        if visual_pos_masks is None:
+            # The embeddings have a row for every position
+            return hidden_states + visual_embeds
+        visual_pos_masks = visual_pos_masks.to(hidden_states.device)
         hidden_states = hidden_states.clone()
         local_this = hidden_states[visual_pos_masks, :] + visual_embeds
         hidden_states[visual_pos_masks, :] = local_this
@@ -1951,6 +1954,8 @@ class Qwen3OmniMoeThinkerModel(Qwen3OmniMoePreTrainedModelForConditionalGenerati
         use_audio_in_video=None,
         video_second_per_grid=None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
+        visual_pos_masks: torch.Tensor | None = None,
+        deepstack_visual_embeds: list[torch.Tensor] | None = None,
         **kwargs,
     ) -> tuple | MultimodalMoeBaseModelOutputWithPast:
         r"""
@@ -1965,6 +1970,12 @@ class Qwen3OmniMoeThinkerModel(Qwen3OmniMoePreTrainedModelForConditionalGenerati
             Whether or not use audio track in video, should same as the parameter in `process_audio_info`.
         video_second_per_grid (`torch.LongTensor` of shape `(num_videos)`, *optional*):
             Number of seconds per grid for each video, used for temporal feature mapping.
+        visual_pos_masks (`torch.Tensor` of shape `(batch_size, seqlen)`, *optional*):
+            The mask of the visual positions, for `deepstack_visual_embeds` that are already computed. If `None`,
+            they have a row for every position. Ignored when images or videos are given.
+        deepstack_visual_embeds (`list[torch.Tensor]`, *optional*):
+            Deepstack visual embeddings that are already computed, which the text decoder adds to the outputs of its
+            first layers. Ignored when images or videos are given: they are computed from them.
         """
         if (pixel_values is not None or pixel_values_videos is not None) and mm_encoder_outputs is not None:
             raise ValueError(
@@ -1975,8 +1986,8 @@ class Qwen3OmniMoeThinkerModel(Qwen3OmniMoePreTrainedModelForConditionalGenerati
             # 1. Extract the input embeddings
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
-        visual_embeds_multiscale = None
-        visual_pos_masks = None
+        # Deepstack visual embeddings that are already computed are used when no image or video is given
+        visual_embeds_multiscale = deepstack_visual_embeds
         image_mask, video_mask = None, None
         # 2. Merge text , audios , image and video
         if input_features is not None:
@@ -3059,10 +3070,13 @@ class Qwen3OmniMoeTalkerModel(Qwen3OmniMoePreTrainedModel):
         )
 
     def _deepstack_process(
-        self, hidden_states: torch.Tensor, visual_pos_masks: torch.Tensor, visual_embeds: torch.Tensor
+        self, hidden_states: torch.Tensor, visual_pos_masks: torch.Tensor | None, visual_embeds: torch.Tensor
     ):
-        visual_pos_masks = visual_pos_masks.to(hidden_states.device)
         visual_embeds = visual_embeds.to(hidden_states.device, hidden_states.dtype)
+        if visual_pos_masks is None:
+            # The embeddings have a row for every position
+            return hidden_states + visual_embeds
+        visual_pos_masks = visual_pos_masks.to(hidden_states.device)
         hidden_states = hidden_states.clone()
         local_this = hidden_states[visual_pos_masks, :] + visual_embeds
         hidden_states[visual_pos_masks, :] = local_this
