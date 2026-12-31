@@ -466,6 +466,7 @@ def _upad_input(
     query_length: int,
     unpad_input_func,
     is_causal: bool = True,
+    unpad_data: tuple | None = None,
 ):
     """
     Unpads query, key, and values tensors, using a single dimension for all tokens even though they belong to different batches.
@@ -488,6 +489,9 @@ def _upad_input(
         is_causal (`bool`, *optional*, defaults to `True`):
             Whether the attention is causal. For non-causal attention whose queries are not the last `query_length`
             positions of the keys (e.g. cross-attention over padded keys), every query is kept.
+        unpad_data (`tuple`, *optional*):
+            The output of `_get_unpad_data(attention_mask)`, when the model already computed it once for all the
+            layers. If `None`, it is computed here.
 
     Return:
         query_layer (`torch.Tensor`):
@@ -503,7 +507,9 @@ def _upad_input(
         (max_seqlen_in_batch_q, max_seqlen_in_batch_k) (`tuple[int]`):
             Maximum sequence length in batch (`max_seqlen_in_batch_q` for the target sequence i.e. query, `max_seqlen_in_batch_k` for the source sequence i.e. key/value).
     """
-    indices_k, cu_seqlens_k, max_seqlen_in_batch_k = _get_unpad_data(attention_mask)
+    if unpad_data is None:
+        unpad_data = _get_unpad_data(attention_mask)
+    indices_k, cu_seqlens_k, max_seqlen_in_batch_k = unpad_data
 
     # With static caches, the k/v states may be larger than the mask -> we need to slice them to avoid generating garbage
     # It's a bit of an anti-pattern, but otherwise we silently compute wrong attentions scores
@@ -644,6 +650,54 @@ def _is_packed_sequence(position_ids, batch_size):
         torch.arange(position_ids.shape[1], device=position_ids.device) + position_ids.min()
     )
     return (increasing_position_sequences - position_ids).abs().sum().bool()
+
+
+def get_flash_attention_inputs(
+    config,
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.Tensor | None,
+    batch_size: int,
+    kwargs: dict,
+    position_ids_are_default: bool = False,
+) -> dict:
+    """
+    Computes, once per forward and for all the layers, what `_flash_attention_forward` would otherwise recompute in
+    each layer: the unpadding data of a padded batch, or the cumulative lengths of a packed batch-1 row (or the fact
+    that the row is not packed). Returns the kwargs to pass down to the layers (empty when nothing can or needs to be
+    precomputed).
+
+    Args:
+        config: model config, to know whether flash attention is requested.
+        attention_mask: the 2D mask that `create_causal_mask` returned for flash attention (`None` if no padding).
+        position_ids: the position ids passed to the layers.
+        batch_size: the batch size of the inputs (`position_ids` can be `(1, seq_len)` for a larger batch).
+        kwargs: the caller kwargs of the forward: nothing is computed if the caller already passed the lengths.
+        position_ids_are_default: whether the model built `position_ids` itself (`arange`), so they cannot be packed.
+    """
+    if not is_flash_attention_requested(config):
+        return {}
+    ref = attention_mask if attention_mask is not None else position_ids
+    if ref is None or is_tracing(ref):
+        return {}
+    if any(k in kwargs for k in ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k")):
+        return {}
+    if attention_mask is not None:
+        if attention_mask.ndim != 2:
+            return {}
+        # padded batch: `nonzero` and the intentional `.item()` (#46693), once per forward
+        return {"unpad_data": _get_unpad_data(attention_mask)}
+    if position_ids_are_default or not _is_packed_sequence(position_ids, batch_size):
+        return {"is_packed_sequence": False}
+    # packed batch-1 row: 3 host reads, once per forward: the packed check above, the `nonzero` in
+    # `prepare_fa_kwargs_from_position_ids`, and `int(max_length_q)` below
+    (cu_seq_lens_q, cu_seq_lens_k), (max_length_q, max_length_k) = prepare_fa_kwargs_from_position_ids(position_ids)
+    max_length = int(max_length_q)
+    return {
+        "cu_seq_lens_q": cu_seq_lens_q,
+        "cu_seq_lens_k": cu_seq_lens_k,
+        "max_length_q": max_length,
+        "max_length_k": max_length,
+    }
 
 
 def fa_peft_integration_check(
@@ -847,6 +901,8 @@ def _flash_attention_forward(
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
     qv: torch.Tensor | None = None,
+    is_packed_sequence: bool | None = None,
+    unpad_data: tuple | None = None,
     **kwargs,
 ):
     """
@@ -871,6 +927,12 @@ def _flash_attention_forward(
             Only used in MLA models when attention is computed on compressed KV latents: `qv` are extra query states
             with the head dimension of the values, scored against the values and added to the attention scores. Not
             supported with a block table yet.
+        is_packed_sequence (`bool`, *optional*):
+            Whether `position_ids` indicate packed sequences, when the model already computed it once for all the
+            layers (see `get_flash_attention_inputs`). If `None`, it is computed from `position_ids` here.
+        unpad_data (`tuple`, *optional*):
+            The output of `_get_unpad_data(attention_mask)`, when the model already computed it once for all the
+            layers (see `get_flash_attention_inputs`). If `None`, it is computed from `attention_mask` here.
     """
     (
         (flash_fn, flash_varlen_fn, flash_kvcache_fn, pad_fn, unpad_fn),
@@ -924,7 +986,14 @@ def _flash_attention_forward(
     # Contains at least one padding token in the sequence: unpad compute cu_seqlen and max_length from attention mask
     if attention_mask is not None:
         q, k, v, indices_q, (cu_seq_lens_q, cu_seq_lens_k), (max_length_q, max_length_k) = _upad_input(
-            query_states, key_states, value_states, attention_mask, query_length, unpad_fn, is_causal=is_causal
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            query_length,
+            unpad_fn,
+            is_causal=is_causal,
+            unpad_data=unpad_data,
         )
         qv = _index_first_axis(qv, indices_q) if qv is not None else None
         flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k, qv=qv)
@@ -942,7 +1011,9 @@ def _flash_attention_forward(
         return out.view(batch_size, -1, *out.shape[-2:])
 
     # Padding free, but cu_seqlens or max_seqlen are not provided: infer them from position_ids if sequence lengths vary
-    if _is_packed_sequence(position_ids, batch_size):  # this check is expensive so not precomputed
+    if is_packed_sequence is None:  # not computed once per forward by the model: read the position ids here
+        is_packed_sequence = _is_packed_sequence(position_ids, batch_size)
+    if is_packed_sequence:
         # NOTE: it's user's responsibility to take care of flattening `position_ids` if that's needed (cf. #39121)
         q, k, v, (cu_seq_lens_q, cu_seq_lens_k), (max_length_q, max_length_k) = _prepare_from_posids(
             query_states, key_states, value_states, position_ids
