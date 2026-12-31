@@ -188,6 +188,10 @@ class GenericForSequenceClassification:
             non_pad_mask = (input_ids != self.config.get_text_config().pad_token_id).to(logits.device, torch.int32)
             token_indices = torch.arange(input_ids.shape[-1], device=logits.device, dtype=torch.int32)
             last_non_pad_token = (token_indices * non_pad_mask).argmax(-1)
+        elif attention_mask is not None and attention_mask.ndim == 2:
+            non_pad_mask = (attention_mask != 0).to(logits.device, torch.int32)
+            token_indices = torch.arange(attention_mask.shape[-1], device=logits.device, dtype=torch.int32)
+            last_non_pad_token = (token_indices * non_pad_mask).argmax(-1)
         else:
             last_non_pad_token = -1
             logger.warning_once(
