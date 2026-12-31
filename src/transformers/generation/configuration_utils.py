@@ -219,10 +219,6 @@ class GenerationConfig(PushToHubMixin):
         repetition_penalty (`float`, *optional*):
             The parameter for repetition penalty. 1.0 means no penalty. See [this
             paper](https://huggingface.co/papers/1909.05858) for more details.
-        frequency_penalty (`float`, *optional*):
-            What a token's score is lowered by each time the token was generated (the prompt doesn't count), as the
-            `frequency_penalty` of the OpenAI API. 0.0 means no penalty, a positive value reduces repetition and a
-            negative one encourages it.
         encoder_repetition_penalty (`float`, *optional*):
             The parameter for encoder_repetition_penalty. An exponential penalty on sequences that are not in the
             original input. 1.0 means no penalty.
@@ -426,7 +422,6 @@ class GenerationConfig(PushToHubMixin):
         self.epsilon_cutoff = kwargs.pop("epsilon_cutoff", None)
         self.eta_cutoff = kwargs.pop("eta_cutoff", None)
         self.repetition_penalty = kwargs.pop("repetition_penalty", None)
-        self.frequency_penalty = kwargs.pop("frequency_penalty", None)
         self.encoder_repetition_penalty = kwargs.pop("encoder_repetition_penalty", None)
         self.length_penalty = kwargs.pop("length_penalty", None)
         self.no_repeat_ngram_size = kwargs.pop("no_repeat_ngram_size", None)

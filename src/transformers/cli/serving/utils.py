@@ -943,6 +943,17 @@ class GenerateRunner:
             cancelled = request_id in self.cancelled_request_ids
             return torch.full((input_ids.shape[0],), cancelled, device=input_ids.device)
 
+        # TODO: this should probably live in `generate` directly, as a logits processor of its own
+        def penalize_frequent_tokens(input_ids: "torch.LongTensor", scores: "torch.FloatTensor") -> "torch.Tensor":
+            """OpenAI's `frequency_penalty`: lowers the score of a token by the penalty times how many times the
+            request generated it (the prompt doesn't count)."""
+            import torch
+
+            generated_ids = input_ids[:, prompt_length(inputs) :]
+            counts = torch.zeros_like(scores)
+            counts.scatter_add_(1, generated_ids, torch.ones_like(generated_ids, dtype=scores.dtype))
+            return scores - frequency_penalty * counts
+
         def generate_tokens(model: "PreTrainedModel", processor: Any, streamer: Any = None) -> list[int]:
             seed = generation_kwargs.pop("seed", None)
             if seed is not None:
@@ -959,12 +970,15 @@ class GenerateRunner:
             }
             if streamer is None:
                 kwargs["stopping_criteria"] = [stop_if_cancelled]
+            if frequency_penalty is not None:
+                kwargs["logits_processor"] = [penalize_frequent_tokens]
             # Multimodal models (e.g. Qwen2.5-Omni) may generate audio alongside text by default: text only
             if hasattr(model, "has_talker"):
                 kwargs["generation_mode"] = "text"
             sequences = model.generate(**kwargs)
             return sequences[0, model_inputs["input_ids"].shape[-1] :].tolist()
 
+        frequency_penalty = generation_kwargs.pop("frequency_penalty", None)
         self.count_tokens(prompt=prompt_length(inputs))
         self.unfinished_request_ids.add(request_id)
         self.queue.put((request_id, generate_tokens, (), stream))

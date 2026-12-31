@@ -437,52 +437,6 @@ class RepetitionPenaltyLogitsProcessor(LogitsProcessor):
         return scores_processed
 
 
-class FrequencyPenaltyLogitsProcessor(LogitsProcessor):
-    r"""
-    [`LogitsProcessor`] that lowers the score of a token by `penalty` each time the token was generated, as the
-    `frequency_penalty` of the OpenAI API. Unlike [`RepetitionPenaltyLogitsProcessor`], the penalty is subtracted
-    from the score, grows with the number of times the token was generated, and can be negative.
-
-    Args:
-        penalty (`float` or `torch.FloatTensor`):
-            What a token's score is lowered by each time it was generated. 0.0 means no penalty, a positive value
-            reduces repetition and a negative one encourages it. A tensor of shape `(batch_size,)` sets one penalty
-            per sequence.
-        prompt_ignore_length (`int`, *optional*):
-            Number of leading tokens to ignore: the length of the prompt, whose tokens are not counted.
-
-    Examples:
-
-    ```py
-    >>> import torch
-    >>> from transformers import FrequencyPenaltyLogitsProcessor
-
-    >>> processor = FrequencyPenaltyLogitsProcessor(penalty=0.5, prompt_ignore_length=1)
-    >>> input_ids = torch.tensor([[2, 1, 1, 3]])  # a prompt of one token, then token 1 twice and token 3 once
-    >>> processor(input_ids, torch.zeros(1, 4))
-    tensor([[ 0.0000, -1.0000,  0.0000, -0.5000]])
-    ```
-    """
-
-    supports_continuous_batching = False
-
-    def __init__(self, penalty: float | torch.Tensor, prompt_ignore_length: int | None = None):
-        self.penalty = penalty
-        self.prompt_ignore_length = prompt_ignore_length
-
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
-    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
-        vocab_size = scores.shape[-1]
-        if self.prompt_ignore_length is not None:
-            input_ids = input_ids[:, self.prompt_ignore_length :]
-        # The embedding vocab may be larger than the lm_head output: those tokens are counted in an extra column
-        input_ids = input_ids.clamp(max=vocab_size)
-        counts = torch.zeros((scores.shape[0], vocab_size + 1), dtype=scores.dtype, device=scores.device)
-        counts.scatter_add_(1, input_ids, torch.ones_like(input_ids, dtype=scores.dtype))
-        penalty = torch.as_tensor(self.penalty, dtype=scores.dtype, device=scores.device).reshape(-1, 1)
-        return scores - penalty * counts[:, :vocab_size]
-
-
 class EncoderRepetitionPenaltyLogitsProcessor(LogitsProcessor):
     r"""
     [`LogitsProcessor`] that works similarly to [`RepetitionPenaltyLogitsProcessor`], but with an *inverse* penalty
