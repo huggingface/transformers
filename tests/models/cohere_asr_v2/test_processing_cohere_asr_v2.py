@@ -13,7 +13,12 @@
 # limitations under the License.
 """Testing suite for the Cohere ASR v2 processor."""
 
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 from jinja2.exceptions import TemplateError
@@ -321,3 +326,52 @@ class CohereAsrV2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertAlmostEqual(boundary["chunks"][0]["timestamp"][1], 66 * 0.01, places=2)
         self.assertNotEqual(boundary["chunks"][0]["timestamp"], ctc["chunks"][0]["timestamp"])
         self.assertEqual(boundary["chunks"][1]["timestamp"], ctc["chunks"][1]["timestamp"])
+
+
+class CohereAsrV2ProcessorImportTest(unittest.TestCase):
+    def test_processor_imports_with_broken_or_missing_torchaudio(self):
+        src_dir = str(Path(__file__).resolve().parents[3] / "src")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_torchaudio = Path(tmpdir) / "torchaudio"
+            fake_torchaudio.mkdir()
+            (fake_torchaudio / "__init__.py").write_text(
+                'raise OSError("libcudart.so.13: cannot open shared object file: No such file or directory")\n'
+            )
+
+            env = os.environ.copy()
+            existing_pythonpath = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = os.pathsep.join(
+                [tmpdir, src_dir] + ([existing_pythonpath] if existing_pythonpath else [])
+            )
+
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "from transformers.models.cohere_asr_v2.processing_cohere_asr_v2 import CohereAsrV2Processor\n"
+                    "assert CohereAsrV2Processor is not None\n",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, msg=f"stderr:\n{result.stderr}")
+
+            blocked_env = os.environ.copy()
+            blocked_env["PYTHONPATH"] = os.pathsep.join(
+                [src_dir] + ([existing_pythonpath] if existing_pythonpath else [])
+            )
+            blocked_result = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys\n"
+                    "sys.modules['torchaudio'] = None\n"
+                    "from transformers.models.cohere_asr_v2.processing_cohere_asr_v2 import CohereAsrV2Processor\n"
+                    "assert CohereAsrV2Processor is not None\n",
+                ],
+                env=blocked_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(blocked_result.returncode, 0, msg=f"stderr:\n{blocked_result.stderr}")
