@@ -569,6 +569,31 @@ class TokenizerUtilsTest(unittest.TestCase):
                 )
                 self.assertEqual(output["assistant_masks"], expected_mask)
 
+    @require_jinja
+    @require_tokenizers
+    def test_apply_chat_template_assistant_mask_overflow(self):
+        vocab = ["[UNK]", "one", "two", "three", "four", "five", "six"]
+        backend = Tokenizer(tokenizers.models.WordLevel({word: i for i, word in enumerate(vocab)}, unk_token="[UNK]"))
+        backend.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
+        tokenizer = TokenizersBackend(tokenizer_object=backend)
+        template = "{{ messages[0].content }} {% generation %}{{ messages[1].content }}{% endgeneration %}"
+        long_chat = [{"role": "user", "content": "one two"}, {"role": "assistant", "content": "three four five six"}]
+        short_chat = [{"role": "user", "content": "one two three"}, {"role": "assistant", "content": "four"}]
+
+        for conversation, expected in [
+            (long_chat, [[0, 0, 1, 1], [1, 1, 1, 1]]),
+            ([long_chat, short_chat], [[0, 0, 1, 1], [1, 1, 1, 1], [0, 0, 0, 1]]),
+        ]:
+            output = tokenizer.apply_chat_template(
+                conversation,
+                chat_template=template,
+                return_assistant_tokens_mask=True,
+                truncation=True,
+                max_length=4,
+                tokenizer_kwargs={"return_overflowing_tokens": True, "stride": 2},
+            )
+            self.assertEqual(output["assistant_masks"], expected)
+
     def test_apply_chat_template_sanitize_control_tokens(self):
         tokenizer = AutoTokenizer.from_pretrained("openai-community/gpt2")
         tokenizer.pad_token = tokenizer.eos_token
