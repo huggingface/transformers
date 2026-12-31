@@ -943,6 +943,8 @@
         title: Qwen4-Exp
       - local: model_doc/rag
         title: RAG
+      - local: model_doc/raon1_mini
+        title: Raon-1 mini
       - local: model_doc/recurrent_gemma
         title: RecurrentGemma
       - local: model_doc/reformer

@@ -2806,6 +2806,40 @@ def _build_checkpoint_conversion_mapping():
         ),
     ]
 
+    mapping["raon1_mini"] = [
+        # The mixture of experts has its own prefix in the checkpoints, the dense layers already use `mlp`
+        WeightRenaming(source_patterns=r"\.moe\.(gate\.|experts|shared_experts)", target_patterns=r".mlp.\1"),
+        WeightRenaming(
+            source_patterns=r"\.moe\.reasoning_effort_steering", target_patterns=r".reasoning_effort_steering"
+        ),
+        WeightRenaming(
+            source_patterns=r"\.self_attn_raon_mhc\.res\.(phi_z|alpha_z|b_z|eta)", target_patterns=r".attn_hc.\1"
+        ),
+        WeightRenaming(source_patterns=r"\.self_attn_raon_mhc\.(phi_p|alpha_p|b_p)", target_patterns=r".attn_hc.\1"),
+        WeightRenaming(source_patterns=r"\.mlp_raon_mhc\.res\.(phi_z|alpha_z|b_z|eta)", target_patterns=r".ffn_hc.\1"),
+        WeightRenaming(source_patterns=r"\.mlp_raon_mhc\.(phi_p|alpha_p|b_p)", target_patterns=r".ffn_hc.\1"),
+        WeightRenaming(source_patterns=r"self_attn\.f_a_proj\.", target_patterns=r"self_attn.forget_gate.f_a_proj."),
+        WeightRenaming(source_patterns=r"self_attn\.f_b_proj\.", target_patterns=r"self_attn.forget_gate.f_b_proj."),
+        WeightRenaming(source_patterns=r"self_attn\.dt_bias", target_patterns=r"self_attn.forget_gate.dt_bias"),
+        WeightRenaming(source_patterns=r"self_attn\.A_log", target_patterns=r"self_attn.forget_gate.A_log"),
+        WeightConverter(
+            source_patterns=["self_attn.q_conv1d.weight", "self_attn.k_conv1d.weight", "self_attn.v_conv1d.weight"],
+            target_patterns="self_attn.conv1d.weight",
+            # The kernels are stored without the channel dim of size 1, stacking a single tensor adds it
+            operations=[MergeModulelist(dim=1), Concatenate(dim=0)],
+        ),
+        WeightConverter(
+            source_patterns=[r"\.experts.*.gate_proj.weight", r"\.experts.*.up_proj.weight"],
+            target_patterns=r"\.experts.gate_up_proj",
+            operations=[MergeModulelist(dim=0), Concatenate(dim=1)],
+        ),
+        WeightConverter(
+            source_patterns=r"\.experts.*.down_proj.weight",
+            target_patterns=r"\.experts.down_proj",
+            operations=[MergeModulelist(dim=0)],
+        ),
+    ]
+
     mapping["kimi_linear"] = [
         # Forget gate weights are attached to the forget gate module instead of the attention
         WeightRenaming(source_patterns=r"self_attn\.f_a_proj\.", target_patterns=r"self_attn.forget_gate.f_a_proj."),
