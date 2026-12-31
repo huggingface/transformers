@@ -1318,14 +1318,16 @@ class WhisperForAudioClassification(WhisperPreTrainedModel):
         self,
         input_features: torch.LongTensor | None = None,
         encoder_outputs: tuple[tuple[torch.Tensor]] | None = None,
-        labels: torch.LongTensor | None = None,
+        labels: torch.Tensor | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor] | SequenceClassifierOutput:
         r"""
-        labels (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
-            Labels for computing the sequence classification/regression loss. Indices should be in `[0, ...,
-            config.num_labels - 1]`. If `config.num_labels == 1` a regression loss is computed (Mean-Square loss), If
-            `config.num_labels > 1` a classification loss is computed (Cross-Entropy).
+        labels (`torch.Tensor`, *optional*):
+            Targets for the sequence classification or regression loss. If `config.problem_type` is unset,
+            `config.num_labels == 1` selects mean squared error with targets of shape `(batch_size,)` or
+            `(batch_size, 1)`. For multiple outputs, integer class indices select cross-entropy, while floating-point
+            targets of shape `(batch_size, config.num_labels)` select binary cross-entropy with logits.
+            Set `config.problem_type` to choose the loss explicitly.
 
         Example:
 
@@ -1384,10 +1386,7 @@ class WhisperForAudioClassification(WhisperPreTrainedModel):
 
         loss = None
         if labels is not None:
-            loss_fct = CrossEntropyLoss()
-            # move labels to correct device to enable PP
-            labels = labels.to(logits.device)
-            loss = loss_fct(logits.view(-1, self.config.num_labels), labels.view(-1))
+            loss = self.loss_function(labels, logits, self.config)
 
         return SequenceClassifierOutput(
             loss=loss,
