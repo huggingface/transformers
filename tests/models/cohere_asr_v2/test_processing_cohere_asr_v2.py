@@ -13,12 +13,10 @@
 # limitations under the License.
 """Testing suite for the Cohere ASR v2 processor."""
 
-import os
-import subprocess
+import importlib
 import sys
-import tempfile
 import unittest
-from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from jinja2.exceptions import TemplateError
@@ -330,48 +328,26 @@ class CohereAsrV2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
 class CohereAsrV2ProcessorImportTest(unittest.TestCase):
     def test_processor_imports_with_broken_or_missing_torchaudio(self):
-        src_dir = str(Path(__file__).resolve().parents[3] / "src")
-        with tempfile.TemporaryDirectory() as tmpdir:
-            fake_torchaudio = Path(tmpdir) / "torchaudio"
-            fake_torchaudio.mkdir()
-            (fake_torchaudio / "__init__.py").write_text(
-                'raise OSError("libcudart.so.13: cannot open shared object file: No such file or directory")\n'
-            )
+        module_name = "transformers.models.cohere_asr_v2.processing_cohere_asr_v2"
+        module = importlib.import_module(module_name)
 
-            env = os.environ.copy()
-            existing_pythonpath = env.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = os.pathsep.join(
-                [tmpdir, src_dir] + ([existing_pythonpath] if existing_pythonpath else [])
-            )
+        class BrokenTorchaudioFinder:
+            @classmethod
+            def find_spec(cls, fullname, path, target=None):
+                if fullname == "torchaudio" or fullname.startswith("torchaudio."):
+                    raise OSError("libcudart.so.13: cannot open shared object file: No such file or directory")
+                return None
 
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    "from transformers.models.cohere_asr_v2.processing_cohere_asr_v2 import CohereAsrV2Processor\n"
-                    "assert CohereAsrV2Processor is not None\n",
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(result.returncode, 0, msg=f"stderr:\n{result.stderr}")
+        with patch.dict(sys.modules, {"torchaudio": None, "torchaudio.functional": None}):
+            reloaded = importlib.reload(module)
+            self.assertIsNotNone(reloaded.CohereAsrV2Processor)
 
-            blocked_env = os.environ.copy()
-            blocked_env["PYTHONPATH"] = os.pathsep.join(
-                [src_dir] + ([existing_pythonpath] if existing_pythonpath else [])
-            )
-            blocked_result = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    "import sys\n"
-                    "sys.modules['torchaudio'] = None\n"
-                    "from transformers.models.cohere_asr_v2.processing_cohere_asr_v2 import CohereAsrV2Processor\n"
-                    "assert CohereAsrV2Processor is not None\n",
-                ],
-                env=blocked_env,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(blocked_result.returncode, 0, msg=f"stderr:\n{blocked_result.stderr}")
+        saved_torchaudio = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "torchaudio" or k.startswith("torchaudio.")}
+        sys.meta_path.insert(0, BrokenTorchaudioFinder)
+        try:
+            reloaded = importlib.reload(module)
+            self.assertIsNotNone(reloaded.CohereAsrV2Processor)
+        finally:
+            sys.meta_path.remove(BrokenTorchaudioFinder)
+            sys.modules.update(saved_torchaudio)
+            importlib.reload(module)
