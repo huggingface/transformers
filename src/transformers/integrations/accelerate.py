@@ -143,11 +143,33 @@ def check_and_set_device_map(device_map: torch.device | int | str | dict | None)
     return device_map
 
 
+def _remove_from_device_map(model: nn.Module, device_map: dict, tensor_name: str) -> dict:
+    name_parts = tensor_name.split(".")
+    new_device_map = OrderedDict()
+    for key, device in device_map.items():
+        if key != "" and key != tensor_name and not tensor_name.startswith(f"{key}."):
+            # This entry doesn't cover the tensor, so we keep it as it is
+            new_device_map[key] = device
+            continue
+        # This entry covers the tensor, so we walk down from it to the tensor, and everything else we pass on the way
+        # gets its own entry on the same device. The tensor itself ends up with no entry at all.
+        for depth in range(len(key.split(".")) if key else 0, len(name_parts)):
+            parent, child_on_path = ".".join(name_parts[:depth]), ".".join(name_parts[: depth + 1])
+            module = model.get_submodule(parent)
+            tensors = [*module.named_parameters(recurse=False), *module.named_buffers(recurse=False)]
+            for child_name, _ in [*module.named_children(), *tensors]:
+                child_key = f"{parent}.{child_name}" if parent else child_name
+                if child_key != child_on_path:
+                    new_device_map[child_key] = device
+    return new_device_map
+
+
 def compute_module_sizes(
     model: PreTrainedModel,
     hf_quantizer: HfQuantizer | None = None,
     buffers_only: bool = False,
     only_modules: bool = True,
+    no_placement_params: set[str] | None = None,
 ) -> tuple[dict[str, int], dict[str, int]]:
     """
     Compute the size of each submodule of a given model (in bytes).
@@ -156,6 +178,7 @@ def compute_module_sizes(
     the model graph) and the corresponding sizes.
     If `only_modules` is set to False, the first mapping will not only contain the size of all modules, but also
     the size of all parameters and buffers.
+    Any tensor named in `no_placement_params` is left out of every size.
     """
     all_module_sizes = defaultdict(int)
     leaves_module_sizes = defaultdict(int)
@@ -174,7 +197,7 @@ def compute_module_sizes(
     for name, param in iterator:
         # Do not count tied keys (the model is usually not tied yet here, so they will appear in the iterator)
         # If the model is already tied, then they simply do not appear in the iterator anyway (remove_duplicates=True by default)
-        if name in tied_keys:
+        if name in tied_keys or name in (no_placement_params or ()):
             continue
         if hf_quantizer is not None:
             dtype_size = hf_quantizer.param_element_size(model, name, param)
@@ -245,6 +268,7 @@ def get_balanced_memory(
     no_split_module_classes: set[str] | None = None,
     hf_quantizer: HfQuantizer | None = None,
     low_zero: bool = False,
+    no_placement_params: set[str] | None = None,
 ):
     """
     Compute a `max_memory` dictionary for [`infer_auto_device_map`] that will balance the use of each available GPU.
@@ -270,6 +294,8 @@ def get_balanced_memory(
         low_zero (`bool`, *optional*):
             Minimizes the number of weights on GPU 0, which is convenient when it's used for other operations (like the
             Transformers generate function).
+        no_placement_params (`set[str]`, *optional*):
+            Full names of the parameters to leave out of the balance, because they will stay in host RAM.
     """
     # Get default / clean up max_memory
     user_not_set_max_memory = max_memory is None
@@ -296,7 +322,9 @@ def get_balanced_memory(
                     )
                     break  # only one device
 
-    module_sizes, leave_modules_sizes = compute_module_sizes(model, hf_quantizer)
+    module_sizes, leave_modules_sizes = compute_module_sizes(
+        model, hf_quantizer, no_placement_params=no_placement_params
+    )
     per_gpu = module_sizes[""] // (num_devices - 1 if low_zero else num_devices)
 
     # We can't just set the memory to model_size // num_devices as it will end being too small: each GPU will get
@@ -347,30 +375,49 @@ def _get_device_map(
     Otherwise, we check for any device inconsistencies in the device_map.
     """
     if isinstance(device_map, str):
+        strategy = device_map
         no_split_modules = model._no_split_modules
         no_placement_params = getattr(model, "_no_placement_params", None)
 
-        if device_map != "sequential":
-            inferred_max_memory = get_balanced_memory(
+        def plan(skipped_params):
+            if strategy != "sequential":
+                inferred_max_memory = get_balanced_memory(
+                    model,
+                    max_memory=max_memory,
+                    no_split_module_classes=no_split_modules,
+                    hf_quantizer=hf_quantizer,
+                    low_zero=(strategy == "balanced_low_0"),
+                    no_placement_params=skipped_params,
+                )
+            else:
+                inferred_max_memory = get_max_memory(max_memory)
+
+            if hf_quantizer is not None:
+                inferred_max_memory = hf_quantizer.adjust_max_memory(inferred_max_memory)
+
+            return infer_auto_device_map(
                 model,
-                max_memory=max_memory,
+                max_memory=inferred_max_memory,
                 no_split_module_classes=no_split_modules,
                 hf_quantizer=hf_quantizer,
-                low_zero=(device_map == "balanced_low_0"),
+                no_placement_params=skipped_params,
             )
-        else:
-            inferred_max_memory = get_max_memory(max_memory)
 
-        if hf_quantizer is not None:
-            inferred_max_memory = hf_quantizer.adjust_max_memory(inferred_max_memory)
-
-        device_map = infer_auto_device_map(
-            model,
-            max_memory=inferred_max_memory,
-            no_split_module_classes=no_split_modules,
-            hf_quantizer=hf_quantizer,
-            no_placement_params=no_placement_params,
-        )
+        # First, we plan for the whole model, since a big enough setup can hold the `_no_placement_params` too
+        device_map = plan(None)
+        if no_placement_params and not {"cpu", "disk"}.isdisjoint(device_map.values()):
+            # That plan spills off the accelerators, so next we plan without the `_no_placement_params`. They are
+            # written relative to the module that holds them, so we match on the end of the name.
+            suffixes = tuple(f".{param}" for param in no_placement_params)
+            skipped_params = {name for name, _ in model.named_parameters() if f".{name}".endswith(suffixes)}
+            reduced_device_map = plan(skipped_params)
+            # Next, we cut them out of the map, which leaves them in host RAM with no hook to move them. That leaves
+            # the modules around them without a hook as well, which is only safe on an accelerator, so if they were
+            # going to be offloaded we keep the first plan.
+            if all(get_device(reduced_device_map, name) not in ("cpu", "disk") for name in skipped_params):
+                device_map = reduced_device_map
+                for name in skipped_params:
+                    device_map = _remove_from_device_map(model, device_map, name)
 
         if hf_quantizer is not None:
             hf_quantizer.validate_environment(device_map=device_map)
@@ -577,6 +624,7 @@ def _init_infer_auto_device_map(
     no_split_module_classes: set[str] | None = None,
     tied_parameters: list[list[str]] | None = None,
     hf_quantizer: HfQuantizer | None = None,
+    no_placement_params: set[str] | None = None,
 ) -> tuple[
     list[int | str],
     dict[int | str, int | str],
@@ -609,7 +657,9 @@ def _init_infer_auto_device_map(
     else:
         main_devices = ["cpu"]
 
-    module_sizes, _ = compute_module_sizes(model, hf_quantizer, only_modules=False)
+    module_sizes, _ = compute_module_sizes(
+        model, hf_quantizer, only_modules=False, no_placement_params=no_placement_params
+    )
 
     if tied_parameters is None:
         if len(model.all_tied_weights_keys) > 0:
@@ -685,6 +735,9 @@ def infer_auto_device_map(
         offload_buffers (`bool`, *optional*, defaults to `False`):
             In the layers that are offloaded on the CPU or the hard drive, whether or not to offload the buffers as
             well as the parameters.
+        no_placement_params (`set[str]`, *optional*):
+            Full names of the parameters to plan without, because they will stay in host RAM. They take no space in
+            the plan, but the returned map can still have entries that cover them.
     """
 
     # Initialize the variables
@@ -697,7 +750,9 @@ def infer_auto_device_map(
         tied_parameters,
         no_split_module_classes,
         modules_to_treat,
-    ) = _init_infer_auto_device_map(model, max_memory, no_split_module_classes, tied_parameters, hf_quantizer)
+    ) = _init_infer_auto_device_map(
+        model, max_memory, no_split_module_classes, tied_parameters, hf_quantizer, no_placement_params
+    )
 
     device_map = OrderedDict()
     current_device = 0
@@ -851,42 +906,9 @@ def infer_auto_device_map(
                 f"{current_max_size - device_memory_used[device]}, module size {module_size})."
             )
         if len(modules_children) == 0 or module.__class__.__name__ in no_split_module_classes:
-            # If we have a `no_placement_params` provided and we are one of the `no_split_module_classes`, try to escape completely
-            # the `no_placement_params` and place only the other parameters on accelerator. We first check if it would fit on the next device
-            # before doing it though, in case we have huge accelerators that could still fit the huge param without escaping
-            next_device = devices[current_device + 1]
-            next_max_size = max_memory[next_device] if next_device != "disk" else float("inf")
-            fits_on_next_device = device_memory_used[next_device] + module_size_with_ties <= next_max_size
-            # If it does not fit on the next fresh gpu, it would lead to offloading any following modules to cpu/disk without
-            # this workaround of `no_placement_params`
-            if (
-                no_placement_params is not None
-                and module.__class__.__name__ in no_split_module_classes
-                and any(name in no_placement_params for name, _ in module.named_parameters())
-                # Those 2 check that the next device is still a gpu, and that we cannot fit on it even when it's still empty
-                and next_device in gpus
-                and not fits_on_next_device
-            ):
-                if verbose:
-                    print(
-                        "This module cannot be split, but contains a `no_placement_params`. Trying to place all other params inside."
-                    )
-                modules_children = [
-                    (f"{name}.{child_name}", child)
-                    for child_name, child in module.named_parameters()
-                    if child_name not in no_placement_params
-                ]
-                modules_children += [
-                    (f"{name}.{child_name}", child)
-                    for child_name, child in module.named_buffers()
-                    if child_name not in no_placement_params
-                ]
-                modules_to_treat = modules_children + modules_to_treat
-                continue
             # -> no split, we go to the next device
-            else:
-                if verbose:
-                    print("This module cannot be split, going to the next device.")
+            if verbose:
+                print("This module cannot be split, going to the next device.")
 
         else:
             # -> split, we replace the module studied by its children + parameters
@@ -912,7 +934,7 @@ def infer_auto_device_map(
 
     device_memory_used = {device: mem for device, mem in device_memory_used.items() if mem > 0}
 
-    if clean_result and no_placement_params is None:
+    if clean_result:
         device_map = clean_device_map(device_map)
 
     non_gpu_buffer_size = device_buffer_sizes.get("cpu", 0) + device_buffer_sizes.get("disk", 0)
