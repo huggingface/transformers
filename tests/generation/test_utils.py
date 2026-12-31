@@ -3647,6 +3647,48 @@ class GenerationIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(output[:, -1].tolist(), [5, 5, 5, 7, 7, 7])
 
+    def test_beam_sample_small_top_k(self):
+        # Beam sample draws `(1 + n_eos) * num_beams` tokens without replacement, and the first
+        # step gives a finite score only to beam 0. A `top_k` below that count leaves too few
+        # positive probabilities, so some returned beams keep the -1e9 placeholder score.
+        config = AutoConfig.for_model(
+            "gpt2",
+            vocab_size=64,
+            n_positions=32,
+            n_embd=32,
+            n_layer=1,
+            n_head=2,
+            bos_token_id=1,
+            eos_token_id=63,
+            pad_token_id=62,
+        )
+        model = GPT2LMHeadModel(config).to(torch_device).eval()
+
+        def _fixed_logits(module, args, output):
+            vocab = output.logits.shape[-1]
+            ranks = torch.arange(vocab, device=output.logits.device, dtype=output.logits.dtype)
+            output.logits = (vocab - ranks).view(1, 1, -1).expand_as(output.logits).contiguous()
+            return output
+
+        handle = model.register_forward_hook(_fixed_logits)
+        inputs = torch.tensor([[10, 11]], device=torch_device)
+        try:
+            output = model.generate(
+                inputs,
+                attention_mask=torch.ones_like(inputs),
+                do_sample=True,
+                num_beams=4,
+                num_return_sequences=4,
+                top_k=2,
+                max_new_tokens=1,
+                return_dict_in_generate=True,
+                output_scores=True,
+            )
+        finally:
+            handle.remove()
+        self.assertEqual(output.sequences.shape[0], 4)
+        self.assertGreater(output.sequences_scores.min().item(), -1e8)
+
     def test_generation_config_defaults(self):
         "Tests that we can set config value to a global default. See https://github.com/huggingface/transformers/issues/42762"
         model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)

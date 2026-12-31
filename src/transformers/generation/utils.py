@@ -1628,15 +1628,18 @@ class GenerationMixin(ContinuousMixin):
 
         # Processors previously known as `LogitsWarpers`, only applied with sampling strategies
         if generation_config.do_sample:
-            # In beam methods, we need to keep at least one non-eos token to explore continuations that might have a
-            # better score (i.e. keep len(list(generation_config._eos_token_tensor)) + 1)
+            # Beam sample draws `max(2, 1 + n_eos) * num_beams` tokens without replacement, and the first
+            # step gives a finite score only to beam 0. Keep that many tokens on each row. Keeping only
+            # `n_eos + 1` leaves probability 0 on the extra draws, which come back as -1e9 placeholder beams.
             if generation_config.num_beams is not None and generation_config.num_beams > 1:
-                if isinstance(generation_config._eos_token_tensor, list):
-                    min_tokens_to_keep = len(generation_config._eos_token_tensor) + 1
-                elif isinstance(generation_config._eos_token_tensor, torch.Tensor):
-                    min_tokens_to_keep = generation_config._eos_token_tensor.shape[0] + 1
+                eos_token_tensor = generation_config._eos_token_tensor
+                if isinstance(eos_token_tensor, list):
+                    n_eos_tokens = len(eos_token_tensor)
+                elif isinstance(eos_token_tensor, torch.Tensor):
+                    n_eos_tokens = eos_token_tensor.shape[0]
                 else:
-                    min_tokens_to_keep = 2
+                    n_eos_tokens = 0
+                min_tokens_to_keep = max(2, n_eos_tokens + 1) * generation_config.num_beams
             else:
                 min_tokens_to_keep = 1
 
