@@ -210,6 +210,7 @@ class WeatherNext2ModelTest(ModelTesterMixin, unittest.TestCase):
                 [batch_size // 2, 2, config.num_output_channels, *inputs_dict["grid_features"].shape[-2:]],
                 device=torch_device,
             )
+            inputs_dict["labels"][0, 0, -1] = float("nan")  # Missing cyclone pressure for one member.
         return inputs_dict
 
     def test_config(self):
@@ -223,6 +224,7 @@ class WeatherNext2ModelTest(ModelTesterMixin, unittest.TestCase):
         prediction = floats_tensor([labels.shape[0] * labels.shape[1], *labels.shape[2:]]).requires_grad_()
         loss = WeatherNext2ForWeatherForecastingLoss(prediction, labels, config)
         expected_gradient = torch.autograd.grad(loss, prediction)[0]
+        self.assertTrue(torch.isfinite(loss))
 
         num_items = labels.ne(-100).sum()
         first = WeatherNext2ForWeatherForecastingLoss(prediction[:2], labels[:1], config, num_items_in_batch=num_items)
@@ -234,6 +236,11 @@ class WeatherNext2ModelTest(ModelTesterMixin, unittest.TestCase):
 
         torch.testing.assert_close(accumulated, loss)
         torch.testing.assert_close(actual_gradient, expected_gradient)
+        self.assertEqual(expected_gradient[0, -1].abs().sum().item(), 0.0)
+
+        prediction = prediction.detach().clone()
+        prediction[1, -1] = float("nan")
+        self.assertTrue(WeatherNext2ForWeatherForecastingLoss(prediction, labels, config).isnan())
 
     @require_torch_accelerator
     @slow
