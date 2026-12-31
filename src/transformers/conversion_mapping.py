@@ -2605,6 +2605,11 @@ def _build_checkpoint_conversion_mapping():
             source_patterns=[r"^model\.language_model\.model", r"^language_model\.model\.model"],
             target_patterns="model.language_model",
         ),
+        # Compatibility for NemotronH checkpoints saved in v5.3.0-v5.15.x with singular embedding.weight (#52250)
+        WeightRenaming(
+            source_patterns=[r"^model\.embedding\.weight", r"^backbone\.embedding\.weight"],
+            target_patterns="model.embeddings.weight",
+        ),
     ]
     # Base DetrModel/ConditionalDetrModel transforms are picked up automatically as
     # scoped sub-module transforms; only the segmentation-specific patterns are needed here.
