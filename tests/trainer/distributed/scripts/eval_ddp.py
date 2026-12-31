@@ -22,7 +22,7 @@ Run via torchrun or accelerate launch.
 
 import torch
 import torch.nn as nn
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, IterableDataset
 
 from transformers import EvalPrediction, HfArgumentParser, Trainer, TrainingArguments
 from transformers.utils import logging
@@ -40,6 +40,14 @@ class DummyDataset(Dataset):
 
     def __getitem__(self, i) -> int:
         return i
+
+
+class DummyIterableDataset(IterableDataset):
+    def __init__(self, length):
+        self.length = length
+
+    def __iter__(self):
+        return iter(range(self.length))
 
 
 class DummyDataCollator:
@@ -111,3 +119,8 @@ if __name__ == "__main__":
             exit(1)
 
         trainer.args.eval_accumulation_steps = None
+
+        # An unsized stream must count the global examples, excluding padding on the last batch.
+        dataloader = trainer.get_eval_dataloader(DummyIterableDataset(dataset_length))
+        output = trainer.evaluation_loop(dataloader, description="Evaluation", prediction_loss_only=True)
+        assert output.num_samples == dataset_length, (output.num_samples, dataset_length)
