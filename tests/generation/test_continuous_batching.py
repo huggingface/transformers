@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import copy
 import functools
 import gc
@@ -1130,6 +1131,103 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         # TODO: the loop is a mock so the handler never runs: check the call args instead, and drop `received`
         loop.call_soon_threadsafe.assert_called_once()
         self.assertTrue(router.output_queue.empty())
+
+    def _start_event_loop(self):
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        return loop, thread
+
+    def _stop_event_loop(self, loop, thread):
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+        loop.close()
+
+    def _wait_until(self, predicate, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        while not predicate() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return predicate()
+
+    def test_output_router_deliver_batch_runs_each_handler_on_its_registered_loop(self):
+        """Test that deliver_batch schedules every handler on the loop it was registered on."""
+        router = OutputRouter()
+        seen_threads = {}
+        started = [self._start_event_loop() for _ in range(2)]
+
+        try:
+            for index, (loop, _thread) in enumerate(started):
+
+                def callback(output, seen_threads=seen_threads):
+                    seen_threads[output.request_id] = threading.get_ident()
+
+                with router._lock:
+                    router.result_handlers[f"req_{index}"] = (callback, loop)
+
+            router.deliver_batch(
+                [
+                    GenerationOutput(request_id="req_0", status=RequestStatus.DECODING),
+                    GenerationOutput(request_id="req_1", status=RequestStatus.DECODING),
+                ]
+            )
+            self.assertTrue(self._wait_until(lambda: len(seen_threads) == 2), "Both handlers should have run.")
+        finally:
+            for loop, thread in started:
+                self._stop_event_loop(loop, thread)
+
+        for index, (_loop, thread) in enumerate(started):
+            self.assertEqual(seen_threads[f"req_{index}"], thread.ident)
+
+    def test_output_router_deliver_batch_isolates_a_failing_callback(self):
+        """Test that a failing handler does not block the other handlers of the same batch."""
+        router = OutputRouter()
+        received = []
+        errors = []
+        loop, thread = self._start_event_loop()
+
+        try:
+            loop.set_exception_handler(lambda _loop, context: errors.append(context.get("exception")))
+
+            def failing_callback(output):
+                raise RuntimeError("simulated consumer failure")
+
+            with router._lock:
+                router.result_handlers["req_0"] = (failing_callback, loop)
+                router.result_handlers["req_1"] = (lambda output: received.append(output.request_id), loop)
+
+            router.deliver_batch(
+                [
+                    GenerationOutput(request_id="req_0", status=RequestStatus.DECODING),
+                    GenerationOutput(request_id="req_1", status=RequestStatus.DECODING),
+                ]
+            )
+            self.assertTrue(self._wait_until(lambda: len(received) == 1), "The healthy handler should still run.")
+        finally:
+            self._stop_event_loop(loop, thread)
+
+        self.assertEqual(received, ["req_1"])
+        self.assertEqual(len(errors), 1)
+
+    def test_output_router_deliver_batch_cleans_up_finished_handler_when_callback_raises(self):
+        """Test that the handler of a finished request is cleaned up even when its callback raises."""
+        router = OutputRouter()
+        loop, thread = self._start_event_loop()
+
+        try:
+            loop.set_exception_handler(lambda _loop, context: None)
+
+            def failing_callback(output):
+                raise RuntimeError("simulated consumer failure")
+
+            with router._lock:
+                router.result_handlers["req_0"] = (failing_callback, loop)
+
+            router.deliver_batch([GenerationOutput(request_id="req_0", status=RequestStatus.FINISHED)])
+            self.assertTrue(self._wait_until(lambda: not router.result_handlers), "The handler should be gone.")
+        finally:
+            self._stop_event_loop(loop, thread)
+
+        self.assertNotIn("req_0", router.result_handlers)
 
     def test_distributed_helper_no_dist(self) -> None:
         """Test that DistributedHelper falls back to a single-rank, TP-driver setup when distributed is not on."""
