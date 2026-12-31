@@ -450,6 +450,26 @@ class Gemma4Audio2TextModelTest(ALMModelTest, UnittestCompatMixin):
 
         torch.testing.assert_close(pos, expected)
 
+    def test_audio_int64_mask_matches_bool_mask(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Gemma4Model(config).to(torch_device).eval()
+
+        bool_inputs = {
+            **inputs_dict,
+            "input_features_mask": inputs_dict["input_features_mask"].to(torch.bool),
+        }
+        int_inputs = {
+            **inputs_dict,
+            "input_features_mask": inputs_dict["input_features_mask"].to(torch.long),
+        }
+
+        with torch.no_grad():
+            bool_out = model(**bool_inputs, return_dict=True)
+            int_out = model(**int_inputs, return_dict=True)
+
+        self.assertEqual(int_out.audio_outputs.attention_mask.dtype, torch.bool)
+        torch.testing.assert_close(int_out.last_hidden_state, bool_out.last_hidden_state)
+
 
 class Gemma4Vision2TextModelTester(VLMModelTester):
     base_model_class = Gemma4Model

@@ -2034,6 +2034,8 @@ class Gemma4AudioModel(Gemma4PreTrainedModel):
             )
 
         hidden_states = self.output_proj(hidden_states)
+        if output_mask is not None:
+            output_mask = output_mask.to(torch.bool)
         return Gemma4AudioModelOutput(last_hidden_state=hidden_states, attention_mask=output_mask)
 
 
