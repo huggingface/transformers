@@ -2697,7 +2697,9 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                     # NOTE: this fixes qwen2_5_vl/omni because test break w/ pixel values
                     if "image_grid_thw" in inputs_dict:
                         continue
-                    first_inputs["pixel_values"] = inputs_dict["pixel_values"][:1].to(dtype)
+                    pixel_values = inputs_dict["pixel_values"]
+                    num_crops = getattr(self.model_tester, "num_patches_per_image", 1) if pixel_values.ndim == 4 else 1
+                    first_inputs["pixel_values"] = pixel_values[:num_crops].to(dtype)
                 # Some VLMs require image_sizes alongside pixel_values, e.g. lighton_ocr, llava_onevision
                 if "image_sizes" in inputs_dict:
                     first_inputs["image_sizes"] = inputs_dict["image_sizes"][:1]
