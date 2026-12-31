@@ -75,7 +75,7 @@ class LlavaNextImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random numpy tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, numpify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="np")
             for image in image_inputs:
                 self.assertIsInstance(image, np.ndarray)
 
@@ -94,7 +94,9 @@ class LlavaNextImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random PyTorch tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=True, return_tensors="torch"
+            )
 
             for image in image_inputs:
                 self.assertIsInstance(image, torch.Tensor)
@@ -136,22 +138,16 @@ class LlavaNextImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
 
     def test_pad_for_patching(self):
         for backend_name, image_processing_class in self.image_processing_classes.items():
-            if backend_name == "torchvision":
-                numpify = False
-                torchify = True
-            else:
-                numpify = True
-                torchify = False
+            return_tensors = "np" if backend_name == "pil" else "torch"
             image_processing = image_processing_class(**self.image_processor_dict)
             # Create odd-sized images
             image_input = self.image_processor_tester.prepare_image_inputs(
                 equal_resolution=True,
-                numpify=numpify,
-                torchify=torchify,
+                return_tensors=return_tensors,
             )[0]
             self.assertIn(image_input.shape, [(3, 400, 400), (400, 400, 3)])
 
-            if numpify:
+            if return_tensors == "np":
                 image_input = image_input.transpose(2, 0, 1)
             # Test odd-width
             image_shape = (400, 601)

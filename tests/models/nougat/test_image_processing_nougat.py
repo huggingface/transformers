@@ -170,7 +170,9 @@ class NougatImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
 
                 # create random numpy tensors
                 self.image_processor_tester.num_channels = 4
-                image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+                image_inputs = self.image_processor_tester.prepare_image_inputs(
+                    equal_resolution=False, return_tensors="np"
+                )
 
                 # Test not batched input
                 encoded_images = image_processor(

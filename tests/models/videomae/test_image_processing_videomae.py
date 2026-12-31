@@ -46,12 +46,7 @@ class VideoMAEImageProcessingTester(ImageProcessingTester):
     def expected_output_image_shape(self, images):
         return self.num_frames, self.num_channels, self.crop_size["height"], self.crop_size["width"]
 
-    def prepare_image_inputs(self, equal_resolution=False, numpify=False, torchify=False):
-        return_tensors = "pil"
-        if numpify:
-            return_tensors = "np"
-        elif torchify:
-            return_tensors = "torch"
+    def prepare_image_inputs(self, equal_resolution=False, return_tensors="pil"):
         return prepare_video_inputs(
             batch_size=self.batch_size,
             num_frames=self.num_frames,
@@ -95,7 +90,9 @@ class VideoMAEImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random numpy tensors
-            video_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+            video_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="np"
+            )
             for video in video_inputs:
                 self.assertIsInstance(video, np.ndarray)
 
@@ -117,7 +114,9 @@ class VideoMAEImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random numpy tensors
             self.image_processor_tester.num_channels = 4
-            video_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+            video_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="np"
+            )
             for video in video_inputs:
                 self.assertIsInstance(video, np.ndarray)
 
@@ -151,7 +150,9 @@ class VideoMAEImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random PyTorch tensors
-            video_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+            video_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="torch"
+            )
             for video in video_inputs:
                 self.assertIsInstance(video, torch.Tensor)
 
@@ -171,7 +172,7 @@ class VideoMAEImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         if len(self.image_processing_classes) < 2:
             self.skipTest(reason="Skipping backends equivalence test as there are less than 2 backends")
 
-        video_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)
+        video_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="torch")
 
         encodings = {}
         for backend_name, image_processing_class in self.image_processing_classes.items():

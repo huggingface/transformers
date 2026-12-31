@@ -50,7 +50,7 @@ class UnlimitedOcrImageProcessingTest(ImageProcessingTestMixin, unittest.TestCas
             size = self.image_processor_tester.size
             tile_size = self.image_processor_tester.tile_size
 
-            image = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)[0]
+            image = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="torch")[0]
             processed_image = image_processor.preprocess(images=image, crop_to_patches=True)
 
             num_local_patches = processed_image["num_local_patches"][0]
@@ -70,7 +70,7 @@ class UnlimitedOcrImageProcessingTest(ImageProcessingTestMixin, unittest.TestCas
             num_channels = self.image_processor_tester.num_channels
             size = self.image_processor_tester.size
 
-            image = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)[0]
+            image = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="torch")[0]
             processed_image = image_processor.preprocess(images=image, crop_to_patches=False)
 
             self.assertEqual(processed_image["num_local_patches"][0], 0)

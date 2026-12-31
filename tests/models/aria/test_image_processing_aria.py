@@ -35,6 +35,7 @@ class AriaImageProcessingTester(ImageProcessingTester):
         # Random test inputs kwargs
         kwargs.setdefault("max_resolution", 40)
         kwargs.setdefault("num_images", 1)
+        kwargs.setdefault("nested", True)
 
         # Image processor init kwargs
         kwargs.setdefault("max_image_size", 980)
@@ -47,42 +48,6 @@ class AriaImageProcessingTester(ImageProcessingTester):
     def expected_output_image_shape(self, images):
         return self.num_channels, self.max_image_size, self.max_image_size
 
-    def prepare_image_inputs(
-        self,
-        batch_size=None,
-        min_resolution=None,
-        max_resolution=None,
-        num_channels=None,
-        num_images=None,
-        size_divisor=None,
-        equal_resolution=False,
-        numpify=False,
-        torchify=False,
-    ):
-        """This function prepares a list of PIL images, or a list of numpy arrays if one specifies numpify=True,
-        or a list of PyTorch tensors if one specifies torchify=True.
-
-        One can specify whether the images are of the same resolution or not.
-        """
-        batch_size = batch_size if batch_size is not None else self.batch_size
-        num_images = num_images if num_images is not None else self.num_images
-        # super() must be called outside list comprehension on Python <= 3.12
-        prepare_images = super().prepare_image_inputs
-        image_inputs = [
-            prepare_images(
-                batch_size=num_images,
-                min_resolution=min_resolution,
-                max_resolution=max_resolution,
-                num_channels=num_channels,
-                size_divisor=size_divisor,
-                equal_resolution=equal_resolution,
-                numpify=numpify,
-                torchify=torchify,
-            )
-            for _ in range(batch_size)
-        ]
-        return image_inputs
-
 
 @require_torch
 @require_vision
@@ -93,7 +58,9 @@ class AriaImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         for image_processing_class in self.image_processing_classes.values():
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random numpy tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="np"
+            )
             for sample_images in image_inputs:
                 for image in sample_images:
                     self.assertIsInstance(image, np.ndarray)
@@ -116,7 +83,9 @@ class AriaImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             image_processor_dict = self.image_processor_dict
             image_processing = image_processing_class(**image_processor_dict)
             # create random numpy tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="np"
+            )
 
             for sample_images in image_inputs:
                 for image in sample_images:
@@ -159,7 +128,9 @@ class AriaImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         for image_processing_class in self.image_processing_classes.values():
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random PyTorch tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="torch"
+            )
 
             for images in image_inputs:
                 for image in images:
@@ -180,22 +151,19 @@ class AriaImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
 
     def test_pad_for_patching(self):
         for backend_name, image_processing_class in self.image_processing_classes.items():
-            numpify = backend_name == "pil"
-            torchify = backend_name == "torchvision"
+            return_tensors = "np" if backend_name == "pil" else "torch"
             image_processing = image_processing_class(**self.image_processor_dict)
             # Create odd-sized images
             image_input = self.image_processor_tester.prepare_image_inputs(
                 batch_size=1,
                 max_resolution=400,
-                num_images=1,
                 equal_resolution=True,
-                numpify=numpify,
-                torchify=torchify,
+                return_tensors=return_tensors,
             )[0][0]
             self.assertIn(image_input.shape, [(3, 400, 400), (400, 400, 3)])
 
-            # Both backends use channels-first internally; transpose if numpify returned HWC
-            if numpify:
+            # Both backends use channels-first internally; transpose if numpy returned HWC
+            if return_tensors == "np":
                 image_input = image_input.transpose(2, 0, 1)
 
             # Test odd-width

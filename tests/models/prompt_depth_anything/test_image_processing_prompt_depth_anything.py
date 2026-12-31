@@ -96,7 +96,7 @@ class PromptDepthAnythingImageProcessingTest(ImageProcessingTestMixin, unittest.
             self.skipTest(reason="Skipping backends equivalence test as there are less than 2 backends")
 
         batch_size = self.image_processor_tester.batch_size
-        images = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)
+        images = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="torch")
         prompt_depths = [np.random.random((192, 256)) for _ in range(batch_size)]
 
         size = {"height": 756, "width": 756}

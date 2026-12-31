@@ -82,12 +82,12 @@ class Ovis2_5ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         self._check_input_type(image_inputs)
 
     def test_call_numpy(self):
-        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="np")
         self.assertTrue(all(isinstance(image, np.ndarray) for image in image_inputs))
         self._check_input_type(image_inputs)
 
     def test_call_pytorch(self):
-        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="torch")
         self.assertTrue(all(isinstance(image, torch.Tensor) for image in image_inputs))
         self._check_input_type(image_inputs)
 

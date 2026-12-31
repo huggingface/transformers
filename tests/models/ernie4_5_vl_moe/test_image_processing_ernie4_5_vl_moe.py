@@ -23,7 +23,7 @@ from transformers.models.ernie4_5_vl_moe.image_processing_ernie4_5_vl_moe import
 from transformers.testing_utils import require_torch, require_vision
 from transformers.utils import is_torch_available, is_vision_available
 
-from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin, prepare_image_inputs
+from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin
 from ...test_processing_common import url_to_local_path
 
 
@@ -37,6 +37,7 @@ if is_vision_available():
 class Ernie4_5_VLMoeImageProcessingTester(ImageProcessingTester):
     def __init__(self, **kwargs):
         # Random test inputs kwargs
+        kwargs.setdefault("nested", True)
         kwargs.setdefault("min_resolution", 56)
         kwargs.setdefault("max_resolution", 1024)
 
@@ -44,18 +45,6 @@ class Ernie4_5_VLMoeImageProcessingTester(ImageProcessingTester):
         kwargs.setdefault("size", {"shortest_edge": 56 * 56, "longest_edge": 6177 * 28 * 28})
 
         super().__init__(**kwargs)
-
-    def prepare_image_inputs(self, equal_resolution=False, numpify=False, torchify=False):
-        images = prepare_image_inputs(
-            batch_size=self.batch_size,
-            num_channels=self.num_channels,
-            min_resolution=self.min_resolution,
-            max_resolution=self.max_resolution,
-            equal_resolution=equal_resolution,
-            numpify=numpify,
-            torchify=torchify,
-        )
-        return [[image] for image in images]
 
 
 @require_torch
@@ -103,7 +92,7 @@ class Ernie4_5_VLMoeImageProcessingTest(ImageProcessingTestMixin, unittest.TestC
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random numpy tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, numpify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="np")
             for image in image_inputs:
                 self.assertIsInstance(image[0], np.ndarray)
 
@@ -130,7 +119,9 @@ class Ernie4_5_VLMoeImageProcessingTest(ImageProcessingTestMixin, unittest.TestC
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random PyTorch tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=True, return_tensors="torch"
+            )
 
             for image in image_inputs:
                 self.assertIsInstance(image[0], torch.Tensor)
@@ -248,7 +239,7 @@ class Ernie4_5_VLMoeImageProcessingTest(ImageProcessingTestMixin, unittest.TestC
                 reason="Skipping as do_center_crop is True and center_crop functions are not equivalent for fast and slow processors"
             )
 
-        dummy_images = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+        dummy_images = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="torch")
         image_processor_pil = self.image_processing_classes["pil"](**self.image_processor_dict)
         image_processor_torchvision = self.image_processing_classes["torchvision"](**self.image_processor_dict)
 

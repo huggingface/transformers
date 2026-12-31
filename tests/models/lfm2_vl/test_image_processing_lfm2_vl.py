@@ -20,7 +20,7 @@ import numpy as np
 from transformers.testing_utils import require_torch, require_vision
 from transformers.utils import is_torch_available, is_vision_available
 
-from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin, prepare_image_inputs
+from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin
 
 
 if is_vision_available():
@@ -39,7 +39,7 @@ if is_torch_available():
 class Lfm2VlImageProcessingTester(ImageProcessingTester):
     def __init__(self, **kwargs):
         # Random test inputs kwargs
-        kwargs.setdefault("num_images", 1)
+        kwargs.setdefault("nested", True)
         kwargs.setdefault("min_resolution", 256)
         kwargs.setdefault("max_resolution", 1024)
 
@@ -47,18 +47,6 @@ class Lfm2VlImageProcessingTester(ImageProcessingTester):
         kwargs.setdefault("do_image_splitting", False)
 
         super().__init__(**kwargs)
-
-    def prepare_image_inputs(self, equal_resolution=False, numpify=False, torchify=False):
-        images = prepare_image_inputs(
-            batch_size=self.batch_size,
-            num_channels=self.num_channels,
-            min_resolution=self.min_resolution,
-            max_resolution=self.max_resolution,
-            equal_resolution=equal_resolution,
-            numpify=numpify,
-            torchify=torchify,
-        )
-        return [[image] for image in images]
 
 
 @require_torch
@@ -118,7 +106,7 @@ class Lfm2VlImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         # Initialize image_processing
         image_processing = self.image_processing_classes["torchvision"](**self.image_processor_dict)
         # create random numpy tensors
-        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="np")
         for sample_images in image_inputs:
             for image in sample_images:
                 self.assertIsInstance(image, np.ndarray)
@@ -147,7 +135,7 @@ class Lfm2VlImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         image_processor_dict = self.image_processor_dict
         image_processing = self.image_processing_classes["torchvision"](**image_processor_dict)
         # create random numpy tensors
-        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="np")
 
         for sample_images in image_inputs:
             for image in sample_images:
@@ -202,7 +190,7 @@ class Lfm2VlImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         # Initialize image_processing
         image_processing = self.image_processing_classes["torchvision"](**self.image_processor_dict)
         # create random PyTorch tensors
-        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="torch")
 
         for images in image_inputs:
             for image in images:

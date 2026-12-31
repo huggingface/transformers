@@ -79,7 +79,9 @@ class Phi4MultimodalImageProcessingTest(ImageProcessingTestMixin, unittest.TestC
                 image_processor = image_processing_class(**self.image_processor_dict)
 
                 # create random PyTorch tensors
-                image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+                image_inputs = self.image_processor_tester.prepare_image_inputs(
+                    equal_resolution=False, return_tensors="torch"
+                )
 
                 encoding = image_processor(image_inputs, return_tensors="pt")
                 # for layoutLM compatibility
@@ -132,7 +134,9 @@ class Phi4MultimodalImageProcessingTest(ImageProcessingTestMixin, unittest.TestC
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random numpy tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="np"
+            )
             for image in image_inputs:
                 self.assertIsInstance(image, np.ndarray)
 
@@ -153,7 +157,9 @@ class Phi4MultimodalImageProcessingTest(ImageProcessingTestMixin, unittest.TestC
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random PyTorch tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="torch"
+            )
 
             for image in image_inputs:
                 self.assertIsInstance(image, torch.Tensor)

@@ -75,7 +75,9 @@ class MobileViTImageProcessingTest(
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random PyTorch tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="torch"
+            )
             maps = []
             for image in image_inputs:
                 self.assertIsInstance(image, torch.Tensor)

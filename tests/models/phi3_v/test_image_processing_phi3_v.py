@@ -70,14 +70,16 @@ class Phi3VImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         self._check_call(self.image_processor_tester.prepare_image_inputs(equal_resolution=False))
 
     def test_call_numpy(self):
-        self._check_call(self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True))
+        self._check_call(self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="np"))
 
     def test_call_pytorch(self):
-        self._check_call(self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True))
+        self._check_call(
+            self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="torch")
+        )
 
     def test_call_numpy_4_channels(self):
         self.image_processor_tester.num_channels = 4
-        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="np")
         self._check_call(
             image_inputs,
             do_convert_rgb=False,

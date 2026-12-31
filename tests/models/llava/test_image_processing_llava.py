@@ -69,10 +69,10 @@ class LlavaImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
 
         for i, (backend_name, image_processing_class) in enumerate(self.image_processing_classes.items()):
             image_processor = image_processing_class.from_dict(self.image_processor_dict)
-            numpify = backend_name == "pil"
-            torchify = backend_name == "torchvision"
+            return_tensors = "np" if backend_name == "pil" else "torch"
             image_inputs = self.image_processor_tester.prepare_image_inputs(
-                equal_resolution=False, numpify=numpify, torchify=torchify
+                equal_resolution=False,
+                return_tensors=return_tensors,
             )
 
             # test with images in channel-last and channel-first format (only channel-first for torch)
@@ -132,7 +132,7 @@ class LlavaImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
 
             # background color length should match channel length
             # torch shape is (C, H, W), numpy shape is (H, W, C)
-            h_idx, w_idx = (1, 2) if torchify else (0, 1)
+            h_idx, w_idx = (1, 2) if return_tensors == "torch" else (0, 1)
             if image_inputs[0].shape[h_idx] == image_inputs[0].shape[w_idx]:
                 # This avoids a source of test flakiness - if the image is already square
                 # no padding is done and background colour is not checked.

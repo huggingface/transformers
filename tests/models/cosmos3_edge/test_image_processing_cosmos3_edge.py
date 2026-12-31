@@ -20,12 +20,13 @@ import numpy as np
 
 from transformers.testing_utils import require_torch, require_torchvision, require_vision
 
-from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin, prepare_image_inputs
+from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin
 
 
 class Cosmos3EdgeImageProcessingTester(ImageProcessingTester):
     def __init__(self, **kwargs):
         # Random test inputs kwargs
+        kwargs.setdefault("nested", True)
         kwargs.setdefault("batch_size", 3)
         kwargs.setdefault("min_resolution", 32)
         kwargs.setdefault("max_resolution", 64)
@@ -35,19 +36,6 @@ class Cosmos3EdgeImageProcessingTester(ImageProcessingTester):
         kwargs.setdefault("size", {"shortest_edge": 32 * 32, "longest_edge": 64 * 64})
 
         super().__init__(**kwargs)
-
-    def prepare_image_inputs(self, equal_resolution=False, numpify=False, torchify=False):
-        """Wrap one image per sample to exercise Edge's nested multimodal input form."""
-        images = prepare_image_inputs(
-            batch_size=self.batch_size,
-            num_channels=self.num_channels,
-            min_resolution=self.min_resolution,
-            max_resolution=self.max_resolution,
-            equal_resolution=equal_resolution,
-            numpify=numpify,
-            torchify=torchify,
-        )
-        return [[image] for image in images]
 
 
 @require_torch
@@ -81,7 +69,7 @@ class Cosmos3EdgeImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase
         """Adapt the shared NumPy test to Edge's packed patch output layout."""
         for image_processing_class in self.image_processing_classes.values():
             image_processor = image_processing_class(**self.image_processor_dict)
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, numpify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="np")
             for image in image_inputs:
                 self.assertIsInstance(image[0], np.ndarray)
 
@@ -95,7 +83,9 @@ class Cosmos3EdgeImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase
         """Adapt the shared PyTorch test to Edge's packed patch output layout."""
         for image_processing_class in self.image_processing_classes.values():
             image_processor = image_processing_class(**self.image_processor_dict)
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=True, return_tensors="torch"
+            )
 
             output = image_processor(image_inputs[0], return_tensors="pt")
             self.assert_packed_output(output, batch_size=1)

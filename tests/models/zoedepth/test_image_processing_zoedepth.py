@@ -52,7 +52,7 @@ class ZoeDepthImageProcessingTester(ImageProcessingTester):
             min_resolution=self.min_resolution,
             max_resolution=self.max_resolution,
             equal_resolution=True,
-            torchify=True,
+            return_tensors="torch",
         )
         depth_tensors = [depth_tensor.squeeze(0) for depth_tensor in depth_tensors]
         stacked_depth_tensors = torch.stack(depth_tensors, dim=0)

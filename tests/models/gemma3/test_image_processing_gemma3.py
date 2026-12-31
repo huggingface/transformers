@@ -78,7 +78,6 @@ class Gemma3ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random numpy tensors
-            """This function prepares a list of PIL images"""
             image_inputs = [np.random.randint(255, size=(3, 300, 600), dtype=np.uint8)] * 3
             image_inputs = [Image.fromarray(np.moveaxis(x, 0, -1)) for x in image_inputs]
 
@@ -123,7 +122,7 @@ class Gemma3ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random numpy tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, numpify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="np")
             for image in image_inputs:
                 self.assertIsInstance(image, np.ndarray)
 
@@ -142,7 +141,9 @@ class Gemma3ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random PyTorch tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=True, return_tensors="torch"
+            )
 
             for image in image_inputs:
                 self.assertIsInstance(image, torch.Tensor)
@@ -176,7 +177,7 @@ class Gemma3ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         }
         image_processor_dict = self.image_processor_dict
         image_processor_dict.update(crop_config)
-        dummy_images = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+        dummy_images = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="torch")
 
         encodings = {}
         for backend_name, image_processing_class in self.image_processing_classes.items():

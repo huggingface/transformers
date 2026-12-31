@@ -122,7 +122,7 @@ class LlavaOnevisionProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             batch_size=4,
             min_resolution=30,
             max_resolution=500,
-            numpify=True,
+            return_tensors="np",
             nested=False,  # DIFF from the mixin!
         )
         image_sizes = [

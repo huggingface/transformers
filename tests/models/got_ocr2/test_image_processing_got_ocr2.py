@@ -47,7 +47,9 @@ class GotOcr2ProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         if len(self.image_processing_classes) < 2:
             self.skipTest(reason="Skipping backends equivalence test as there are less than 2 backends")
 
-        dummy_image = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)[0]
+        dummy_image = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="torch")[
+            0
+        ]
 
         encodings = {}
         for backend_name, image_processing_class in self.image_processing_classes.items():
@@ -71,9 +73,11 @@ class GotOcr2ProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
 
         # Prepare image inputs so that we have two groups of images with equal resolution with a group of images with
         # different resolutions in between
-        dummy_images = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)
-        dummy_images += self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
-        dummy_images += self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)
+        dummy_images = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="torch")
+        dummy_images += self.image_processor_tester.prepare_image_inputs(
+            equal_resolution=False, return_tensors="torch"
+        )
+        dummy_images += self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="torch")
 
         encodings = {}
         for backend_name, image_processing_class in self.image_processing_classes.items():
@@ -96,7 +100,7 @@ class GotOcr2ProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             image_processor = image_processing_class(**self.image_processor_dict)
             if backend_name == "pil":
                 # PIL backend processes single images
-                image = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, numpify=True)[0]
+                image = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="np")[0]
                 processed_images = image_processor.crop_image_to_patches(
                     image,
                     min_patches=1,
@@ -108,7 +112,9 @@ class GotOcr2ProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
                 self.assertEqual(processed_images[0].shape[:2], (20, 20))
             else:
                 # Torchvision backend processes batches
-                image = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)[0]
+                image = self.image_processor_tester.prepare_image_inputs(
+                    equal_resolution=True, return_tensors="torch"
+                )[0]
                 processed_images = image_processor.crop_image_to_patches(
                     image.unsqueeze(0),
                     min_patches=1,
