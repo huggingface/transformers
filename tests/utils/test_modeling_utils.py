@@ -444,6 +444,124 @@ def check_models_equal(model1, model2):
 
 
 @require_torch
+class TestLegacyCheckpointConversion:
+    @pytest.fixture(autouse=True)
+    def setup_conversion(self, monkeypatch, tmp_path):
+        from transformers import modeling_utils as modeling
+
+        self.checkpoint = str(tmp_path / "pytorch_model.bin")
+        torch.save({"weight": torch.ones(1)}, self.checkpoint, _use_new_zipfile_serialization=False)
+        self.convert = mock.Mock(return_value=("model.safetensors", "converted", False))
+        self.thread = mock.Mock()
+        monkeypatch.setattr(modeling, "auto_conversion", self.convert)
+        monkeypatch.setattr(modeling, "Thread", self.thread)
+        monkeypatch.setattr(modeling, "is_offline_mode", lambda: False)
+        monkeypatch.setattr(modeling, "is_torch_greater_or_equal", lambda *args, **kwargs: True)
+        monkeypatch.delenv("DISABLE_SAFETENSORS_CONVERSION", raising=False)
+        monkeypatch.setattr(modeling, "has_file", lambda *args, **kwargs: False)
+
+        def cached_file(repo, filename, **kwargs):
+            return self.checkpoint if filename.endswith(".bin") else None
+
+        monkeypatch.setattr(modeling, "cached_file", cached_file)
+
+    def resolve(self, **kwargs):
+        from transformers.modeling_utils import _get_resolved_checkpoint_files
+
+        options = {"variant": None, "use_safetensors": None, "is_remote_code": False, **kwargs}
+        return _get_resolved_checkpoint_files("test/model", gguf_file=None, user_agent=None, **options)[0]
+
+    def test_existing_conversion(self):
+        assert self.resolve() == ["model.safetensors"]
+        self.convert.assert_called_once()
+        assert self.convert.call_args.kwargs["existing_only"] is True
+        self.thread.assert_not_called()
+
+    def test_shards_use_conversion_revision(self):
+        self.convert.return_value = ("model.safetensors.index.json", "converted", True)
+        with patch("transformers.modeling_utils.get_checkpoint_shard_files", return_value=(["shard"], {})) as shards:
+            assert self.resolve() == ["shard"]
+            assert shards.call_args.kwargs["revision"] == "converted"
+
+    @pytest.mark.parametrize("initial", [None, "main"])
+    def test_resolved_main_revision(self, initial):
+        from huggingface_hub import ResolvedRevision
+
+        revision = ResolvedRevision("a" * 40, initial=initial)
+        assert self.resolve(download_kwargs={"revision": revision}) == ["model.safetensors"]
+        self.convert.assert_called_once()
+
+    def test_resolved_pinned_revision(self):
+        from huggingface_hub import ResolvedRevision
+
+        revision = ResolvedRevision("a" * 40, initial="refs/pr/1")
+        assert self.resolve(download_kwargs={"revision": revision}) == [self.checkpoint]
+        self.convert.assert_not_called()
+
+    @pytest.mark.parametrize("error", [None, OSError("Hub unavailable")])
+    def test_unavailable_conversion(self, error):
+        self.convert.return_value = (None, None, False)
+        self.convert.side_effect = error
+        assert self.resolve() == [self.checkpoint]
+        self.thread.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"weights_only": False},
+            {"use_safetensors": False},
+            {"variant": "fp16"},
+            {"download_kwargs": {"revision": "pinned"}},
+            {"download_kwargs": {"local_files_only": True}},
+            {"download_kwargs": {"subfolder": "weights"}},
+            {"is_remote_code": True},
+        ],
+    )
+    def test_skip_lookup(self, options):
+        assert self.resolve(**options) == [self.checkpoint]
+        self.convert.assert_not_called()
+        if options.get("download_kwargs", {}).get("local_files_only"):
+            self.thread.assert_not_called()
+
+    def test_conversion_disabled(self, monkeypatch):
+        with patch("transformers.modeling_utils.is_offline_mode", return_value=True):
+            assert self.resolve() == [self.checkpoint]
+        monkeypatch.setenv("DISABLE_SAFETENSORS_CONVERSION", "1")
+        assert self.resolve() == [self.checkpoint]
+        self.convert.assert_not_called()
+        self.thread.assert_not_called()
+
+    def test_zip_or_older_torch(self):
+        with patch("transformers.modeling_utils.is_torch_greater_or_equal", return_value=False):
+            assert self.resolve() == [self.checkpoint]
+        torch.save({"weight": torch.ones(1)}, self.checkpoint)
+        assert self.resolve() == [self.checkpoint]
+        self.convert.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "author,base,expected",
+        [("other", "main", None), ("SFconvertbot", "old", None), ("SFconvertbot", "main", "head")],
+    )
+    def test_only_current_bot_pr(self, author, base, expected):
+        from transformers import safetensors_conversion as conversion
+
+        api = mock.Mock()
+        api.list_repo_commits.side_effect = [
+            [mock.Mock(commit_id="main")],
+            [mock.Mock(commit_id="head"), mock.Mock(commit_id=base)],
+        ]
+        pr = mock.Mock(
+            author=author, title="Adding `safetensors` variant of this model", status="open", is_pull_request=True
+        )
+        with (
+            patch.object(conversion, "get_repo_discussions", return_value=[pr]),
+            patch.object(conversion, "spawn_conversion") as spawn,
+        ):
+            assert conversion.get_conversion_pr_reference(api, "test/model", existing_only=True) == expected
+            spawn.assert_not_called()
+
+
+@require_torch
 class ModelUtilsTest(TestCasePlus):
     def setUp(self):
         self.old_dtype = torch.get_default_dtype()
