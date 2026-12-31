@@ -614,11 +614,31 @@ class TestBuildGenerationConfig(unittest.TestCase):
                 self._make_handler()._build_generation_kwargs({"temperature": temperature}, GenerationConfig())
             self.assertEqual(raised.exception.status_code, 422)
 
+    @require_torch
     def test_frequency_penalty(self):
+        """Each time a token was generated lowers its score by `frequency_penalty` (here negative, so raises it): the
+        prompt doesn't count, and every value OpenAI takes (-2.0 to 2.0) generates."""
+        import torch
+
         from transformers import GenerationConfig
 
-        result = self._make_handler()._build_generation_kwargs({"frequency_penalty": 0.5}, GenerationConfig())
-        self.assertAlmostEqual(result["repetition_penalty"], 1.5)
+        generation_kwargs = self._make_handler()._build_generation_kwargs(
+            {"frequency_penalty": -2.0}, GenerationConfig()
+        )
+        model = MagicMock(device="cpu")
+        results = queue.Queue()
+        runner = GenerateRunner(model, None, lambda ids, tokens, finished: results.put(finished))
+        runner.generate(1, {"input_ids": torch.tensor([[1, 2]])}, generation_kwargs, stream=False)
+        results.get(timeout=10)
+        settings = model.generate.call_args.kwargs
+        self.assertNotIn("repetition_penalty", settings)
+        penalize_frequent_tokens = settings["logits_processor"][0]
+        scores = penalize_frequent_tokens(torch.tensor([[1, 2, 5, 5, 7]]), torch.zeros(1, 10))
+        self.assertEqual(scores[0].tolist(), [0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 2.0, 0.0, 0.0])
+
+        with self.assertRaises(HTTPException) as raised:
+            self._make_handler()._build_generation_kwargs({"frequency_penalty": 2.5}, GenerationConfig())
+        self.assertEqual(raised.exception.status_code, 422)
 
     def test_logit_bias_tuple_keys(self):
         from transformers import GenerationConfig
