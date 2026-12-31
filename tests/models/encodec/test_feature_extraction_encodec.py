@@ -105,6 +105,17 @@ class EnCodecFeatureExtractionTest(SequenceFeatureExtractionTestMixin, unittest.
         for enc_seq_1, enc_seq_2 in zip(encoded_sequences_1, encoded_sequences_2):
             self.assertTrue(np.allclose(enc_seq_1, enc_seq_2, atol=1e-3))
 
+    def test_padding_mask_alignment(self):
+        extractor = EncodecFeatureExtractor()
+        audio = [np.array([], dtype=np.float32), np.array([2.0, 3.0]), np.ones(4)]
+        for side, expected in [("left", [0, 0, 1, 1]), ("right", [1, 1, 0, 0])]:
+            with self.subTest(side=side):
+                extractor.padding_side = side
+                batch = extractor(audio, sampling_rate=24000, return_tensors="np")
+                self.assertEqual(batch.padding_mask.dtype, np.int32)
+                np.testing.assert_array_equal(batch.padding_mask, [[0] * 4, expected, [1] * 4])
+                np.testing.assert_array_equal(batch.input_values[:, 0] != 0, batch.padding_mask)
+
     def test_double_precision_pad(self):
         feature_extractor = self.feature_extraction_class(**self.feat_extract_tester.prepare_feat_extract_dict())
         np_audio_inputs = np.random.rand(100).astype(np.float64)
