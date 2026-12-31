@@ -20,7 +20,6 @@ from collections.abc import Callable
 import numpy as np
 import torch
 from torch import nn
-from torch.nn import CrossEntropyLoss
 
 from ... import initialization as init
 from ...activations import ACT2FN
@@ -1379,10 +1378,7 @@ class WhisperForAudioClassification(WhisperPreTrainedModel):
 
         loss = None
         if labels is not None:
-            loss_fct = CrossEntropyLoss()
-            # move labels to correct device to enable PP
-            labels = labels.to(logits.device)
-            loss = loss_fct(logits.view(-1, self.config.num_labels), labels.view(-1))
+            loss = self.loss_function(logits, labels, logits.size(-1), **kwargs)
 
         return SequenceClassifierOutput(
             loss=loss,

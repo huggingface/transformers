@@ -15,9 +15,16 @@
 import torch
 
 from ..utils import logging
+from .loss_rnnt import reduce_transducer_loss
 
 
 logger = logging.get_logger(__name__)
+
+
+def count_tdt_labels(labels, config, reduction="mean", **kwargs):
+    if reduction == "mean_volume":
+        return labels.ne(config.pad_token_id).sum()
+    return labels.new_tensor(labels.shape[0])
 
 
 def tdt_loss(
@@ -30,6 +37,7 @@ def tdt_loss(
     durations: list[int],
     sigma: float = 0.0,
     reduction: str = "mean",
+    num_items_in_batch: torch.Tensor | int | None = None,
 ) -> torch.Tensor:
     """
     Compute TDT (Token-and-Duration Transducer) loss (https://arxiv.org/abs/2304.06795).
@@ -50,6 +58,7 @@ def tdt_loss(
         reduction: Loss reduction method. One of `"mean_volume"`, `"mean_batch"`, `"mean"`, `"sum"`, or `"none"`,
             mirroring NeMo's `RNNTLoss` (TDT shares the same reduction knob as RNN-T). Defaults to `"mean"`,
             the `rnnt_reduction` of the released Parakeet TDT checkpoints.
+        num_items_in_batch: Total targets for mean_volume, or examples for mean and mean_batch.
 
     Returns:
         Scalar loss tensor (or per-example losses if `reduction="none"`).
@@ -155,16 +164,7 @@ def tdt_loss(
 
     losses = -log_probs
 
-    target_lengths = target_lengths.float()
-    if reduction == "mean_volume":
-        return losses.sum() / target_lengths.sum()
-    elif reduction == "mean_batch":
-        return losses.mean()
-    elif reduction == "mean":
-        return (losses / target_lengths).mean()
-    elif reduction == "sum":
-        return losses.sum()
-    return losses
+    return reduce_transducer_loss(losses, target_lengths, reduction, num_items_in_batch)
 
 
 def ParakeetForTDTLoss(
@@ -177,6 +177,7 @@ def ParakeetForTDTLoss(
     durations,
     sigma=0.0,
     reduction="mean",
+    num_items_in_batch=None,
     **kwargs,
 ):
     device = token_logits.device
@@ -190,4 +191,5 @@ def ParakeetForTDTLoss(
         durations=durations,
         sigma=sigma,
         reduction=reduction,
+        num_items_in_batch=num_items_in_batch,
     )

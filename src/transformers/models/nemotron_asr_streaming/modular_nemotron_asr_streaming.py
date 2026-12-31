@@ -1104,7 +1104,15 @@ class NemotronAsrStreamingForRNNT(
 
         loss = None
         if labels is not None:
-            loss = self.loss_function(logits=logits, labels=labels, encoder_outputs=encoder_outputs)
+            logit_lengths = encoder_outputs.attention_mask.sum(-1)
+            loss = self.loss_function(
+                logits=logits[:, : int(logit_lengths.max())],
+                labels=labels,
+                logit_lengths=logit_lengths,
+                label_lengths=(labels != self.config.blank_token_id).sum(-1),
+                blank_token_id=self.config.blank_token_id,
+                **kwargs,
+            )
 
         return NemotronAsrStreamingRNNTOutput(
             loss=loss,

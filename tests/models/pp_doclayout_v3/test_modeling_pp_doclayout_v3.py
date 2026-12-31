@@ -217,6 +217,10 @@ class PPDocLayoutV3ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestComp
 
     test_torch_exportable = True
 
+    @unittest.skip(reason="This inference-only detector does not implement a training loss.")
+    def test_num_items_in_batch(self):
+        pass
+
     def setUp(self):
         self.model_tester = PPDocLayoutV3ModelTester(self)
         self.config_tester = ConfigTester(

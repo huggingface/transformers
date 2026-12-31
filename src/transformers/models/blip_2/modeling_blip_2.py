@@ -971,6 +971,7 @@ class Blip2Model(Blip2PreTrainedModel):
             language_model = AutoModelForCausalLM.from_config(config.text_config)
         else:
             language_model = AutoModelForSeq2SeqLM.from_config(config.text_config)
+            self.loss_type = language_model.loss_type
 
         self.language_model = language_model
 

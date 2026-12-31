@@ -637,10 +637,6 @@ class ParakeetForTDTModelTest(ModelTesterMixin, UnittestCompatMixin):
     test_resize_embeddings = False
     _is_composite = True
 
-    @unittest.skip(reason="Transducer loss needs one more decoder input than target tokens.")
-    def test_num_items_in_batch(self):
-        pass
-
     @unittest.skip(reason="No available flash-SDPA kernels for Parakeet test shapes on this setup")
     def test_sdpa_can_dispatch_on_flash(self):
         pass
@@ -963,9 +959,9 @@ class ParakeetForRNNTModelTest(ModelTesterMixin, unittest.TestCase):
     test_resize_embeddings = False
     _is_composite = True
 
-    @unittest.skip(reason="Transducer loss needs one more decoder input than target tokens.")
+    @require_torchaudio
     def test_num_items_in_batch(self):
-        pass
+        super().test_num_items_in_batch()
 
     @unittest.skip(reason="No available flash-SDPA kernels for Parakeet test shapes on this setup")
     def test_sdpa_can_dispatch_on_flash(self):

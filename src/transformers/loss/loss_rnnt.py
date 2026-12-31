@@ -21,6 +21,28 @@ from ..utils.import_utils import requires
 logger = logging.get_logger(__name__)
 
 
+def count_rnnt_labels(labels, config, reduction="mean_volume", **kwargs):
+    if reduction == "mean_volume":
+        return labels.ne(config.blank_token_id).sum()
+    return labels.new_tensor(labels.shape[0])
+
+
+def reduce_transducer_loss(losses, target_lengths, reduction, num_items_in_batch=None):
+    if reduction == "none":
+        return losses
+    if reduction == "sum":
+        return losses.sum()
+    if reduction == "mean":
+        losses = losses / target_lengths.float()
+    if num_items_in_batch is None:
+        if reduction == "mean_volume":
+            return losses.sum() / target_lengths.float().sum()
+        return losses.mean()
+    if torch.is_tensor(num_items_in_batch):
+        num_items_in_batch = num_items_in_batch.to(losses.device)
+    return losses.sum() / num_items_in_batch
+
+
 @requires(backends=("torchaudio",))
 def rnnt_loss(
     logits: torch.Tensor,
@@ -29,6 +51,7 @@ def rnnt_loss(
     target_lengths: torch.Tensor,
     blank_token_id: int,
     reduction: str = "mean_volume",
+    num_items_in_batch: torch.Tensor | int | None = None,
 ) -> torch.Tensor:
     """
     Compute standard RNN-T (RNN Transducer) loss (https://huggingface.co/papers/1211.3711).
@@ -52,6 +75,7 @@ def rnnt_loss(
         target_lengths: Target lengths of shape `(batch,)`.
         blank_token_id: Blank token id.
         reduction: Loss reduction method. One of `"mean_volume"`, `"mean_batch"`, `"mean"`, `"sum"`, or `"none"`.
+        num_items_in_batch: Total targets for mean_volume, or examples for mean and mean_batch.
 
     Returns:
         Scalar loss tensor (or per-example losses if `reduction="none"`).
@@ -76,15 +100,7 @@ def rnnt_loss(
         reduction="none",
     )
 
-    if reduction == "mean_volume":
-        return losses.sum() / target_lengths.float().sum()
-    elif reduction == "mean_batch":
-        return losses.mean()
-    elif reduction == "mean":
-        return (losses / target_lengths.float()).mean()
-    elif reduction == "sum":
-        return losses.sum()
-    return losses
+    return reduce_transducer_loss(losses, target_lengths, reduction, num_items_in_batch)
 
 
 def ParakeetForRNNTLoss(
@@ -94,6 +110,7 @@ def ParakeetForRNNTLoss(
     label_lengths,
     blank_token_id,
     reduction="mean_volume",
+    num_items_in_batch=None,
     **kwargs,
 ):
     return rnnt_loss(
@@ -103,4 +120,5 @@ def ParakeetForRNNTLoss(
         target_lengths=label_lengths,
         blank_token_id=blank_token_id,
         reduction=reduction,
+        num_items_in_batch=num_items_in_batch,
     )

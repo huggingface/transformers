@@ -317,6 +317,10 @@ class PPDocLayoutV2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestComp
     test_inputs_embeds = False
     test_resize_embeddings = False
 
+    @unittest.skip(reason="This inference-only detector does not implement a training loss.")
+    def test_num_items_in_batch(self):
+        pass
+
     def setUp(self):
         self.model_tester = PPDocLayoutV2ModelTester(self)
         self.config_tester = ConfigTester(

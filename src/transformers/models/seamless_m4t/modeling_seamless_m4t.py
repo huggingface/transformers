@@ -20,7 +20,6 @@ from dataclasses import dataclass
 
 import torch
 from torch import Tensor, nn
-from torch.nn import CrossEntropyLoss
 
 from ... import initialization as init
 from ...activations import ACT2FN
@@ -1923,9 +1922,7 @@ class SeamlessM4TTextToUnitForConditionalGeneration(SeamlessM4TPreTrainedModel, 
 
         masked_lm_loss = None
         if labels is not None:
-            loss_fct = CrossEntropyLoss()
-            labels = labels.to(lm_logits.device)
-            masked_lm_loss = loss_fct(lm_logits.view(-1, self.config.vocab_size), labels.view(-1))
+            masked_lm_loss = self.loss_function(lm_logits, labels, lm_logits.size(-1), **kwargs)
 
         return Seq2SeqLMOutput(
             loss=masked_lm_loss,
@@ -2380,9 +2377,7 @@ class SeamlessM4TForTextToText(SeamlessM4TPreTrainedModel, GenerationMixin):
 
         masked_lm_loss = None
         if labels is not None:
-            loss_fct = CrossEntropyLoss()
-            labels = labels.to(lm_logits.device)
-            masked_lm_loss = loss_fct(lm_logits.view(-1, self.config.vocab_size), labels.view(-1))
+            masked_lm_loss = self.loss_function(lm_logits, labels, lm_logits.size(-1), **kwargs)
 
         return Seq2SeqLMOutput(
             loss=masked_lm_loss,
@@ -2620,9 +2615,7 @@ class SeamlessM4TForSpeechToText(SeamlessM4TPreTrainedModel, GenerationMixin):
 
         masked_lm_loss = None
         if labels is not None:
-            loss_fct = CrossEntropyLoss()
-            labels = labels.to(lm_logits.device)
-            masked_lm_loss = loss_fct(lm_logits.view(-1, self.config.vocab_size), labels.view(-1))
+            masked_lm_loss = self.loss_function(lm_logits, labels, lm_logits.size(-1), **kwargs)
 
         return Seq2SeqLMOutput(
             loss=masked_lm_loss,
@@ -2868,9 +2861,7 @@ class SeamlessM4TForTextToSpeech(SeamlessM4TPreTrainedModel, GenerationMixin):
 
         masked_lm_loss = None
         if labels is not None:
-            loss_fct = CrossEntropyLoss()
-            labels = labels.to(lm_logits.device)
-            masked_lm_loss = loss_fct(lm_logits.view(-1, self.config.vocab_size), labels.view(-1))
+            masked_lm_loss = self.loss_function(lm_logits, labels, lm_logits.size(-1), **kwargs)
 
         return Seq2SeqLMOutput(
             loss=masked_lm_loss,
@@ -3169,9 +3160,7 @@ class SeamlessM4TForSpeechToSpeech(SeamlessM4TPreTrainedModel, GenerationMixin):
 
         masked_lm_loss = None
         if labels is not None:
-            loss_fct = CrossEntropyLoss()
-            labels = labels.to(lm_logits.device)
-            masked_lm_loss = loss_fct(lm_logits.view(-1, self.config.vocab_size), labels.view(-1))
+            masked_lm_loss = self.loss_function(lm_logits, labels, lm_logits.size(-1), **kwargs)
 
         return Seq2SeqLMOutput(
             loss=masked_lm_loss,
@@ -3538,9 +3527,7 @@ class SeamlessM4TModel(SeamlessM4TPreTrainedModel, GenerationMixin):
 
         masked_lm_loss = None
         if labels is not None:
-            loss_fct = CrossEntropyLoss()
-            labels = labels.to(lm_logits.device)
-            masked_lm_loss = loss_fct(lm_logits.view(-1, self.config.vocab_size), labels.view(-1))
+            masked_lm_loss = self.loss_function(lm_logits, labels, lm_logits.size(-1), **kwargs)
 
         return Seq2SeqLMOutput(
             loss=masked_lm_loss,

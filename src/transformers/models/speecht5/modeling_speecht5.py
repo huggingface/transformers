@@ -18,7 +18,6 @@ import math
 import numpy as np
 import torch
 from torch import nn
-from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, L1Loss
 
 from ... import initialization as init
 from ...activations import ACT2FN
@@ -1731,126 +1730,6 @@ class SpeechT5DecoderWithoutPrenet(SpeechT5PreTrainedModel):
         return outputs
 
 
-class SpeechT5GuidedMultiheadAttentionLoss(nn.Module):
-    """
-    Guided attention loss from the paper [Efficiently Trainable Text-to-Speech System Based on Deep Convolutional
-    Networks with Guided Attention](https://huggingface.co/papers/1710.08969), adapted for multi-head attention.
-    """
-
-    def __init__(self, config: SpeechT5Config):
-        super().__init__()
-        self.sigma = config.guided_attention_loss_sigma
-        self.scale = config.guided_attention_loss_scale
-
-    def forward(
-        self, attentions: torch.Tensor, input_masks: torch.BoolTensor, output_masks: torch.BoolTensor
-    ) -> torch.Tensor:
-        """
-        Compute the attention loss.
-
-        Args:
-            attentions (`torch.Tensor` of shape `(batch_size, layers * heads, output_sequence_length, input_sequence_length)`):
-                Batch of multi-head attention weights
-            input_masks (`torch.BoolTensor` of shape `(batch_size, input_sequence_length)`):
-                Input attention mask as booleans.
-            output_masks (`torch.BoolTensor` of shape `(batch_size, output_sequence_length)`):
-                Target attention mask as booleans.
-
-        Returns:
-            `torch.Tensor` with the loss value
-        """
-        guided_attn_masks = self._make_guided_attention_masks(input_masks, output_masks, attentions.device)
-        masks = output_masks.unsqueeze(-1) & input_masks.unsqueeze(-2)
-        masks = masks.to(attentions.device).unsqueeze(1)
-
-        losses = guided_attn_masks * attentions
-        loss = torch.mean(losses.masked_select(masks))
-        return self.scale * loss
-
-    def _make_guided_attention_masks(self, input_masks, output_masks, device):
-        input_lengths = input_masks.sum(-1)
-        output_lengths = output_masks.sum(-1)
-
-        guided_attn_masks = torch.zeros((len(input_masks), output_masks.shape[1], input_masks.shape[1]), device=device)
-
-        for idx, (ilen, olen) in enumerate(zip(input_lengths, output_lengths)):
-            guided_attn_masks[idx, :olen, :ilen] = self._make_guided_attention_mask(ilen, olen, self.sigma, device)
-
-        return guided_attn_masks.unsqueeze(1)
-
-    @staticmethod
-    def _make_guided_attention_mask(input_length, output_length, sigma, device):
-        grid_y, grid_x = torch.meshgrid(
-            torch.arange(input_length, device=device),
-            torch.arange(output_length, device=device),
-            indexing="xy",
-        )
-        grid_x = grid_x.float() / output_length
-        grid_y = grid_y.float() / input_length
-        return 1.0 - torch.exp(-((grid_y - grid_x) ** 2) / (2 * (sigma**2)))
-
-
-class SpeechT5SpectrogramLoss(nn.Module):
-    """
-    Loss computation used by SpeechT5ForTextToSpeech.
-    """
-
-    def __init__(self, config: SpeechT5Config):
-        super().__init__()
-        self.use_guided_attention_loss = config.use_guided_attention_loss
-        self.guided_attention_loss_num_heads = config.guided_attention_loss_num_heads
-        self.reduction_factor = config.reduction_factor
-
-        self.l1_criterion = L1Loss()
-        self.bce_criterion = BCEWithLogitsLoss(pos_weight=torch.tensor(5.0))
-
-        if self.use_guided_attention_loss:
-            self.attn_criterion = SpeechT5GuidedMultiheadAttentionLoss(config)
-
-    def forward(
-        self,
-        attention_mask: torch.LongTensor,
-        outputs_before_postnet: torch.Tensor,
-        outputs_after_postnet: torch.Tensor,
-        logits: torch.Tensor,
-        labels: torch.Tensor,
-        cross_attentions: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        padding_mask = labels != -100.0
-
-        # mask out the padded portions
-        labels = labels.masked_select(padding_mask)
-        outputs_before_postnet = outputs_before_postnet.masked_select(padding_mask)
-        outputs_after_postnet = outputs_after_postnet.masked_select(padding_mask)
-
-        # spectrogram loss
-        l1_loss = self.l1_criterion(outputs_after_postnet, labels) + self.l1_criterion(outputs_before_postnet, labels)
-
-        # construct stop labels from the padding mask
-        masks = padding_mask[:, :, 0]
-        stop_labels = torch.cat([~masks * 1.0, torch.ones(masks.size(0), 1).to(masks.device)], dim=1)
-        stop_labels = stop_labels[:, 1:].masked_select(masks)
-        logits = logits.masked_select(masks)
-
-        # stop token loss
-        bce_loss = self.bce_criterion(logits, stop_labels)
-
-        # combined loss
-        loss = l1_loss + bce_loss
-
-        # guided attention loss
-        if self.use_guided_attention_loss:
-            attn = torch.cat([x[:, : self.guided_attention_loss_num_heads] for x in cross_attentions], dim=1)
-            input_masks = attention_mask == 1
-            output_masks = padding_mask[:, :, 0]
-            if self.reduction_factor > 1:
-                output_masks = output_masks[:, self.reduction_factor - 1 :: self.reduction_factor]
-            attn_loss = self.attn_criterion(attn, input_masks, output_masks)
-            loss += attn_loss
-
-        return loss
-
-
 @auto_docstring(
     custom_intro="""
     The bare SpeechT5 Encoder-Decoder Model outputting raw hidden-states without any specific pre- or post-nets.
@@ -2148,8 +2027,7 @@ class SpeechT5ForSpeechToText(SpeechT5PreTrainedModel, GenerationMixin):
 
         loss = None
         if labels is not None:
-            loss_fct = CrossEntropyLoss()
-            loss = loss_fct(logits.view(-1, self.config.vocab_size), labels.view(-1))
+            loss = self.loss_function(logits, labels, logits.size(-1), **kwargs)
 
         if not return_dict:
             output = (logits,) + outputs[1:]
@@ -2426,6 +2304,8 @@ class SpeechT5ForTextToSpeech(SpeechT5PreTrainedModel):
                 )
             if self.config.use_guided_attention_loss:
                 output_attentions = True
+                if attention_mask is None:
+                    attention_mask = torch.ones_like(input_ids)
 
         outputs = self.speecht5(
             input_values=input_ids,
@@ -2445,14 +2325,15 @@ class SpeechT5ForTextToSpeech(SpeechT5PreTrainedModel):
 
         loss = None
         if labels is not None:
-            criterion = SpeechT5SpectrogramLoss(self.config)
-            loss = criterion(
+            loss = self.loss_function(
                 attention_mask,
                 outputs_before_postnet,
                 outputs_after_postnet,
                 logits,
                 labels,
                 outputs.cross_attentions,
+                self.config,
+                **kwargs,
             )
 
         if not return_dict:

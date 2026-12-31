@@ -2427,7 +2427,8 @@ class Trainer:
         if num_items_in_batch is not None:
             if self.args.average_tokens_across_devices:
                 if self.args.world_size > 1:
-                    num_items_in_batch = self.accelerator.gather(num_items_in_batch.to(device)).sum()
+                    # Keep separate denominators for losses with multiple independently averaged terms.
+                    num_items_in_batch = self.accelerator.reduce(num_items_in_batch.to(device), reduction="sum")
             elif self.args.n_gpu > 1:
                 # In DP case, if we don't average, we need to divide by the number of gpu. This is the simplest approximation.
                 # Otherwise, we would have to scatter labels and calculate num_items_in_batch for each gpu.
@@ -2436,9 +2437,9 @@ class Trainer:
             if torch.is_tensor(num_items_in_batch):
                 num_items_in_batch = num_items_in_batch.to(device)
 
-                if self.args.n_gpu > 1 and num_items_in_batch.dim() == 0:
-                    # In the DataParallel case, convert the scalar tensor into a 2-dim tensor with the same value repeated
-                    num_items_in_batch = num_items_in_batch.unsqueeze(0).expand(self.args.n_gpu, -1)
+                if self.args.n_gpu > 1:
+                    # DataParallel scatters the leading dimension. Each device needs every count.
+                    num_items_in_batch = num_items_in_batch.reshape(1, -1).expand(self.args.n_gpu, -1)
                 # Divide by number of devices with the same batch
                 num_items_in_batch = num_items_in_batch / (
                     self.get_tp_size() * self.get_cp_size() * self.get_sp_size()
