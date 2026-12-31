@@ -1540,8 +1540,8 @@ class OmDetTurboForObjectDetection(OmDetTurboPreTrainedModel):
 
         >>> from transformers import AutoProcessor, OmDetTurboForObjectDetection
 
-        >>> processor = AutoProcessor.from_pretrained("omlab/omdet-turbo-swin-tiny-hf")
-        >>> model = OmDetTurboForObjectDetection.from_pretrained("omlab/omdet-turbo-swin-tiny-hf")
+        >>> processor = AutoProcessor.from_pretrained("om-ai-lab/omdet-turbo-swin-tiny-hf")
+        >>> model = OmDetTurboForObjectDetection.from_pretrained("om-ai-lab/omdet-turbo-swin-tiny-hf")
 
         >>> url = "http://images.cocodataset.org/val2017/000000039769.jpg"
         >>> with httpx.stream("GET", url) as response:
