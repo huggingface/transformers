@@ -30,6 +30,7 @@ from .cache_allocators import (
     CacheAllocator,
     CachePool,
     FullAttentionCacheAllocator,
+    IndexedAttentionCacheAllocator,
     IndexedMLACacheAllocator,
     LinearAttentionCacheAllocator,
     MLACacheAllocator,
@@ -47,7 +48,7 @@ if TYPE_CHECKING:
 ATTN_TYPE_TO_ALLOCATOR = {
     FULL_ATTENTION: FullAttentionCacheAllocator,
     SLIDING_ATTENTION: SlidingAttentionCacheAllocator,
-    INDEXED_ATTENTION: IndexedMLACacheAllocator,
+    INDEXED_ATTENTION: IndexedAttentionCacheAllocator,
     LINEAR_ATTENTION: LinearAttentionCacheAllocator,
 }
 
@@ -251,9 +252,12 @@ class PagedAttentionCache:
         cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
     ) -> CacheAllocator:
         """Creates the cache allocator for a given set of layers with the same attention type."""
-        # Catch a special case: MLA layers are created with the same attention type as full attention layers
-        if attn_type == FULL_ATTENTION and getattr(self.config, "kv_lora_rank", None) is not None:
+        # Catch a special case: MLA layers are created with the same attention types as full and indexed attention layers
+        is_mla = getattr(self.config, "kv_lora_rank", None) is not None
+        if attn_type == FULL_ATTENTION and is_mla:
             allocator_class = MLACacheAllocator
+        elif attn_type == INDEXED_ATTENTION and is_mla:
+            allocator_class = IndexedMLACacheAllocator
         else:
             allocator_class = ATTN_TYPE_TO_ALLOCATOR[attn_type]
 
@@ -542,17 +546,34 @@ class PagedAttentionCache:
 
         return key_states, value_states
 
+    def get_compression_tail(self, layer_idx: int) -> torch.Tensor | None:  # shape [seqlen_q + past_length, numel]
+        """Returns the indexer states an indexed attention layer caches for every key of the batch's sequences, in the
+        order of the keys, read at the indices of its last `update`, or None if the batch reads no cache. The rows of
+        the new tokens are not written yet: `prepare_compression_groups` takes them from its states, and pools the
+        groups of every sequence from both."""
+        return self.layer_to_allocator[layer_idx].read_indexer_states(layer_idx)  # type: ignore
+
     def update_compressed_states(
         self,
-        states: torch.Tensor,  # shape [1, seqlen_q, index_head_dim]
+        states: torch.Tensor,  # shape [1, seqlen_q, index_head_dim], or [1, num_groups, index_head_dim] if grouped
         layer_idx: int,
         attention_mask: torch.Tensor,
         query_length: int,
-    ) -> torch.Tensor:  # shape [1, seqlen_q + past_length, index_head_dim]
-        """Updates the indexer key cache of an indexed attention layer, at the indices of its last `update`, and returns
-        the complete indexer keys. The keys are not compressed (a group size of 1), so the attention mask and the query
-        length are not needed."""
-        indexer_key_states = self.layer_to_allocator[layer_idx].update_indexer(states[0], layer_idx)  # type: ignore
+        group_size: int = 1,
+        tail: torch.Tensor | None = None,  # shape [1, seqlen_q, numel]
+        groups: torch.Tensor | None = None,
+    ) -> torch.Tensor:  # shape [1, seqlen_q + past_length, index_head_dim], or the shape of `states` if grouped
+        """Updates the indexer cache of an indexed attention layer, at the indices of its last `update`, and returns the
+        complete indexer keys. The attention mask and the query length are not needed.
+
+        If the indexer pools its keys into groups, `states` holds the pooled keys of every group of the batch's
+        sequences, which are complete, and `tail` the states of the new tokens, which the cache keeps (see
+        `get_compression_tail`). Otherwise, `states` holds the indexer keys of the new tokens, which the cache keeps."""
+        allocator = self.layer_to_allocator[layer_idx]
+        if isinstance(allocator, IndexedAttentionCacheAllocator):
+            allocator.write_indexer_states(tail[0], layer_idx)
+            return states
+        indexer_key_states = allocator.update_indexer(states[0], layer_idx)  # type: ignore
         return indexer_key_states.unsqueeze(0)
 
     def release_memory(self) -> int:
@@ -753,10 +774,25 @@ class HookedDummyCache:
         ]
         return key_states, value_states
 
+    def get_compression_tail(self, layer_idx: int) -> None:
+        """Returns None: the dummy forward pass has no past tokens."""
+        return None
+
     def update_compressed_states(
-        self, states: torch.Tensor, layer_idx: int, attention_mask: torch.Tensor | None, query_length: int
+        self,
+        states: torch.Tensor,
+        layer_idx: int,
+        attention_mask: torch.Tensor | None,
+        query_length: int,
+        group_size: int = 1,
+        tail: torch.Tensor | None = None,
+        groups: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """The indexer keys of indexed attention layers, which their cache allocator sizes from the config."""
+        """The indexer keys of indexed attention layers, which their MLA cache allocator sizes from the config. An
+        indexer pooling its keys into groups passes them, whose last dimension is the width of the states its cache
+        allocator keeps for every token."""
+        if groups is not None:
+            self.hooked[layer_idx].append((groups.shape[-1:], groups.dtype, groups.device))
         return states
 
     # ___________________________________________ Update for linear layers ___________________________________________ #
