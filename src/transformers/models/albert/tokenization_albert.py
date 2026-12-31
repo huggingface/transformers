@@ -14,7 +14,7 @@
 """Tokenization classes for ALBERT model."""
 
 from tokenizers import Tokenizer, decoders, normalizers, pre_tokenizers, processors
-from tokenizers.models import Unigram
+from tokenizers.models import BPE, Unigram
 
 from ...tokenization_utils_tokenizers import TokenizersBackend
 from ...utils import logging
@@ -70,8 +70,11 @@ class AlbertTokenizer(TokenizersBackend):
             other word.
         trim_offsets (`bool`, *optional*, defaults to `True`):
             Whether the post processing step should trim offsets to avoid including whitespaces.
-        vocab (`str` or `list[tuple[str, float]]`, *optional*):
-            Custom vocabulary with `(token, score)` tuples. If not provided, vocabulary is loaded from `vocab_file`.
+        vocab (`str`, `list[tuple[str, float]]`, or `dict[str, int]`, *optional*):
+            Custom vocabulary as `(token, score)` tuples for Unigram or `{token: id}` mapping for BPE. If not
+            provided, vocabulary is loaded from `vocab_file`.
+        merges (`str` or `list[tuple[str, str]]`, *optional*):
+            BPE merge rules used when `vocab` is a `{token: id}` mapping (for SentencePiece BPE models).
         vocab_file (`str`, *optional*):
             [SentencePiece](https://github.com/google/sentencepiece) file (generally has a .model extension) that
             contains the vocabulary necessary to instantiate a tokenizer.
@@ -79,11 +82,12 @@ class AlbertTokenizer(TokenizersBackend):
 
     vocab_files_names = VOCAB_FILES_NAMES
     model_input_names = ["input_ids", "token_type_ids", "attention_mask"]
-    model = Unigram
+    model = None
 
     def __init__(
         self,
-        vocab: str | list[tuple[str, float]] | None = None,
+        vocab: str | list[tuple[str, float]] | dict[str, int] | None = None,
+        merges: str | list[tuple[str, str]] | None = None,
         do_lower_case: bool = True,
         keep_accents: bool = False,
         bos_token: str = "[CLS]",
@@ -104,24 +108,38 @@ class AlbertTokenizer(TokenizersBackend):
         self.keep_accents = keep_accents
         self._spm_precompiled_charsmap = _spm_precompiled_charsmap
 
-        if vocab is not None:
-            self._vocab_scores = vocab
-        else:
-            self._vocab_scores = [
-                (str(pad_token), 0.0),
-                (str(unk_token), 0.0),
-                (str(cls_token), 0.0),
-                (str(sep_token), 0.0),
-                (str(mask_token), 0.0),
-            ]
-
-        self._tokenizer = Tokenizer(
-            Unigram(
-                self._vocab_scores,
-                unk_id=1,
-                byte_fallback=False,
+        if isinstance(vocab, dict):
+            self._vocab = vocab
+            self._merges = merges or []
+            self._tokenizer = Tokenizer(
+                BPE(
+                    vocab=self._vocab,
+                    merges=self._merges,
+                    unk_token=str(unk_token) if unk_token is not None else None,
+                    fuse_unk=True,
+                    byte_fallback=False,
+                    dropout=None,
+                )
             )
-        )
+        else:
+            if vocab is not None:
+                self._vocab_scores = vocab
+            else:
+                self._vocab_scores = [
+                    (str(pad_token), 0.0),
+                    (str(unk_token), 0.0),
+                    (str(cls_token), 0.0),
+                    (str(sep_token), 0.0),
+                    (str(mask_token), 0.0),
+                ]
+
+            self._tokenizer = Tokenizer(
+                Unigram(
+                    self._vocab_scores,
+                    unk_id=kwargs.pop("unk_id", 1),
+                    byte_fallback=False,
+                )
+            )
 
         list_normalizers = [
             normalizers.Replace("``", '"'),

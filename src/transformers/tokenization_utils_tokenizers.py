@@ -190,8 +190,10 @@ class TokenizersBackend(PreTrainedTokenizerBase):
                     vocab = {token[0] if isinstance(token, list) else token: i for i, token in enumerate(vocab)}
             local_kwargs["vocab"] = vocab
 
-            model_type = getattr(cls, "model", None)
-            if "merges" in tokenizer_json.get("model", {}) and (model_type and model_type.__name__ == "BPE"):
+            cls_model_type = getattr(cls, "model", None)
+            if "merges" in tokenizer_json.get("model", {}) and (
+                (cls_model_type and cls_model_type.__name__ == "BPE") or model_type == "BPE"
+            ):
                 merges = tokenizer_json["model"]["merges"]
                 merges = [tuple(merge.split(" ")) if isinstance(merge, str) else tuple(merge) for merge in merges]
                 local_kwargs["merges"] = merges

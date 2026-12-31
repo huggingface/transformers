@@ -145,8 +145,15 @@ class SentencePieceExtractor:
         else:
             vocab = {word: i for i, (word, score) in enumerate(vocab)}
             kwargs["vocab"] = vocab
-            merges = generate_merges(vocab)
-            kwargs["merges"] = merges
+            # Only normal pieces (type 1) participate in SentencePiece BPE merges, ranked by piece score
+            normal = {piece.piece: (piece.score, i) for i, piece in enumerate(self.proto.pieces) if piece.type == 1}
+            ranked = []
+            for token, (score, idx) in normal.items():
+                for split in range(1, len(token)):
+                    left, right = token[:split], token[split:]
+                    if left in normal and right in normal:
+                        ranked.append((-score, idx, vocab[left], vocab[right], left, right))
+            kwargs["merges"] = [(left, right) for *_, left, right in sorted(ranked)]
 
         # control tokens are special
         # user defined symbols are not
