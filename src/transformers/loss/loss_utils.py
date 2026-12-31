@@ -208,7 +208,7 @@ def ForMaskedLMLoss(
 
     # Flatten the tokens
     logits = logits.view(-1, vocab_size)
-    labels = labels.reshape(-1)
+    labels = labels.view(-1)
 
     labels = labels.to(logits.device)
     loss = fixed_cross_entropy(logits, labels, num_items_in_batch, ignore_index, **kwargs)
@@ -227,7 +227,12 @@ def ForSeq2SeqLMLoss(
 ) -> torch.Tensor:
     if shift_labels is not None:
         labels = shift_labels
-    return ForMaskedLMLoss(logits, labels, vocab_size, num_items_in_batch, ignore_index, **kwargs)
+    # Keep the original mean in the logits' dtype. The sum can overflow in half precision before division.
+    if num_items_in_batch is not None:
+        logits = logits.float()
+    logits = logits.view(-1, vocab_size)
+    labels = labels.reshape(-1).to(logits.device)
+    return fixed_cross_entropy(logits, labels, num_items_in_batch, ignore_index, **kwargs)
 
 
 def _moe_causal_lm_loss(
