@@ -1670,6 +1670,10 @@ class Blip2ModelIntegrationTest(unittest.TestCase):
                     [0, 3, 9, 2335, 19, 1556, 28, 160, 1782, 30, 8, 2608, 1],
                     "a woman is playing with her dog on the beach",
                 ],
+                ("cuda", 8): [
+                    [0, 2335, 1556, 28, 1782, 30, 8, 2608, 1],
+                    "woman playing with dog on the beach",
+                ],
             }
         )
         expected_outputs = expectations.get_expectation()
@@ -1694,6 +1698,10 @@ class Blip2ModelIntegrationTest(unittest.TestCase):
                 ("cuda", 7): [
                     [0, 3, 7, 152, 2515, 11389, 3523, 1],
                     "san francisco",
+                ],
+                ("cuda", 8): [
+                    [0, 3, 7, 152, 67, 839, 1],
+                    "san diego",
                 ],
             }
         )
@@ -1724,6 +1732,10 @@ class Blip2ModelIntegrationTest(unittest.TestCase):
                 ("cuda", 7): [
                     [0, 3, 9, 2335, 19, 1556, 28, 160, 1782, 30, 8, 2608, 1],
                     [0, 3, 9, 2335, 19, 1556, 28, 160, 1782, 30, 8, 2608, 1],
+                ],
+                ("cuda", 8): [
+                    [0, 3, 9, 2335, 19, 3823, 30, 8, 2608, 28, 160, 1782, 1],
+                    [0, 3, 9, 2335, 19, 3823, 30, 8, 2608, 28, 160, 1782, 1],
                 ],
             }
         )
@@ -1793,6 +1805,10 @@ class Blip2ModelIntegrationTest(unittest.TestCase):
                     [0, 3, 9, 2335, 19, 1556, 28, 160, 1782, 30, 8, 2608, 1],
                     "a woman is playing with her dog on the beach",
                 ),
+                ("cuda", 8): (
+                    [0, 2335, 1556, 28, 1782, 30, 8, 2608, 1],
+                    "woman playing with dog on the beach",
+                ),
                 ("rocm", (9, 5)): (
                     [0, 3, 9, 2335, 19, 1556, 28, 160, 1782, 30, 8, 2608, 1],
                     "a woman is playing with her dog on the beach",
@@ -1813,6 +1829,7 @@ class Blip2ModelIntegrationTest(unittest.TestCase):
         expected_ids_and_text = Expectations(
             {
                 ("cuda", None): ([0, 3, 7, 152, 2515, 11389, 3523, 1], "san francisco"),
+                ("cuda", 8): ([0, 3, 7, 152, 67, 839, 1], "san diego"),
                 ("rocm", (9, 5)): ([0, 3, 7, 152, 2515, 11389, 3523, 1], "san francisco"),
             }
         ).get_expectation()
