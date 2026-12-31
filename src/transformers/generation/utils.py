@@ -179,6 +179,8 @@ MULTIMODAL_INPUTS_TO_DROP_OUTSIDE_PREFILL = (
     "image_grids",
     "video_token_pooling",
     "video_grids",
+    "point_values",
+    "point_coordinates",
 )
 
 

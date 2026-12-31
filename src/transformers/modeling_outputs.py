@@ -521,7 +521,9 @@ class MultimodalModelOutput(ModelOutput):
     def to_tuple(self) -> tuple:
         # `keys()` skips None fields, like `ModelOutput.to_tuple`
         return tuple(
-            self[k] if k not in ("image_outputs", "video_outputs", "audio_outputs") else getattr(self, k).to_tuple()
+            getattr(self, k).to_tuple()
+            if k in ("image_outputs", "video_outputs", "audio_outputs", "point_outputs")
+            else self[k]
             for k in self.keys()
         )
 

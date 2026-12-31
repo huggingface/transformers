@@ -89,6 +89,8 @@ else:
             ("sam3_lite_text", "Sam3Processor"),
             ("sew", "Wav2Vec2Processor"),
             ("sew-d", "Wav2Vec2Processor"),
+            ("spatiallm_llama", "SpatialLMProcessor"),
+            ("spatiallm_qwen", "SpatialLMProcessor"),
             ("t5gemma2", "Gemma3Processor"),
             ("t5gemma2_encoder", "Gemma3Processor"),
             ("ultravbert", "Idefics3Processor"),

@@ -1092,7 +1092,7 @@ class PreTrainedModel(
     # Input-related properties
     main_input_name: str = "input_ids"
     # Attributes used mainly in multimodal LLMs, though all models contain a valid field for these
-    # Possible values are: text, image, video, audio and time
+    # Possible values are: text, image, video, audio, time and point
     input_modalities: str | list[str] = "text"
 
     # Device-map related properties
