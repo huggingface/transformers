@@ -228,6 +228,27 @@ class CohereAsrV2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             self.assertAlmostEqual(chunk["timestamp"][1], end * self.frame_duration, places=2)
 
     @require_torchaudio
+    def test_align_word_timestamps_with_omitted_speech(self):
+        labels = self.processor.alignment_tokenizer.encode("هتدور", add_special_tokens=False)
+        logits = torch.full((1, 25, self.blank_id + 1), -10.0)
+        logits[:, :, self.blank_id] = 0
+        alignment_logits = CohereAsrV2AlignmentLogits(word_timestamp_logits=logits)
+        attention_mask = torch.ones(1, 200, dtype=torch.long)
+
+        # The first two labels align to earlier speech. Only move them if both score and label support favor the end.
+        for early, late, start in (
+            ([-1, 1, -4, -4], [-2, -1, 4, 4], 1.60),
+            ([1, 1, -4, -4], [-1, -1, 4, 4], 0.08),  # two supported labels on each side
+            ([4, -3, -1, -1], [-1, -3, 1, 2], 0.08),  # equal scores
+        ):
+            logits[0, 1 + torch.arange(4), labels] = torch.tensor(early, dtype=torch.float32)
+            logits[0, 20 + torch.arange(4), labels] = torch.tensor(late, dtype=torch.float32)
+            result = self.processor.align_word_timestamps("هتدور", alignment_logits, attention_mask, language="ar")
+
+            self.assertIsNone(result["alignment_error"])
+            self.assertEqual(result["chunks"], [{"text": "هتدور", "timestamp": (start, 1.92)}])
+
+    @require_torchaudio
     def test_align_word_timestamps_of_byte_fallback_characters(self):
         text = "野生児は捨てられた"
         # "捨" is outside the tokenizer's vocabulary: three byte pieces, none of which decodes alone
