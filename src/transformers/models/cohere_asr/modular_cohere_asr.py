@@ -454,7 +454,7 @@ class CohereAsrForConditionalGeneration(MoonshineForConditionalGeneration):
 
         loss = None
         if labels is not None:
-            loss = self.loss_function(logits.float(), labels, logits.size(-1), **kwargs)
+            loss = self.loss_function(logits, labels, logits.size(-1), **kwargs)
 
         return Seq2SeqLMOutput(
             loss=loss,

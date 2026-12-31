@@ -201,12 +201,10 @@ def ForMaskedLMLoss(
     vocab_size: int,
     num_items_in_batch: torch.Tensor | None = None,
     ignore_index: int = -100,
-    upcast_mean: bool = True,
     **kwargs,
 ):
-    # Always upcast the sum, which can overflow in half precision before division by the item count.
-    if upcast_mean or num_items_in_batch is not None:
-        logits = logits.float()
+    # Upcast to float if we need to compute the loss to avoid potential precision issues
+    logits = logits.float()
 
     # Flatten the tokens
     logits = logits.view(-1, vocab_size)
@@ -227,10 +225,9 @@ def ForSeq2SeqLMLoss(
     shift_labels: torch.Tensor | None = None,
     **kwargs,
 ) -> torch.Tensor:
-    # Preserve the mean in the logits' dtype for heads that previously used CrossEntropyLoss directly.
     if shift_labels is not None:
         labels = shift_labels
-    return ForMaskedLMLoss(logits, labels, vocab_size, num_items_in_batch, ignore_index, upcast_mean=False, **kwargs)
+    return ForMaskedLMLoss(logits, labels, vocab_size, num_items_in_batch, ignore_index, **kwargs)
 
 
 def _moe_causal_lm_loss(
