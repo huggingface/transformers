@@ -1434,35 +1434,45 @@ class Glm5NextModel(Exaone4_5_Model, Glm5NextPreTrainedModel):
         inputs_embeds: torch.Tensor,
         image_features: torch.Tensor | None = None,
         video_features: torch.Tensor | None = None,
+        mm_token_type_ids: torch.IntTensor | None = None,
     ):
         """
-        Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
-        equal to the length of multimodal features. If the lengths are different, an error is raised.
+        Obtains multimodal placeholder mask from `input_ids`, `inputs_embeds`, or `mm_token_type_ids`, and checks that
+        the placeholder token count is equal to the length of multimodal features. If the lengths are different, an
+        error is raised.
         """
-        device = inputs_embeds.device if inputs_embeds is not None else input_ids.device
-        if input_ids is None:
-            special_mm_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.image_token_id, dtype=torch.long, device=device)
-            )
-            special_mm_mask = special_mm_mask.all(-1)
-            video_start_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.video_start_token_id, dtype=torch.long, device=device)
-            )
-            video_start_mask = video_start_mask.all(-1)
-            video_end_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.video_end_token_id, dtype=torch.long, device=device)
-            )
-            video_end_mask = video_end_mask.all(-1)
-            in_video_span = video_start_mask.cumsum(-1) > video_end_mask.cumsum(-1)
+        device = (
+            inputs_embeds.device
+            if inputs_embeds is not None
+            else (input_ids.device if input_ids is not None else mm_token_type_ids.device)
+        )
+        if mm_token_type_ids is not None:
+            special_image_mask = mm_token_type_ids == 1
+            special_video_mask = mm_token_type_ids == 2
         else:
-            special_mm_mask = input_ids == self.config.image_token_id
-            in_video_span = (input_ids == self.config.video_start_token_id).cumsum(-1) > (
-                input_ids == self.config.video_end_token_id
-            ).cumsum(-1)
+            if input_ids is None:
+                special_mm_mask = inputs_embeds == self.get_input_embeddings()(
+                    torch.full((), self.config.image_token_id, dtype=torch.long, device=device)
+                )
+                special_mm_mask = special_mm_mask.all(-1)
+                video_start_mask = inputs_embeds == self.get_input_embeddings()(
+                    torch.full((), self.config.video_start_token_id, dtype=torch.long, device=device)
+                )
+                video_start_mask = video_start_mask.all(-1)
+                video_end_mask = inputs_embeds == self.get_input_embeddings()(
+                    torch.full((), self.config.video_end_token_id, dtype=torch.long, device=device)
+                )
+                video_end_mask = video_end_mask.all(-1)
+                in_video_span = video_start_mask.cumsum(-1) > video_end_mask.cumsum(-1)
+            else:
+                special_mm_mask = input_ids == self.config.image_token_id
+                in_video_span = (input_ids == self.config.video_start_token_id).cumsum(-1) > (
+                    input_ids == self.config.video_end_token_id
+                ).cumsum(-1)
 
-        # Core difference to other VLMs as img token == vid token so we differentiate by start/end spans instead
-        special_image_mask = special_mm_mask & ~in_video_span
-        special_video_mask = special_mm_mask & in_video_span
+            # Core difference to other VLMs as img token == vid token so we differentiate by start/end spans instead
+            special_image_mask = special_mm_mask & ~in_video_span
+            special_video_mask = special_mm_mask & in_video_span
 
         n_image_tokens = special_image_mask.sum()
         special_image_mask = special_image_mask.unsqueeze(-1).to(device)
@@ -1496,6 +1506,7 @@ class Glm5NextModel(Exaone4_5_Model, Glm5NextPreTrainedModel):
         pixel_values_videos: torch.Tensor | None = None,
         image_grid_thw: torch.LongTensor | None = None,
         video_grid_thw: torch.LongTensor | None = None,
+        mm_token_type_ids: torch.IntTensor | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | MultimodalMoeBaseModelOutputWithPast:
@@ -1526,7 +1537,10 @@ class Glm5NextModel(Exaone4_5_Model, Glm5NextPreTrainedModel):
                 inputs_embeds.device, inputs_embeds.dtype
             )
             image_mask, _ = self.get_placeholder_mask(
-                input_ids, inputs_embeds=inputs_embeds, image_features=image_embeds
+                input_ids,
+                inputs_embeds=inputs_embeds,
+                image_features=image_embeds,
+                mm_token_type_ids=mm_token_type_ids,
             )
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
 
@@ -1535,7 +1549,10 @@ class Glm5NextModel(Exaone4_5_Model, Glm5NextPreTrainedModel):
                 inputs_embeds.device, inputs_embeds.dtype
             )
             _, video_mask = self.get_placeholder_mask(
-                input_ids, inputs_embeds=inputs_embeds, video_features=video_embeds
+                input_ids,
+                inputs_embeds=inputs_embeds,
+                video_features=video_embeds,
+                mm_token_type_ids=mm_token_type_ids,
             )
             inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
 
@@ -1632,6 +1649,7 @@ class Glm5NextForConditionalGeneration(Glm46VForConditionalGeneration, Glm5NextP
             cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
+            mm_token_type_ids=mm_token_type_ids,
             mm_encoder_outputs=mm_encoder_outputs,
             **kwargs,
         )

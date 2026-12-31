@@ -2396,6 +2396,15 @@ class GenerationMixin(ContinuousMixin):
         """
         return "mm_encoder_outputs" in set(inspect.signature(self.forward).parameters.keys())
 
+    def _get_multimodal_token_masks(
+        self: "GenerativePreTrainedModel",
+        input_ids: torch.LongTensor,
+        modalities: list[str],
+        mm_token_type_ids: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Return boolean placeholder masks for `modalities` over `input_ids`."""
+        return {modality: input_ids == getattr(self.config, f"{modality}_token_id") for modality in modalities}
+
     def _prepare_special_tokens(
         self: "GenerativePreTrainedModel",
         generation_config: GenerationConfig,
@@ -4415,18 +4424,29 @@ class GenerationMixin(ContinuousMixin):
             # fills its `i`-th placeholder token, so each chunk gets the rows of the placeholders it contains
             chunk_mm_encoder_outputs = [{} for _ in input_chunks]
             if is_first_iteration and mm_encoder_outputs:
-                for modality, output in mm_encoder_outputs.items():
-                    if output is None:
-                        continue
-                    mask = prefill_ids == getattr(self.config, f"{modality}_token_id")
-                    feature_rows = mask.flatten().cumsum(0).view_as(mask) - 1
-                    for chunk_idx, (chunk_mask, chunk_rows) in enumerate(
-                        zip(mask.split(chunk_size, dim=-1), feature_rows.split(chunk_size, dim=-1))
-                    ):
-                        if chunk_mask.any():
-                            chunk_mm_encoder_outputs[chunk_idx][modality] = _slice_mm_encoder_output(
-                                output, chunk_rows[chunk_mask]
-                            )
+                active_modalities = [modality for modality, output in mm_encoder_outputs.items() if output is not None]
+                if active_modalities:
+                    prefill_mm_token_type_ids = token_types.get("mm_token_type_ids")
+                    if prefill_mm_token_type_ids is not None:
+                        prefill_mm_token_type_ids = (
+                            prefill_mm_token_type_ids[..., -prefill_ids.shape[-1] :]
+                            if prefill_ids.shape[-1] > 0
+                            else prefill_mm_token_type_ids[..., :0]
+                        )
+                    modality_masks = self._get_multimodal_token_masks(
+                        prefill_ids, active_modalities, prefill_mm_token_type_ids
+                    )
+                    for modality in active_modalities:
+                        output = mm_encoder_outputs[modality]
+                        mask = modality_masks[modality]
+                        feature_rows = mask.flatten().cumsum(0).view_as(mask) - 1
+                        for chunk_idx, (chunk_mask, chunk_rows) in enumerate(
+                            zip(mask.split(chunk_size, dim=-1), feature_rows.split(chunk_size, dim=-1))
+                        ):
+                            if chunk_mask.any():
+                                chunk_mm_encoder_outputs[chunk_idx][modality] = _slice_mm_encoder_output(
+                                    output, chunk_rows[chunk_mask]
+                                )
 
             past_length = cache.get_seq_length()
             for chunk_idx, input_chunk in enumerate(input_chunks):

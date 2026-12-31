@@ -1162,6 +1162,9 @@ class Ernie4_5_VLMoeForConditionalGeneration(Glm4vForConditionalGeneration, Gene
             router_logits=outputs.router_logits,
         )
 
+    def _get_multimodal_token_masks(self, **super_kwargs):
+        raise AttributeError("Uses normal super call")
+
     def _expand_multimodal_outputs(self, **super_kwargs):
         raise AttributeError("Uses normal super call")
 
