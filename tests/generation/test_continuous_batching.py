@@ -3358,3 +3358,76 @@ class ContinuousBatchingTensorParallelTest(unittest.TestCase):
             use_async_batching=True,
             use_cuda_graph=True,
         )
+
+
+class ContinuousBatchingAsyncDefaultTest(unittest.TestCase):
+    def test_decide_use_async_batching_disables_in_confidential_computing(self) -> None:
+        from unittest.mock import patch
+
+        from transformers.generation.continuous_batching.initialization import (
+            _is_confidential_computing_enabled,
+            decide_use_async_batching,
+        )
+
+        _is_confidential_computing_enabled.cache_clear()
+        with patch(
+            "transformers.generation.continuous_batching.initialization._is_confidential_computing_enabled",
+            return_value=True,
+        ):
+            cb_config = ContinuousBatchingConfig(use_cuda_graph=True)
+            decide_use_async_batching(cb_config, is_attn_mask_needed=False)
+            self.assertFalse(cb_config.use_async_batching)
+
+            # Explicit user override is still respected even when CC is enabled
+            cb_explicit = ContinuousBatchingConfig(use_cuda_graph=True, use_async_batching=True)
+            decide_use_async_batching(cb_explicit, is_attn_mask_needed=False)
+            self.assertTrue(cb_explicit.use_async_batching)
+
+        _is_confidential_computing_enabled.cache_clear()
+        with patch(
+            "transformers.generation.continuous_batching.initialization._is_confidential_computing_enabled",
+            return_value=False,
+        ):
+            cb_off = ContinuousBatchingConfig(use_cuda_graph=True)
+            decide_use_async_batching(cb_off, is_attn_mask_needed=False)
+            self.assertTrue(cb_off.use_async_batching)
+
+    def test_is_confidential_computing_enabled_pynvml(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from transformers.generation.continuous_batching import initialization
+
+        initialization._is_confidential_computing_enabled.cache_clear()
+        fake_pynvml_on = SimpleNamespace(
+            nvmlInit=lambda: None,
+            nvmlShutdown=lambda: None,
+            nvmlSystemGetConfComputeState=lambda: SimpleNamespace(ccFeature=1),
+        )
+        with (
+            patch.object(initialization.torch.cuda, "is_available", return_value=True),
+            patch.object(initialization, "is_pynvml_available", return_value=True),
+            patch.dict("sys.modules", {"pynvml": fake_pynvml_on}),
+        ):
+            self.assertTrue(initialization._is_confidential_computing_enabled())
+
+        initialization._is_confidential_computing_enabled.cache_clear()
+        fake_pynvml_off = SimpleNamespace(
+            nvmlInit=lambda: None,
+            nvmlShutdown=lambda: None,
+            nvmlSystemGetConfComputeState=lambda: SimpleNamespace(ccFeature=0),
+        )
+        with (
+            patch.object(initialization.torch.cuda, "is_available", return_value=True),
+            patch.object(initialization, "is_pynvml_available", return_value=True),
+            patch.dict("sys.modules", {"pynvml": fake_pynvml_off}),
+        ):
+            self.assertFalse(initialization._is_confidential_computing_enabled())
+
+        initialization._is_confidential_computing_enabled.cache_clear()
+        with (
+            patch.object(initialization.torch.cuda, "is_available", return_value=True),
+            patch.object(initialization, "is_pynvml_available", return_value=False),
+        ):
+            self.assertFalse(initialization._is_confidential_computing_enabled())
+        initialization._is_confidential_computing_enabled.cache_clear()
