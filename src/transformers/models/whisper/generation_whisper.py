@@ -650,6 +650,8 @@ class WhisperGenerationMixin(GenerationMixin):
 
         """
         # 1. prepare generation config
+        if return_dict_in_generate is not None:
+            kwargs["return_dict_in_generate"] = return_dict_in_generate
         generation_config, kwargs = self._prepare_generation_config(generation_config, **kwargs)
 
         # 2. set global generate variables
@@ -1041,15 +1043,6 @@ class WhisperGenerationMixin(GenerationMixin):
                 synced_gpus=synced_gpus,
                 decoder_input_ids=decoder_input_ids,
                 attention_mask=attention_mask,
-                # See PR #48108 for more details. This is a hacky workaround to deal with the problem from legacy model
-                # generation config.
-                # Preserve suppress_tokens/begin_suppress_tokens that were cleared by
-                # _retrieve_logit_processors(). Without this, _prepare_generation_config
-                # inside super().generate() restores them from the model generation config
-                # (defaults_only=True treats None as not set), causing duplicate/extra
-                # logits processors in the assistant model during speculative decoding.
-                suppress_tokens=generation_config.suppress_tokens,
-                begin_suppress_tokens=generation_config.begin_suppress_tokens,
                 **generate_kwargs,
             )
 
@@ -1794,16 +1787,15 @@ class WhisperGenerationMixin(GenerationMixin):
                 [timestamp_processor] if logits_processor is None else [timestamp_processor] + logits_processor
             )
 
-        if generation_config.suppress_tokens is not None:
+        if generation_config.suppress_tokens:
             suppress_tokens_processor = SuppressTokensLogitsProcessor(generation_config.suppress_tokens, device=device)
             logits_processor = (
                 [suppress_tokens_processor]
                 if logits_processor is None
                 else [suppress_tokens_processor] + logits_processor
             )
-            generation_config.suppress_tokens = None
 
-        if generation_config.begin_suppress_tokens is not None:
+        if generation_config.begin_suppress_tokens:
             begin_suppress_processor = SuppressTokensAtBeginLogitsProcessor(
                 generation_config.begin_suppress_tokens, begin_index=begin_index, device=device
             )
@@ -1812,7 +1804,10 @@ class WhisperGenerationMixin(GenerationMixin):
                 if logits_processor is None
                 else [begin_suppress_processor] + logits_processor
             )
-            generation_config.begin_suppress_tokens = None
+
+        # The processors above already apply them. `super().generate()` would replace `None` with the model's defaults.
+        generation_config.suppress_tokens = []
+        generation_config.begin_suppress_tokens = []
 
         if generation_config.no_speech_threshold is not None:
             no_speech_detector = WhisperNoSpeechDetection(

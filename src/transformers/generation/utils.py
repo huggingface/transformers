@@ -1600,14 +1600,14 @@ class GenerationMixin(ContinuousMixin):
                     input_ids_seq_length,
                 )
             )
-        if generation_config.suppress_tokens is not None:
+        if generation_config.suppress_tokens:
             processors.append(
                 SuppressTokensLogitsProcessor(
                     generation_config.suppress_tokens,
                     device=device,
                 )
             )
-        if generation_config.begin_suppress_tokens is not None:
+        if generation_config.begin_suppress_tokens:
             begin_index = input_ids_seq_length
             begin_index = (
                 begin_index
