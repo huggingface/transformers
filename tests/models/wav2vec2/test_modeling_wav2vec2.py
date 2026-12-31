@@ -449,6 +449,19 @@ class Wav2Vec2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMix
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.check_seq_classifier_training(*config_and_inputs)
 
+    def test_xvector_tdnn_output_lengths(self):
+        config = self.model_tester.get_config()
+        model = Wav2Vec2ForXVector(config).to(torch_device).eval()
+        input_lengths = torch.tensor([16, 24], device=torch_device)
+        output_lengths = model._get_tdnn_output_lengths(input_lengths)
+
+        # Pool only frames that the TDNN would produce without right padding.
+        for length, output_length in zip(input_lengths.tolist(), output_lengths.tolist()):
+            hidden_states = torch.zeros(1, length, config.tdnn_dim[0], device=torch_device)
+            for layer in model.tdnn:
+                hidden_states = layer(hidden_states)
+            self.assertEqual(output_length, hidden_states.shape[1])
+
     def test_xvector_train(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.check_xvector_training(*config_and_inputs)
@@ -1615,13 +1628,13 @@ class Wav2Vec2ModelIntegrationTest(unittest.TestCase):
 
         cosine_sim = torch.nn.CosineSimilarity(dim=-1)
         # id10002 vs id10002
-        self.assertAlmostEqual(cosine_sim(embeddings[1], embeddings[2]).numpy(), 0.9758, 3)
+        self.assertAlmostEqual(cosine_sim(embeddings[1], embeddings[2]).numpy(), 0.9754, 3)
         # id10006 vs id10002
-        self.assertAlmostEqual(cosine_sim(embeddings[0], embeddings[1]).numpy(), 0.7579, 3)
+        self.assertAlmostEqual(cosine_sim(embeddings[0], embeddings[1]).numpy(), 0.7617, 3)
         # id10002 vs id10004
-        self.assertAlmostEqual(cosine_sim(embeddings[2], embeddings[3]).numpy(), 0.7594, 3)
+        self.assertAlmostEqual(cosine_sim(embeddings[2], embeddings[3]).numpy(), 0.7563, 3)
 
-        self.assertAlmostEqual(outputs.loss.item(), 17.7963, 2)
+        self.assertAlmostEqual(outputs.loss.item(), 17.7898, 2)
 
     @require_torchaudio
     def test_inference_mms_1b_all(self):
