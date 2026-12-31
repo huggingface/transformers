@@ -70,7 +70,6 @@ from .candidate_generator import (
     UniversalSpeculativeDecodingGenerator,
     _prepare_attention_mask,
     _prepare_position_ids,
-    _prepare_token_type_ids,
 )
 from .configuration_utils import (
     ALL_STATIC_CACHE_IMPLEMENTATIONS,
@@ -1267,6 +1266,13 @@ class GenerationMixin(ContinuousMixin):
 
         return input_ids, model_kwargs
 
+    def _extend_token_type_ids(self, token_type_ids: torch.Tensor, num_new_tokens: int) -> torch.Tensor:
+        """
+        Extend `token_type_ids` to `num_new_tokens` generated or drafted tokens, by repeating the last value. Override it
+        if generated tokens have a type of their own.
+        """
+        return torch.cat([token_type_ids, token_type_ids[:, -1:].expand(-1, num_new_tokens)], dim=-1)
+
     def _update_model_kwargs_for_generation(
         self,
         outputs: ModelOutput,
@@ -1284,9 +1290,8 @@ class GenerationMixin(ContinuousMixin):
         if "cache" in outputs:
             model_kwargs["cache"] = outputs["cache"]
 
-        # update token_type_ids with last value
         if (token_type_ids := model_kwargs.get("token_type_ids")) is not None:
-            model_kwargs["token_type_ids"] = torch.cat([token_type_ids, token_type_ids[:, -num_new_tokens:]], dim=-1)
+            model_kwargs["token_type_ids"] = self._extend_token_type_ids(token_type_ids, num_new_tokens)
 
         # update mm_token_type_ids with zeros (only-text)
         if (mm_token_type_ids := model_kwargs.get("mm_token_type_ids")) is not None:
@@ -4098,7 +4103,8 @@ class GenerationMixin(ContinuousMixin):
             candidate_kwargs = _prepare_attention_mask(
                 candidate_kwargs, candidate_input_ids.shape[1], self.config.is_encoder_decoder
             )
-            candidate_kwargs = _prepare_token_type_ids(candidate_kwargs, candidate_input_ids.shape[1])
+            if (token_type_ids := candidate_kwargs.get("token_type_ids")) is not None:
+                candidate_kwargs["token_type_ids"] = self._extend_token_type_ids(token_type_ids, candidate_length)
             if (position_ids := candidate_kwargs.get("position_ids")) is not None and candidate_length > 0:
                 new_length = candidate_length + position_ids.shape[-1]
                 candidate_kwargs = _prepare_position_ids(candidate_kwargs, new_length, self.config.is_encoder_decoder)

@@ -227,6 +227,23 @@ class PaliGemma2ForConditionalGenerationModelTest(ModelTesterMixin, GenerationTe
             cap = outputs.logits.new_tensor(config.text_config.final_logit_softcapping).item()
             self.assertLessEqual(outputs.logits.abs().max().item(), cap)
 
+    def test_assisted_decoding_prompt_ignores_drafted_tokens(self):
+        # The prompt attends to itself bidirectionally, but not to the tokens drafted after it
+        config, inputs_dict = self.prepare_config_and_inputs_for_generate(batch_size=1)
+        model = PaliGemmaForConditionalGeneration(config).to(torch_device).eval()
+        generation_kwargs = {
+            "max_new_tokens": 4,
+            "do_sample": False,
+            "output_logits": True,
+            "return_dict_in_generate": True,
+            **self._get_modality_bad_words_kwargs(config),
+        }
+
+        greedy = model.generate(**inputs_dict, **generation_kwargs)
+        assisted = model.generate(**inputs_dict, **generation_kwargs, assistant_model=model)
+
+        torch.testing.assert_close(assisted.logits[0], greedy.logits[0], rtol=1e-4, atol=1e-4)
+
     @pytest.mark.xfail(reason="This architecture seems to not compute gradients for some layer.")
     def test_training_gradient_checkpointing(self):
         super().test_training_gradient_checkpointing()

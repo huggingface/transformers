@@ -828,7 +828,7 @@ class Gemma3ForConditionalGeneration(PaliGemmaForConditionalGeneration):
             image_outputs=outputs.image_outputs,
         )
 
-    def _update_model_kwargs_for_generation(self, **super_kwargs):
+    def _extend_token_type_ids(self, **super_kwargs):
         raise AttributeError("PaliGemma's token_type_ids mark its prefix, Gemma3's mark image spans!")
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
