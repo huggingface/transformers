@@ -32,7 +32,7 @@ from ...cache_utils import Cache, EncoderDecoderCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
@@ -197,7 +197,7 @@ class AudioFlamingo3Attention(nn.Module):
         return attn_output, attn_weights
 
 
-class AudioFlamingo3EncoderLayer(GradientCheckpointingLayer):
+class AudioFlamingo3EncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: AudioFlamingo3Config):
         super().__init__()
         self.embed_dim = config.d_model
@@ -258,7 +258,7 @@ class AudioFlamingo3PreTrainedModel(PreTrainedModel):
     config: AudioFlamingo3Config
     base_model_prefix = "model"
     input_modalities = ("audio", "text")
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["AudioFlamingo3Attention"]
     _supports_flash_attn = True
     _supports_sdpa = True

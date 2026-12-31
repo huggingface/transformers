@@ -54,6 +54,7 @@ from transformers.cli.serving.utils import (
     Modality,
     ModelNotServedError,
     ModelUsage,
+    ReasoningText,
     ToolCall,
     answer_questions,
     build_response_parser,
@@ -624,6 +625,13 @@ class TestBuildGenerationConfig(unittest.TestCase):
 
         result = self._make_handler()._build_generation_kwargs({"logit_bias": {"42": 1.0}}, GenerationConfig())
         self.assertEqual(result["sequence_bias"], {(42,): 1.0})
+
+    def test_logit_bias_integer_values(self):
+        # OpenAI clients send integer biases (e.g. -100), but `sequence_bias` only accepts floats.
+        from transformers import GenerationConfig
+
+        result = self._make_handler()._build_generation_kwargs({"logit_bias": {"42": -100}}, GenerationConfig())
+        self.assertIsInstance(result["sequence_bias"][(42,)], float)
 
     def test_stop_strings(self):
         from transformers import GenerationConfig
@@ -1802,6 +1810,41 @@ class TestResponseInputConversion(unittest.TestCase):
         self.assertEqual(msgs[1]["role"], "user")
         self.assertEqual(msgs[1]["content"], flat_input)
 
+    def test_history_starting_without_role(self):
+        """A replayed history can start with a tool call or reasoning item, which have no `role`."""
+        handler = self._make_handler()
+        call = {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"}
+        output = {"type": "function_call_output", "call_id": "call_1", "output": "22C"}
+        reasoning = {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Plan"}]}
+
+        msgs = handler._normalize_input({"input": [call, output, {"role": "user", "content": "Thanks"}]})
+        self.assertEqual([m["role"] for m in msgs], ["assistant", "tool", "user"])
+        self.assertEqual(msgs[0]["tool_calls"][0]["id"], "call_1")
+
+        msgs = handler._normalize_input({"input": [reasoning, {"role": "assistant", "content": "Hi"}]})
+        self.assertEqual(msgs, [{"role": "assistant", "content": "Hi", "reasoning_content": "Plan"}])
+
+    def test_reasoning_attached_to_tool_call_turn(self):
+        """Reasoning that precedes tool calls belongs to that turn, not to the assistant answer after the tools."""
+        handler = self._make_handler()
+        items = [
+            {"role": "user", "content": "Weather in Paris and London?"},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Check Paris."}]},
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city": "Paris"}'},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Then London."}]},
+            {"type": "function_call", "call_id": "call_2", "name": "get_weather", "arguments": '{"city": "London"}'},
+            {"type": "function_call_output", "call_id": "call_1", "output": "22C"},
+            {"type": "function_call_output", "call_id": "call_2", "output": "18C"},
+            # A reasoning item without text (summary only) adds nothing
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Summary"}]},
+            {"role": "assistant", "content": "Paris is 22C and London is 18C."},
+        ]
+        msgs = handler._normalize_input({"input": items})
+        self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "tool", "tool", "assistant"])
+        self.assertEqual(msgs[1]["reasoning_content"], "Check Paris.\n\nThen London.")
+        self.assertEqual([tc["id"] for tc in msgs[1]["tool_calls"]], ["call_1", "call_2"])
+        self.assertNotIn("reasoning_content", msgs[-1])
+
 
 @require_serve
 class TestResponseValidation(unittest.TestCase):
@@ -1895,6 +1938,30 @@ class TestResponseSSEFormat(unittest.TestCase):
         parsed = json.loads(result[len("data: ") :].strip())
         self.assertEqual(parsed["type"], "response.created")
         self.assertEqual(parsed["response"]["status"], "queued")
+
+    def test_streamed_tool_call_output_indices(self):
+        chunks = [ReasoningText("hm"), ToolCall("get_weather", "{}"), "Done."]
+        queue = asyncio.Queue()
+        for chunk in [*chunks, None]:
+            queue.put_nowait(chunk)
+        engine = MagicMock(processor=None, model_id="test", model_config=None)
+        engine.generate_streaming.return_value = queue, MagicMock(total_tokens=3)
+        with patch("transformers.cli.serving.response.build_response_parser", return_value=None):
+            response = ResponseHandler(MagicMock(), GenerationState())._streaming(
+                "req", engine, {}, {"input_ids": []}, {}
+            )
+
+        async def read_stream():
+            return "".join([part async for part in response.body_iterator])
+
+        events = [
+            json.loads(line[6:]) for line in asyncio.run(read_stream()).splitlines() if line.startswith("data: ")
+        ]
+        output = events[-1]["response"]["output"]
+        self.assertEqual([item["type"] for item in output], ["reasoning", "message", "function_call"])
+        # Each item is announced once, at its position in the final output.
+        announced = [(e["output_index"], e["item"]["id"]) for e in events if e["type"] == "response.output_item.added"]
+        self.assertEqual(announced, [(index, item["id"]) for index, item in enumerate(output)])
 
 
 @slow
@@ -2710,6 +2777,30 @@ class TestErrorResponses(unittest.TestCase):
 
         self.assertEqual(resp.status_code, 503)
         self.assertIn("CUDA illegal memory access", resp.json()["error"])
+
+    def test_model_the_hub_does_not_have(self):
+        """A model the Hub doesn't have is a 404 with the loading error as the detail."""
+        from fastapi.testclient import TestClient
+        from huggingface_hub.errors import RepositoryNotFoundError
+
+        # `from_pretrained` raises an `OSError` caused by the Hub's error
+        load_error = OSError("org/typo is not a valid model identifier")
+        load_error.__cause__ = RepositoryNotFoundError("401 Client Error", response=MagicMock(status_code=401))
+        model_manager = ModelManager(MagicMock(**{"load_config.side_effect": load_error}))
+        chat_handler = MagicMock()
+
+        async def handle_request(body, _request_id):
+            model_manager.get_engine(body["model"])
+
+        chat_handler.handle_request = handle_request
+
+        client = TestClient(self._build_app(model_manager, chat_handler=chat_handler))
+        resp = client.post(
+            "/v1/chat/completions", json={"model": "org/typo", "messages": [{"role": "user", "content": "hi"}]}
+        )
+
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.json(), {"detail": "org/typo is not a valid model identifier"})
 
     def test_value_error_returns_400(self):
         """A ValueError raised from a route is the request's fault: a 400 with its message."""
