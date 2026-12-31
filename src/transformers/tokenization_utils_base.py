@@ -3527,6 +3527,17 @@ class PreTrainedTokenizerBase(PushToHubMixin):
             tokenizer = self if getattr(self, "is_fast", False) else None  # slow tokenizers parse decoded text
             responses, batched = decode(response)
 
+        # Batched generation right-pads the rows that finished early. Those pads come after the end of the message,
+        # so we drop them here, or the parser would read them as more message text and clobber the real content.
+        # At this point the responses are token ids if we're parsing with the tokenizer, and text otherwise.
+        pad = [self.pad_token_id] if tokenizer is not None else self.pad_token
+        if self.pad_token:
+            for i, item in enumerate(responses):
+                end = len(item)
+                while end >= len(pad) and item[end - len(pad) : end] == pad:
+                    end -= len(pad)
+                responses[i] = item[:end]
+
         if isinstance(prefix, str):
             prefix_texts, prefix_batched = [prefix], False
         elif isinstance(prefix, (list, tuple)) and not prefix:
