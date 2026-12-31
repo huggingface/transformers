@@ -43,6 +43,7 @@ from .fusion_mapping import get_fusion_weight_transforms
 
 
 if TYPE_CHECKING:
+    from .configuration_utils import PreTrainedConfig
     from .modeling_utils import PreTrainedModel
     from .quantizers import HfQuantizer
 
@@ -854,6 +855,116 @@ def _build_checkpoint_conversion_mapping():
                 source_patterns=r"\.experts.*.w2.weight",
                 target_patterns=r"\.experts.down_proj",
                 operations=[MergeModulelist(dim=0)],
+            ),
+        ],
+        "ernie5_5_moe": [
+            # Every renaming is a bijection, so `save_pretrained` writes the original checkpoint layout back.
+            # HCA and DSA layers share `q_a_proj`/`q_b_proj`/`o_proj` names in the checkpoint, so the HCA ones keep
+            # distinct names in the model and the kv renames are anchored on `self_attn.` to skip the compressor.
+            # Dense layers are already stored as `mlp.*`, so only the MoE children are renamed
+            WeightRenaming(
+                source_patterns=r"\.block_sparse_moe\.(experts|shared_experts|gate|fc1_latent_proj|fc2_latent_proj|latent_norm)\.",
+                target_patterns=r"\.mlp\.\1\.",
+            ),
+            WeightRenaming(source_patterns=r"\.mlp\.fc1_latent_proj\.", target_patterns=r"\.mlp\.pre_expert_proj\."),
+            WeightRenaming(source_patterns=r"\.mlp\.fc2_latent_proj\.", target_patterns=r"\.mlp\.post_expert_proj\."),
+            WeightRenaming(
+                source_patterns=r"\.block_sparse_moe\.e_score_correction_bias",
+                target_patterns=r"\.mlp\.gate\.e_score_correction_bias",
+            ),
+            WeightRenaming(source_patterns=r"\.core_attention\.compressor\.", target_patterns=r"\.compressor\."),
+            WeightRenaming(source_patterns=r"\.core_attention\.indexer\.", target_patterns=r"\.indexer\."),
+            # The indexer's head weights live in its selector
+            WeightRenaming(
+                source_patterns=r"\.indexer\.weights_proj\.", target_patterns=r"\.indexer\.selector\.weights_proj\."
+            ),
+            WeightRenaming(source_patterns=r"\.self_attn\.gate_proj\.", target_patterns=r"\.self_attn\.o_gate\."),
+            # HCA compressor
+            WeightRenaming(source_patterns=r"\.compressor\.ape", target_patterns=r"\.compressor\.position_bias"),
+            WeightRenaming(source_patterns=r"\.compressor\.linear_wkv\.", target_patterns=r"\.compressor\.kv_proj\."),
+            WeightRenaming(
+                source_patterns=r"\.compressor\.linear_wgate\.", target_patterns=r"\.compressor\.gate_proj\."
+            ),
+            WeightRenaming(source_patterns=r"\.compressor\.norm\.", target_patterns=r"\.compressor\.kv_norm\."),
+            # HCA attention
+            WeightRenaming(source_patterns=r"\.linear_q_down_proj\.", target_patterns=r"\.q_down_proj\."),
+            WeightRenaming(source_patterns=r"\.q_layernorm\.", target_patterns=r"\.q_norm\."),
+            WeightRenaming(source_patterns=r"\.linear_q_up_proj\.", target_patterns=r"\.q_up_proj\."),
+            WeightRenaming(
+                source_patterns=r"\.self_attn\.linear_kv_proj\.", target_patterns=r"\.self_attn\.kv_proj\."
+            ),
+            WeightRenaming(source_patterns=r"\.self_attn\.kv_layernorm\.", target_patterns=r"\.self_attn\.kv_norm\."),
+            # A single renaming for the weight and its FP8 `_scale_inv`, so that BF16 models also exercise it
+            WeightRenaming(
+                source_patterns=r"\.linear_o_group_proj(_scale_inv|)", target_patterns=r"\.o_a_proj\.weight\1"
+            ),
+            WeightRenaming(source_patterns=r"\.vha_postmix_U", target_patterns=r"\.vha\.U"),
+            WeightRenaming(source_patterns=r"\.vha_postmix_V", target_patterns=r"\.vha\.V"),
+            # Hyper-connections
+            WeightRenaming(
+                source_patterns=r"\.self_attention_hyper_connection\.bias", target_patterns=r"\.attn_hc\.base"
+            ),
+            WeightRenaming(source_patterns=r"\.mlp_hyper_connection\.bias", target_patterns=r"\.ffn_hc\.base"),
+            WeightRenaming(source_patterns=r"mhc_contract\.hc_head_base", target_patterns=r"hc_head\.hc_base"),
+            WeightRenaming(source_patterns=r"mhc_contract\.hc_head_scale", target_patterns=r"hc_head\.hc_scale"),
+            WeightRenaming(source_patterns=r"^model\.lm_head\.multimax_", target_patterns=r"lm_head\.multimax_"),
+            WeightRenaming(source_patterns=r"^lm_head\.multimax_", target_patterns=r"multimax\.multimax_"),
+            # MoE
+            WeightConverter(
+                source_patterns=[r"\.mlp\.gate\.weight", r"\.mlp\.gate\.weight_1"],
+                target_patterns=r"\.mlp\.gate\.fused_weight",
+                operations=[Concatenate(dim=0)],
+            ),
+            WeightRenaming(
+                source_patterns=r"\.shared_experts\.w1\.", target_patterns=r"\.shared_experts\.gate_proj\."
+            ),
+            WeightRenaming(
+                source_patterns=r"\.shared_experts\.w2\.", target_patterns=r"\.shared_experts\.down_proj\."
+            ),
+            WeightRenaming(source_patterns=r"\.shared_experts\.w3\.", target_patterns=r"\.shared_experts\.up_proj\."),
+            WeightConverter(
+                source_patterns=[r"\.experts.*.w1.weight", r"\.experts.*.w3.weight"],
+                target_patterns=r"\.experts\.gate_up_proj",
+                operations=[MergeModulelist(dim=0), Concatenate(dim=1)],
+            ),
+            WeightConverter(
+                source_patterns=r"\.experts.*.w2.weight",
+                target_patterns=r"\.experts\.down_proj",
+                operations=[MergeModulelist(dim=0)],
+            ),
+            # The mHC projections are stored `[in, out]`
+            WeightConverter(
+                source_patterns=r"mhc_contract\.hc_head_fn",
+                target_patterns=r"hc_head\.hc_fn",
+                operations=[Transpose(0, 1)],
+            ),
+            WeightConverter(
+                source_patterns=r"\.self_attention_hyper_connection\.mapping_proj\.weight",
+                target_patterns=r"\.attn_hc\.fn",
+                operations=[Transpose(0, 1)],
+            ),
+            WeightConverter(
+                source_patterns=[
+                    r"\.self_attention_hyper_connection\.alpha_pre",
+                    r"\.self_attention_hyper_connection\.alpha_post",
+                    r"\.self_attention_hyper_connection\.alpha_res",
+                ],
+                target_patterns=r"\.attn_hc\.scale",
+                operations=[Concatenate(dim=0)],
+            ),
+            WeightConverter(
+                source_patterns=r"\.mlp_hyper_connection\.mapping_proj\.weight",
+                target_patterns=r"\.ffn_hc\.fn",
+                operations=[Transpose(0, 1)],
+            ),
+            WeightConverter(
+                source_patterns=[
+                    r"\.mlp_hyper_connection\.alpha_pre",
+                    r"\.mlp_hyper_connection\.alpha_post",
+                    r"\.mlp_hyper_connection\.alpha_res",
+                ],
+                target_patterns=r"\.ffn_hc\.scale",
+                operations=[Concatenate(dim=0)],
             ),
         ],
         "glm5_next": [
@@ -3149,6 +3260,25 @@ def extract_weight_conversions_for_model(
     return conversions
 
 
+def _get_ernie5_5_sink_renamings(
+    config: PreTrainedConfig, scope_prefix: str, base_model_prefix: str
+) -> list[WeightRenaming]:
+    renamings = []
+    for layer_idx, layer_type in enumerate(config.layer_types):
+        source_names = (
+            (r"^softmax_offset", r"^core_attention\.softmax_offset")
+            if layer_type == "indexed_attention"
+            else (r"^core_attention\.attn_sink",)
+        )
+        for source_name in source_names:
+            # Both attention types have `sinks`; scope reverse renames to the layer that supplied the source key.
+            renaming = WeightRenaming(source_patterns=source_name, target_patterns="sinks")
+            renaming.scope_prefix = f"{scope_prefix}layers.{layer_idx}.self_attn"
+            renaming.base_model_prefix = base_model_prefix
+            renamings.append(renaming)
+    return renamings
+
+
 def get_model_conversion_mapping(
     model: PreTrainedModel,
     key_mapping: dict[str, str] | None = None,
@@ -3223,6 +3353,7 @@ def get_model_conversion_mapping(
             continue
 
         is_root_model = module_name == ""
+        scope_prefix = ""
         if not is_root_model:
             # Scope each transform so it only matches keys under this sub-module's prefix - but we still allow to
             # arbitrary add/remove base_model_prefix to load ForXXX model from BaseModel and the opposite
@@ -3233,6 +3364,11 @@ def get_model_conversion_mapping(
                 transform.scope_prefix = scope_prefix
                 transform.base_model_prefix = model.base_model_prefix
         weight_conversions.extend(conversions)
+        if model_type == "ernie5_5_moe" and not found_via_class and model_type not in USER_REGISTERED_MAPPINGS:
+            layer_prefix = f"{scope_prefix}." if scope_prefix else ""
+            weight_conversions.extend(
+                _get_ernie5_5_sink_renamings(submodule.config, layer_prefix, model.base_model_prefix)
+            )
 
         seen_identifiers[class_name].append(module_name)
         # Only record model_type when the hit was via model_type. When the hit was via

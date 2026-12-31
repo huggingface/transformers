@@ -112,6 +112,11 @@ SPECIAL_CASES_TO_ALLOW = {
     "Ernie4_5_VL_MoeConfig": ["args"],  # BC Alias
     "Ernie4_5_VL_MoeTextConfig": ["args"],  # BC Alias
     "Ernie4_5_VL_MoeVisionConfig": ["args"],  # BC Alias
+    "Ernie5_5_MoeConfig": [
+        "hidden_act",  # checkpoint metadata (SiTU is configured by `mlp_gate_softcap` / `mlp_up_softcap`)
+        "num_key_value_heads",  # shared-KV MQA
+        "num_nextn_predict_layers",  # checkpoint metadata
+    ],
     "ExaoneMoeConfig": ["first_k_dense_replace"],  # BC for other frameworks
     "AfmoeConfig": ["global_attn_every_n_layers", "rope_scaling"],
     "LagunaConfig": ["moe_apply_router_weight_on_input"],
