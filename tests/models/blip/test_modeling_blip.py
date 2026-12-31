@@ -32,6 +32,7 @@ from transformers.testing_utils import (
 from transformers.utils import is_torch_available, is_vision_available
 
 from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
+from ...generation.test_utils import GenerationTesterMixin, assert_similar_generate_outputs
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
@@ -701,44 +702,55 @@ class BlipVQAModelTester(ModelTesterConfigMixin):
 class BlipGenerateStaticCacheTesterMixin:
     """Static cache generation for the BLIP models whose text decoder cross-attends to an encoder output."""
 
+    _get_modality_token_ids = GenerationTesterMixin._get_modality_token_ids
+    _get_modality_bad_words_kwargs = GenerationTesterMixin._get_modality_bad_words_kwargs
+
     def _cross_attention_length(self, inputs):
         raise NotImplementedError
 
     def _prepare_generate_inputs(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        # No EOS, so generation always runs for `max_new_tokens` (BLIP stops on `sep_token_id`)
+        config.text_config.eos_token_id = None
+        config.text_config.sep_token_id = None
         model = self.all_model_classes[0](config).to(torch_device).eval()
         inputs = {key: inputs_dict[key] for key in ("input_ids", "attention_mask", "pixel_values")}
-        return model, inputs
+        generate_kwargs = {
+            "do_sample": False,
+            "max_new_tokens": 5,
+            "return_dict_in_generate": True,
+            "output_scores": True,
+            **self._get_modality_bad_words_kwargs(config),
+        }
+        return model, inputs, generate_kwargs
 
     def test_generate_with_static_cache(self):
-        model, inputs = self._prepare_generate_inputs()
-        generate_kwargs = {"do_sample": False, "max_new_tokens": 5, "min_new_tokens": 5, "disable_compile": True}
+        model, inputs, generate_kwargs = self._prepare_generate_inputs()
+        generate_kwargs["disable_compile"] = True
 
         dynamic_output = model.generate(**inputs, **generate_kwargs)
-        static_output = model.generate(
-            **inputs, **generate_kwargs, cache_implementation="static", return_dict_in_generate=True
-        )
+        static_output = model.generate(**inputs, **generate_kwargs, cache_implementation="static")
 
         cross_attention_cache = static_output.past_key_values.cross_attention_cache
         self.assertIsInstance(cross_attention_cache, StaticCache)
         self.assertEqual(cross_attention_cache.layers[0].keys.shape[-2], self._cross_attention_length(inputs))
-        torch.testing.assert_close(dynamic_output, static_output.sequences)
+        assert_similar_generate_outputs(dynamic_output, static_output)
 
-    @require_torch_accelerator  # `generate` only auto-compiles on an accelerator
     def test_generate_compile_matches_eager(self):
-        model, inputs = self._prepare_generate_inputs()
-        generate_kwargs = {"do_sample": False, "max_new_tokens": 5, "min_new_tokens": 5}
+        model, inputs, generate_kwargs = self._prepare_generate_inputs()
 
         eager_output = model.generate(**inputs, **generate_kwargs, disable_compile=True)
 
         torch._dynamo.reset()
         torch._dynamo.utils.counters.clear()
+        compile_config = CompileConfig(fullgraph=True)
+        compile_config._compile_all_devices = True  # force compilation (e.g. CPU)
         compiled_output = model.generate(
-            **inputs, **generate_kwargs, cache_implementation="static", compile_config=CompileConfig(fullgraph=True)
+            **inputs, **generate_kwargs, cache_implementation="static", compile_config=compile_config
         )
 
         self.assertEqual(torch._dynamo.utils.counters["stats"]["unique_graphs"], 1)
-        torch.testing.assert_close(eager_output, compiled_output)
+        assert_similar_generate_outputs(eager_output, compiled_output)
 
 
 @require_torch
