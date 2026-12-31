@@ -25,6 +25,11 @@ _import_structure = {
         "_save_model_checkpoint_distributed",
         "save_optimizer_distributed",
     ],
+    "comms": [
+        "CommsManager",
+        "SymmMemAllReduce",
+        "comms_manager",
+    ],
     "configuration_utils": ["DistributedConfig"],
     "fsdp": ["is_fsdp_enabled", "is_fsdp_managed_module", "verify_fsdp_plan"],
     "mixin": ["DistributedMixin"],
@@ -43,6 +48,11 @@ if TYPE_CHECKING:
         consolidate_distributed_checkpoint,
         load_optimizer_distributed,
         save_optimizer_distributed,
+    )
+    from .comms import (
+        CommsManager,
+        SymmMemAllReduce,
+        comms_manager,
     )
     from .configuration_utils import (
         DistributedConfig,

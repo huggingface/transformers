@@ -31,6 +31,7 @@ from .checkpoint import (
     _save_model_checkpoint_distributed,
     consolidate_distributed_checkpoint,
 )
+from .comms import comms_manager
 from .configuration_utils import DistributedConfig
 from .expert_parallel import apply_expert_parallelism
 from .fsdp import ALL_FSDP_STYLES, _resolve_tied_embed_lm_head_plan, apply_fully_sharded_data_parallelism
@@ -339,6 +340,8 @@ class DistributedMixin:
 
         if distributed_config.dp_size > 1:
             model = apply_fully_sharded_data_parallelism(model, mesh_manager, fsdp_plan, ep_plan)
+
+        comms_manager.configure(model, mesh_manager, distributed_config)
 
         return model
 
