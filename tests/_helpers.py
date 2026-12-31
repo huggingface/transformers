@@ -33,18 +33,8 @@ global_rng = random.Random()
 
 
 def _get_output_tensors(outputs):
-    output_tensors = []
-
-    if hasattr(outputs, "logits"):
-        output_tensors.append(outputs.logits)
-    if hasattr(outputs, "last_hidden_state"):
-        output_tensors.append(outputs.last_hidden_state)
-    if hasattr(outputs, "start_logits"):
-        output_tensors.append(outputs.start_logits)
-    if hasattr(outputs, "end_logits"):
-        output_tensors.append(outputs.end_logits)
-
-    return output_tensors
+    names = ("logits", "last_hidden_state", "start_logits", "end_logits", "video_velocity", "action_velocity")
+    return [getattr(outputs, name) for name in names if hasattr(outputs, name)]
 
 
 def _config_zero_init(config):
