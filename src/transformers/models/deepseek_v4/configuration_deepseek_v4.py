@@ -108,6 +108,7 @@ class DeepseekV4Config(PreTrainedConfig):
     base_model_pp_plan = {
         "embed_tokens": (["input_ids"], ["inputs_embeds"]),
         "layers": (["hidden_states", "attention_mask"], ["hidden_states"]),
+        "hc_head": (["hidden_states"], ["hidden_states"]),
         "norm": (["hidden_states"], ["hidden_states"]),
     }
     base_model_tp_plan = {
