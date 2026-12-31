@@ -818,7 +818,14 @@ class AutoTokenizer:
                     **kwargs,
                 )
             except (ValueError, OSError):
-                config = PreTrainedConfig.from_pretrained(pretrained_model_name_or_path, **kwargs)
+                try:
+                    config = PreTrainedConfig.from_pretrained(pretrained_model_name_or_path, **kwargs)
+                except OSError:
+                    # `config.json` is optional for tokenizers: when it is missing from the local cache, use an empty
+                    # config if the tokenizer config resolves.
+                    if not get_tokenizer_config(pretrained_model_name_or_path, **kwargs):
+                        raise
+                    config = PreTrainedConfig()
 
         config_model_type = config.model_type
         config_model_name = config.model_name if hasattr(config, "model_name") else None
