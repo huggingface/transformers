@@ -29,23 +29,6 @@ if is_torch_available():
 logger = logging.get_logger(__name__)
 
 
-def _is_fp8_scheme(scheme) -> bool:
-    """Whether a scheme uses FP8 weights with tensor/channel scales supported by the row-wise kernel, or block
-    scales supported by the block-wise kernel. The group strategy (including MXFP8) is excluded."""
-    weights = scheme.weights
-    return (
-        weights is not None
-        and weights.type == "float"
-        and weights.num_bits == 8
-        and weights.strategy in ("channel", "tensor", "block")
-    )
-
-
-def _is_fp8_block_scheme(scheme) -> bool:
-    """Whether an FP8 scheme uses the block strategy, which the row-wise kernel cannot run."""
-    return scheme.weights.strategy == "block"
-
-
 def _has_fp8_block_kernel_scheme(scheme) -> bool:
     """Whether a block-wise FP8 scheme is W8A8 with 128x128 blocks (the only variant with a matmul kernel)."""
     activations = scheme.input_activations
@@ -54,6 +37,10 @@ def _has_fp8_block_kernel_scheme(scheme) -> bool:
         and activations is not None
         and activations.type == "float"
         and activations.num_bits == 8
+        and activations.strategy == "group"
+        and activations.group_size == 128
+        and activations.dynamic is True
+        and activations.symmetric
     )
 
 
@@ -169,20 +156,20 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
         if self.use_fp8_kernel:
             # Quantization may only target a subset of the layers: each config group scopes
             # its scheme with `targets` (class names or `re:` regexes) minus `ignore`.
-            fp8_groups = {name: group for name, group in ct_config.config_groups.items() if _is_fp8_scheme(group)}
-            block_groups = {name: group for name, group in fp8_groups.items() if _is_fp8_block_scheme(group)}
-            if block_groups and not (
-                has_fp8_block_kernel() and all(_has_fp8_block_kernel_scheme(group) for group in block_groups.values())
-            ):
-                # These groups stay in `ct_config` and go through the regular compressed-tensors route.
+            fp8_groups = self.quantization_config._get_fp8_groups(ct_config)
+            block_groups = {name for name, group in fp8_groups.items() if group.weights.strategy == "block"}
+            if block_groups and has_fp8_block_kernel():
+                unsupported = {name for name in block_groups if not _has_fp8_block_kernel_scheme(fp8_groups[name])}
+            else:
+                unsupported = block_groups
+            if unsupported:
                 logger.warning_once(
-                    "Ignoring `use_optimized_inference=True` for block-wise FP8 layers: the block-wise FP8 matmul "
-                    "kernel needs `block_structure=[128, 128]`, FP8 input activations, and a CUDA GPU with compute "
+                    f"Ignoring `use_optimized_inference=True` for FP8 groups {sorted(unsupported)}: the block-wise "
+                    "kernel needs 128x128 weights, dynamic symmetric FP8 activations in groups of 128, and a CUDA GPU with compute "
                     "capability 9.x (e.g. H100), CUDA >= 12.9 and torch >= 2.10, or an Intel XPU with GMD IP major "
                     "version >= 35 (Xe3P+) and torch >= 2.15."
                 )
-                fp8_groups = {name: group for name, group in fp8_groups.items() if name not in block_groups}
-                block_groups = {}
+                fp8_groups = {name: group for name, group in fp8_groups.items() if name not in unsupported}
             self.use_fp8_kernel = bool(fp8_groups)
             for name in fp8_groups:
                 linear_cls = CompressedTensorsFP8BlockLinear if name in block_groups else CompressedTensorsFP8Linear

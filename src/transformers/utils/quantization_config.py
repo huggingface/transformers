@@ -1265,19 +1265,20 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
         may only cover part of the model: each group scopes its scheme with `targets`, and
         mixed configs (e.g. Kimi: FP8 attention + INT4 experts) combine FP8 with other
         schemes."""
-        ct_qconfig = self.quantization_config
+        return bool(self._get_fp8_groups(self.quantization_config))
+
+    @staticmethod
+    def _get_fp8_groups(ct_qconfig):
         if ct_qconfig is None:
-            return False
-        for group in ct_qconfig.config_groups.values():
-            weights = group.weights  # ty: ignore
-            if (
-                weights is not None
-                and weights.type == "float"
-                and weights.num_bits == 8
-                and weights.strategy in ("channel", "tensor", "block")
-            ):
-                return True
-        return False
+            return {}
+        return {
+            name: group
+            for name, group in ct_qconfig.config_groups.items()
+            if group.weights is not None
+            and group.weights.type == "float"
+            and group.weights.num_bits == 8
+            and group.weights.strategy in ("channel", "tensor", "block")
+        }
 
     @staticmethod
     def _get_float_activation_groups(ct_qconfig, format_name: str, num_bits: int) -> list[str]:
