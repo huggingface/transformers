@@ -29,6 +29,7 @@ from transformers import (
 )
 from transformers.testing_utils import (
     cleanup,
+    require_flex_attention,
     require_torch,
     require_torch_accelerator,
     require_torch_bf16,
@@ -136,6 +137,14 @@ class InklingTextModelTests(CausalLMModelTest, unittest.TestCase):
         with torch.autocast(device_type=torch_device, dtype=torch.bfloat16):
             logits = model(input_ids, attention_mask=attention_mask).logits
         self.assertTrue(torch.isfinite(logits).all())
+
+    @require_flex_attention
+    def test_flex_attention_padding_mask_compiles_without_graph_break(self):
+        config, input_ids, *_ = self.model_tester.prepare_config_and_inputs()
+        model = InklingForCausalLM._from_config(config, attn_implementation="flex_attention").to(torch_device).eval()
+        model.compile(backend="eager", fullgraph=True)
+        with torch.no_grad():
+            model(input_ids, attention_mask=torch.ones_like(input_ids))
 
     def test_transition_scores_with_unpadded_vocabulary(self):
         config = self.model_tester.get_config()
