@@ -1012,8 +1012,14 @@ def create_causal_mask(
     _raise_if_flash_attention_drops_overlays(config, or_mask_function, and_mask_function, block_sequence_ids)
 
     batch_size, dtype, device = inputs_embeds.shape[0], inputs_embeds.dtype, inputs_embeds.device
-    mask_factory_function = causal_mask_function
     mask_interface = ALL_MASK_ATTENTION_FUNCTIONS[config._attn_implementation]
+    if packed_sequence_mask is not None:
+        # The position ids are sometimes just unsqueezed, without being expanded
+        mask_factory_function = remap_positions_for_packed_sequence(
+            causal_mask_function, position_ids.expand(batch_size, -1)
+        )
+    else:
+        mask_factory_function = causal_mask_function
 
     # Defaulting to using non-vmap based mask creations except when detecting
     # users passing custom mask functions (as we cannot guarantee that they
@@ -1036,18 +1042,12 @@ def create_causal_mask(
         allow_is_causal_skip = False
         use_vmap = True
 
-    # If we detected packing format or blockwise overlay
-    if packed_sequence_mask is not None:
-        # The position ids are sometimes just unsqueezed, without being expanded
-        mask_factory_function = remap_positions_for_packed_sequence(
-            mask_factory_function, position_ids.expand(batch_size, -1)
-        )
-        allow_is_causal_skip = False
     if block_sequence_ids is not None:
         mask_factory_function = or_masks(mask_factory_function, blockwise_overlay(block_sequence_ids))
         allow_is_causal_skip = False
     if packed_sequence_mask is not None:
         mask_factory_function = and_masks(mask_factory_function, packed_sequence_mask_function(packed_sequence_mask))
+        allow_is_causal_skip = False
 
     # We now create the mask
     causal_mask = mask_interface(
@@ -1130,8 +1130,14 @@ def create_bidirectional_mask(
     # `attention_mask` to that device. In model parallel setups, `encoder_hidden_states` may live on a different
     # device than `inputs_embeds` (e.g. cross-attention from a decoder to encoder states).
     device = inputs_embeds.device
-    mask_factory_function = bidirectional_mask_function
     mask_interface = ALL_MASK_ATTENTION_FUNCTIONS[config._attn_implementation]
+    if packed_sequence_mask is not None:
+        # The position ids are sometimes just unsqueezed, without being expanded
+        mask_factory_function = remap_positions_for_packed_sequence(
+            bidirectional_mask_function, position_ids.expand(batch_size, -1)
+        )
+    else:
+        mask_factory_function = bidirectional_mask_function
 
     # Defaulting to using non-vmap based mask creations except when detecting
     # users passing custom mask functions (as we cannot guarantee that they
@@ -1150,12 +1156,8 @@ def create_bidirectional_mask(
         allow_is_bidirectional_skip = False
         use_vmap = True
 
-    # If we detected packing format or blockwise overlay
+    # If we detected packing format
     if packed_sequence_mask is not None:
-        # The position ids are sometimes just unsqueezed, without being expanded
-        mask_factory_function = remap_positions_for_packed_sequence(
-            mask_factory_function, position_ids.expand(batch_size, -1)
-        )
         mask_factory_function = and_masks(mask_factory_function, packed_sequence_mask_function(packed_sequence_mask))
         allow_is_bidirectional_skip = False
 
@@ -1262,8 +1264,14 @@ def create_sliding_window_causal_mask(
         raise ValueError("Could not find a `sliding_window` argument in the config, or it is not set")
 
     batch_size, dtype, device = inputs_embeds.shape[0], inputs_embeds.dtype, inputs_embeds.device
-    mask_factory_function = sliding_window_causal_mask_function(sliding_window)
     mask_interface = ALL_MASK_ATTENTION_FUNCTIONS[config._attn_implementation]
+    if packed_sequence_mask is not None:
+        # The position ids are sometimes just unsqueezed, without being expanded
+        mask_factory_function = remap_positions_for_packed_sequence(
+            sliding_window_causal_mask_function(sliding_window), position_ids.expand(batch_size, -1)
+        )
+    else:
+        mask_factory_function = sliding_window_causal_mask_function(sliding_window)
 
     # Defaulting to using non-vmap based mask creations except when detecting
     # users passing custom mask functions (as we cannot guarantee that they
@@ -1285,18 +1293,12 @@ def create_sliding_window_causal_mask(
         allow_is_causal_skip = False
         use_vmap = True
 
-    # If we detected packing format or blockwise overlay
-    if packed_sequence_mask is not None:
-        # The position ids are sometimes just unsqueezed, without being expanded
-        mask_factory_function = remap_positions_for_packed_sequence(
-            mask_factory_function, position_ids.expand(batch_size, -1)
-        )
-        allow_is_causal_skip = False
     if block_sequence_ids is not None:
         mask_factory_function = or_masks(mask_factory_function, blockwise_overlay(block_sequence_ids))
         allow_is_causal_skip = False
     if packed_sequence_mask is not None:
         mask_factory_function = and_masks(mask_factory_function, packed_sequence_mask_function(packed_sequence_mask))
+        allow_is_causal_skip = False
 
     # We now create the mask
     causal_mask = mask_interface(
@@ -1387,8 +1389,14 @@ def create_bidirectional_sliding_window_mask(
     # `attention_mask` to that device. In model parallel setups, `encoder_hidden_states` may live on a different
     # device than `inputs_embeds` (e.g. cross-attention from a decoder to encoder states).
     device = inputs_embeds.device
-    mask_factory_function = sliding_window_bidirectional_mask_function(sliding_window)
     mask_interface = ALL_MASK_ATTENTION_FUNCTIONS[config._attn_implementation]
+    if packed_sequence_mask is not None:
+        # The position ids are sometimes just unsqueezed, without being expanded
+        mask_factory_function = remap_positions_for_packed_sequence(
+            sliding_window_bidirectional_mask_function(sliding_window), position_ids.expand(batch_size, -1)
+        )
+    else:
+        mask_factory_function = sliding_window_bidirectional_mask_function(sliding_window)
 
     use_vmap = False
 
@@ -1401,12 +1409,8 @@ def create_bidirectional_sliding_window_mask(
         allow_is_bidirectional_skip = False
         use_vmap = True
 
-    # If we detected packing format or blockwise overlay
+    # If we detected packing format
     if packed_sequence_mask is not None:
-        # The position ids are sometimes just unsqueezed, without being expanded
-        mask_factory_function = remap_positions_for_packed_sequence(
-            mask_factory_function, position_ids.expand(batch_size, -1)
-        )
         mask_factory_function = and_masks(mask_factory_function, packed_sequence_mask_function(packed_sequence_mask))
         allow_is_bidirectional_skip = False
 
@@ -1521,8 +1525,14 @@ def create_chunked_causal_mask(
         left_padding_tokens = (attention_mask.cumsum(dim=-1) == torch.zeros_like(attention_mask)).sum(dim=-1)
     else:
         left_padding_tokens = torch.zeros(batch_size, device=device, dtype=int)
-    mask_factory_function = chunked_causal_mask_function(chunk_size, left_padding_tokens)
     mask_interface = ALL_MASK_ATTENTION_FUNCTIONS[config._attn_implementation]
+    if packed_sequence_mask is not None:
+        # The position ids are sometimes just unsqueezed, without being expanded
+        mask_factory_function = remap_positions_for_packed_sequence(
+            chunked_causal_mask_function(chunk_size, left_padding_tokens), position_ids.expand(batch_size, -1)
+        )
+    else:
+        mask_factory_function = chunked_causal_mask_function(chunk_size, left_padding_tokens)
 
     # Defaulting to using non-vmap based mask creations except when detecting
     # users passing custom mask functions (as we cannot guarantee that they
@@ -1544,18 +1554,12 @@ def create_chunked_causal_mask(
         allow_is_causal_skip = False
         use_vmap = True
 
-    # If we detected packing format or blockwise overlay
-    if packed_sequence_mask is not None:
-        # The position ids are sometimes just unsqueezed, without being expanded
-        mask_factory_function = remap_positions_for_packed_sequence(
-            mask_factory_function, position_ids.expand(batch_size, -1)
-        )
-        allow_is_causal_skip = False
     if block_sequence_ids is not None:
         mask_factory_function = or_masks(mask_factory_function, blockwise_overlay(block_sequence_ids))
         allow_is_causal_skip = False
     if packed_sequence_mask is not None:
         mask_factory_function = and_masks(mask_factory_function, packed_sequence_mask_function(packed_sequence_mask))
+        allow_is_causal_skip = False
 
     # We now create the mask
     causal_mask = mask_interface(
