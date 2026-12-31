@@ -419,12 +419,9 @@ class Chat:
         elif user_input == "!help":
             interface.print_help()
 
-        elif user_input.startswith("!save") and len(user_input.split()) < 2:
-            split_input = user_input.split()
-            filename = (
-                split_input[1]
-                if len(split_input) == 2
-                else os.path.join(self.save_folder, self.model_id, f"chat_{time.strftime('%Y-%m-%d_%H-%M-%S')}.json")
+        elif match := re.fullmatch(r"!save(?:\s+(\S+))?\s*", user_input):
+            filename = match[1] or os.path.join(
+                self.save_folder, self.model_id, f"chat_{time.strftime('%Y-%m-%d_%H-%M-%S')}.json"
             )
             save_chat(filename=filename, chat=chat, settings=self.settings)
             interface.print_color(text=f"Chat saved to {filename}!", color="green")
@@ -507,14 +504,9 @@ class Chat:
                         interface.print_help()
                         continue
 
-                    elif user_input.startswith("!save") and len(user_input.split()) < 2:
-                        split_input = user_input.split()
-                        filename = (
-                            split_input[1]
-                            if len(split_input) == 2
-                            else os.path.join(
-                                self.save_folder, self.model_id, f"chat_{time.strftime('%Y-%m-%d_%H-%M-%S')}.json"
-                            )
+                    elif match := re.fullmatch(r"!save(?:\s+(\S+))?\s*", user_input):
+                        filename = match[1] or os.path.join(
+                            self.save_folder, self.model_id, f"chat_{time.strftime('%Y-%m-%d_%H-%M-%S')}.json"
                         )
                         save_chat(filename=filename, chat=chat, settings=self.settings)
                         interface.print_color(text=f"Chat saved to {filename}!", color="green")
@@ -673,7 +665,7 @@ def new_chat_history(system_prompt: str | None = None) -> list[dict]:
 
 def save_chat(filename: str, chat: list[dict], settings: dict) -> str:
     """Saves the chat history to a file."""
-    os.makedirs(os.path.dirname(filename), exist_ok=True)
+    os.makedirs(os.path.dirname(filename) or ".", exist_ok=True)
     with open(filename, "w", encoding="utf-8") as f:
         json.dump({"settings": settings, "chat_history": chat}, f, indent=4)
     return os.path.abspath(filename)

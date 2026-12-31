@@ -47,6 +47,19 @@ def test_save_and_clear_chat():
             assert data["settings"] == {"foo": "bar"}
 
 
+def test_save_command_with_filename(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        RichInterface, "input", Mock(side_effect=["!saveas wrong.json", "!save my_chat.json", "!exit"])
+    )
+    monkeypatch.setattr(RichInterface, "print_model_load", Mock())
+    monkeypatch.chdir(tmp_path)
+
+    Chat(model_id="test-model", base_url="http://localhost:1/v1", user="user")
+
+    assert not (tmp_path / "wrong.json").exists()
+    assert json.loads((tmp_path / "my_chat.json").read_text(encoding="utf-8"))["chat_history"] == []
+
+
 def test_unknown_example_does_not_query_the_model(monkeypatch):
     monkeypatch.setattr(RichInterface, "input", Mock(side_effect=["!example does_not_exist", "!exit"]))
     monkeypatch.setattr(RichInterface, "print_model_load", Mock())
