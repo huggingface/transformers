@@ -32,6 +32,7 @@ from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -165,7 +166,7 @@ class PaliGemma2VisionText2TextModelTester:
 
 
 @require_torch
-class PaliGemma2ForConditionalGenerationModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class PaliGemma2ForConditionalGenerationModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     """
     Model tester for `PaliGemmaForConditionalGeneration`.
     """

@@ -34,6 +34,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -142,7 +143,7 @@ class Nemotron3DiarizationModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Nemotron3DiarizationModelTest(ModelTesterMixin, unittest.TestCase):
+class Nemotron3DiarizationModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = Nemotron3DiarizationModelTester
 
     all_model_classes = (

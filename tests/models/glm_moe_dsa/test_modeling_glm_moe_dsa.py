@@ -34,6 +34,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -58,7 +59,7 @@ class GlmMoeDsaModelTester(CausalLMModelTester):
 
 
 @require_torch
-class GlmMoeDsaModelTest(CausalLMModelTest, unittest.TestCase):
+class GlmMoeDsaModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = GlmMoeDsaModelTester
     test_all_params_have_gradient = False
     is_compression_based = True
@@ -100,7 +101,7 @@ class GlmMoeDsaIntegrationTest(unittest.TestCase):
         quantization_config = FineGrainedFP8Config(
             modules_to_not_convert=[
                 "model.layers.*.mlp.gate$",
-                "model.layers.*.self_attn.indexer.weights_proj$",
+                "model.layers.*.self_attn.indexer.selector.weights_proj$",
                 "lm_head",
             ],
             weight_block_size=(128, 128),

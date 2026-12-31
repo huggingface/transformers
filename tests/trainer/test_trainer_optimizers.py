@@ -19,6 +19,7 @@ GaLore, Apollo, Stable AdamW, Liger kernel, optimizer choice resolution, factory
 and model parameter inspection.
 """
 
+import os
 import tempfile
 
 import numpy as np
@@ -37,13 +38,17 @@ from transformers.testing_utils import (
     TestCasePlus,
     require_apollo_torch,
     require_bitsandbytes,
+    require_flashoptim,
     require_galore_torch,
     require_grokadamw,
     require_lomo,
     require_schedulefree,
     require_torch,
     require_torch_accelerator,
+    require_torch_bf16,
+    require_torch_gpu,
     require_torch_optimi,
+    require_torchao,
 )
 from transformers.trainer_utils import check_target_module_exists
 
@@ -249,6 +254,55 @@ class TrainerOptimizerIntegrationTest(TestCasePlus, TrainerIntegrationCommon):
     @require_torch_accelerator
     def test_grokadamw(self):
         self._train_with_llama("grokadamw", learning_rate=2e-5, max_steps=20)
+
+    # ---------------------------------------------------------------------------
+    # FlashOptim tests
+    # ---------------------------------------------------------------------------
+
+    @parameterized.expand([("flash_adamw",), ("flash_adam",), ("flash_sgd",), ("flash_sgdw",), ("flash_lion",)])
+    @require_flashoptim
+    @require_torch_gpu
+    @require_torch_bf16
+    def test_flashoptim(self, optim):
+        model, train_dataset = self._get_llama_and_dataset()
+        args = TrainingArguments(self.get_auto_remove_tmp_dir(), optim=optim, max_steps=2, bf16=True)
+        trainer = Trainer(model.bfloat16(), args, train_dataset=train_dataset)
+        result = trainer.train()
+        self.assertTrue(np.isfinite(result.training_loss))
+
+    @require_flashoptim
+    @require_torch_gpu
+    @require_torch_bf16
+    def test_flashoptim_extra_args(self):
+        model, train_dataset = self._get_llama_and_dataset()
+        args = TrainingArguments(
+            self.get_auto_remove_tmp_dir(),
+            optim="flash_adamw",
+            learning_rate=1e-5,
+            max_steps=2,
+            bf16=True,
+            save_steps=1,
+            optim_args="master_weight_bits=32, compress_state_dict=False, decouple_lr=True",
+        )
+        Trainer(model.bfloat16(), args, train_dataset=train_dataset).train()
+        model, _ = self._get_llama_and_dataset()
+        trainer = Trainer(model.bfloat16(), args, train_dataset=train_dataset)
+        trainer.train(resume_from_checkpoint=os.path.join(args.output_dir, "checkpoint-1"))
+        self.assertEqual(trainer.state.global_step, 2)
+
+    @require_flashoptim
+    def test_flashoptim_frozen_weights(self):
+        model = nn.Linear(8, 8)
+        model.weight = nn.Parameter(model.weight.bfloat16(), requires_grad=False)
+        args = TrainingArguments(optim="flash_lion", optim_args="compress_state_dict=False, decouple_lr=True")
+        _, kwargs = Trainer.get_optimizer_cls_and_kwargs(args, model)
+        self.assertIsNone(kwargs["master_weight_bits"])
+        self.assertFalse(kwargs["compress_state_dict"])
+        self.assertTrue(kwargs["decouple_lr"])
+
+        model.weight.requires_grad_(True)
+        _, kwargs = Trainer.get_optimizer_cls_and_kwargs(args, model)
+        self.assertEqual(kwargs["master_weight_bits"], 24)
 
     # ---------------------------------------------------------------------------
     # Schedule-free tests
@@ -496,6 +550,38 @@ class TrainerOptimizerIntegrationTest(TestCasePlus, TrainerIntegrationCommon):
     @require_torch_accelerator
     def test_stable_adamw_lr_display_with_scheduler(self):
         self._check_lr_display_with_scheduler("stable_adamw", _ATTN_MLP_TARGET_MODULES, num_train_epochs=10)
+
+    # ---------------------------------------------------------------------------
+    # torchao optimizer tests
+    # ---------------------------------------------------------------------------
+
+    @require_torchao
+    def test_torchao_default_block_size(self):
+        model = nn.Linear(128, 64)
+        for optim, expected_block_size in (("adamw_torch_4bit", 128), ("adamw_torch_8bit", 256)):
+            args = TrainingArguments(self.get_auto_remove_tmp_dir(), optim=optim)
+            optimizer_cls, optimizer_kwargs = Trainer.get_optimizer_cls_and_kwargs(args, model)
+            optimizer = optimizer_cls(model.parameters(), **optimizer_kwargs)
+            self.assertEqual(optimizer.block_size, expected_block_size, optim)
+
+    @require_torchao
+    def test_torchao_optim_args(self):
+        model = nn.Linear(128, 64)
+        for optim, optim_args, expected in (
+            ("adamw_torch_4bit", "block_size=128", {"block_size": 128, "bf16_stochastic_round": False}),
+            (
+                "adamw_torch_8bit",
+                "block_size=64,bf16_stochastic_round=True",
+                {"block_size": 64, "bf16_stochastic_round": True},
+            ),
+        ):
+            args = TrainingArguments(self.get_auto_remove_tmp_dir(), optim=optim, optim_args=optim_args)
+            optimizer_cls, optimizer_kwargs = Trainer.get_optimizer_cls_and_kwargs(args, model)
+            optimizer = optimizer_cls(model.parameters(), **optimizer_kwargs)
+            model(torch.ones(2, 128)).sum().backward()
+            optimizer.step()
+            for key, value in expected.items():
+                self.assertEqual(getattr(optimizer, key), value, f"{optim} {key}")
 
     # ---------------------------------------------------------------------------
     # Misc optimizer tests

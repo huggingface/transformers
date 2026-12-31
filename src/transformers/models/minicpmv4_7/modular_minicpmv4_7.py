@@ -22,8 +22,8 @@ from ...cache_utils import Cache
 from ...image_utils import make_flat_list_of_images
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    MultimodalBaseModelOutputWithPast,
-    MultimodalCausalLMOutputWithPast,
+    MultimodalMoeBaseModelOutputWithPast,
+    MultimodalMoeCausalLMOutputWithPast,
 )
 from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -36,6 +36,7 @@ from ..minicpmv4_6.modeling_minicpmv4_6 import (
     MiniCPMV4_6Model,
 )
 from ..minicpmv4_6.processing_minicpmv4_6 import MiniCPMV4_6Processor, MiniCPMV4_6ProcessorKwargs
+from ..mixtral.modeling_mixtral import load_balancing_loss_func
 
 
 logger = logging.get_logger(__name__)
@@ -138,14 +139,14 @@ class MiniCPMV4_7Model(MiniCPMV4_6Model):
         """
         # `<slice>` comes first by convention: it is the only marker that has to be read on its own, to
         # tell a detail slice from the thumbnail that opens a new frame.
-        markers = (
+        structural_markers = (
             self.config.slice_start_id,
             self.config.slice_end_id,
             self.config.image_start_id,
             self.config.image_end_id,
-            self.config.newline_id,
         )
-        slice_start_id = markers[0]
+        gap_markers = (*structural_markers, self.config.newline_id)
+        slice_start_id = structural_markers[0]
 
         seq_len = len(input_ids)
         groups = []
@@ -165,7 +166,7 @@ class MiniCPMV4_7Model(MiniCPMV4_6Model):
                 open_slices = []
                 frame = (modality, crop[0], crop[1], open_slices)
                 gap = input_ids[previous_end_idx : crop[0] - 1]
-                adjacent = bool(groups) and all(token_id in markers for token_id in gap)
+                adjacent = bool(groups) and all(token_id in gap_markers for token_id in gap)
                 if adjacent:
                     groups[-1][1].append(frame)
                 else:
@@ -179,7 +180,9 @@ class MiniCPMV4_7Model(MiniCPMV4_6Model):
                     modality,
                     thumb_start_idx,
                     thumb_end_idx,
-                    self._frame_end_idx(slices[-1][1] if slices else thumb_end_idx, input_ids, markers, seq_len),
+                    self._frame_end_idx(
+                        slices[-1][1] if slices else thumb_end_idx, input_ids, structural_markers, seq_len
+                    ),
                     slices,
                 )
                 for modality, thumb_start_idx, thumb_end_idx, slices in frames
@@ -492,7 +495,7 @@ class MiniCPMV4_7Model(MiniCPMV4_6Model):
             batch_size, seq_length, _ = inputs_embeds.shape
             if attention_mask is not None:
                 position_ids = attention_mask.long().cumsum(-1) - 1
-                position_ids = position_ids.masked_fill(attention_mask == 0, 0)
+                position_ids = position_ids.masked_fill(attention_mask == 0, 0)[:, -seq_length:]
                 position_ids = position_ids.view(1, batch_size, -1).repeat(3, 1, 1).to(inputs_embeds.device)
             else:
                 position_ids = torch.arange(cache_length, cache_length + seq_length)
@@ -527,7 +530,7 @@ class MiniCPMV4_7Model(MiniCPMV4_6Model):
         mm_token_type_ids: torch.IntTensor | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | MultimodalBaseModelOutputWithPast:
+    ) -> tuple | MultimodalMoeBaseModelOutputWithPast:
         r"""
         pixel_values (`torch.Tensor`, *optional*):
             Pixel value patches for images, NaViT-packed.
@@ -601,7 +604,7 @@ class MiniCPMV4_7Model(MiniCPMV4_6Model):
             use_cache=use_cache,
             **kwargs,
         )
-        return MultimodalBaseModelOutputWithPast(
+        return MultimodalMoeBaseModelOutputWithPast(
             **output, image_outputs=mm_encoder_outputs.get("image"), video_outputs=mm_encoder_outputs.get("video")
         )
 
@@ -626,7 +629,7 @@ class MiniCPMV4_7ForConditionalGeneration(MiniCPMV4_6ForConditionalGeneration):
         logits_to_keep: int | torch.Tensor = 0,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | MultimodalCausalLMOutputWithPast:
+    ) -> tuple | MultimodalMoeCausalLMOutputWithPast:
         r"""
         pixel_values (`torch.Tensor`, *optional*):
             Pixel value patches for images, NaViT-packed.
@@ -668,14 +671,29 @@ class MiniCPMV4_7ForConditionalGeneration(MiniCPMV4_6ForConditionalGeneration):
                 logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
             )
 
-        return MultimodalCausalLMOutputWithPast(
+        aux_loss = None
+        if outputs.router_logits is not None:
+            aux_loss = load_balancing_loss_func(
+                outputs.router_logits,
+                self.config.text_config.num_experts,
+                self.config.text_config.num_experts_per_tok,
+                attention_mask,
+            )
+            if labels is not None:
+                loss += self.config.text_config.router_aux_loss_coef * aux_loss.to(
+                    loss.device
+                )  # make sure to reside in the same device
+
+        return MultimodalMoeCausalLMOutputWithPast(
             loss=loss,
+            aux_loss=aux_loss,
             logits=logits,
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             image_outputs=outputs.image_outputs,
             video_outputs=outputs.video_outputs,
+            router_logits=outputs.router_logits,
         )
 
     def _prepare_position_ids_for_generation(self, inputs_tensor, model_kwargs):

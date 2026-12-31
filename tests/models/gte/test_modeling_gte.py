@@ -30,6 +30,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -174,7 +175,7 @@ class GteModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class GteModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class GteModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = GteModelTester
 
     all_model_classes = (

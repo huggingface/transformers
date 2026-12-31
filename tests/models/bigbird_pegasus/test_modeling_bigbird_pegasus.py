@@ -34,6 +34,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -220,7 +221,7 @@ class BigBirdPegasusModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class BigBirdPegasusModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class BigBirdPegasusModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = BigBirdPegasusModelTester
 
     all_model_classes = (
@@ -740,7 +741,7 @@ class BigBirdPegasusStandaloneDecoderModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class BigBirdPegasusStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class BigBirdPegasusStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = BigBirdPegasusStandaloneDecoderModelTester
 
     all_model_classes = (BigBirdPegasusDecoder, BigBirdPegasusForCausalLM) if is_torch_available() else ()

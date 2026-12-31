@@ -23,6 +23,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -325,7 +326,7 @@ class RemBertModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class RemBertModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class RemBertModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = RemBertModelTester
 
     all_model_classes = (

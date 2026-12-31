@@ -21,6 +21,7 @@ from transformers.testing_utils import Expectations, require_torch, slow, torch_
 from ..._helpers import floats_tensor
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -64,9 +65,9 @@ class DeepseekVLV2VisionText2TextModelTester(VLMModelTester):
         "first_k_dense_replace": 1,
         "q_lora_rank": None,
         "kv_lora_rank": 16,
-        "qk_nope_head_dim": 8,
-        "qk_rope_head_dim": 8,
-        "v_head_dim": 16,
+        "qk_nope_head_dim": 16,
+        "qk_rope_head_dim": 16,
+        "v_head_dim": 32,
         "vision_hidden_act": "gelu_pytorch_tanh",
         "vision_use_head": False,
     }
@@ -80,7 +81,7 @@ class DeepseekVLV2VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class DeepseekVLV2ModelTest(VLMModelTest, unittest.TestCase):
+class DeepseekVLV2ModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = DeepseekVLV2VisionText2TextModelTester
     # The image features need the local tiles and their grid alongside `pixel_values`.
     additional_model_inputs = ["pixel_values_local", "image_spatial_crop"]

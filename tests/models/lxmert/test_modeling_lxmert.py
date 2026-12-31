@@ -26,6 +26,7 @@ from ..._helpers import ids_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -516,7 +517,7 @@ class LxmertModelTester:
 
 
 @require_torch
-class LxmertModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class LxmertModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (LxmertModel, LxmertForPreTraining, LxmertForQuestionAnswering) if is_torch_available() else ()
     pipeline_model_mapping = {"feature-extraction": LxmertModel} if is_torch_available() else {}
 

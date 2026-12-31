@@ -60,6 +60,11 @@ def is_dtensor(obj: object) -> TypeGuard[DTensor]:
     return isinstance(obj, DTensor)
 
 
+def to_local(tensor: torch.Tensor) -> torch.Tensor:
+    """Returns the local shard of a DTensor, or the tensor itself otherwise."""
+    return tensor.to_local() if is_dtensor(tensor) else tensor
+
+
 def _get_torch_distributed_rank() -> int:
     if not _is_torch_distributed_initialized():
         return 0

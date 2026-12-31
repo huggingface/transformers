@@ -52,6 +52,9 @@ AUTO_GENERATED_MESSAGE = """#                🚨🚨🚨🚨🚨🚨🚨🚨�
 
 _MODULE_SOURCE_CACHE = {}
 
+# `GradientCheckpointingLayer` is a deprecated alias of `ActivationCheckpointingLayer`, will be removed in v6
+CHECKPOINTING_LAYER_NAMES = {"ActivationCheckpointingLayer", "GradientCheckpointingLayer"}
+
 
 def get_module_source_and_tree_from_name(module_name: str) -> tuple[str, cst.Module]:
     spec = importlib.util.find_spec(module_name)
@@ -94,6 +97,10 @@ NAMES_TO_NEVER_REPLACE = (
 )
 
 
+# Matches the URLs found in docstrings and comments
+URL_REGEX = re.compile(r"(https?://\S+)")
+
+
 def preserve_case_replace(text, patterns: dict, default_name: str):
     if text in NAMES_TO_NEVER_REPLACE:
         return text
@@ -119,7 +126,9 @@ def preserve_case_replace(text, patterns: dict, default_name: str):
 
         return new_pattern + next_char
 
-    return compiled_regex.sub(replace, text)
+    # We do not rename inside URLs: a link to the original repo, paper or blog post must keep pointing to it
+    pieces = URL_REGEX.split(text)
+    return "".join(piece if piece.startswith("http") else compiled_regex.sub(replace, piece) for piece in pieces)
 
 
 def get_cased_name(lowercase_name: str) -> str:
@@ -213,6 +222,17 @@ DOCSTRING_NODE = m.SimpleStatementLine(
     ]
 )
 
+# A method that only raises, e.g. `raise AttributeError("Not needed for Gemma")`, which removes the parent's method
+DELETED_METHOD_NODE = m.FunctionDef(
+    body=m.IndentedBlock(
+        body=[
+            m.SimpleStatementLine(
+                body=[m.Raise(exc=m.Call(func=m.Name(value=m.MatchIfTrue(lambda name: name.endswith("Error")))))]
+            )
+        ]
+    ),
+)
+
 
 def get_full_attribute_name(node: cst.Attribute | cst.Name) -> str | None:
     """Get the full name of an Attribute or Name node (e.g. `"nn.Module"` for an Attribute representing it). If the
@@ -266,7 +286,7 @@ class ReplaceParentClassCallTransformer(cst.CSTTransformer):
             # Replace only if it's a base, or a few special rules
             if (
                 full_parent_class_name in self.new_bases
-                or (full_parent_class_name == "nn.Module" and "GradientCheckpointingLayer" in self.new_bases)
+                or (full_parent_class_name == "nn.Module" and CHECKPOINTING_LAYER_NAMES & set(self.new_bases))
                 or (
                     full_parent_class_name == "PreTrainedModel"
                     and any("PreTrainedModel" in base for base in self.new_bases)
@@ -1064,9 +1084,9 @@ def replace_class_node(
     new_class_bases.extend(
         [all_new_bases[added_base] for added_base in additional_bases if added_base not in original_bases]
     )
-    # If we have both `nn.Module` and `GradientCheckpointingLayer`, remove `nn.Module`
+    # If we have both `nn.Module` and `ActivationCheckpointingLayer`, remove `nn.Module`
     new_class_bases_names = {get_full_attribute_name(k.value) for k in new_class_bases}
-    if "nn.Module" in new_class_bases_names and "GradientCheckpointingLayer" in new_class_bases_names:
+    if "nn.Module" in new_class_bases_names and CHECKPOINTING_LAYER_NAMES & new_class_bases_names:
         new_class_bases = [k for k in new_class_bases if get_full_attribute_name(k.value) != "nn.Module"]
 
     # Keep decorators according to the modular/original merge priority
@@ -1091,7 +1111,10 @@ def replace_class_node(
     for node in modular_class_node.body.body:
         target_node = get_assign_target(node)
         if target_node is not None:
-            if hasattr(node.body[0].value, "func") and node.body[0].value.func.value == "AttributeError":
+            if (
+                isinstance(getattr(node.body[0].value, "func", None), cst.Name)
+                and node.body[0].value.func.value == "AttributeError"
+            ):
                 original_modeling_class_attributes.pop(target_node.value)
                 continue  # delete unnecessary cls attribute, especially in configs
             modular_class_attributes[target_node.value] = node
@@ -1143,9 +1166,7 @@ def replace_class_node(
             modular_node = modular_methods[name]
 
             # If we match the pattern, we should avoid inheriting the method
-            if re.match(
-                r"\ndef .*\(.*\).*:.*\n    raise.*Error\(.*", mapper.python_module.code_for_node(modular_node)
-            ):
+            if m.matches(modular_node, DELETED_METHOD_NODE):
                 continue
 
             # Compute new method docstring

@@ -75,7 +75,7 @@ class Idefics2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def prepare_processor_dict():
         return {"image_seq_len": 2}
 
-    # Override as Idefics2 doesn't return `mm_token_type_ids` and only loads PIL images
+    # Override as Idefics2 doesn't return `replacement_offsets` and only loads PIL images
     def test_get_num_multimodal_tokens_matches_processor_call(self):
         "Tests that the helper used internally in vLLM works correctly"
         image_sizes = [(100, 100), (300, 100), (500, 30), (213, 167)]

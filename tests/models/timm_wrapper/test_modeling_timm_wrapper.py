@@ -33,6 +33,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -92,7 +93,7 @@ class TimmWrapperModelTester(ModelTesterConfigMixin):
 
 @require_torch
 @require_timm
-class TimmWrapperModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class TimmWrapperModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = TimmWrapperModelTester
 
     all_model_classes = (TimmWrapperModel, TimmWrapperForImageClassification) if is_torch_available() else ()
@@ -164,12 +165,13 @@ class TimmWrapperModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestC
     def test_gradient_checkpointing(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
         model = TimmWrapperModel._from_config(config)
+        self.assertTrue(model.supports_activation_checkpointing)
         self.assertTrue(model.supports_gradient_checkpointing)
 
     def test_gradient_checkpointing_on_non_supported_model(self):
         config = TimmWrapperConfig.from_pretrained("timm/hrnet_w18.ms_aug_in1k")
         model = TimmWrapperModel._from_config(config)
-        self.assertFalse(model.supports_gradient_checkpointing)
+        self.assertFalse(model.supports_activation_checkpointing)
 
     def test_forward_signature(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()

@@ -37,6 +37,7 @@ from transformers.testing_utils import (
 
 from ..._helpers import floats_tensor
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -116,7 +117,7 @@ class Ernie4_5_VLMoeVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Ernie4_5_VLMoeModelTest(VLMModelTest, unittest.TestCase):
+class Ernie4_5_VLMoeModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Ernie4_5_VLMoeVisionText2TextModelTester
     model_split_percents = [0.7, 0.9]  # model too big to split at 0.5
     test_all_params_have_gradient = False  # e score correction bias + moe

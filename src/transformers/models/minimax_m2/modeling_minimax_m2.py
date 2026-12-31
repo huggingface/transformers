@@ -31,7 +31,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...masking_utils import create_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -53,7 +53,9 @@ class MiniMaxM2TopKRouter(nn.Module):
 
     def forward(self, hidden_states, e_score_correction_bias):
         hidden_states = hidden_states.reshape(-1, self.hidden_dim)
-        router_logits = F.linear(hidden_states.to(self.weight.dtype), self.weight)  # (seq_len, num_experts)
+        router_logits = F.linear(
+            hidden_states.type(torch.float32), self.weight.type(torch.float32)
+        )  # (seq_len, num_experts)
         # Main difference to other Moe, using Sigmoid activation instead of Softmax
         routing_weights = nn.functional.sigmoid(router_logits.float())
         scores_for_choice = routing_weights + e_score_correction_bias
@@ -338,7 +340,7 @@ class MiniMaxM2Attention(nn.Module):
         return attn_output, attn_weights
 
 
-class MiniMaxM2DecoderLayer(GradientCheckpointingLayer):
+class MiniMaxM2DecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: MiniMaxM2Config, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -381,7 +383,7 @@ class MiniMaxM2DecoderLayer(GradientCheckpointingLayer):
 class MiniMaxM2PreTrainedModel(PreTrainedModel):
     config: MiniMaxM2Config
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["MiniMaxM2DecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True

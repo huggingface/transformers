@@ -43,6 +43,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -139,7 +140,7 @@ class PPOCRV6MediumDetModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class PPOCRV6MediumDetModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class PPOCRV6MediumDetModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = PPOCRV6MediumDetModelTester
 
     all_model_classes = (PPOCRV6MediumDetModel, PPOCRV6MediumDetForObjectDetection) if is_torch_available() else ()

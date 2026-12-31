@@ -24,6 +24,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -747,7 +748,7 @@ class ProphetNetStandaloneEncoderModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class ProphetNetModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class ProphetNetModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = ProphetNetModelTester
 
     all_model_classes = (ProphetNetModel, ProphetNetForConditionalGeneration) if is_torch_available() else ()
@@ -981,7 +982,7 @@ class ProphetNetModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTeste
 
 
 @require_torch
-class ProphetNetStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class ProphetNetStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = ProphetNetStandaloneDecoderModelTester
 
     all_model_classes = (ProphetNetDecoder, ProphetNetForCausalLM) if is_torch_available() else ()
@@ -1021,7 +1022,7 @@ class ProphetNetStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMix
 
 
 @require_torch
-class ProphetNetStandaloneEncoderModelTest(ModelTesterMixin, unittest.TestCase):
+class ProphetNetStandaloneEncoderModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = ProphetNetStandaloneEncoderModelTester
 
     all_model_classes = (ProphetNetEncoder,) if is_torch_available() else ()

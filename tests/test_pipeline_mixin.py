@@ -37,12 +37,14 @@ from huggingface_hub import (
 )
 
 from transformers.models.auto.processing_auto import PROCESSOR_MAPPING_NAMES
+from transformers.models.auto.video_processing_auto import VIDEO_PROCESSOR_MAPPING_NAMES
 from transformers.testing_utils import (
     is_pipeline_test,
-    require_av,
     require_pytesseract,
     require_timm,
     require_torch,
+    require_torchcodec,
+    require_torchvision,
     require_vision,
 )
 from transformers.utils import direct_transformers_import, logging
@@ -205,6 +207,14 @@ class PipelineTesterMixin:
             if not isinstance(processor_names, (list, tuple)):
                 processor_names = [processor_names]
 
+            # Video processor classes are not in tiny models JSON file, so extract them from the mapping
+            video_processor_names = []
+            if task == "video-classification":
+                video_processor_mapping = VIDEO_PROCESSOR_MAPPING_NAMES.get(model_type) or {}
+                video_processor_names = [v for v in video_processor_mapping.values() if v is not None]
+                image_processor_names = []
+                feature_extractor_names = []
+
             commit = None
             if model_arch_name in tiny_model_summary and "sha" in tiny_model_summary[model_arch_name]:
                 commit = tiny_model_summary[model_arch_name]["sha"]
@@ -221,6 +231,7 @@ class PipelineTesterMixin:
                 image_processor_names=image_processor_names,
                 feature_extractor_names=feature_extractor_names,
                 processor_names=processor_names,
+                video_processor_names=video_processor_names,
                 commit=commit,
                 dtype=dtype,
             )
@@ -249,6 +260,7 @@ class PipelineTesterMixin:
         processor_names,
         commit,
         dtype="float32",
+        video_processor_names=None,
     ):
         """Run pipeline tests for a specific `task` with the give model class and tokenizer/processor class names
 
@@ -282,6 +294,7 @@ class PipelineTesterMixin:
         image_processor_names = image_processor_names or [None]
         feature_extractor_names = feature_extractor_names or [None]
         processor_names = processor_names or [None]
+        video_processor_names = video_processor_names or [None]
 
         test_cases = [
             {
@@ -289,11 +302,13 @@ class PipelineTesterMixin:
                 "image_processor_name": image_processor_name,
                 "feature_extractor_name": feature_extractor_name,
                 "processor_name": processor_name,
+                "video_processor_name": video_processor_name,
             }
             for tokenizer_name in tokenizer_names
             for image_processor_name in image_processor_names
             for feature_extractor_name in feature_extractor_names
             for processor_name in processor_names
+            for video_processor_name in video_processor_names
         ]
 
         for test_case in test_cases:
@@ -301,6 +316,7 @@ class PipelineTesterMixin:
             image_processor_name = test_case["image_processor_name"]
             feature_extractor_name = test_case["feature_extractor_name"]
             processor_name = test_case["processor_name"]
+            video_processor_name = test_case["video_processor_name"]
 
             do_skip_test_case = self.is_pipeline_test_to_skip(
                 pipeline_test_class_name,
@@ -328,6 +344,7 @@ class PipelineTesterMixin:
                 image_processor_name=image_processor_name,
                 feature_extractor_name=feature_extractor_name,
                 processor_name=processor_name,
+                video_processor_name=video_processor_name,
                 commit=commit,
                 dtype=dtype,
             )
@@ -343,6 +360,7 @@ class PipelineTesterMixin:
         processor_name,
         commit,
         dtype="float32",
+        video_processor_name=None,
     ):
         """Run pipeline tests for a specific `task` with the give model class and tokenizer/processor class name
 
@@ -397,8 +415,8 @@ class PipelineTesterMixin:
 
         processors = {}
         for key, name in zip(
-            ["image_processor", "feature_extractor", "processor"],
-            [image_processor_name, feature_extractor_name, processor_name],
+            ["image_processor", "feature_extractor", "processor", "video_processor"],
+            [image_processor_name, feature_extractor_name, processor_name, video_processor_name],
         ):
             if name is not None:
                 try:
@@ -416,7 +434,12 @@ class PipelineTesterMixin:
         # ---------------------------------------------------------
 
         # TODO: Maybe not upload such problematic tiny models to Hub.
-        if tokenizer is None and "image_processor" not in processors and "feature_extractor" not in processors:
+        if (
+            tokenizer is None
+            and "image_processor" not in processors
+            and "feature_extractor" not in processors
+            and "video_processor" not in processors
+        ):
             logger.warning(
                 f"{self.__class__.__name__}::test_pipeline_{task.replace('-', '_')}_{dtype} is skipped: Could not find or load "
                 f"any tokenizer / image processor / feature extractor from `{repo_id}`."
@@ -684,14 +707,16 @@ class PipelineTesterMixin:
     @is_pipeline_test
     @require_torch
     @require_vision
-    @require_av
+    @require_torchvision
+    @require_torchcodec
     def test_pipeline_video_classification(self):
         self.run_task_tests(task="video-classification")
 
     @is_pipeline_test
     @require_vision
     @require_torch
-    @require_av
+    @require_torchvision
+    @require_torchcodec
     def test_pipeline_video_classification_fp16(self):
         self.run_task_tests(task="video-classification", dtype="float16")
 
@@ -772,6 +797,7 @@ class PipelineTesterMixin:
         image_processor=None,
         feature_extractor=None,
         processor=None,
+        video_processor=None,
     ):  # noqa
         """Skip some more tests based on the information from the instantiated objects."""
         # No fix is required for this case.

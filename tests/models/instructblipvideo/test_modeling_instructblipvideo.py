@@ -47,6 +47,7 @@ from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -153,7 +154,7 @@ class InstructBlipVideoVisionModelTester:
 
 
 @require_torch
-class InstructBlipVideoVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class InstructBlipVideoVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as InstructBlipVideo's vision encoder does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -482,7 +483,7 @@ class InstructBlipVideoForConditionalGenerationDecoderOnlyModelTester:
 
 @require_torch
 class InstructBlipVideoForConditionalGenerationDecoderOnlyTest(
-    ModelTesterMixin, GenerationTesterMixin, unittest.TestCase
+    ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin
 ):
     all_model_classes = (
         (InstructBlipVideoForConditionalGeneration, InstructBlipVideoModel) if is_torch_available() else ()

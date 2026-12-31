@@ -25,6 +25,7 @@ from ..._helpers import floats_tensor, ids_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -195,7 +196,7 @@ class DepthProModelTester:
 
 
 @require_torch
-class DepthProModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class DepthProModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as DepthPro does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -277,7 +278,10 @@ class DepthProModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase
             config.use_cache = False
             config.return_dict = True
 
-            if model_class.__name__ in MODEL_MAPPING_NAMES.values() or not model_class.supports_gradient_checkpointing:
+            if (
+                model_class.__name__ in MODEL_MAPPING_NAMES.values()
+                or not model_class.supports_activation_checkpointing
+            ):
                 continue
             model = model_class(config)
             model.to(torch_device)

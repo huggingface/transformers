@@ -92,54 +92,11 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             {"expected_dim": 1, "output_length": 1},
         ]
 
-    # Override as SmolVLM needs images/video to be an explicitly nested batch
-    def prepare_images_inputs(self, batch_size: int | None = None):
-        """This function prepares a list of PIL images for testing"""
-        images = super().prepare_images_inputs(batch_size)
-        if isinstance(images, (list, tuple)):
-            images = [[image] for image in images]
-        return images
-
-    def prepare_videos_inputs(self, batch_size: int | None = None):
-        """This function prepares a list of numpy videos."""
+    def prepare_videos_inputs(self, *args, num_frames: int = 8, **kwargs):
         # 2 frames instead of 8: with 8 frames the expanded video token sequence exceeds the max_length
         # used in truncation tests, truncation cuts through video tokens, and _check_special_mm_tokens
         # raises a mismatch error.
-        video_input = [np.random.randint(255, size=(3, 30, 400), dtype=np.uint8)] * 2
-        if batch_size is None:
-            return [[video_input]]
-        return [[video_input]] * batch_size
-
-    # Override as SmolVLM needs images to be an explicitly nested batch
-    def test_get_num_multimodal_tokens_matches_processor_call(self):
-        "Tests that the helper used internally in vLLM works correctly"
-        image_sizes = [(100, 100), (300, 100), (500, 30), (213, 167)]
-        image_inputs = [np.random.randint(255, size=(h, w, 3), dtype=np.uint8) for h, w in image_sizes]
-
-        processor = self.get_processor()
-        for do_image_splitting in [False, True]:
-            with self.subTest(do_image_splitting=do_image_splitting):
-                processor.image_processor.do_image_splitting = do_image_splitting
-
-                text = [f"This is an image {self.image_token}"] * len(image_inputs)
-                images = [[image] for image in image_inputs]
-                inputs = processor(
-                    text=text, images=images, padding=True, return_text_replacement_offsets=True, return_tensors="pt"
-                )
-                num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
-                num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes)
-                self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
-
-                text = [f"These are two images {self.image_token}{self.image_token}"] * len(image_inputs)
-                images = [[image, image] for image in image_inputs]
-                inputs = processor(
-                    text=text, images=images, padding=True, return_text_replacement_offsets=True, return_tensors="pt"
-                )
-                num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
-                num_image_tokens_from_helper = processor._get_num_multimodal_tokens(
-                    image_sizes=[s for s in image_sizes for _ in range(2)]
-                )
-                self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
+        return super().prepare_videos_inputs(*args, **kwargs, num_frames=2)
 
     def _count_embed_tokens(self, processor, inputs, modality):
         if modality != "video":
@@ -561,9 +518,3 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 padding=True,
                 max_length=20,
             )
-
-    @unittest.skip(
-        "SmolVLM cannot accept list of decoded video frames, because it needs to know video fps and duration"
-    )
-    def test_apply_chat_template_decoded_video_0(self):
-        pass

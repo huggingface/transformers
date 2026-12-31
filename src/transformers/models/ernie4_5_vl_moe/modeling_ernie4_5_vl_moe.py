@@ -32,7 +32,7 @@ from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...masking_utils import create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeModelOutputWithPast,
@@ -316,10 +316,7 @@ class Ernie4_5_VLMoeMoeStatics(nn.Module):
         num_experts_groups = 1
         num_experts = config.num_experts
 
-        self.e_score_correction_bias = nn.Parameter(
-            torch.zeros(num_experts_groups, num_experts, dtype=torch.float32),
-            requires_grad=False,
-        )
+        self.e_score_correction_bias = nn.Buffer(torch.zeros(num_experts_groups, num_experts, dtype=torch.float32))
 
     def forward(self, hidden_states):
         # NOTE: This is a workaround to enable TP with a module that only has parameters
@@ -481,7 +478,7 @@ class Ernie4_5_VLMoeMoeBlock(nn.Module):
         return final_hidden_states, router_logits
 
 
-class Ernie4_5_VLMoeDecoderLayer(GradientCheckpointingLayer):
+class Ernie4_5_VLMoeDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config, layer_idx):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -638,7 +635,7 @@ class Ernie4_5_VLMoeVisionAttention(nn.Module):
         return attn_output
 
 
-class Ernie4_5_VLMoeVisionBlock(GradientCheckpointingLayer):
+class Ernie4_5_VLMoeVisionBlock(ActivationCheckpointingLayer):
     def __init__(self, config) -> None:
         super().__init__()
 
@@ -678,7 +675,7 @@ class Ernie4_5_VLMoePreTrainedModel(PreTrainedModel):
     config: Ernie4_5_VLMoeConfig
     base_model_prefix = "model"
     input_modalities = ("image", "video", "text")
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["Ernie4_5_VLMoeDecoderLayer", "Ernie4_5_VLMoeVisionBlock"]
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -1353,7 +1350,7 @@ class Ernie4_5_VLMoeModel(Ernie4_5_VLMoePreTrainedModel):
             batch_size, seq_length, _ = inputs_embeds.shape
             if attention_mask is not None:
                 position_ids = attention_mask.long().cumsum(-1) - 1
-                position_ids = position_ids.masked_fill(attention_mask == 0, 0)
+                position_ids = position_ids.masked_fill(attention_mask == 0, 0)[:, -seq_length:]
                 position_ids = position_ids.view(1, batch_size, -1).repeat(3, 1, 1).to(inputs_embeds.device)
             else:
                 position_ids = torch.arange(cache_length, cache_length + seq_length)

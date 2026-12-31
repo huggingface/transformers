@@ -153,10 +153,10 @@ Every generation step involves CPU overhead, from assembling the batch to dispat
 
 Because the batch shapes change every step, the continuous batching system handles this with padding and caching.
 
-1. Batches are either varlen batches, with any number of query tokens per request, or decode batches, with one query token per request. Each kind has its own CUDA graph and compile settings.
-2. Query lengths of varlen batches are padded to the nearest multiple of `q_padding_interval_size`. Decode batches pad their number of requests to a power of 2, capped at `max_requests_per_batch`.
+1. Batches are either varlen batches, with any number of query tokens per request, or decode batches, with one query token per request. Each kind has its own CUDA graph and compile settings, and its batches are only padded if it uses CUDA graphs or compile.
+2. Query lengths of varlen batches are padded to a power of 2, with a lower bound of `q_padding_lower_bound` tokens (64 by default). Decode batches pad their number of requests to a power of 2, capped at `max_requests_per_batch`.
 3. The longest query of a request is padded to the number of query tokens for varlen batches, and stays 1 for decode batches.
-4. For batches that don't use the block table, KV lengths are padded to the nearest multiple of `kv_padding_interval_size`, and the longest key of a request to a power of 2 of at least 1024.
+4. For batches that don't use the block table, KV lengths are padded to a power of 2, with a lower bound of `kv_padding_lower_bound` tokens (1024 by default), and the longest key of a request to a power of 4 of at least 1024.
 5. Recorded graphs are stored in a cache, keyed by the padded sizes.
 
 When a batch's padded sizes match a cached graph, the graph replays without any CPU dispatch. New sizes trigger a new graph capture. Since the longest query is part of the key, a varlen batch and a decode batch never share a graph.

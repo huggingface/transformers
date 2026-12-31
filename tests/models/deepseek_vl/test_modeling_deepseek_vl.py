@@ -29,6 +29,7 @@ from transformers.testing_utils import (
 )
 
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -44,7 +45,7 @@ class DeepseekVLVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class DeepseekVLModelTest(VLMModelTest, unittest.TestCase):
+class DeepseekVLModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = DeepseekVLVisionText2TextModelTester
     pipeline_model_mapping = (
         {

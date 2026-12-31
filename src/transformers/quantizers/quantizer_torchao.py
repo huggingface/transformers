@@ -34,12 +34,6 @@ MIN_TORCH_VERSION = "2.6.0"
 if is_torch_available():
     import torch
 
-if is_torchao_available():
-    from torchao.prototype.safetensors.safetensors_support import (
-        flatten_tensor_state_dict,
-    )
-
-
 logger = logging.get_logger(__name__)
 
 
@@ -83,6 +77,8 @@ class TorchAoHfQuantizer(HfQuantizer):
         """
         We flatten the state dict of tensor subclasses so that it is compatible with the safetensors format.
         """
+        from torchao.prototype.safetensors.safetensors_support import flatten_tensor_state_dict
+
         return flatten_tensor_state_dict(model.state_dict())
 
     def adjust_max_memory(self, max_memory: dict[str, int | str]) -> dict[str, int | str]:
@@ -107,31 +103,33 @@ class TorchAoHfQuantizer(HfQuantizer):
             self.set_metadata(checkpoint_files)
 
     def param_needs_quantization(self, model: "PreTrainedModel", param_name: str, **kwargs) -> bool:
-        # check if the param_name is not in self.modules_to_not_convert
+        from torchao import quantization
+
         if not should_convert_module(param_name, self.modules_to_not_convert):
             return False
 
-        # we only quantize the weight of nn.Linear and nn.Embedding
         module, tensor_name = get_module_from_name(model, param_name)
-        _QUANTIZABLE = [torch.nn.Linear]
-        if self.quantization_config.include_input_output_embeddings:
-            _QUANTIZABLE.append(torch.nn.Embedding)
+        is_embedding = isinstance(module, torch.nn.Embedding)
+        is_default_target = isinstance(module, torch.nn.Linear) or (
+            is_embedding and self.quantization_config.include_input_output_embeddings
+        )
+        if is_default_target and tensor_name == "weight":
+            return True
 
-        from torchao.quantization import FqnToConfig, fqn_matches_fqn_config
+        config = self.quantization_config.quant_type
+        module_fqn, _, _ = param_name.rpartition(".")
+        if isinstance(config, quantization.FqnToConfig):
+            return (
+                quantization.fqn_matches_fqn_config(module_fqn, config)
+                or quantization.fqn_matches_fqn_config(param_name, config)
+                or ("_default" in config.fqn_to_config and is_default_target)
+            )
 
-        if isinstance(self.quantization_config.quant_type, FqnToConfig):
-            module_fqn, _ = param_name.rsplit(".", 1)
-            if (
-                fqn_matches_fqn_config(module_fqn, self.quantization_config.quant_type)
-                or fqn_matches_fqn_config(param_name, self.quantization_config.quant_type)
-                or (
-                    "_default" in self.quantization_config.quant_type.fqn_to_config
-                    and isinstance(module, tuple(_QUANTIZABLE))
-                )
-            ):
-                return True
-
-        return isinstance(module, tuple(_QUANTIZABLE)) and tensor_name == "weight"
+        # Backends can opt in additional parameters, such as fused MoE projections.
+        config_targets_parameter = getattr(quantization, "config_targets_parameter", None)
+        if is_embedding or config_targets_parameter is None:
+            return False
+        return config_targets_parameter(module, module_fqn, tensor_name, config)
 
     def is_serializable(self) -> bool:
         return True

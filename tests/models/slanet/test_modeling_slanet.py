@@ -38,6 +38,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -107,7 +108,7 @@ class SLANetModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class SLANetModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class SLANetModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = SLANetModelTester
 
     all_model_classes = (SLANetForTableRecognition,) if is_torch_available() else ()

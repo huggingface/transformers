@@ -32,6 +32,7 @@ from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -313,7 +314,7 @@ class Zamba2ModelTester:
 
 
 @require_torch
-class Zamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Zamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (
             Zamba2Model,
@@ -608,6 +609,14 @@ class Zamba2ModelIntegrationTest(unittest.TestCase):
                     dtype=torch.float32
                 ),
                 ("cuda", None): torch.tensor(
+                    [ 0.2026,  6.3480,  3.8392, -5.7279, -6.5090, -6.5088, -6.5087, -6.5088,
+                    -6.5087, -6.5088, -6.5090, -6.5089,  7.8796, 13.5483, -6.5088, -6.5080,
+                    -6.5090, -6.5086, -6.5090, -6.5090, -6.5089, -6.5090, -6.5088, -6.5090,
+                    -6.5089, -6.5090, -6.5090, -6.5097, -6.5086, -6.5089, -6.5092, -6.5089,
+                    -6.5088, -6.5090, -6.5090, -6.5088, -6.5089, -6.5090, -6.5087, -6.5089],
+                    dtype=torch.float32
+                ),
+                ("tpu", None): torch.tensor(
                     [ 0.2026,  6.3480,  3.8392, -5.7279, -6.5090, -6.5088, -6.5087, -6.5088,
                     -6.5087, -6.5088, -6.5090, -6.5089,  7.8796, 13.5483, -6.5088, -6.5080,
                     -6.5090, -6.5086, -6.5090, -6.5090, -6.5089, -6.5090, -6.5088, -6.5090,

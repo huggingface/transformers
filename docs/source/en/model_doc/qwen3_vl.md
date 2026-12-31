@@ -38,11 +38,11 @@ from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
 
 model = Qwen3VLForConditionalGeneration.from_pretrained(
-    "Qwen/Qwen3-VL",
+    "Qwen/Qwen3-VL-2B-Instruct",
     device_map="auto",
     attn_implementation="sdpa"
 )
-processor = AutoProcessor.from_pretrained("Qwen/Qwen3-VL")
+processor = AutoProcessor.from_pretrained("Qwen/Qwen3-VL-2B-Instruct")
 messages = [
     {
         "role":"user",
@@ -66,7 +66,7 @@ inputs = processor.apply_chat_template(
     add_generation_prompt=True,
     return_dict=True,
     return_tensors="pt",
-)
+).to(model.device)
 inputs.pop("token_type_ids", None)
 
 generated_ids = model.generate(**inputs, max_new_tokens=128)
