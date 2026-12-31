@@ -279,7 +279,7 @@ class ErgoMLP(nn.Module):
         super().__init__()
         self.up_proj = nn.Linear(config.hidden_size, config.first_dense_intermediate_size, bias=False)
         self.down_proj = nn.Linear(config.first_dense_intermediate_size, config.hidden_size, bias=False)
-        self.act_fn = ACT2FN["relu2"]
+        self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.down_proj(self.act_fn(self.up_proj(hidden_states)))
@@ -292,7 +292,7 @@ class ErgoSharedExpert(nn.Module):
         super().__init__()
         self.up_proj = nn.Linear(config.hidden_size, config.shared_intermediate_size, bias=False)
         self.down_proj = nn.Linear(config.shared_intermediate_size, config.hidden_size, bias=False)
-        self.act_fn = ACT2FN["relu2"]
+        self.act_fn = ACT2FN[config.hidden_act]
         self.norm = ErgoRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -313,17 +313,19 @@ class ErgoExpertNorm(nn.Module):
         return (normalized * weight[expert_ids]).to(hidden_states.dtype)
 
 
-@use_experts_implementation(has_gate=False, is_transposed=True, has_post_expert_norm=True)
+@use_experts_implementation(has_gate=False, is_transposed=True)
 class ErgoExperts(nn.Module):
+    """Collection of expert weights stored as 3D tensors."""
+
     def __init__(self, config: ErgoConfig) -> None:
         super().__init__()
-        self.num_experts = config.num_experts
-        self.up_proj = nn.Parameter(torch.empty(config.num_experts, config.hidden_size, config.moe_intermediate_size))
-        self.down_proj = nn.Parameter(
-            torch.empty(config.num_experts, config.moe_intermediate_size, config.hidden_size)
-        )
-        self.act_fn = ACT2FN["relu2"]
+        self.num_experts = config.num_local_experts
+        self.hidden_dim = config.moe_hidden_size
+        self.intermediate_dim = config.moe_intermediate_size
+        self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
+        self.act_fn = ACT2FN[config.hidden_act]
         self.post_expert_norm = ErgoExpertNorm(config)
+        self.up_proj = nn.Parameter(torch.empty(config.num_experts, config.hidden_size, config.moe_intermediate_size))
 
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
@@ -344,12 +346,9 @@ class ErgoExperts(nn.Module):
             proj_out[token_idx, top_k_pos] = current_hidden_states @ self.down_proj[expert_idx]
 
         expert_ids = top_k_index.reshape(-1).clamp(max=self.num_experts - 1)
-        proj_out = self._apply_post_expert_norm(proj_out.view(num_tokens * num_top_k, -1), expert_ids)
+        proj_out = self.post_expert_norm(proj_out.view(num_tokens * num_top_k, -1), expert_ids)
         final_hidden_states = (proj_out.view(num_tokens, num_top_k, -1) * top_k_weights.unsqueeze(-1)).sum(1)
         return final_hidden_states.to(hidden_states.dtype)
-
-    def _apply_post_expert_norm(self, proj_out: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
-        return self.post_expert_norm(proj_out, expert_ids)
 
 
 class ErgoLinearWithFP32Output(nn.Linear):
