@@ -32,6 +32,7 @@ from transformers.testing_utils import (
 from transformers.utils import is_torch_available, is_vision_available
 
 from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
+from ...generation.test_utils import GenerationTesterMixin, assert_similar_generate_outputs
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
@@ -50,7 +51,9 @@ if is_torch_available():
         BlipModel,
         BlipTextModel,
         BlipVisionModel,
+        CompileConfig,
     )
+    from transformers.cache_utils import StaticCache
 
 
 if is_vision_available():
@@ -696,9 +699,63 @@ class BlipVQAModelTester(ModelTesterConfigMixin):
         return config, inputs_dict
 
 
+class BlipGenerateStaticCacheTesterMixin:
+    """Static cache generation for the BLIP models whose text decoder cross-attends to an encoder output."""
+
+    _get_modality_token_ids = GenerationTesterMixin._get_modality_token_ids
+    _get_modality_bad_words_kwargs = GenerationTesterMixin._get_modality_bad_words_kwargs
+
+    def _cross_attention_length(self, inputs):
+        raise NotImplementedError
+
+    def _prepare_generate_inputs(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        # No EOS, so generation always runs for `max_new_tokens` (BLIP stops on `sep_token_id`)
+        config.text_config.eos_token_id = None
+        config.text_config.sep_token_id = None
+        model = self.all_model_classes[0](config).to(torch_device).eval()
+        inputs = {key: inputs_dict[key] for key in ("input_ids", "attention_mask", "pixel_values")}
+        generate_kwargs = {
+            "do_sample": False,
+            "max_new_tokens": 5,
+            "return_dict_in_generate": True,
+            "output_scores": True,
+            **self._get_modality_bad_words_kwargs(config),
+        }
+        return model, inputs, generate_kwargs
+
+    def test_generate_with_static_cache(self):
+        model, inputs, generate_kwargs = self._prepare_generate_inputs()
+        generate_kwargs["disable_compile"] = True
+
+        dynamic_output = model.generate(**inputs, **generate_kwargs)
+        static_output = model.generate(**inputs, **generate_kwargs, cache_implementation="static")
+
+        cross_attention_cache = static_output.past_key_values.cross_attention_cache
+        self.assertIsInstance(cross_attention_cache, StaticCache)
+        self.assertEqual(cross_attention_cache.layers[0].keys.shape[-2], self._cross_attention_length(inputs))
+        assert_similar_generate_outputs(dynamic_output, static_output)
+
+    def test_generate_compile_matches_eager(self):
+        model, inputs, generate_kwargs = self._prepare_generate_inputs()
+
+        eager_output = model.generate(**inputs, **generate_kwargs, disable_compile=True)
+
+        torch._dynamo.reset()
+        torch._dynamo.utils.counters.clear()
+        compile_config = CompileConfig(fullgraph=True)
+        compile_config._compile_all_devices = True  # force compilation (e.g. CPU)
+        compiled_output = model.generate(
+            **inputs, **generate_kwargs, cache_implementation="static", compile_config=compile_config
+        )
+
+        self.assertEqual(torch._dynamo.utils.counters["stats"]["unique_graphs"], 1)
+        assert_similar_generate_outputs(eager_output, compiled_output)
+
+
 @require_torch
 @require_vision
-class BlipVQAModelTest(ModelTesterMixin, UnittestCompatMixin):
+class BlipVQAModelTest(BlipGenerateStaticCacheTesterMixin, ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = BlipVQAModelTester
 
     all_model_classes = (BlipForQuestionAnswering,) if is_torch_available() else ()
@@ -775,6 +832,10 @@ class BlipVQAModelTest(ModelTesterMixin, UnittestCompatMixin):
     @unittest.skip(reason="BlipModel does not have input/output embeddings")
     def test_model_get_set_embeddings(self):
         pass
+
+    def _cross_attention_length(self, inputs):
+        # The answer decoder cross-attends to the question embeddings
+        return inputs["input_ids"].shape[1]
 
 
 @require_torch
@@ -894,7 +955,7 @@ class BlipTextRetrievalModelTest(ModelTesterMixin, UnittestCompatMixin):
 
 
 @require_torch
-class BlipTextImageModelTest(ModelTesterMixin, UnittestCompatMixin):
+class BlipTextImageModelTest(BlipGenerateStaticCacheTesterMixin, ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = BlipTextImageModelsModelTester
 
     all_model_classes = (BlipForConditionalGeneration,) if is_torch_available() else ()
@@ -1009,6 +1070,10 @@ class BlipTextImageModelTest(ModelTesterMixin, UnittestCompatMixin):
         model_name = "Salesforce/blip-vqa-base"
         model = BlipModel.from_pretrained(model_name)
         self.assertIsNotNone(model)
+
+    def _cross_attention_length(self, inputs):
+        # The caption decoder cross-attends to the image embeddings
+        return self.model_tester.vision_model_tester.seq_length
 
 
 # We will verify our results on an image of cute cats

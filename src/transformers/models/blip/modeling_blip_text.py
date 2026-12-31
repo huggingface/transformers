@@ -21,7 +21,7 @@ from torch.nn import CrossEntropyLoss
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
+from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache, StaticCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
 from ...modeling_layers import ActivationCheckpointingLayer
@@ -584,6 +584,7 @@ class BlipTextModel(BlipTextPreTrainedModel):
 
 # Adapted from https://github.com/salesforce/BLIP/blob/main/models/med.py#L811
 class BlipTextLMHeadModel(BlipTextPreTrainedModel, GenerationMixin):
+    _can_compile_fullgraph = True
     _tied_weights_keys = {
         "cls.predictions.decoder.bias": "cls.predictions.bias",
         "cls.predictions.decoder.weight": "bert.embeddings.word_embeddings.weight",
@@ -700,6 +701,19 @@ class BlipTextLMHeadModel(BlipTextPreTrainedModel, GenerationMixin):
             attentions=outputs.attentions,
             cross_attentions=outputs.cross_attentions,
         )
+
+    def _prepare_static_cache(self, cache_implementation: str, *args, model_kwargs, **kwargs) -> Cache:
+        cache = super()._prepare_static_cache(cache_implementation, *args, model_kwargs=model_kwargs, **kwargs)
+        # Cross-attention to the image embeddings needs its own static cache sized to the number of image tokens.
+        encoder_hidden_states = model_kwargs.get("encoder_hidden_states")
+        if encoder_hidden_states is not None:
+            cross_attention_cache = StaticCache(
+                config=self.config,
+                max_cache_len=encoder_hidden_states.shape[1],
+                offloading="offloaded" in cache_implementation,
+            )
+            cache = EncoderDecoderCache(cache, cross_attention_cache)
+        return cache
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def prepare_inputs_for_generation(self, input_ids, cache=None, attention_mask=None, **model_kwargs):
