@@ -14,6 +14,7 @@
 """Testing suite for the PyTorch LLaMA model."""
 
 import unittest
+from unittest.mock import patch
 
 import pytest
 
@@ -35,7 +36,11 @@ from ...unittest_compat import UnittestCompatMixin
 
 if is_torch_available():
     import torch
+    import torch.nn.functional as F
+    from torch.overrides import TorchFunctionMode
 
+    import transformers.modeling_flash_attention_utils as fa_utils
+    import transformers.modeling_utils as modeling_utils
     from transformers import (
         AutoModelForCausalLM,
         LlamaForCausalLM,
@@ -43,6 +48,73 @@ if is_torch_available():
         LlamaTokenizer,
         StaticLayer,
     )
+
+
+if is_torch_available():
+    _HOST_READS = {"item", "__bool__", "nonzero", "tolist", "__int__", "__index__", "__float__", "cpu", "numpy"}
+
+    class _HostReadCounter(TorchFunctionMode):
+        """Counts the tensor calls that read a value on the host (each one is a device sync on an accelerator)."""
+
+        def __init__(self):
+            super().__init__()
+            self.count = 0
+
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if getattr(func, "__name__", "") in _HOST_READS:
+                self.count += 1
+            return func(*args, **(kwargs or {}))
+
+    def _flash_attn_func(q, k, v, dropout_p=0.0, softmax_scale=None, causal=False, **kwargs):
+        n_rep = q.shape[-2] // k.shape[-2]
+        k, v = k.repeat_interleave(n_rep, dim=-2), v.repeat_interleave(n_rep, dim=-2)
+        out = F.scaled_dot_product_attention(
+            q.transpose(1, 2),
+            k.transpose(1, 2),
+            v.transpose(1, 2),
+            is_causal=causal and q.shape[1] > 1,
+            scale=softmax_scale,
+        )
+        return out.transpose(1, 2).contiguous()
+
+    def _flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        dropout_p=0.0,
+        softmax_scale=None,
+        causal=False,
+        **kwargs,
+    ):
+        # Reference kernel without host reads: sequence ids from `bucketize`, block-diagonal causal mask
+        n_rep = q.shape[-2] // k.shape[-2]
+        k, v = k.repeat_interleave(n_rep, dim=-2), v.repeat_interleave(n_rep, dim=-2)
+        cq, ck = cu_seqlens_q.long(), cu_seqlens_k.long()
+        iq, ik = torch.arange(q.shape[0], device=q.device), torch.arange(k.shape[0], device=q.device)
+        sq, sk = torch.bucketize(iq, cq[1:], right=True), torch.bucketize(ik, ck[1:], right=True)
+        mask = sq[:, None] == sk[None, :]
+        if causal:
+            lq, lk = (cq[1:] - cq[:-1])[sq], (ck[1:] - ck[:-1])[sq]
+            mask = mask & ((ik - ck[sk])[None, :] <= (iq - cq[sq])[:, None] + lk[:, None] - lq[:, None])
+        out = F.scaled_dot_product_attention(
+            q.transpose(0, 1)[None],
+            k.transpose(0, 1)[None],
+            v.transpose(0, 1)[None],
+            attn_mask=mask[None, None],
+            scale=softmax_scale,
+        )
+        return out[0].transpose(0, 1).contiguous()
+
+    def _fake_lazy_import_flash_attention(*args, **kwargs):
+        process_kwargs = fa_utils._lazy_define_process_function(_flash_attn_varlen_func)
+        return (
+            (_flash_attn_func, _flash_attn_varlen_func, None, fa_utils._pad_input, fa_utils._unpad_input),
+            (process_kwargs, dict),
+        )
 
 
 class LlamaModelTester(CausalLMModelTester):
@@ -60,6 +132,82 @@ class LlamaModelTest(CausalLMModelTest, UnittestCompatMixin):
 
     # used in `test_torch_compile_for_training`
     _torch_compile_train_cls = LlamaForCausalLM if is_torch_available() else None
+
+    def test_flash_attention_host_reads_do_not_grow_with_the_number_of_layers(self):
+        """
+        Packed (batch 1 with `position_ids`) and plain batch-1 inputs: the data flash attention needs for them
+        (cumulative lengths, max length, whether the row is packed) is read from the device once per forward, not once
+        per layer. Padded inputs only check the values for now. All three must give the same logits as the sequences
+        run alone. A batch of 2 with `position_ids` of shape `(1, seq_len)` is not a packed row: it must give the same
+        logits as the same `position_ids` expanded to the batch. The kernels are replaced by reference implementations,
+        so this runs on CPU.
+        """
+
+        def padded_inputs(config):
+            mask = torch.ones(2, 12, dtype=torch.long)
+            mask[1, :4] = 0
+            return {"input_ids": torch.randint(1, config.vocab_size, (2, 12)), "attention_mask": mask}
+
+        def packed_inputs(config):
+            positions = torch.cat([torch.arange(5), torch.arange(7)])[None]
+            return {"input_ids": torch.randint(1, config.vocab_size, (1, 12)), "position_ids": positions}
+
+        def plain_inputs(config):
+            return {"input_ids": torch.randint(1, config.vocab_size, (1, 12))}
+
+        def shared_positions_inputs(config):
+            positions = torch.cat([torch.arange(5), torch.arange(7)])[None]
+            return {"input_ids": torch.randint(1, config.vocab_size, (2, 12)), "position_ids": positions}
+
+        def run(num_layers, make_inputs):
+            config = self.model_tester.get_config()
+            config.num_hidden_layers = num_layers
+            torch.manual_seed(0)
+            model = LlamaForCausalLM._from_config(config, attn_implementation="flash_attention_2").eval()
+            torch.manual_seed(1)
+            inputs = make_inputs(config)
+            with torch.no_grad(), _HostReadCounter() as counter:
+                logits = model(**inputs).logits
+            return model, inputs, logits, counter.count
+
+        with (
+            patch.object(fa_utils, "lazy_import_flash_attention", _fake_lazy_import_flash_attention),
+            patch.object(modeling_utils, "lazy_import_flash_attention", _fake_lazy_import_flash_attention),
+            patch.object(modeling_utils, "is_kernels_available", lambda *args, **kwargs: False),
+            patch.object(
+                modeling_utils.PreTrainedModel, "_flash_attn_can_dispatch", lambda self, *args, **kwargs: True
+            ),
+        ):
+            for name, make_inputs in (
+                ("padded", padded_inputs),
+                ("packed", packed_inputs),
+                ("plain", plain_inputs),
+                ("shared_positions", shared_positions_inputs),
+            ):
+                with self.subTest(name):
+                    _, _, _, reads_one_layer = run(1, make_inputs)
+                    model, inputs, logits, reads_four_layers = run(4, make_inputs)
+                    if name != "padded":  # a padded batch is still unpadded in each layer
+                        self.assertLessEqual(
+                            reads_four_layers,
+                            reads_one_layer,
+                            f"host reads: {reads_one_layer} with 1 layer, {reads_four_layers} with 4",
+                        )
+
+                    # Same values as the path that never reads the device: sequences run one by one (no padding, no packing)
+                    with torch.no_grad():
+                        if name == "padded":
+                            alone = model(input_ids=inputs["input_ids"][1:2, 4:]).logits
+                            torch.testing.assert_close(logits[1:2, 4:], alone, rtol=1e-4, atol=1e-4)
+                        elif name == "packed":
+                            first = model(input_ids=inputs["input_ids"][:, :5]).logits
+                            second = model(input_ids=inputs["input_ids"][:, 5:]).logits
+                            torch.testing.assert_close(logits, torch.cat([first, second], dim=1), rtol=1e-4, atol=1e-4)
+                        elif name == "shared_positions":
+                            expanded = model(
+                                input_ids=inputs["input_ids"], position_ids=inputs["position_ids"].expand(2, -1)
+                            ).logits
+                            torch.testing.assert_close(logits, expanded, rtol=1e-4, atol=1e-4)
 
 
 @require_torch_accelerator

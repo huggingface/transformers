@@ -31,6 +31,7 @@ from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub
 from ...integrations.latent_attention import conditional_kv_expansion
 from ...masking_utils import create_causal_mask
+from ...modeling_flash_attention_utils import get_flash_attention_inputs
 from ...modeling_layers import ActivationCheckpointingLayer, GenericForSequenceClassification
 from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update, yarn_apply_mscale
@@ -463,6 +464,7 @@ class MiniCPM3Model(MiniCPM3PreTrainedModel):
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)
 
+        position_ids_are_default = position_ids is None
         if position_ids is None:
             past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
@@ -474,6 +476,10 @@ class MiniCPM3Model(MiniCPM3PreTrainedModel):
             attention_mask=attention_mask,
             cache=cache,
             position_ids=position_ids,
+        )
+        # Flash attention: inputs the layers share, computed once here instead of in each layer
+        flash_inputs = get_flash_attention_inputs(
+            self.config, causal_mask, position_ids, inputs_embeds.shape[0], kwargs, position_ids_are_default
         )
 
         hidden_states = inputs_embeds
@@ -487,6 +493,7 @@ class MiniCPM3Model(MiniCPM3PreTrainedModel):
                 position_ids=position_ids,
                 cache=cache,
                 use_cache=use_cache,
+                **flash_inputs,
                 **kwargs,
             )
 

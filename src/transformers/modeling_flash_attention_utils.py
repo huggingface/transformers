@@ -646,6 +646,48 @@ def _is_packed_sequence(position_ids, batch_size):
     return (increasing_position_sequences - position_ids).abs().sum().bool()
 
 
+def get_flash_attention_inputs(
+    config,
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.Tensor | None,
+    batch_size: int,
+    kwargs: dict,
+    position_ids_are_default: bool = False,
+) -> dict:
+    """
+    Computes, once per forward and for all the layers, what `_flash_attention_forward` would otherwise recompute in
+    each layer: the cumulative lengths of a packed batch-1 row, or the fact that the row is not packed. Returns the
+    kwargs to pass down to the layers (empty when nothing can or needs to be precomputed).
+
+    Args:
+        config: model config, to know whether flash attention is requested.
+        attention_mask: the mask that `create_causal_mask` returned for flash attention (`None` if no padding).
+        position_ids: the position ids passed to the layers.
+        batch_size: the batch size of the inputs (`position_ids` can be `(1, seq_len)` for a larger batch).
+        kwargs: the caller kwargs of the forward: nothing is computed if the caller already passed the lengths.
+        position_ids_are_default: whether the model built `position_ids` itself (`arange`), so they cannot be packed.
+    """
+    # A padded batch (there is a mask) is unpadded from the mask in each layer, not from the position ids
+    if not is_flash_attention_requested(config) or attention_mask is not None:
+        return {}
+    if position_ids is None or is_tracing(position_ids):
+        return {}
+    if any(k in kwargs for k in ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k")):
+        return {}
+    if position_ids_are_default or not _is_packed_sequence(position_ids, batch_size):
+        return {"is_packed_sequence": False}
+    # packed batch-1 row: 3 host reads, once per forward: the packed check above, the `nonzero` in
+    # `prepare_fa_kwargs_from_position_ids`, and `int(max_length_q)` below
+    (cu_seq_lens_q, cu_seq_lens_k), (max_length_q, max_length_k) = prepare_fa_kwargs_from_position_ids(position_ids)
+    max_length = int(max_length_q)
+    return {
+        "cu_seq_lens_q": cu_seq_lens_q,
+        "cu_seq_lens_k": cu_seq_lens_k,
+        "max_length_q": max_length,
+        "max_length_k": max_length,
+    }
+
+
 def fa_peft_integration_check(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -847,6 +889,7 @@ def _flash_attention_forward(
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
     qv: torch.Tensor | None = None,
+    is_packed_sequence: bool | None = None,
     **kwargs,
 ):
     """
@@ -871,6 +914,9 @@ def _flash_attention_forward(
             Only used in MLA models when attention is computed on compressed KV latents: `qv` are extra query states
             with the head dimension of the values, scored against the values and added to the attention scores. Not
             supported with a block table yet.
+        is_packed_sequence (`bool`, *optional*):
+            Whether `position_ids` indicate packed sequences, when the model already computed it once for all the
+            layers (see `get_flash_attention_inputs`). If `None`, it is computed from `position_ids` here.
     """
     (
         (flash_fn, flash_varlen_fn, flash_kvcache_fn, pad_fn, unpad_fn),
@@ -942,7 +988,9 @@ def _flash_attention_forward(
         return out.view(batch_size, -1, *out.shape[-2:])
 
     # Padding free, but cu_seqlens or max_seqlen are not provided: infer them from position_ids if sequence lengths vary
-    if _is_packed_sequence(position_ids, batch_size):  # this check is expensive so not precomputed
+    if is_packed_sequence is None:  # not computed once per forward by the model: read the position ids here
+        is_packed_sequence = _is_packed_sequence(position_ids, batch_size)
+    if is_packed_sequence:
         # NOTE: it's user's responsibility to take care of flattening `position_ids` if that's needed (cf. #39121)
         q, k, v, (cu_seq_lens_q, cu_seq_lens_k), (max_length_q, max_length_k) = _prepare_from_posids(
             query_states, key_states, value_states, position_ids

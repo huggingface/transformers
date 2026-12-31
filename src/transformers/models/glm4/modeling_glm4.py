@@ -29,7 +29,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub
 from ...masking_utils import create_causal_mask
-from ...modeling_flash_attention_utils import FlashAttentionKwargs
+from ...modeling_flash_attention_utils import FlashAttentionKwargs, get_flash_attention_inputs
 from ...modeling_layers import (
     ActivationCheckpointingLayer,
     GenericForSequenceClassification,
@@ -389,6 +389,7 @@ class Glm4Model(Glm4PreTrainedModel):
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)
 
+        position_ids_are_default = position_ids is None
         if position_ids is None:
             past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
@@ -400,6 +401,10 @@ class Glm4Model(Glm4PreTrainedModel):
             attention_mask=attention_mask,
             cache=cache,
             position_ids=position_ids,
+        )
+        # Flash attention: inputs the layers share, computed once here instead of in each layer
+        flash_inputs = get_flash_attention_inputs(
+            self.config, causal_mask, position_ids, inputs_embeds.shape[0], kwargs, position_ids_are_default
         )
 
         hidden_states = inputs_embeds
@@ -413,6 +418,7 @@ class Glm4Model(Glm4PreTrainedModel):
                 position_ids=position_ids,
                 cache=cache,
                 use_cache=use_cache,
+                **flash_inputs,
                 **kwargs,
             )
 
