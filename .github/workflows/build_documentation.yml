@@ -15,6 +15,8 @@ permissions:
 jobs:
    python-version:
      name: Read .python-version
+     # Needs Hugging Face's doc-builder secrets: skipped on forks.
+     if: github.repository == 'huggingface/transformers'
      runs-on: ubuntu-latest
      permissions:
        contents: read
@@ -37,6 +39,7 @@ jobs:
 
    build:
     needs: python-version
+    if: github.repository == 'huggingface/transformers'
     uses: huggingface/doc-builder/.github/workflows/build_main_documentation.yml@d26805ec5ec7ff41528e68d4fccbafe495388713  # main (light installs, no custom container)
     with:
       commit_sha: ${{ github.sha }}

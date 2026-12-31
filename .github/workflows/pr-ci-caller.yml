@@ -42,7 +42,8 @@ jobs:
   pr-ci:
     needs: concurrency-key
     # `concurrency-key` is skipped for non-merge-queue events: without a status function here, `pr-ci` would be skipped too.
-    if: ${{ !cancelled() && needs.concurrency-key.result != 'failure' }}
+    # Runs on Hugging Face's own runner groups: skipped on forks.
+    if: ${{ github.repository == 'huggingface/transformers' && !cancelled() && needs.concurrency-key.result != 'failure' }}
     concurrency:
       # Without a key (non-merge-queue events, or an unexpected ref), the group is unique per run, so there is no
       # job-level cancellation; the workflow-level group above still handles those events.
