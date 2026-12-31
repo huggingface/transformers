@@ -872,7 +872,9 @@ ENCODE_PLUS_ADDITIONAL_KWARGS_DOCSTRING = r"""
                 of pairs) is provided with `truncation_strategy = longest_first` or `True`, an error is raised instead
                 of returning overflowing tokens.
             return_special_tokens_mask (`bool`, *optional*, defaults to `False`):
-                Whether or not to return special tokens mask information.
+                Whether or not to return special tokens mask information. The mask only flags special tokens added
+                by `add_special_tokens=True`, not special tokens already present in the input text. To flag those
+                too, use `tokenizer.get_special_tokens_mask(input_ids, already_has_special_tokens=True)`.
             return_offsets_mapping (`bool`, *optional*, defaults to `False`):
                 Whether or not to return `(char_start, char_end)` for each token.
 
@@ -905,8 +907,9 @@ ENCODE_PLUS_ADDITIONAL_KWARGS_DOCSTRING = r"""
               `return_overflowing_tokens=True`).
             - **num_truncated_tokens** -- Number of tokens truncated (when a `max_length` is specified and
               `return_overflowing_tokens=True`).
-            - **special_tokens_mask** -- List of 0s and 1s, with 1 specifying added special tokens and 0 specifying
-              regular sequence tokens (when `add_special_tokens=True` and `return_special_tokens_mask=True`).
+            - **special_tokens_mask** -- List of 0s and 1s, with 1 specifying special tokens added by
+              `add_special_tokens=True` and 0 specifying regular sequence tokens (when `add_special_tokens=True` and
+              `return_special_tokens_mask=True`). Special tokens already present in the input text are marked 0.
             - **length** -- The length of the inputs (when `return_length=True`)
 """
 
