@@ -510,6 +510,26 @@ class TrainerResumeTrainingTest(TestCasePlus, TrainerIntegrationCommon):
             # The resumed run only trained the steps after the checkpoint, with the same losses as the full run
             check_train_metrics(metrics1, [loss for step, loss in step_losses.items() if step > 5])
 
+    def test_interrupted_resave_after_rollback_is_not_resumable(self):
+        # Run A saves checkpoint-5 and checkpoint-10. Run B rolls back to checkpoint-5, trains on other data and is
+        # interrupted while it saves checkpoint-10 again, after the model and before the optimizer.
+        tmp_dir = self.get_auto_remove_tmp_dir()
+        kwargs = {"output_dir": tmp_dir, "max_steps": 10, "save_steps": 5}
+        get_regression_trainer(**kwargs).train()
+        checkpoint = Path(tmp_dir, "checkpoint-10")
+        model, optimizer = [(checkpoint / name).read_bytes() for name in (SAFE_WEIGHTS_NAME, "optimizer.pt")]
+
+        trainer = get_regression_trainer(train_len=128, **kwargs)
+        with patch.object(trainer, "_save_optimizer_and_scheduler", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                trainer.train(resume_from_checkpoint=os.path.join(tmp_dir, "checkpoint-5"))
+
+        # checkpoint-10 now holds the model of run B and the optimizer of run A: resuming must not load it.
+        self.assertNotEqual((checkpoint / SAFE_WEIGHTS_NAME).read_bytes(), model)
+        self.assertEqual((checkpoint / "optimizer.pt").read_bytes(), optimizer)
+        with self.assertRaisesRegex(FileNotFoundError, "trainer_state.json"):
+            get_regression_trainer(**kwargs).train(resume_from_checkpoint=True)
+
     @require_torch_up_to_2_accelerators
     def test_resume_training_with_gradient_accumulation(self):
         # This test will fail for more than 2 GPUs since the batch size will get bigger and with the number of
