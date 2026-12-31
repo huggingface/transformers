@@ -37,6 +37,7 @@ from unittest.mock import Mock, patch
 import safetensors
 import torch
 from huggingface_hub import ModelCard, create_branch, list_repo_commits, list_repo_files
+from parameterized import parameterized
 from torch import nn
 
 from transformers import (
@@ -45,6 +46,10 @@ from transformers import (
     AutoModelForCausalLM,
     AutoProcessor,
     AutoTokenizer,
+    BitNetQuantConfig,
+    FineGrainedFP8Config,
+    MixtralConfig,
+    MixtralForCausalLM,
     Trainer,
     TrainerCallback,
     TrainerState,
@@ -96,6 +101,7 @@ from .trainer_test_utils import (
     RegressionPreTrainedModel,
     RegressionRandomPreTrainedModel,
     RegressionTrainingArguments,
+    RepeatDataset,
     TrainerIntegrationCommon,
     get_dataset,
     get_language_model_trainer,
@@ -468,6 +474,111 @@ class TrainerResumeTrainingTest(TestCasePlus, TrainerIntegrationCommon):
             self.assertEqual(a, a1)
             self.assertEqual(b, b1)
             self.check_trainer_state_are_the_same(state, state1)
+
+    @parameterized.expand([("dense", False), ("online_bitnet", True)])
+    def test_resume_training_with_weight_conversion(self, _, quantized):
+        # Mixtral renames the MoE layers and fuses the individual experts in numerical order.
+        config = MixtralConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=48,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            num_local_experts=12,
+        )
+        train_dataset = RepeatDataset(torch.arange(16))
+        tmpdir = self.get_auto_remove_tmp_dir()
+        args = TrainingArguments(tmpdir, max_steps=2, save_steps=1, per_device_train_batch_size=2)
+
+        if quantized:
+            config.quantization_config = BitNetQuantConfig(linear_class="autobitlinear", quantization_mode="online")
+            MixtralForCausalLM(config).save_pretrained(tmpdir)
+
+        def make_model():
+            return MixtralForCausalLM.from_pretrained(tmpdir) if quantized else MixtralForCausalLM(config)
+
+        trainer = Trainer(make_model(), args, train_dataset=train_dataset)
+        trainer.train()
+        checkpoint = os.path.join(tmpdir, "checkpoint-1")
+        with safetensors.safe_open(os.path.join(checkpoint, SAFE_WEIGHTS_NAME), framework="pt") as weights:
+            self.assertIn("model.layers.0.block_sparse_moe.experts.0.w1.weight", weights.keys())
+        best_model = MixtralForCausalLM.from_pretrained(checkpoint, device_map=torch_device)
+
+        for sharded in (False, True):
+            with self.subTest(sharded=sharded):
+                if sharded:
+                    # Put each expert projection in its own shard.
+                    self.convert_to_sharded_checkpoint(checkpoint)
+
+                model = make_model()
+                resumed = Trainer(model, args, train_dataset=train_dataset)
+                experts = model.model.layers[0].mlp.experts.gate_up_proj
+                # Resuming must not allocate a second model or replace the optimizer's parameters.
+                with patch.object(
+                    MixtralForCausalLM, "__init__", side_effect=AssertionError("Allocated a second model")
+                ):
+                    resumed.train(resume_from_checkpoint=checkpoint)
+                self.assertIs(resumed.model.model.layers[0].mlp.experts.gate_up_proj, experts)
+                torch.testing.assert_close(resumed.model.state_dict(), trainer.model.state_dict())
+
+                resumed.state.best_model_checkpoint = checkpoint
+                resumed._load_best_model()
+                torch.testing.assert_close(resumed.model.state_dict(), best_model.state_dict())
+
+    def test_resume_from_fp8_mixtral_checkpoint(self):
+        config = MixtralConfig(
+            vocab_size=64,
+            hidden_size=128,
+            intermediate_size=128,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            num_local_experts=4,
+        )
+        tmpdir = self.get_auto_remove_tmp_dir()
+        checkpoint = os.path.join(tmpdir, "fp8")
+        MixtralForCausalLM(config).bfloat16().save_pretrained(tmpdir)
+        # Creating FP8 weights on CPU does not need the accelerator kernels used for the forward pass.
+        with patch("transformers.quantizers.quantizer_finegrained_fp8.FineGrainedFP8HfQuantizer.validate_environment"):
+            quantized = MixtralForCausalLM.from_pretrained(
+                tmpdir, quantization_config=FineGrainedFP8Config(weight_block_size=(32, 32), scale_fmt="ue8m0")
+            )
+            quantized.save_pretrained(checkpoint)
+            weights_file = os.path.join(checkpoint, SAFE_WEIGHTS_NAME)
+            weights = safetensors.torch.load_file(weights_file)
+            weights = {k: v.view(torch.uint8) if k.endswith("scale_inv") else v for k, v in weights.items()}
+            safetensors.torch.save_file(weights, weights_file)
+            MixtralForCausalLM.from_pretrained(checkpoint, _model_to_load=quantized)
+            reloaded = MixtralForCausalLM.from_pretrained(checkpoint)
+            for name, value in quantized.state_dict().items():
+                torch.testing.assert_close(value.float(), reloaded.state_dict()[name].float(), atol=0, rtol=0)
+        with safetensors.safe_open(os.path.join(checkpoint, SAFE_WEIGHTS_NAME), framework="pt") as weights:
+            self.assertIn("model.layers.0.block_sparse_moe.experts.0.w1.weight_scale_inv", weights.keys())
+
+        expected = MixtralForCausalLM.from_pretrained(
+            checkpoint, quantization_config=FineGrainedFP8Config(dequantize=True)
+        )
+        self.convert_to_sharded_checkpoint(checkpoint)
+        trainer = Trainer(MixtralForCausalLM.from_pretrained(tmpdir), TrainingArguments(tmpdir, use_cpu=True))
+        trainer._load_from_checkpoint(checkpoint)
+        torch.testing.assert_close(trainer.model.state_dict(), expected.state_dict(), atol=0, rtol=0)
+
+    def test_resume_with_custom_key_mapping(self):
+        model = RegressionPreTrainedModel.from_pretrained(
+            None,
+            config=RegressionModelConfig(),
+            state_dict={"scale": torch.tensor(2.0), "b": torch.tensor(1.0)},
+            key_mapping={"scale": "a"},
+        )
+        checkpoint = self.get_auto_remove_tmp_dir()
+        trainer = Trainer(model, TrainingArguments(checkpoint))
+        trainer.save_model()
+        self.assertIn("scale", safetensors.torch.load_file(os.path.join(checkpoint, SAFE_WEIGHTS_NAME)))
+        with torch.no_grad():
+            model.a.zero_()
+        trainer._load_from_checkpoint(checkpoint)
+        self.assertEqual(model.a.item(), 2.0)
 
     @require_torch_up_to_2_accelerators
     def test_resume_training_with_checkpoint(self):

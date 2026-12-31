@@ -1112,14 +1112,27 @@ def check_target_module_exists(optim_target_modules, key: str, return_is_regex: 
     return target_module_found
 
 
+def _load_pretrained_checkpoint(model, folder, *, use_safetensors, strict=False):
+    """Restore a PreTrainedModel without replacing parameters already held by the optimizer."""
+    _, info = type(model).from_pretrained(
+        folder,
+        _model_to_load=model,
+        _strict_load=strict,
+        local_files_only=True,
+        use_safetensors=use_safetensors,
+        output_loading_info=True,
+    )
+    return torch.nn.modules.module._IncompatibleKeys(sorted(info["missing_keys"]), sorted(info["unexpected_keys"]))
+
+
 def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True, shard_on_load=False):
     """
     This is the same as
     [`torch.nn.Module.load_state_dict`](https://pytorch.org/docs/stable/generated/torch.nn.Module.html?highlight=load_state_dict#torch.nn.Module.load_state_dict)
     but for a sharded checkpoint.
 
-    This load is performed efficiently: each checkpoint shard is loaded one by one in RAM and deleted after being
-    loaded in the model.
+    Pretrained models use `from_pretrained` so conversions can span several shards.
+    Other modules load one shard at a time.
 
     Args:
         model (`torch.nn.Module`): The model in which to load the checkpoint.
@@ -1138,6 +1151,8 @@ def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True, shard_
             - `missing_keys` is a list of str containing the missing keys
             - `unexpected_keys` is a list of str containing the unexpected keys
     """
+    from .modeling_utils import PreTrainedModel
+
     # Load the index
     index_file = os.path.join(folder, WEIGHTS_INDEX_NAME)
     safe_index_file = os.path.join(folder, SAFE_WEIGHTS_INDEX_NAME)
@@ -1150,6 +1165,9 @@ def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True, shard_
         raise ValueError(f"Can't find a checkpoint index ({' or '.join(filenames)}) in {folder}.")
 
     load_safe = safe_index_present and (prefer_safe or not index_present)
+    if isinstance(model, PreTrainedModel):
+        return _load_pretrained_checkpoint(model, folder, use_safetensors=load_safe, strict=strict)
+
     load_index = safe_index_file if load_safe else index_file
 
     with open(load_index, "r", encoding="utf-8") as f:
@@ -1158,7 +1176,6 @@ def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True, shard_
     shard_files = list(set(index["weight_map"].values()))
 
     # If strict=True, error before loading any of the state dicts.
-    # TODO: Here, update the weight map with the config.dynamic_weight_conversion
     loaded_keys = index["weight_map"].keys()
     model_keys = model.state_dict().keys()
     missing_keys = [key for key in model_keys if key not in loaded_keys]

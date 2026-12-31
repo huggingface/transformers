@@ -1631,6 +1631,7 @@ def set_param_for_module(
     param_value: torch.Tensor,
     loading_info: LoadStateDictInfo,
     hf_quantizer: HfQuantizer,
+    copy_into_model: bool = False,
 ):
     module_path, _, param_name = target_name.rpartition(".")
     module_obj = model.get_submodule(module_path) if module_path else model
@@ -1644,7 +1645,7 @@ def set_param_for_module(
     if ref is None:
         loading_info.unexpected_keys.add(target_name)
     else:
-        if not isinstance(param_value, torch.nn.Parameter) and not is_dtensor(ref):
+        if not copy_into_model and not isinstance(param_value, torch.nn.Parameter) and not is_dtensor(ref):
             if param_name not in module_obj._buffers:
                 param_value = torch.nn.Parameter(
                     param_value, requires_grad=ref.requires_grad and param_value.is_floating_point()
@@ -1654,7 +1655,8 @@ def set_param_for_module(
         loading_info.missing_keys.discard(target_name)
 
         # For DTensor parameters, compare against the local shard loaded on this rank.
-        expected_shape = ref._local_tensor.shape if is_dtensor(ref) else ref.shape
+        target = ref._local_tensor if is_dtensor(ref) else ref
+        expected_shape = target.shape
 
         # Shape errors result in mismatched key, except for quantized params
         if (
@@ -1663,6 +1665,12 @@ def set_param_for_module(
             and (hf_quantizer is None or not hf_quantizer.param_needs_quantization(model, target_name))
         ):
             loading_info.mismatched_keys.add((target_name, param_value.shape, expected_shape))
+        elif copy_into_model:
+            # Trainer owns the parameters already. Keep the optimizer's references intact.
+            if param_value.dtype == torch.uint8 and target.dtype == getattr(torch, "float8_e8m0fnu", None):
+                # E8M0 checkpoints can store the scale's exponent bytes as uint8.
+                param_value = param_value.view(target.dtype)
+            target.copy_(param_value)
         else:
             if is_dtensor(ref):
                 local_param = param_value.detach() if isinstance(param_value, torch.nn.Parameter) else param_value
@@ -1920,15 +1928,14 @@ def convert_and_load_state_dict_in_model(
         skipped_pp_keys=set(),
     )
 
-    # We use threading by default, if not explicitly deactivated via env variable. If we have to offload,
-    # we cannot use it either to control the memory as we are under memory constraints, so we need to be sequential.
-    # When doing on-the-fly quantization, we also use sync loading to avoid worker threads loading full-precision
-    # tensors to GPU faster than the main thread can quantize them, which would cause a large memory spike.
+    # Load synchronously when workers could fill memory faster than the main thread can
+    # offload, quantize, or copy weights into an existing model.
     has_on_the_fly_quantization = hf_quantizer is not None and not hf_quantizer.pre_quantized
     if (
         is_env_variable_true("HF_DEACTIVATE_ASYNC_LOAD")
         or "disk" in device_map.values()
         or has_on_the_fly_quantization
+        or load_config.copy_into_model
     ):
         thread_pool = None
     else:
@@ -2048,6 +2055,9 @@ def convert_and_load_state_dict_in_model(
                     # cpu and this is a no-op)
                     if getattr(mapping, "force_cpu", False) and param_device != "disk":
                         param = param.to(param_device)
+                    if load_config.validate_only:
+                        loading_info.missing_keys.discard(target_name)
+                        continue
                     # Offloading support
                     if param_device == "disk" and (target_name not in model_buffers or offload_buffers):
                         disk_offload_index = offload_and_maybe_resave_param(
@@ -2060,6 +2070,7 @@ def convert_and_load_state_dict_in_model(
                             param,
                             loading_info,
                             hf_quantizer,
+                            copy_into_model=load_config.copy_into_model,
                         )
 
                 # Cleanup all the tensors that were gathered before next iteration
@@ -2076,8 +2087,8 @@ def convert_and_load_state_dict_in_model(
 
     # Keep the current weight conversion mapping for later saving (in case it was coming directly from the user), but
     # only if it was used, i.e. it matched any weight from the checkpoints
-    model_specific_conversions = [conversion for conversion in weight_mapping if conversion.was_used()]
-    model._weight_conversions = model_specific_conversions
+    if not load_config.copy_into_model:
+        model._weight_conversions = [conversion for conversion in weight_mapping if conversion.was_used()]
 
     return loading_info, disk_offload_index
 
