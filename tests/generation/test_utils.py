@@ -4492,6 +4492,32 @@ class GenerationIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(out.shape[-1] <= (input_length + 7))
 
+    def test_prompt_lookup_prefill_outputs_match_greedy(self):
+        config = LlamaConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            attn_implementation="eager",
+        )
+        model = LlamaForCausalLM(config).eval()
+        # The repeated suffix drafts both 5s. Force their acceptance on the first forward pass.
+        input_ids = torch.tensor([[3, 4, 5, 5, 3, 4]])
+        kwargs = {
+            "max_new_tokens": 4,
+            "do_sample": False,
+            "prefix_allowed_tokens_fn": lambda batch_id, ids: [5],
+            "return_dict_in_generate": True,
+            "output_hidden_states": True,
+            "output_attentions": True,
+        }
+        greedy = model.generate(input_ids, **kwargs)
+        lookup = model.generate(input_ids, prompt_lookup_num_tokens=2, **kwargs)
+
+        torch.testing.assert_close(lookup.hidden_states, greedy.hidden_states)
+        torch.testing.assert_close(lookup.attentions, greedy.attentions)
+
     def test_assisted_decoding_sliding_window_multi_token_draft(self):
         """
         Test that assisted decoding works correctly when the assistant model has sliding window and will draft several
