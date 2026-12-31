@@ -1,24 +1,22 @@
 from collections.abc import Callable, Sequence
 from functools import partial
-from typing import Any, Union, cast
+from typing import TYPE_CHECKING, Any, Union, cast
 
 from huggingface_hub.dataclasses import as_validated_field
 
 from ..tokenization_utils_base import PaddingStrategy, TruncationStrategy
-from ..video_utils import VideoMetadataType
 from .generic import TensorType
 from .import_utils import is_torch_available, is_vision_available
 
 
+if TYPE_CHECKING:
+    from ..video_utils import VideoMetadataType
+
 if is_vision_available():
-    from ..image_utils import PILImageResampling
+    from PIL.Image import Resampling as PILImageResampling
 
 if is_torch_available():
     import torch
-
-    from ..activations import ACT2FN
-else:
-    ACT2FN = {}
 
 
 def positive_any_number(value: int | float | None = None):
@@ -111,7 +109,7 @@ def resampling_validator(value: Union[int, "PILImageResampling"] | None = None):
         raise ValueError(f"The resampling should an integer or `PIL.Image.Resampling`, but got resampling={value}")
 
 
-def video_metadata_validator(value: VideoMetadataType | None = None):
+def video_metadata_validator(value: "VideoMetadataType | None" = None):
     if value is None:
         return
 
@@ -227,7 +225,9 @@ def is_divisible_by(divisor: int | float):
 def activation_fn_key(value: str):
     """Ensures that `value` is a string corresponding to an activation function."""
     # TODO (joao): in python 3.11+, we can build a Literal type from the keys of ACT2FN
-    if len(ACT2FN) > 0:  # don't validate if we can't import ACT2FN
+    if is_torch_available():
+        from ..activations import ACT2FN
+
         if value not in ACT2FN:
             raise ValueError(
                 f"Value must be one of {list(ACT2FN.keys())}, got {value}. "
