@@ -270,8 +270,6 @@ class LayoutLMv2ModelTester:
 @require_torch
 @require_detectron2
 class LayoutLMv2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
-    test_mismatched_shapes = False
-
     all_model_classes = (
         (
             LayoutLMv2Model,

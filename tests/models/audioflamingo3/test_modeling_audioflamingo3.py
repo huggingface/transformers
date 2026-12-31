@@ -36,6 +36,7 @@ from transformers.testing_utils import (
 )
 
 from ...alm_tester import ALMModelTest, ALMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -75,7 +76,7 @@ class AudioFlamingo3ModelTester(ALMModelTester):
 
 
 @require_torch
-class AudioFlamingo3ForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class AudioFlamingo3ForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     """
     Model tester for `AudioFlamingo3ForConditionalGeneration`.
     """

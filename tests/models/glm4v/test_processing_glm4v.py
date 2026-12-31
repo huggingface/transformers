@@ -14,8 +14,6 @@
 
 import unittest
 
-from parameterized import parameterized
-
 from transformers.testing_utils import require_torch, require_vision
 from transformers.utils import is_vision_available
 
@@ -40,11 +38,6 @@ class Glm4vProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         # GLM4V uses the same token for images and video, so a video's tokens only count as
         # video inside the begin/end span
         cls.video_token = f"<|begin_of_video|>{processor.video_token}<|end_of_video|>"
-
-    @parameterized.expand([(1, "pt")])
-    @unittest.skip("Mode requires metadata to be always passed by users")
-    def test_apply_chat_template_decoded_video(self, batch_size: int, return_tensors: str):
-        pass
 
     @property
     def video_sampling_expectations(self):

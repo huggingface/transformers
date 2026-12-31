@@ -29,10 +29,15 @@ if is_torch_available():
 logger = logging.get_logger(__name__)
 
 
-def _is_fp8_scheme(scheme) -> bool:
-    """Whether a compressed-tensors quantization scheme quantizes weights to FP8."""
+def _supports_fp8_kernel(scheme) -> bool:
+    """Whether the row-wise FP8 kernel supports this scheme's weight scales."""
     weights = scheme.weights
-    return weights is not None and weights.type == "float" and weights.num_bits == 8
+    return (
+        weights is not None
+        and weights.type == "float"
+        and weights.num_bits == 8
+        and weights.strategy in ("channel", "tensor")
+    )
 
 
 class CompressedTensorsHfQuantizer(HfQuantizer):
@@ -53,15 +58,9 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
     quantization_config: CompressedTensorsConfig
 
     def __init__(self, quantization_config: CompressedTensorsConfig, **kwargs):
-        super().__init__(quantization_config, **kwargs)
-
-        # Call post_init here to ensure proper config setup when `dequantize` /
-        # `use_optimized_inference` are provided directly via CompressedTensorsConfig, and to avoid
-        # duplicate logging.
-
-        quantization_config.post_init()
         from compressed_tensors.compressors import ModelCompressor
 
+        super().__init__(quantization_config, **kwargs)
         self.compressor = ModelCompressor.from_compression_config(quantization_config)
 
     def validate_environment(self, *args, **kwargs):
@@ -71,22 +70,31 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
                 "`pip install compressed-tensors>=0.15.0`"
             )
 
-        # `use_optimized_inference` has been resolved against the checkpoint by
-        # `CompressedTensorsConfig.post_init`; what is left to check is whether the hardware can run
-        # the kernels. When it cannot, the model goes through the regular compressed-tensors route.
-        self.use_fp8_kernel = self.quantization_config.use_optimized_inference
+        self.use_fp8_kernel = False
+        if not self.quantization_config.use_optimized_inference:
+            return
+        if self.quantization_config.dequantize:
+            logger.warning(
+                "Ignoring `use_optimized_inference=True` because `dequantize=True` dequantizes weights at load time."
+            )
+            return
+
+        ct_config = self.compressor.quantization_config
+        if ct_config is None or not any(_supports_fp8_kernel(group) for group in ct_config.config_groups.values()):
+            logger.info("Optimized inference requires FP8 weights with per-tensor or per-channel scales.")
+            return
+
         # MPS has FP8 tensors and a `torch._scaled_mm_v2` kernel from torch 2.15 on.
-        has_fp8_kernel = (
+        self.use_fp8_kernel = (
             torch.xpu.is_available()
             or (torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9))
             or (torch.backends.mps.is_available() and is_torch_greater_or_equal("2.15", accept_dev=True))
         )
-        if self.use_fp8_kernel and not has_fp8_kernel:
+        if not self.use_fp8_kernel:
             logger.warning_once(
                 "Ignoring `use_optimized_inference=True`: FP8 matmul kernels need a CUDA GPU with compute capability "
                 ">= 8.9 (e.g. 4090/H100), an Intel XPU, or Apple silicon (MPS) with torch >= 2.15, and none was found."
             )
-            self.use_fp8_kernel = False
 
     def _process_model_before_weight_loading(self, model, **kwargs):
         if self.quantization_config.dequantize:
@@ -100,7 +108,9 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
 
             # Quantization may only target a subset of the layers: each config group scopes
             # its scheme with `targets` (class names or `re:` regexes) minus `ignore`.
-            fp8_groups = {name: group for name, group in ct_config.config_groups.items() if _is_fp8_scheme(group)}
+            fp8_groups = {
+                name: group for name, group in ct_config.config_groups.items() if _supports_fp8_kernel(group)
+            }
             ct_config.config_groups = {
                 name: group for name, group in ct_config.config_groups.items() if name not in fp8_groups
             }

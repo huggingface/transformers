@@ -20,6 +20,7 @@ from torch import nn
 from ... import initialization as init
 from ...configuration_utils import PreTrainedConfig
 from ...utils import auto_docstring, is_torch_greater_or_equal
+from ...utils.generic import no_inherit_decorator
 from ..deepseek_v3.modeling_deepseek_v3 import DeepseekV3ForCausalLM, DeepseekV3MoE
 from ..exaone4.modeling_exaone4 import Exaone4Attention
 from ..glm4.modeling_glm4 import Glm4DecoderLayer
@@ -114,6 +115,7 @@ class Bienenelfe1Experts(Qwen3MoeExperts):
     pass
 
 
+@no_inherit_decorator
 class Bienenelfe1TopKRouter(Qwen3MoeTopKRouter):
     def __init__(self, config):
         super().__init__(config)

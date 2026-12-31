@@ -144,6 +144,15 @@ class Inkling2LoopTextModelTest(CausalLMModelTest, UnittestCompatMixin):
             self.skipTest("Low-precision rounding differences across expert kernels exceed the 1e-4 tolerance")
         _test_eager_matches_batched_and_grouped_inference(self, name, dtype)
 
+    def test_unsupported_quantization_config_is_not_saved(self):
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config.quantization_config = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            Inkling2LoopForCausalLM(config).save_pretrained(tmp_dir)
+            self.assertTrue(hasattr(Inkling2LoopTextConfig.from_pretrained(tmp_dir), "quantization_config"))
+            Inkling2LoopForCausalLM.from_pretrained(tmp_dir).save_pretrained(tmp_dir)
+            self.assertFalse(hasattr(Inkling2LoopTextConfig.from_pretrained(tmp_dir), "quantization_config"))
+
     @require_bitsandbytes
     @require_torch_gpu
     def test_bnb_4bit_message_gates(self):
@@ -214,7 +223,7 @@ class Inkling2LoopVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Inkling2LoopVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
+class Inkling2LoopVisionText2TextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Inkling2LoopVisionText2TextModelTester
     # `copy.deepcopy` of the cache layers appended for the loop layers in `forward` fails on export's fake tensors
     test_torch_exportable = False
@@ -329,6 +338,7 @@ class Inkling2LoopSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCas
                 ("cuda", 8): [1.9348, 0.3047, 3.4534, 2.7268, 0.8904],
                 ("cuda", 10): [1.9970425367355347, 0.26171210408210754, 3.4687917232513428, 2.6803338527679443, 0.9059745073318481],
                 ("xpu", 5): [1.934810996055603, 0.2949123680591583, 3.4533743858337402, 2.7268283367156982, 0.878654956817627],
+                ("tpu", None): [1.93481075763702393, 0.27733585238456726, 3.48420667648315430, 2.72682833671569824, 0.91377973556518555],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
@@ -339,6 +349,7 @@ class Inkling2LoopSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCas
                 ("cuda", 8): "floursigne턽 перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек",
                 ("cuda", 10): "floursigne턽 перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек",
                 ("xpu", 5): "floursigne턽 перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек",
+                ("tpu", None): "floursigne턽 перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек",
             }
         )  # fmt: skip
         self.assertEqual(completion, EXPECTED_COMPLETION.get_expectation())
@@ -362,6 +373,7 @@ class Inkling2LoopSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCas
                 ("cuda", 8): [0.4433271288871765, -1.3506488800048828, 3.853593111038208, 0.593672513961792, 1.5766711235046387],
                 ("cuda", 10): [0.4452798366546631, -1.3506488800048828, 3.8689591884613037, 0.6053866147994995, 1.5688800811767578],
                 ("xpu", 5): [0.41013070940971375, -1.303865671157837, 3.8228540420532227, 0.57805335521698, 1.607832908630371],
+                ("tpu", None): [0.4355162978172302, -1.3584454059600830, 3.8535931110382080, 0.5936725139617920, 1.5766710042953491],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
@@ -372,6 +384,7 @@ class Inkling2LoopSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCas
                 ("cuda", 8): " Studyпсихијатventovécudostępучитель�SenStudieпсихијатventoperdere● Studyпсихијатventoperdere",
                 ("cuda", 10): " Studyпсихијатventovécudostępучитель�SenStudieпсихијатventoperdere● Studyпсихијатventoperdere",
                 ("xpu", 5): " Studyпсихијатventovécudostępучитель�SenStudieпсихијатventoperdere● Studyпсихијатventoperdere",
+                ("tpu", None): " Studyпсихијатventovécudostępучитель�SenStudieпсихијатventoperdere● Studyпсихијатventoperdere",
             }
         )  # fmt: skip
         self.assertEqual(completion, EXPECTED_COMPLETION.get_expectation())

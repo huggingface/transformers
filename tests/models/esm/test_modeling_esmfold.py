@@ -153,8 +153,6 @@ class EsmFoldModelTester(ModelTesterConfigMixin):
 class EsmFoldModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = EsmFoldModelTester
 
-    test_mismatched_shapes = False
-
     all_model_classes = (EsmForProteinFolding,) if is_torch_available() else ()
     pipeline_model_mapping = {} if is_torch_available() else {}
     test_sequence_classification_problem_types = False

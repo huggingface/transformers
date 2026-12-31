@@ -137,7 +137,7 @@ class Gemma3nTextConfig(Gemma3TextConfig):
     num_hidden_layers: int = 35
     num_key_value_heads: int = 2
     max_position_embeddings: int = 32_768
-    sliding_window: int = 512
+    sliding_window: int | None = 512
     layer_types: list[str] | None = None
     final_logit_softcapping: float = 30.0
     altup_active_idx: int = 0
@@ -486,16 +486,15 @@ class Gemma3nRMSNorm(nn.Module):
         if self.with_scale:
             self.weight = nn.Parameter(torch.ones(hidden_size), requires_grad=True)
 
-    def _norm(self, hidden_states: torch.Tensor):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
         mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.variance_epsilon
         # Use torch.pow() (over torch.sqrt() or torch.rsqrt()) to address compiler differences between Torch and JAX
-        return hidden_states * torch.pow(mean_squared, -0.5)
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        normed_output = self._norm(hidden_states.float())
+        hidden_states = hidden_states * torch.pow(mean_squared, -0.5)
         if self.with_scale:
-            normed_output = normed_output * self.weight.float()
-        return normed_output.type_as(hidden_states)
+            hidden_states = hidden_states * self.weight.float()
+        return hidden_states.to(input_dtype)
 
 
 # ==== Audio Encoder ====

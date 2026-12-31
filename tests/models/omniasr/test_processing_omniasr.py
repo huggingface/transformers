@@ -46,8 +46,8 @@ class OmniASRProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         processor_dict, _ = OmniASRProcessor.get_processor_dict(cls.model_id)
         return {k: v for k, v in processor_dict.items() if k not in ("feature_extractor", "processor_class")}
 
-    @require_librosa
     @parameterized.expand([(1, "np"), (1, "pt"), (2, "np"), (2, "pt")])
+    @require_librosa
     def test_apply_chat_template_audio(self, batch_size: int, return_tensors: str):
         if return_tensors == "np":
             self.skipTest("OmniASRProcessor only supports PyTorch tensors")

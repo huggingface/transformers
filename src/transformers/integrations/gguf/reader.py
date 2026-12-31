@@ -78,11 +78,14 @@ class GgufHeader(NamedTuple):
         return torch.float32
 
     @classmethod
-    def from_file(cls, gguf_path: str) -> "GgufHeader":
+    def from_file(cls, gguf_path: str, architecture: str | None = None) -> "GgufHeader":
         """Parse a file's metadata and tensor table, without touching its tensor data."""
         blob = _mapped(gguf_path)
         metadata, tensor_count, pos = _read_metadata(blob, gguf_path)
-        architecture = metadata["general.architecture"]
+        # Later shards may omit the architecture stored in the first shard.
+        architecture = metadata.get("general.architecture", architecture)
+        if architecture is None:
+            raise ValueError(f"{gguf_path} has no `general.architecture` in its metadata.")
         alignment = metadata.get("general.alignment", 32)  # llama.cpp's default
 
         entries, pos = _read_tensor_table(blob, tensor_count, pos)
@@ -95,12 +98,41 @@ class GgufHeader(NamedTuple):
         return cls(gguf_path, architecture, infos, data_start)
 
 
-def read_gguf_metadata(gguf_path: str, string_arrays: "Container[str]" = ()) -> tuple[dict, tuple[str, ...]]:
-    """A file's metadata keys and tensor names, without reading any tensor data."""
-    blob = _mapped(gguf_path)
-    metadata, tensor_count, pos = _read_metadata(blob, gguf_path, string_arrays)
-    entries, _ = _read_tensor_table(blob, tensor_count, pos)
-    return metadata, tuple(name for name, *_ in entries)
+def read_gguf_metadata(
+    gguf_path: str | list[str], string_arrays: "Container[str]" = ()
+) -> tuple[dict, tuple[str, ...]]:
+    """Return the first file's metadata and all supplied files' tensor names without loading weights.
+
+    A single path reads only that file. A list represents a complete checkpoint
+    and enables shard validation. String arrays are returned as lengths unless
+    their keys are included in `string_arrays`.
+    """
+    paths = gguf_path if isinstance(gguf_path, list) else [gguf_path]
+    first_metadata = {}
+    tensor_names = []
+    validate_shards = False
+    for shard_index, path in enumerate(paths):
+        blob = _mapped(path)
+        shard_metadata, tensor_count, pos = _read_metadata(blob, path, string_arrays)
+        if shard_index == 0:
+            first_metadata = shard_metadata
+            validate_shards = isinstance(gguf_path, list) and first_metadata.get("split.count", 0) > 0
+            if "general.architecture" not in first_metadata:
+                raise ValueError(f"{path} has no `general.architecture` in its metadata.")
+
+        if validate_shards and shard_metadata.get("split.count") != len(paths):
+            raise ValueError(f"{path} declares a different shard count from the {len(paths)} files provided.")
+        if validate_shards and shard_metadata.get("split.no") != shard_index:
+            raise ValueError(f"{path} is not GGUF shard {shard_index + 1} of {len(paths)}.")
+
+        entries, _ = _read_tensor_table(blob, tensor_count, pos)
+        tensor_names.extend(name for name, *_ in entries)
+
+    if validate_shards and len(set(tensor_names)) != len(tensor_names):
+        raise ValueError("The GGUF shards contain duplicate tensor names.")
+    if validate_shards and len(tensor_names) != first_metadata["split.tensors.count"]:
+        raise ValueError("The GGUF shards do not contain the declared total number of tensors.")
+    return first_metadata, tuple(tensor_names)
 
 
 def _read_tensor_table(blob: np.ndarray, tensor_count: int, pos: int) -> tuple[list[tuple], int]:
@@ -135,8 +167,6 @@ def _read_metadata(blob: np.ndarray, gguf_path: str, string_arrays: "Container[s
         key, pos = _read_string(blob, pos)
         (value_type,) = struct.unpack_from("<I", blob, pos)
         metadata[key], pos = _read_value(blob, pos + 4, value_type, key in string_arrays)
-    if "general.architecture" not in metadata:
-        raise ValueError(f"{gguf_path} has no `general.architecture` in its metadata.")
     return metadata, tensor_count, pos
 
 

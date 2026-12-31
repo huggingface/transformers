@@ -29,7 +29,7 @@ from ...generation import GenerationMixin
 from ...integrations import use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask, create_sliding_window_causal_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPooling, MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -53,11 +53,13 @@ from ..gemma3.modeling_gemma3 import (
 )
 from ..higgs_audio_v2.modeling_higgs_audio_v2 import HiggsAudioV2Embeddings
 from ..llama.modeling_llama import LlamaRMSNorm, repeat_kv
-from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
-from ..mixtral.modeling_mixtral import MixtralExperts
-from ..qwen3_next.modeling_qwen3_next import (
+from ..mamba.modeling_mamba import (
     apply_mask_to_padding_states,
+    causal_conv1d_fn,
+    causal_conv1d_forward,
+    causal_conv1d_update,
 )
+from ..mixtral.modeling_mixtral import MixtralExperts
 
 
 if is_scipy_available():
@@ -645,7 +647,7 @@ class InklingShortConvolution(nn.Module):
         return hidden_states
 
 
-class InklingDecoderLayer(GradientCheckpointingLayer):
+class InklingDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: InklingTextConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -708,7 +710,7 @@ class InklingNormedEmbedding(nn.Embedding):
 class InklingPreTrainedModel(PreTrainedModel):
     config: InklingConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["InklingDecoderLayer"]
     # The relative position bias flows through the attention interface as a `position_bias` (duh)
     # kwarg that only the eager path consumes; other backends need a score_mod/kernel

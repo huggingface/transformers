@@ -101,7 +101,7 @@ class GlmMoeDsaIntegrationTest(unittest.TestCase):
         quantization_config = FineGrainedFP8Config(
             modules_to_not_convert=[
                 "model.layers.*.mlp.gate$",
-                "model.layers.*.self_attn.indexer.weights_proj$",
+                "model.layers.*.self_attn.indexer.selector.weights_proj$",
                 "lm_head",
             ],
             weight_block_size=(128, 128),

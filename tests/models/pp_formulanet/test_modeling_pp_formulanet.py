@@ -37,6 +37,7 @@ from transformers.testing_utils import (
 
 from ..._helpers import floats_tensor
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -117,7 +118,7 @@ class PPFormulaNetModelTester(VLMModelTester):
 
 
 @require_torch
-class PPFormulaNetModelTest(VLMModelTest, unittest.TestCase):
+class PPFormulaNetModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = PPFormulaNetModelTester
     all_model_classes = (PPFormulaNetForConditionalGeneration,) if is_torch_available() else ()
     pipeline_model_mapping = (
@@ -283,6 +284,11 @@ class PPFormulaNetModelTest(VLMModelTest, unittest.TestCase):
 
     @unittest.skip(reason="PPFormulaNet does not support continuing generation from cache across generate calls.")
     def test_generate_continue_from_cache(self):
+        pass
+
+    @unittest.skip(reason="PPFormulaNet is an encoder-decoder model without image placeholder tokens")
+    def test_multimodal_beam_expansion(self):
+        """PPFormulaNet encodes one image per sample and does not support multiple images per prompt."""
         pass
 
 

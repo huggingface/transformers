@@ -1131,7 +1131,8 @@ class PromptLookupCandidateGenerator(CandidateGenerator):
             for idx in match_indices:
                 start_idx = idx + ngram_size
                 end_idx = start_idx + self.num_output_tokens
-                end_idx = min(end_idx, input_length, self.max_length)
+                # Draft at most `max_length - input_length - 1` tokens: the target model adds one more
+                end_idx = min(end_idx, input_length, start_idx + self.max_length - input_length - 1)
 
                 if start_idx < end_idx:
                     chosen_ids = input_ids[0, start_idx:end_idx]
@@ -1453,6 +1454,7 @@ class MTPCandidateGenerator(CandidateGenerator):
         # Save those to know how to decode mtp tokens
         self.do_sample = generation_config.do_sample
         self.logits_processor = logits_processor
+        self.main_model_max_length = generation_config.max_length
 
         self.is_main_model_prefill = True
 
@@ -1469,6 +1471,11 @@ class MTPCandidateGenerator(CandidateGenerator):
         # main model's outputs here to get the candidates, we skip the first loop to allow the main model to get the outputs
         # (this is because usually `get_candidates` is called first in the main `_assisted_decoding` loop)
         if is_first_iteration:
+            return input_ids, None
+
+        # Early exit if we cannot generate new tokens
+        max_new_tokens = self.main_model_max_length - input_ids.shape[1] - 1
+        if max_new_tokens <= 0:
             return input_ids, None
 
         # Make sure we correctly collected all the main model outputs we needed
@@ -1541,6 +1548,11 @@ class MTPCandidateGenerator(CandidateGenerator):
 
         # Once we arrive here the first time, it's no longer the case
         self.is_main_model_prefill = False
+
+        # Slice to return only candidates up to the max length
+        candidate_ids = candidate_ids[:, :max_new_tokens]
+        if candidate_logits is not None:
+            candidate_logits = candidate_logits[:, :max_new_tokens]
 
         # cat everything back together (we need to return the full ids here)
         candidate_ids = torch.cat([input_ids, candidate_ids], dim=-1)
@@ -1645,8 +1657,8 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
         if is_first_iteration:
             return input_ids, None
 
-        # Early exit if we cannot generate new tokens.
-        max_new_tokens = min(int(self.block_size), self.main_model_max_length - input_ids.shape[1] - 1)
+        # Early exit if we cannot generate new tokens
+        max_new_tokens = self.main_model_max_length - input_ids.shape[1] - 1
         if max_new_tokens <= 0:
             return input_ids, None
 
@@ -1707,7 +1719,8 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
         self.is_main_model_prefill = False
 
         candidate_logits = self.main_model_output_embeddings(
-            outputs.last_hidden_state[:, 1:].to(self.main_model_output_embeddings.weight.device)
+            # Slice to return only candidates up to the max length
+            outputs.last_hidden_state[:, 1 : max_new_tokens + 1].to(self.main_model_output_embeddings.weight.device)
         ).to(input_ids.device)
 
         # Potentially allow some logits manipulation and sampling - in this case we need to loop over new tokens to correctly apply processors

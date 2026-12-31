@@ -30,7 +30,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...integrations import use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -39,9 +39,13 @@ from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..jamba.modeling_jamba import JambaAttention
-from ..llama.modeling_llama import LlamaForCausalLM, LlamaForSequenceClassification, eager_attention_forward
+from ..llama.modeling_llama import (
+    LlamaForCausalLM,
+    LlamaForSequenceClassification,
+    LlamaRMSNorm,
+    eager_attention_forward,
+)
 from ..mamba.modeling_mamba import (
-    MambaRMSNorm,
     causal_conv1d_fn,
     causal_conv1d_forward,
     causal_conv1d_update,
@@ -56,7 +60,7 @@ from .configuration_zamba import ZambaConfig
 logger = logging.get_logger(__name__)
 
 
-class ZambaRMSNorm(MambaRMSNorm):
+class ZambaRMSNorm(LlamaRMSNorm):
     pass
 
 
@@ -376,7 +380,7 @@ class ZambaAttentionDecoderLayer(nn.Module):
         return hidden_states
 
 
-class ZambaMambaDecoderLayer(GradientCheckpointingLayer):
+class ZambaMambaDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: ZambaConfig, layer_idx: int):
         super().__init__()
         self.mamba = ZambaMambaMixer(config=config, layer_idx=layer_idx)
@@ -429,7 +433,7 @@ class ZambaMambaDecoderLayer(GradientCheckpointingLayer):
         return hidden_states
 
 
-class ZambaHybridLayer(GradientCheckpointingLayer):
+class ZambaHybridLayer(ActivationCheckpointingLayer):
     def __init__(self, shared_transf: ZambaAttentionDecoderLayer, linear: nn.Linear, mamba: ZambaMambaDecoderLayer):
         super().__init__()
         self.shared_transf = shared_transf
@@ -488,7 +492,7 @@ class ZambaHybridLayer(GradientCheckpointingLayer):
 class ZambaPreTrainedModel(PreTrainedModel):
     config: ZambaConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["ZambaHybridLayer", "ZambaMambaDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True

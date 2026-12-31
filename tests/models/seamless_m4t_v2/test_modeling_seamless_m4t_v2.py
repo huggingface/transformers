@@ -34,6 +34,7 @@ from ...test_modeling_common import (
     ModelTesterMixin,
     _test_eager_matches_sdpa_inference,
 )
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -321,7 +322,7 @@ class SeamlessM4Tv2ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class SeamlessM4Tv2ModelWithSpeechInputTest(ModelTesterMixin, unittest.TestCase):
+class SeamlessM4Tv2ModelWithSpeechInputTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = SeamlessM4Tv2ModelTester
 
     is_encoder_decoder = True
@@ -529,7 +530,7 @@ class SeamlessM4Tv2ModelWithSpeechInputTest(ModelTesterMixin, unittest.TestCase)
 
 
 @require_torch
-class SeamlessM4Tv2ModelWithTextInputTest(ModelTesterMixin, unittest.TestCase):
+class SeamlessM4Tv2ModelWithTextInputTest(ModelTesterMixin, UnittestCompatMixin):
     is_encoder_decoder = True
     test_missing_keys = False
 

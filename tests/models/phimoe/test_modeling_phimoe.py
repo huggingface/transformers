@@ -19,8 +19,9 @@ import unittest
 
 from parameterized import parameterized
 
-from transformers import StaticCache, is_torch_available
+from transformers import PhimoeConfig, StaticCache, is_torch_available, logging
 from transformers.testing_utils import (
+    CaptureLogger,
     backend_device_count,
     get_cpu_ram_total_gib,
     require_torch,
@@ -101,6 +102,19 @@ class PhimoeModelTest(CausalLMModelTest, UnittestCompatMixin):
         self, pipeline_test_casse_name, config_class, model_architecture, tokenizer_name, processor_name
     ):
         return True
+
+    def test_longrope_mscale_keys_are_recognized(self):
+        rope_parameters = {
+            "rope_type": "longrope",
+            "short_factor": [1.0] * 4,
+            "long_factor": [2.0] * 4,
+            "short_mscale": 1.25,
+            "long_mscale": 1.25,
+            "original_max_position_embeddings": 4096,
+        }
+        with CaptureLogger(logging.get_logger("transformers.modeling_rope_utils")) as cl:
+            PhimoeConfig(hidden_size=32, num_attention_heads=4, rope_parameters=rope_parameters)
+        self.assertNotIn("Unrecognized keys", cl.out)
 
     @unittest.skip("PhiMoE's RoPE has custom parameterization")
     def test_model_rope_scaling_frequencies(self):

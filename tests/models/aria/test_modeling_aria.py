@@ -38,6 +38,7 @@ from transformers.testing_utils import (
 )
 
 from ...test_image_processing_common import load_coco_image, load_test_image
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -78,7 +79,7 @@ class AriaVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class AriaForConditionalGenerationModelTest(VLMModelTest, unittest.TestCase):
+class AriaForConditionalGenerationModelTest(VLMModelTest, UnittestCompatMixin):
     """
     Model tester for `AriaForConditionalGeneration`.
     """

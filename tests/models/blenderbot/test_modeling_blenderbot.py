@@ -491,7 +491,7 @@ class BlenderbotStandaloneDecoderModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class BlenderbotStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class BlenderbotStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = BlenderbotStandaloneDecoderModelTester
 
     all_model_classes = (BlenderbotDecoder, BlenderbotForCausalLM) if is_torch_available() else ()
