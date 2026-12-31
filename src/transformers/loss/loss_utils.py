@@ -401,9 +401,31 @@ MOE_CAUSAL_LM_MODELS = [
 ]
 
 
+# Losses of one model: `XxxForTaskLoss` is the loss of the `XxxForTask` class
+MODEL_LOSSES = [
+    DeformableDetrForObjectDetectionLoss,
+    Deimv2ForObjectDetectionLoss,
+    DFineForObjectDetectionLoss,
+    DogeForCausalLMLoss,
+    GroundingDinoForObjectDetectionLoss,
+    JevForDecisionLoss,
+    LwDetrForObjectDetectionLoss,
+    MusicgenForCausalLMLoss,
+    NllbMoeForConditionalGenerationLoss,
+    ParakeetForRNNTLoss,
+    ParakeetForTDTLoss,
+    PocketTTSForConditionalGenerationLoss,
+    ProphetNetForCausalLMLoss,
+    RTDetrForObjectDetectionLoss,
+    SwitchTransformersForConditionalGenerationLoss,
+    WeatherNext2ForWeatherForecastingLoss,
+]
+
+
 LOSS_MAPPING = {
     **GENERIC_LOSS_MAPPING,
     **dict.fromkeys(MOE_CAUSAL_LM_MODELS, ForMoeCausalLMLoss),
+    **{loss.__name__.removesuffix("Loss"): loss for loss in MODEL_LOSSES},
     # Causal LM heads whose name does not say so
     **dict.fromkeys(
         [
@@ -420,32 +442,17 @@ LOSS_MAPPING = {
     **dict.fromkeys(
         ["CpmAntForCausalLM", "WhisperForCausalLM", "XLMWithLMHeadModel", "XLNetLMHeadModel"], ForMaskedLMLoss
     ),
+    # Models that use the loss of another model
     "ConditionalDetrForObjectDetection": DeformableDetrForObjectDetectionLoss,
     "ConditionalDetrForSegmentation": DeformableDetrForSegmentationLoss,
     "CsmForConditionalGeneration": ForCausalLMLoss,
     "DabDetrForObjectDetection": DeformableDetrForObjectDetectionLoss,
-    "DeformableDetrForObjectDetection": DeformableDetrForObjectDetectionLoss,
-    "Deimv2ForObjectDetection": Deimv2ForObjectDetectionLoss,
-    "DFineForObjectDetection": DFineForObjectDetectionLoss,
-    "DogeForCausalLM": DogeForCausalLMLoss,
     "GradiumPhononTTSForConditionalGeneration": PocketTTSForConditionalGenerationLoss,
-    "GroundingDinoForObjectDetection": GroundingDinoForObjectDetectionLoss,
-    "JevForDecision": JevForDecisionLoss,
-    "LwDetrForObjectDetection": LwDetrForObjectDetectionLoss,
     "MMGroundingDinoForObjectDetection": GroundingDinoForObjectDetectionLoss,
-    "MusicgenForCausalLM": MusicgenForCausalLMLoss,
     "MusicgenMelodyForCausalLM": MusicgenForCausalLMLoss,
-    "NllbMoeForConditionalGeneration": NllbMoeForConditionalGenerationLoss,
-    "ParakeetForRNNT": ParakeetForRNNTLoss,
-    "ParakeetForTDT": ParakeetForTDTLoss,
-    "PocketTTSForConditionalGeneration": PocketTTSForConditionalGenerationLoss,
-    "ProphetNetForCausalLM": ProphetNetForCausalLMLoss,
     "RfDetrForInstanceSegmentation": RfDetrForSegmentationLoss,
     "RfDetrForObjectDetection": LwDetrForObjectDetectionLoss,
-    "RTDetrForObjectDetection": RTDetrForObjectDetectionLoss,
     "RTDetrV2ForObjectDetection": RTDetrForObjectDetectionLoss,
-    "SwitchTransformersForConditionalGeneration": SwitchTransformersForConditionalGenerationLoss,
-    "WeatherNext2ForWeatherForecasting": WeatherNext2ForWeatherForecastingLoss,
 }
 
 # The losses that divide by `num_items_in_batch`, and how to count the labels they sum over. The Trainer gives no
