@@ -364,7 +364,6 @@ class WhisperModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
         if is_torch_available()
         else {}
     )
-    is_encoder_decoder = True
 
     test_missing_keys = False
     # Needs higher percentages after model tester's vocab_size is changed to 200 (PR #21222)
@@ -3200,7 +3199,6 @@ class WhisperEncoderModelTest(ModelTesterMixin, unittest.TestCase):
     model_tester_class = WhisperEncoderModelTester
 
     all_model_classes = (WhisperForAudioClassification,) if is_torch_available() else ()
-    is_encoder_decoder = False
 
     test_missing_keys = False
 
@@ -3451,7 +3449,7 @@ class WhisperStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin,
     model_tester_class = WhisperStandaloneDecoderModelTester
 
     all_model_classes = (WhisperDecoder, WhisperForCausalLM) if is_torch_available() else ()
-    is_encoder_decoder = False
+
     test_missing_keys = False
 
     def setUp(self):

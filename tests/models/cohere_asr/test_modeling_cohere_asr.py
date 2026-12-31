@@ -166,7 +166,6 @@ class CohereAsrModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTester
         if is_torch_available()
         else {}
     )
-    is_encoder_decoder = True
 
     # CohereAsr's pos_emb layer is large relative to total model size
     model_split_percents = [0.5, 0.9, 0.95]

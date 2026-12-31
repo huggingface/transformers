@@ -106,7 +106,7 @@ class NemotronParseModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTe
     pipeline_model_mapping = (
         {"image-text-to-text": NemotronParseForConditionalGeneration} if is_torch_available() else {}
     )
-    is_encoder_decoder = True
+
     _is_composite = True
     test_resize_embeddings = False
 

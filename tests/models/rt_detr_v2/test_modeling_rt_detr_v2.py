@@ -232,7 +232,6 @@ class RTDetrV2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMix
         if is_torch_available()
         else {}
     )
-    is_encoder_decoder = True
 
     # special case for head models
     def _prepare_for_class(self, inputs_dict, model_class, return_labels=False):

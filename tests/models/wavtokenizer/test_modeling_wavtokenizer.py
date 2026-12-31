@@ -141,7 +141,7 @@ class WavTokenizerModelTester:
 @require_torch
 class WavTokenizerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
     all_model_classes = (WavTokenizerEncoderModel, WavTokenizerModel) if is_torch_available() else ()
-    is_encoder_decoder = True
+
     test_resize_embeddings = False
     test_torch_exportable = False  # data-dependent control flow in `_pad1d` (`if length <= max_pad`)
     pipeline_model_mapping = {"feature-extraction": WavTokenizerModel} if is_torch_available() else {}

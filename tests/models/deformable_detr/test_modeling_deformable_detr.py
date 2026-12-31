@@ -187,7 +187,6 @@ class DeformableDetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCom
         if is_torch_available()
         else {}
     )
-    is_encoder_decoder = True
 
     test_missing_keys = False
 
@@ -363,7 +362,7 @@ class DeformableDetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCom
 
             if hasattr(self.model_tester, "num_hidden_states_types"):
                 added_hidden_states = self.model_tester.num_hidden_states_types
-            elif self.is_encoder_decoder:
+            elif config.get_text_config(decoder=True).is_encoder_decoder:
                 added_hidden_states = 2
             else:
                 added_hidden_states = 1

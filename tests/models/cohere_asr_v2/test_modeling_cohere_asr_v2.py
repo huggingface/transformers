@@ -270,7 +270,7 @@ class CohereAsrV2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTest
         if is_torch_available()
         else {}
     )
-    is_encoder_decoder = True
+
     # the word timestamp and word boundary heads take no part in the loss
     test_all_params_have_gradient = False
 

@@ -661,7 +661,6 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
     test_all_params_have_gradient = True
     # Models added before 2023 skip `test_can_init_all_missing_weights` unless they set this once their `_init_weights` is fixed
     test_can_init_all_missing_weights_before_2023 = False
-    is_encoder_decoder = False
     # DSA or compressed variations of it
     is_compression_based = False
     has_attentions = True
@@ -1574,7 +1573,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                 )
             out_len = len(outputs)
 
-            if self.is_encoder_decoder:
+            if config.get_text_config(decoder=True).is_encoder_decoder:
                 correct_outlen = 5
 
                 # loss is at first position
@@ -1624,7 +1623,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
 
             if hasattr(self.model_tester, "num_hidden_states_types"):
                 added_hidden_states = self.model_tester.num_hidden_states_types
-            elif self.is_encoder_decoder:
+            elif config.get_text_config(decoder=True).is_encoder_decoder:
                 added_hidden_states = 2
             else:
                 added_hidden_states = 1
@@ -2301,7 +2300,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
 
             inputs = copy.deepcopy(self._prepare_for_class(inputs_dict, model_class))
 
-            if not self.is_encoder_decoder:
+            if not config.get_text_config(decoder=True).is_encoder_decoder:
                 input_ids = inputs["input_ids"]
                 del inputs["input_ids"]
             else:
@@ -2311,7 +2310,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                 inputs.pop("decoder_input_ids", None)
 
             wte = model.get_input_embeddings()
-            if not self.is_encoder_decoder:
+            if not config.get_text_config(decoder=True).is_encoder_decoder:
                 inputs["inputs_embeds"] = wte(input_ids)
             else:
                 inputs["inputs_embeds"] = wte(encoder_input_ids)
@@ -2348,7 +2347,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                 inputs["position_ids"] = model.base_model.get_rope_index(**inputs)[0]
 
             wte = model.get_input_embeddings()
-            if not self.is_encoder_decoder:
+            if not config.get_text_config(decoder=True).is_encoder_decoder:
                 input_ids = inputs["input_ids"]
                 del inputs["input_ids"]
                 inputs_embeds = wte(input_ids)

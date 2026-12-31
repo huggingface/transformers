@@ -762,7 +762,6 @@ class ProphetNetModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTeste
     )
 
     test_resize_embeddings = False
-    is_encoder_decoder = True
 
     @unittest.skip(reason="ProphetNet's loss is NLL over n-gram streams, not one cross-entropy over the logits")
     def test_encoder_decoder_loss_no_double_shift(self):
@@ -934,7 +933,7 @@ class ProphetNetModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTeste
 
             if hasattr(self.model_tester, "num_hidden_states_types"):
                 added_hidden_states = self.model_tester.num_hidden_states_types
-            elif self.is_encoder_decoder:
+            elif config.get_text_config(decoder=True).is_encoder_decoder:
                 added_hidden_states = 2
             else:
                 added_hidden_states = 1
@@ -988,7 +987,6 @@ class ProphetNetStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMix
     all_model_classes = (ProphetNetDecoder, ProphetNetForCausalLM) if is_torch_available() else ()
 
     test_resize_embeddings = False
-    is_encoder_decoder = False
 
     def setUp(self):
         self.model_tester = ProphetNetStandaloneDecoderModelTester(self, is_training=False)
@@ -1028,7 +1026,6 @@ class ProphetNetStandaloneEncoderModelTest(ModelTesterMixin, UnittestCompatMixin
     all_model_classes = (ProphetNetEncoder,) if is_torch_available() else ()
 
     test_resize_embeddings = False
-    is_encoder_decoder = False
 
     def setUp(self):
         self.model_tester = ProphetNetStandaloneEncoderModelTester(self, is_training=False)
