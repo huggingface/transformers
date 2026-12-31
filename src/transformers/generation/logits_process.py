@@ -741,6 +741,11 @@ class MinPLogitsWarper(LogitsProcessor):
 
     Created by @menhguin and @kalomaze (github handles). Code adapted from [this external PR](https://github.com/oobabooga/text-generation-webui/pull/4449/files)
 
+    Min-p is described in [Nguyen et al. (2024)](https://arxiv.org/abs/2407.01082). A re-analysis,
+    [Schaeffer et al. (NeurIPS 2026 Reproducibility Track)](https://openreview.net/forum?id=rCupWGkP6W), found that
+    min-p did not outperform baseline samplers such as top-p in quality, nor in diversity, nor in the tradeoff between
+    quality and diversity.
+
     Args:
         min_p (`float`):
             Minimum token probability, which will be scaled by the probability of the most likely token. It must be a
