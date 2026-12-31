@@ -41,6 +41,7 @@ from .dynamic_module_utils import custom_object_save
 from .utils import (
     CHAT_TEMPLATE_DIR,
     CHAT_TEMPLATE_FILE,
+    CONFIG_NAME,
     ExplicitEnum,
     PaddingStrategy,
     PushToHubMixin,
@@ -64,6 +65,7 @@ from .utils import (
 )
 from .utils.chat_parsing import ResponseParser
 from .utils.chat_parsing import parse_response as _template_parse_response
+from .utils.chat_parsing.response_templates import DEFAULT_RESPONSE_TEMPLATES
 from .utils.chat_template_utils import (
     _get_control_token_patterns,
     _get_template_literal_text,
@@ -1786,6 +1788,8 @@ class PreTrainedTokenizerBase(PushToHubMixin):
             local_files_only=local_files_only,
             _is_local=is_local,
             trust_remote_code=trust_remote_code,
+            revision=revision,
+            subfolder=subfolder,
             **kwargs,
         )
 
@@ -1801,6 +1805,8 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         local_files_only=False,
         _is_local=False,
         trust_remote_code=False,
+        revision="main",
+        subfolder=None,
         **kwargs,
     ):
         # Prepare tokenizer initialization kwargs
@@ -1989,7 +1995,49 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                 "Unable to load vocabulary from file. "
                 "Please check that the provided vocabulary is accessible and not corrupted."
             )
+        if tokenizer.response_template is None:
+            tokenizer.response_template = cls._default_response_template_from_model_config(
+                pretrained_model_name_or_path,
+                cache_dir=cache_dir,
+                local_files_only=local_files_only,
+                token=token,
+                revision=revision,
+                subfolder=subfolder,
+            )
         return tokenizer
+
+    @classmethod
+    def _default_response_template_from_model_config(
+        cls,
+        pretrained_model_name_or_path,
+        cache_dir=None,
+        local_files_only=False,
+        token=None,
+        revision="main",
+        subfolder=None,
+    ):
+        """Return a built-in response template when the checkpoint does not ship one."""
+        if not pretrained_model_name_or_path:
+            return None
+        try:
+            config_file = cached_file(
+                pretrained_model_name_or_path,
+                CONFIG_NAME,
+                cache_dir=cache_dir,
+                local_files_only=local_files_only,
+                token=token,
+                revision=revision,
+                subfolder=subfolder,
+                _raise_exceptions_for_missing_entries=False,
+            )
+        except OSError:
+            return None
+        if config_file is None:
+            return None
+        with open(config_file, encoding="utf-8") as config_handle:
+            model_type = json.load(config_handle).get("model_type")
+        template = DEFAULT_RESPONSE_TEMPLATES.get(model_type)
+        return copy.deepcopy(template) if template is not None else None
 
     @classmethod
     def convert_to_native_format(cls, **kwargs):
