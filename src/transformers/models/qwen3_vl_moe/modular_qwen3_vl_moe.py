@@ -41,7 +41,6 @@ from ..qwen3_moe.modeling_qwen3_moe import (
     Qwen3MoeExperts,
     Qwen3MoePreTrainedModel,
     Qwen3MoeSparseMoeBlock,
-    load_balancing_loss_func,
 )
 from ..qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig, Qwen3VLVisionConfig
 from ..qwen3_vl.modeling_qwen3_vl import (
@@ -532,24 +531,17 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
         hidden_states = slice_logits_to_keep(hidden_states, logits_to_keep)
         logits = self.lm_head(hidden_states)
 
-        loss = None
-        if labels is not None:
-            loss = self.loss_function(
-                logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
-            )
-
-        aux_loss = None
-        if outputs.router_logits is not None:
-            aux_loss = load_balancing_loss_func(
-                outputs.router_logits,
-                self.config.text_config.num_experts,
-                self.config.text_config.num_experts_per_tok,
-                attention_mask,
-            )
-            if labels is not None:
-                loss += self.config.text_config.router_aux_loss_coef * aux_loss.to(
-                    loss.device
-                )  # make sure to reside in the same device
+        loss, aux_loss = self.loss_function(
+            logits=logits,
+            labels=labels,
+            vocab_size=self.config.text_config.vocab_size,
+            aux_loss_coef=self.config.text_config.router_aux_loss_coef,
+            router_logits=outputs.router_logits,
+            num_experts=self.config.text_config.num_experts,
+            top_k=self.config.text_config.num_experts_per_tok,
+            attention_mask=attention_mask,
+            **kwargs,
+        )
 
         return Qwen3VLMoeCausalLMOutputWithPast(
             loss=loss,

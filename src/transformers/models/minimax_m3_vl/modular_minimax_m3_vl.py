@@ -53,7 +53,7 @@ from ..minimax_m2.modeling_minimax_m2 import (
     MiniMaxM2TopKRouter,
     apply_rotary_pos_emb,
 )
-from ..mixtral.modeling_mixtral import MixtralDecoderLayer, load_balancing_loss_func
+from ..mixtral.modeling_mixtral import MixtralDecoderLayer
 from ..paddleocr_vl.modeling_paddleocr_vl import PaddleOCRVisionAttention
 from ..qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VisionPatchEmbed, Qwen2_5_VLVisionRotaryEmbedding
 from ..qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor, Qwen2VLImageProcessorKwargs
@@ -999,22 +999,17 @@ class MiniMaxM3SparseForConditionalGeneration(LlavaForConditionalGeneration):
         hidden_states = slice_logits_to_keep(hidden_states, logits_to_keep)
         logits = self.lm_head(hidden_states)
 
-        loss = None
-        if labels is not None:
-            loss = self.loss_function(
-                logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
-            )
-
-        aux_loss = None
-        if outputs.router_logits is not None:
-            aux_loss = load_balancing_loss_func(
-                outputs.router_logits,
-                self.config.text_config.num_experts,
-                self.config.text_config.num_experts_per_tok,
-                attention_mask,
-            )
-            if labels is not None:
-                loss += self.config.text_config.router_aux_loss_coef * aux_loss.to(loss.device)
+        loss, aux_loss = self.loss_function(
+            logits=logits,
+            labels=labels,
+            vocab_size=self.config.text_config.vocab_size,
+            aux_loss_coef=self.config.text_config.router_aux_loss_coef,
+            router_logits=outputs.router_logits,
+            num_experts=self.config.text_config.num_experts,
+            top_k=self.config.text_config.num_experts_per_tok,
+            attention_mask=attention_mask,
+            **kwargs,
+        )
 
         return MiniMaxM3VLCausalLMOutputWithPast(
             loss=loss,

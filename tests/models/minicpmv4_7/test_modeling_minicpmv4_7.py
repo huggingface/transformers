@@ -529,11 +529,19 @@ class MiniCPMV4_7ModelTest(VLMModelTest, unittest.TestCase):
         with torch.no_grad():
             outputs = model(**inputs_dict, labels=labels, output_router_logits=True)
             loss_without_aux = model(**inputs_dict, labels=labels).loss
+            half_loss_outputs = model(
+                **inputs_dict,
+                labels=labels,
+                output_router_logits=True,
+                num_items_in_batch=2 * labels[:, 1:].ne(-100).sum(),
+            )
 
         self.assertEqual(len(outputs.router_logits), config.text_config.num_hidden_layers)
         torch.testing.assert_close(
             outputs.loss, loss_without_aux + config.text_config.router_aux_loss_coef * outputs.aux_loss
         )
+        torch.testing.assert_close(half_loss_outputs.loss, outputs.loss / 2)
+        torch.testing.assert_close(half_loss_outputs.aux_loss, outputs.aux_loss)
 
 
 @slow

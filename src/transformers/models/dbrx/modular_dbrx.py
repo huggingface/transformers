@@ -39,7 +39,6 @@ from ..llama.modeling_llama import (
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
-from ..mixtral.modeling_mixtral import load_balancing_loss_func
 from .configuration_dbrx import DbrxConfig
 
 
@@ -492,20 +491,17 @@ class DbrxForCausalLM(DbrxPreTrainedModel, GenerationMixin):
         hidden_states = slice_logits_to_keep(hidden_states, logits_to_keep)
         logits = self.lm_head(hidden_states)
 
-        loss = None
-        if labels is not None:
-            loss = self.loss_function(logits, labels, self.vocab_size, **kwargs)
-
-        aux_loss = None
-        if outputs.router_logits is not None:
-            aux_loss = load_balancing_loss_func(
-                outputs.router_logits,
-                self.num_experts,
-                self.num_experts_per_tok,
-                attention_mask,
-            )
-            if labels is not None:
-                loss += self.router_aux_loss_coef * aux_loss.to(loss.device)  # make sure to reside in the same device
+        loss, aux_loss = self.loss_function(
+            logits,
+            labels,
+            self.vocab_size,
+            aux_loss_coef=self.router_aux_loss_coef,
+            router_logits=outputs.router_logits,
+            num_experts=self.num_experts,
+            top_k=self.num_experts_per_tok,
+            attention_mask=attention_mask,
+            **kwargs,
+        )
 
         return MoeCausalLMOutputWithPast(
             loss=loss,

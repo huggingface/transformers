@@ -47,10 +47,8 @@ if is_torch_available():
         SwitchTransformersSparseMLP,
         SwitchTransformersTop1Router,
     )
-    from transformers.models.switch_transformers.modeling_switch_transformers import (
-        load_balancing_loss_func,
-        router_z_loss_func,
-    )
+    from transformers.loss.loss_switch_transformers import router_z_loss_func
+    from transformers.loss.loss_switch_transformers import switch_load_balancing_loss_func as load_balancing_loss_func
 
 
 class SwitchTransformersModelTester(ModelTesterConfigMixin):
@@ -619,6 +617,13 @@ class SwitchTransformersModelTest(ModelTesterMixin, GenerationTesterMixin, Pipel
             outputs.decoder_aux_loss,
         ):
             self.assertTrue(torch.isfinite(value).all())
+
+    def test_num_items_in_batch(self):
+        # With every layer sparse (`sparse_step=1`), the model skips its router losses: use one sparse layer out of two
+        # so the check covers them
+        self.model_tester.num_sparse_encoder_layers = 1
+        self.model_tester.num_sparse_decoder_layers = 1
+        super().test_num_items_in_batch()
 
     @unittest.skipIf(torch_device == "cpu", "Can't do half precision")
     def test_model_fp16_forward(self):

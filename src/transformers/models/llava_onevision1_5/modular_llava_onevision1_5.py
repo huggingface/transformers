@@ -253,8 +253,6 @@ class LlavaOnevision15Model(LlavaOnevision15PreTrainedModel, Exaone4_5_Model):
 
 @auto_docstring
 class LlavaOnevision15ForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
-    accepts_loss_kwargs = AttributeError()
-
     def forward(self, **super_kwargs):
         r"""
         second_per_grid_ts (`torch.Tensor`, *optional*):

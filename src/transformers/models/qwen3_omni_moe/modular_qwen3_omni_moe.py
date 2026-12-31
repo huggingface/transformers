@@ -97,7 +97,6 @@ from ..qwen3_moe.modeling_qwen3_moe import (
     Qwen3MoePreTrainedModel,
     Qwen3MoeSparseMoeBlock,
     Qwen3MoeTopKRouter,
-    load_balancing_loss_func,
 )
 from ..qwen3_vl_moe.configuration_qwen3_vl_moe import Qwen3VLMoeVisionConfig
 from ..qwen3_vl_moe.modeling_qwen3_vl_moe import (
@@ -1410,22 +1409,17 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen2_5OmniThinkerForCondition
         hidden_states = outputs[0]
         logits = self.lm_head(hidden_states)
 
-        loss = None
-        if labels is not None:
-            loss = self.loss_function(
-                logits=logits, labels=labels, vocab_size=self.config.get_text_config().vocab_size, **kwargs
-            )
-
-        aux_loss = None
-        if outputs.router_logits is not None:
-            aux_loss = load_balancing_loss_func(
-                outputs.router_logits,
-                self.num_experts,
-                self.num_experts_per_tok,
-                attention_mask,
-            )
-            if labels is not None:
-                loss += self.router_aux_loss_coef * aux_loss.to(loss.device)  # make sure to reside in the same device
+        loss, aux_loss = self.loss_function(
+            logits=logits,
+            labels=labels,
+            vocab_size=self.config.get_text_config().vocab_size,
+            aux_loss_coef=self.router_aux_loss_coef,
+            router_logits=outputs.router_logits,
+            num_experts=self.num_experts,
+            top_k=self.num_experts_per_tok,
+            attention_mask=attention_mask,
+            **kwargs,
+        )
 
         return MultimodalMoeCausalLMOutputWithPast(
             loss=loss,
@@ -1921,20 +1915,17 @@ class Qwen3OmniMoeTalkerForConditionalGeneration(Qwen3MoeForCausalLM):
         hidden_states = outputs.last_hidden_state
         logits = self.codec_head(hidden_states)
 
-        loss = None
-        if labels is not None:
-            loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.vocab_size, **kwargs)
-
-        aux_loss = None
-        if outputs.router_logits is not None:
-            aux_loss = load_balancing_loss_func(
-                outputs.router_logits,
-                self.num_experts,
-                self.num_experts_per_tok,
-                attention_mask,
-            )
-            if labels is not None:
-                loss += self.router_aux_loss_coef * aux_loss.to(loss.device)  # make sure to reside in the same device
+        loss, aux_loss = self.loss_function(
+            logits=logits,
+            labels=labels,
+            vocab_size=self.config.vocab_size,
+            aux_loss_coef=self.router_aux_loss_coef,
+            router_logits=outputs.router_logits,
+            num_experts=self.num_experts,
+            top_k=self.num_experts_per_tok,
+            attention_mask=attention_mask,
+            **kwargs,
+        )
 
         return Qwen3OmniMoeTalkerOutputWithPast(
             loss=loss,

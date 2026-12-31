@@ -1335,8 +1335,6 @@ class HYV4VLTextModel(HYV4VLPreTrainedModel):
 @auto_docstring
 class HYV4VLModel(HYV4VLPreTrainedModel):
     base_model_prefix = "model"
-    # Reference: fix gemma3 grad acc #37208
-    accepts_loss_kwargs = False
 
     def __init__(self, config: HYV4VLConfig):
         super().__init__(config)

@@ -39,7 +39,6 @@ from ..mixtral.modeling_mixtral import (
     MixtralExperts,
     MixtralForCausalLM,
     MixtralModel,
-    load_balancing_loss_func,
 )
 from .configuration_granitemoe import GraniteMoeConfig
 
@@ -284,26 +283,18 @@ class GraniteMoeForCausalLM(MixtralForCausalLM):
         logits = self.lm_head(hidden_states)
         logits = logits / self.config.logits_scaling
 
-        loss = None
-        if labels is not None:
-            # Flatten the tokens
-            loss = self.loss_function(
-                logits,
-                labels,
-                vocab_size=self.config.vocab_size,
-                **kwargs,
-            )
+        loss, aux_loss = self.loss_function(
+            logits,
+            labels,
+            vocab_size=self.config.vocab_size,
+            aux_loss_coef=self.router_aux_loss_coef,
+            router_logits=outputs.router_logits,
+            num_experts=self.num_experts,
+            top_k=self.num_experts_per_tok,
+            attention_mask=attention_mask,
+            **kwargs,
+        )
 
-        aux_loss = None
-        if outputs.router_logits is not None:
-            aux_loss = load_balancing_loss_func(
-                outputs.router_logits,
-                self.num_experts,
-                self.num_experts_per_tok,
-                attention_mask,
-            )
-            if labels is not None:
-                loss += self.router_aux_loss_coef * aux_loss.to(loss.device)  # make sure to reside in the same device
         return MoeCausalLMOutputWithPast(
             loss=loss,
             aux_loss=aux_loss,

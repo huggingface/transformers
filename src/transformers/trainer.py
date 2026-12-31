@@ -74,7 +74,7 @@ from .integrations.liger import apply_liger_kernel
 from .integrations.neftune import activate_neftune, deactivate_neftune
 from .integrations.peft import MIN_PEFT_VERSION
 from .integrations.tpu import save_tpu_checkpoint, tpu_spmd_dataloader, wrap_model_xla_fsdp
-from .loss.loss_utils import LOSS_MAPPING, ForCausalLMLoss
+from .loss.loss_utils import LOSS_MAPPING, DogeForCausalLMLoss, ForCausalLMLoss, ForMoeCausalLMLoss
 from .modelcard import TrainingSummary
 from .modeling_utils import PreTrainedModel, unwrap_model
 from .models.auto.modeling_auto import (
@@ -546,9 +546,11 @@ class Trainer:
         # because they feed right-shifted `decoder_input_ids` to the decoder), so every non-`-100` label is a
         # prediction target and the decoder-only `labels[..., 1:]` counting rule must not apply -- it would
         # under-count and over-scale the loss.
-        self._loss_shifts_labels = LOSS_MAPPING.get(
-            getattr(model_to_inspect, "loss_type", None)
-        ) is ForCausalLMLoss and not getattr(getattr(model_to_inspect, "config", None), "is_encoder_decoder", False)
+        self._loss_shifts_labels = LOSS_MAPPING.get(getattr(model_to_inspect, "loss_type", None)) in (
+            ForCausalLMLoss,
+            ForMoeCausalLMLoss,
+            DogeForCausalLMLoss,
+        ) and not getattr(getattr(model_to_inspect, "config", None), "is_encoder_decoder", False)
 
         if self.args.label_smoothing_factor != 0:
             problem_type = getattr(getattr(self.model, "config", None), "problem_type", None)

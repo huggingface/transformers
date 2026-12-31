@@ -15,22 +15,117 @@
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.nn import BCEWithLogitsLoss, MSELoss
 
 from .loss_ctc import ForCTCLoss
 from .loss_d_fine import DFineForObjectDetectionLoss
 from .loss_deformable_detr import DeformableDetrForObjectDetectionLoss, DeformableDetrForSegmentationLoss
 from .loss_deimv2 import Deimv2ForObjectDetectionLoss
+from .loss_doge import DogeForCausalLMLoss
 from .loss_for_object_detection import ForObjectDetectionLoss, ForSegmentationLoss
 from .loss_grounding_dino import GroundingDinoForObjectDetectionLoss
 from .loss_jev import JevForDecisionLoss
 from .loss_lsd import PocketTTSForConditionalGenerationLoss
 from .loss_lw_detr import LwDetrForObjectDetectionLoss
+from .loss_nllb_moe import NllbMoeForConditionalGenerationLoss
 from .loss_rf_detr import RfDetrForSegmentationLoss
 from .loss_rnnt import ParakeetForRNNTLoss
 from .loss_rt_detr import RTDetrForObjectDetectionLoss
+from .loss_switch_transformers import SwitchTransformersForConditionalGenerationLoss
 from .loss_tdt import ParakeetForTDTLoss
 from .loss_weathernext2 import WeatherNext2ForWeatherForecastingLoss
+
+
+def loss_share(
+    loss: torch.Tensor,
+    target: torch.Tensor,
+    num_items_in_batch: torch.Tensor | int | None = None,
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    """
+    Returns this batch's share of `loss`, a loss averaged over this batch alone such as the MoE router load balancing
+    loss.
+
+    Without `num_items_in_batch`, `loss` is returned as is.
+    """
+    if num_items_in_batch is None:
+        return loss
+    if torch.is_tensor(num_items_in_batch):
+        num_items_in_batch = num_items_in_batch.to(loss.device)
+    return loss * (target != ignore_index).sum().to(loss.device) / num_items_in_batch
+
+
+def load_balancing_loss_func(
+    gate_logits: torch.Tensor | tuple[torch.Tensor] | None,
+    num_experts: int | None = None,
+    top_k=2,
+    attention_mask: torch.Tensor | None = None,
+) -> torch.Tensor | int:
+    r"""
+    Computes auxiliary load balancing loss as in Switch Transformer - implemented in Pytorch.
+
+    See Switch Transformer (https://huggingface.co/papers/2101.03961) for more details. This function implements the loss
+    function presented in equations (4) - (6) of the paper. It aims at penalizing cases where the routing between
+    experts is too unbalanced.
+
+    Args:
+        gate_logits:
+            Logits from the `gate`, should be a tuple of model.config.num_hidden_layers tensors of
+            shape [batch_size X sequence_length, num_experts].
+        num_experts:
+            Number of experts
+        top_k:
+            The number of experts to route per-token, can be also interpreted as the `top-k` routing
+            parameter.
+        attention_mask (`torch.Tensor`, *optional*):
+            The attention_mask used in forward function
+            shape [batch_size X sequence_length] if not None.
+
+    Returns:
+        The auxiliary loss.
+    """
+    if gate_logits is None or not isinstance(gate_logits, tuple):
+        return 0
+
+    # Accumulate assignment counts and probability sums layer by layer, normalizing at the end,
+    # so peak memory stays O(seq_len * num_experts) regardless of the number of layers.
+    compute_device = gate_logits[0].device
+    # Use histc to avoid bincount's device-to-host sync.
+    # GPU requires integers for determinism; CPU and MPS require floats for support and determinism.
+    histc_dtype = torch.float32 if compute_device.type in ("cpu", "mps") else torch.int32
+    tokens_per_expert_sum = torch.zeros(num_experts, dtype=torch.float32, device=compute_device)
+    router_prob_sum = torch.zeros(num_experts, dtype=torch.float32, device=compute_device)
+    total_rows = 0.0
+
+    if attention_mask is not None:
+        # The same flat mask applies to every layer's [batch_size * sequence_length] rows.
+        flat_mask = attention_mask.reshape(-1).to(device=compute_device, dtype=torch.float32)
+
+    for layer_gate in gate_logits:
+        routing_weights = torch.nn.functional.softmax(layer_gate.to(compute_device), dim=-1)
+        _, selected_experts = torch.topk(routing_weights, top_k, dim=-1)
+        if attention_mask is None:
+            # Count top-k assignments with fixed bounds to avoid a device-to-host sync.
+            tokens_per_expert_sum = tokens_per_expert_sum + torch.histc(
+                selected_experts.reshape(-1).to(histc_dtype), bins=num_experts, min=0, max=num_experts
+            )
+            # Sum of routing probabilities per expert
+            router_prob_sum = router_prob_sum + routing_weights.float().sum(dim=0)
+            total_rows = total_rows + routing_weights.shape[0]
+        else:
+            # Same reductions, weighted by the attention mask to exclude padding tokens
+            tokens_per_expert_sum = tokens_per_expert_sum + torch.zeros(
+                num_experts, dtype=torch.float32, device=compute_device
+            ).scatter_add_(0, selected_experts.reshape(-1), flat_mask.repeat_interleave(top_k))
+            router_prob_sum = router_prob_sum + (routing_weights.float() * flat_mask.unsqueeze(-1)).sum(dim=0)
+            total_rows = total_rows + flat_mask.sum()
+
+    tokens_per_expert = tokens_per_expert_sum / total_rows
+    router_prob_per_expert = router_prob_sum / total_rows
+
+    overall_loss = torch.sum(tokens_per_expert * router_prob_per_expert.unsqueeze(0))
+    return overall_loss * num_experts
 
 
 def fixed_cross_entropy(
@@ -72,6 +167,7 @@ def ForCausalLMLoss(
     shift_labels = shift_labels.view(-1)
     shift_labels = shift_labels.to(logits.device)
     loss = fixed_cross_entropy(logits, shift_labels, num_items_in_batch, ignore_index, **kwargs)
+
     return loss
 
 
@@ -92,7 +188,59 @@ def ForMaskedLMLoss(
 
     labels = labels.to(logits.device)
     loss = fixed_cross_entropy(logits, labels, num_items_in_batch, ignore_index, **kwargs)
+
     return loss
+
+
+def _moe_causal_lm_loss(
+    logits,
+    labels,
+    vocab_size,
+    aux_loss,
+    aux_loss_coef=1.0,
+    num_items_in_batch=None,
+    ignore_index=-100,
+    shift_labels=None,
+    **kwargs,
+):
+    loss = None
+    if labels is not None:
+        if shift_labels is None:
+            shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:].contiguous()
+        loss = ForCausalLMLoss(
+            logits,
+            labels,
+            vocab_size,
+            num_items_in_batch=num_items_in_batch,
+            ignore_index=ignore_index,
+            shift_labels=shift_labels,
+            **kwargs,
+        )
+        if aux_loss is not None:
+            aux_loss_share = loss_share(
+                torch.as_tensor(aux_loss, device=loss.device), shift_labels, num_items_in_batch, ignore_index
+            )
+            loss = loss + aux_loss_coef * aux_loss_share
+    return loss
+
+
+def ForMoeCausalLMLoss(
+    logits: torch.Tensor,
+    labels: torch.Tensor | None,
+    vocab_size: int,
+    router_logits: tuple[torch.Tensor] | None = None,
+    num_experts: int | None = None,
+    top_k: int = 2,
+    attention_mask: torch.Tensor | None = None,
+    aux_loss_coef: float = 1.0,
+    **kwargs,
+) -> tuple[torch.Tensor | None, torch.Tensor | int | None]:
+    """Return the token loss with its auxiliary share, and the unscaled router loss for callers such as TRL."""
+    aux_loss = None
+    if router_logits is not None:
+        aux_loss = load_balancing_loss_func(router_logits, num_experts, top_k, attention_mask)
+    loss = _moe_causal_lm_loss(logits, labels, vocab_size, aux_loss, aux_loss_coef=aux_loss_coef, **kwargs)
+    return loss, aux_loss
 
 
 def ForSequenceClassificationLoss(labels: torch.Tensor, pooled_logits: torch.Tensor, config, **kwargs) -> torch.Tensor:
@@ -173,8 +321,7 @@ def ForSemanticSegmentationLoss(
     return loss
 
 
-LOSS_MAPPING = {
-    "JevForDecision": JevForDecisionLoss,
+GENERIC_LOSS_MAPPING = {
     "ForSemanticSegmentation": ForSemanticSegmentationLoss,
     "ForCausalLM": ForCausalLMLoss,
     "ForMaskedLM": ForMaskedLMLoss,
@@ -188,23 +335,75 @@ LOSS_MAPPING = {
     "ForObjectDetection": ForObjectDetectionLoss,
     "ForCTC": ForCTCLoss,
     "ForConditionalGeneration": ForCausalLMLoss,
-    "DeformableDetrForObjectDetection": DeformableDetrForObjectDetectionLoss,
+}
+
+
+MOE_CAUSAL_LM_MODELS = [
+    "DbrxForCausalLM",
+    "DeepseekV4ForCausalLM",
+    "Ernie4_5_MoeForCausalLM",
+    "Ernie4_5_VLMoeForConditionalGeneration",
+    "FlexOlmoForCausalLM",
+    "FlintForCausalLM",
+    "Glm4vMoeForConditionalGeneration",
+    "Glm5NextForConditionalGeneration",
+    "GptOssForCausalLM",
+    "GraniteMoeForCausalLM",
+    "GraniteMoeHybridForCausalLM",
+    "GraniteMoeSWAForCausalLM",
+    "GraniteMoeSharedForCausalLM",
+    "JambaForCausalLM",
+    "JetMoeForCausalLM",
+    "LagunaForCausalLM",
+    "LaraMiniForCausalLM",
+    "MellumForCausalLM",
+    "MiniCPMV4_7ForConditionalGeneration",
+    "MiniMaxForCausalLM",
+    "MiniMaxM2ForCausalLM",
+    "MiniMaxM3SparseForConditionalGeneration",
+    "MiniMaxM3VLForCausalLM",
+    "MixtralForCausalLM",
+    "OlmoeForCausalLM",
+    "PhimoeForCausalLM",
+    "Qwen2MoeForCausalLM",
+    "Qwen3MoeForCausalLM",
+    "Qwen3NextForCausalLM",
+    "Qwen3OmniMoeTalkerForConditionalGeneration",
+    "Qwen3OmniMoeThinkerForConditionalGeneration",
+    "Qwen3VLMoeForConditionalGeneration",
+    "Qwen3_5MoeForCausalLM",
+    "Qwen3_5MoeForConditionalGeneration",
+    "Qwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForCausalLM",
+    "Qwen4MoeForConditionalGeneration",
+]
+
+
+LOSS_MAPPING = {
+    **GENERIC_LOSS_MAPPING,
+    **dict.fromkeys(MOE_CAUSAL_LM_MODELS, ForMoeCausalLMLoss),
     "ConditionalDetrForObjectDetection": DeformableDetrForObjectDetectionLoss,
-    "DabDetrForObjectDetection": DeformableDetrForObjectDetectionLoss,
-    "GroundingDinoForObjectDetection": GroundingDinoForObjectDetectionLoss,
-    "MMGroundingDinoForObjectDetection": GroundingDinoForObjectDetectionLoss,
     "ConditionalDetrForSegmentation": DeformableDetrForSegmentationLoss,
-    "RTDetrForObjectDetection": RTDetrForObjectDetectionLoss,
-    "RTDetrV2ForObjectDetection": RTDetrForObjectDetectionLoss,
-    "DFineForObjectDetection": DFineForObjectDetectionLoss,
-    "Deimv2ForObjectDetection": Deimv2ForObjectDetectionLoss,
     "CsmForConditionalGeneration": ForCausalLMLoss,
-    "LwDetrForObjectDetection": LwDetrForObjectDetectionLoss,
-    "PocketTTSForConditionalGeneration": PocketTTSForConditionalGenerationLoss,
+    "DabDetrForObjectDetection": DeformableDetrForObjectDetectionLoss,
+    "DeformableDetrForObjectDetection": DeformableDetrForObjectDetectionLoss,
+    "Deimv2ForObjectDetection": Deimv2ForObjectDetectionLoss,
+    "DFineForObjectDetection": DFineForObjectDetectionLoss,
+    "DogeForCausalLM": DogeForCausalLMLoss,
     "GradiumPhononTTSForConditionalGeneration": PocketTTSForConditionalGenerationLoss,
+    "GroundingDinoForObjectDetection": GroundingDinoForObjectDetectionLoss,
+    "JevForDecision": JevForDecisionLoss,
+    "LwDetrForObjectDetection": LwDetrForObjectDetectionLoss,
+    "MMGroundingDinoForObjectDetection": GroundingDinoForObjectDetectionLoss,
+    "NllbMoeForConditionalGeneration": NllbMoeForConditionalGenerationLoss,
     "ParakeetForRNNT": ParakeetForRNNTLoss,
     "ParakeetForTDT": ParakeetForTDTLoss,
-    "RfDetrForObjectDetection": LwDetrForObjectDetectionLoss,
+    "PocketTTSForConditionalGeneration": PocketTTSForConditionalGenerationLoss,
     "RfDetrForInstanceSegmentation": RfDetrForSegmentationLoss,
+    "RfDetrForObjectDetection": LwDetrForObjectDetectionLoss,
+    "RTDetrForObjectDetection": RTDetrForObjectDetectionLoss,
+    "RTDetrV2ForObjectDetection": RTDetrForObjectDetectionLoss,
+    "SwitchTransformersForConditionalGeneration": SwitchTransformersForConditionalGenerationLoss,
     "WeatherNext2ForWeatherForecasting": WeatherNext2ForWeatherForecastingLoss,
 }
