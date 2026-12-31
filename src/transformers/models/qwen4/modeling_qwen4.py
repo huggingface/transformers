@@ -692,9 +692,6 @@ def torch_chunk_gated_delta_rule(
     query, key, value = (F.pad(x, (0, 0, 0, pad_size)) for x in (query, key, value))
     beta, decay = (F.pad(x, (0, pad_size)) for x in (beta, decay))
 
-    total_sequence_length = sequence_length + pad_size
-    num_chunks = total_sequence_length // chunk_size
-
     # Apply beta to K and V, which is the "learning rate" of the recurrent state for a given token, ie. how much the new
     # state influence the old state. Beta is often normalized to (0, 1) where 0 = no update; 1 = overwrite old state.
     v_beta = value * beta.unsqueeze(-1)
@@ -747,23 +744,28 @@ def torch_chunk_gated_delta_rule(
         last_recurrent_state = torch.zeros(recurrent_state_shape, dtype=new_values.dtype, device=new_values.device)
     else:
         last_recurrent_state = initial_state.to(new_values)
-    core_attn_out = torch.zeros_like(new_values)
 
     # Apply decay once rather than in each chunk
     query = query * cum_decay.exp().unsqueeze(-1)
     key = key * (cum_decay[..., -1:] - cum_decay).exp().unsqueeze(-1)
     chunk_decay = cum_decay[..., -1].exp()[..., None, None]
 
-    # Second phase: the sequential scan over chunks
-    for i in range(num_chunks):
-        # Compute attention output for the current chunk: add the read of the previous recurrent state
-        # (inter_chunk_attn) with the within-chunk attention (intra_chunk_attn)
-        v_new = new_values[:, :, i] - k_cumdecay[:, :, i] @ last_recurrent_state
-        inter_chunk_attn = query[:, :, i] @ last_recurrent_state
-        core_attn_out[:, :, i] = inter_chunk_attn + intra_chunk_attn[:, :, i] @ v_new
-        # Update the recurrent state: new recurrent state (S_t+1) = decayed old state (S_t * (I-βkk^T)) + update (βvk^T)
-        last_recurrent_state = last_recurrent_state * chunk_decay[:, :, i] + key[:, :, i].transpose(-1, -2) @ v_new
+    # Unbind once per input. Indexing each chunk separately makes backward scatter into a
+    # full sequence-sized gradient at every step of the scan.
+    outputs = []
+    for q, k, v, k_decay, decay, attn in zip(
+        query.unbind(2),
+        key.unbind(2),
+        new_values.unbind(2),
+        k_cumdecay.unbind(2),
+        chunk_decay.unbind(2),
+        intra_chunk_attn.unbind(2),
+    ):
+        v_new = v - k_decay @ last_recurrent_state
+        outputs.append(q @ last_recurrent_state + attn @ v_new)
+        last_recurrent_state = last_recurrent_state * decay + k.transpose(-1, -2) @ v_new
 
+    core_attn_out = torch.stack(outputs, dim=2) if outputs else torch.zeros_like(new_values)
     # Discard the final state if not requested
     last_recurrent_state = None if not output_final_state else last_recurrent_state
     # Reshape the output to the orignal shape: flatten the chunk dimension, then drop padding

@@ -318,6 +318,14 @@ class Qwen3NextModelTest(CausalLMModelTest, UnittestCompatMixin):
         if with_initial_state:
             initial_state = torch.randn(batch_size, num_heads, k_head_dim, v_head_dim, device=torch_device)
 
+        # The fused recurrent kernel only supports inference.
+        check_gradients = not is_flash_linear_attention_available()
+        inputs = [query, key, value, g, beta]
+        if initial_state is not None:
+            inputs.append(initial_state)
+        for tensor in inputs:
+            tensor.requires_grad_(check_gradients)
+
         # `g` and `beta` by keyword: FLA's fused recurrent kernel takes `gk` and `gv` between them
         chunk_out, chunk_state = torch_chunk_gated_delta_rule(
             query,
@@ -344,6 +352,13 @@ class Qwen3NextModelTest(CausalLMModelTest, UnittestCompatMixin):
         atol, rtol = (5e-3, 5e-3) if is_flash_linear_attention_available() else (1e-5, 1e-4)
         torch.testing.assert_close(chunk_out, recurrent_out, rtol=rtol, atol=atol)
         torch.testing.assert_close(chunk_state, recurrent_state, rtol=rtol, atol=atol)
+
+        if check_gradients:
+            grad_outputs = (torch.randn_like(chunk_out), torch.randn_like(chunk_state))
+            chunk_grads = torch.autograd.grad((chunk_out, chunk_state), inputs, grad_outputs)
+            recurrent_grads = torch.autograd.grad((recurrent_out, recurrent_state), inputs, grad_outputs)
+            for chunk_grad, recurrent_grad in zip(chunk_grads, recurrent_grads):
+                torch.testing.assert_close(chunk_grad, recurrent_grad, rtol=rtol, atol=atol)
 
     @parameterized.expand([("chunked", True), ("recurrent", False)])
     def test_gdn_grouped_value_heads_match_repeated_query_key(self, name: str, chunked: bool):
