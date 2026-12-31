@@ -307,6 +307,153 @@ class CsmForConditionalGenerationTest(ModelTesterMixin, GenerationTesterMixin, u
                 # Should never be tied
                 self.assertIsNot(model.embed_text_tokens.weight, model.lm_head.weight)
 
+    @staticmethod
+    def _build_eos_test_model(eos_token_id=None):
+        config = CsmConfig(
+            num_codebooks=4,
+            vocab_size=11,
+            text_vocab_size=32,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            max_position_embeddings=32,
+            bos_token_id=1,
+            audio_token_id=30,
+            audio_eos_token_id=31,
+            pad_token_id=2,
+            eos_token_id=eos_token_id,
+            codebook_eos_token_id=0,
+            codebook_pad_token_id=10,
+            depth_decoder_config={
+                "num_codebooks": 4,
+                "backbone_hidden_size": 32,
+                "vocab_size": 11,
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "max_position_embeddings": 10,
+            },
+            codec_config={
+                "model_type": "mimi",
+                "audio_channels": 1,
+                "chunk_in_sec": None,
+                "hidden_size": 16,
+                "num_filters": 4,
+                "num_residual_layers": 1,
+                "upsampling_ratios": [2, 2],
+                "codebook_size": 8,
+                "vector_quantization_hidden_dimension": 16,
+                "upsample_groups": 16,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "sliding_window": 4,
+                "codebook_dim": 16,
+                "use_cache": False,
+            },
+        )
+        return CsmForConditionalGeneration(config).to(torch_device).eval()
+
+    @staticmethod
+    def _install_scripted_codebook_hooks(model, scripted_frames):
+        state = {"step": 0, "cb": 1}
+
+        def lm_head_hook(_module, _inp, output):
+            step = state["step"]
+            state["step"] += 1
+            state["cb"] = 1
+            forced = torch.full_like(output, -1e4)
+            target = scripted_frames[min(step, len(scripted_frames) - 1)][:, 0]
+            for batch_idx in range(output.shape[0]):
+                forced[batch_idx, -1, target[batch_idx]] = 1e4
+            return forced
+
+        def codebooks_head_hook(_module, _inp, output):
+            step = state["step"] - 1
+            cb = state["cb"]
+            state["cb"] += 1
+            forced = torch.full_like(output, -1e4)
+            target = scripted_frames[min(step, len(scripted_frames) - 1)][:, cb]
+            for batch_idx in range(output.shape[0]):
+                forced[batch_idx, -1, target[batch_idx]] = 1e4
+            return forced
+
+        return [
+            model.lm_head.register_forward_hook(lm_head_hook),
+            model.depth_decoder.codebooks_head.register_forward_hook(codebooks_head_hook),
+        ]
+
+    @pytest.mark.generate
+    def test_generate_eos_checks_all_codebooks(self):
+        model = self._build_eos_test_model(eos_token_id=None)
+        scripted_frames = [
+            torch.tensor([[1, 2, 3, 4]], device=torch_device),
+            # First num_codebooks - 1 codebooks match EOS (0), but the last codebook does not.
+            torch.tensor([[0, 0, 0, 5]], device=torch_device),
+            torch.tensor([[2, 3, 4, 1]], device=torch_device),
+            torch.tensor([[0, 0, 0, 0]], device=torch_device),
+        ]
+        hooks = self._install_scripted_codebook_hooks(model, scripted_frames)
+        decoded_codes = []
+        orig_decode = model.codec_model.decode
+
+        def spy_decode(audio_codes, *args, **kwargs):
+            decoded_codes.append(audio_codes.clone())
+            return orig_decode(audio_codes, *args, **kwargs)
+
+        model.codec_model.decode = spy_decode
+        try:
+            prompt_ids = torch.tensor([[1, 4, 5]], dtype=torch.long, device=torch_device)
+            outputs = model.generate(
+                input_ids=prompt_ids,
+                max_new_tokens=6,
+                do_sample=False,
+                depth_decoder_do_sample=False,
+                output_audio=True,
+                return_dict_in_generate=True,
+            )
+        finally:
+            for hook in hooks:
+                hook.remove()
+
+        expected_sequences = torch.stack(scripted_frames, dim=1)
+        torch.testing.assert_close(outputs.sequences, expected_sequences)
+        self.assertEqual(len(outputs.audio), 1)
+        # EOS frame [0, 0, 0, 0] is stripped before decoding; the non-EOS frame [0, 0, 0, 5] is kept.
+        torch.testing.assert_close(decoded_codes[0][0].transpose(0, 1), expected_sequences[0, :3])
+
+    @pytest.mark.generate
+    def test_generate_batched_partial_eos_does_not_pad_into_codec(self):
+        model = self._build_eos_test_model(eos_token_id=0)
+        scripted_frames = [
+            torch.tensor([[1, 2, 3, 4], [1, 1, 1, 1]], device=torch_device),
+            torch.tensor([[0, 0, 0, 5], [2, 2, 2, 2]], device=torch_device),
+            torch.tensor([[2, 3, 4, 1], [3, 3, 3, 3]], device=torch_device),
+            torch.tensor([[0, 0, 0, 0], [0, 0, 0, 0]], device=torch_device),
+        ]
+        hooks = self._install_scripted_codebook_hooks(model, scripted_frames)
+        try:
+            prompt_ids = torch.tensor([[1, 4, 5], [1, 4, 5]], dtype=torch.long, device=torch_device)
+            outputs = model.generate(
+                input_ids=prompt_ids,
+                max_new_tokens=6,
+                do_sample=False,
+                depth_decoder_do_sample=False,
+                output_audio=True,
+                return_dict_in_generate=True,
+            )
+        finally:
+            for hook in hooks:
+                hook.remove()
+
+        expected_sequences = torch.stack(scripted_frames, dim=1)
+        torch.testing.assert_close(outputs.sequences, expected_sequences)
+        self.assertEqual(len(outputs.audio), 2)
+
     @unittest.skip(reason="CSM has no separate base model without a head.")
     def test_model_base_model_prefix(self):
         pass

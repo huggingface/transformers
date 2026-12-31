@@ -306,7 +306,7 @@ class CsmGenerationMixin(GenerationMixin):
             # *************** Csm specific ***************
             # for the eos stopping criteria, is it expected that the eos token is the same for each codebook !!!!
             unfinished_sequences = unfinished_sequences & ~(
-                input_ids[:, -1, :-1] == self.config.codebook_eos_token_id
+                input_ids[:, -1, :] == self.config.codebook_eos_token_id
             ).all(-1)
             # ============================================
             unfinished_sequences = unfinished_sequences & ~stopping_criteria(input_ids, scores)
