@@ -931,7 +931,12 @@ class BaseQuantizedLayer(DynamicLayer):
     def __init__(self):
         super().__init__()
         self.cumulative_length = 0
+        self._batch_size = 0
         self._quantized_keys = self._quantized_values = None
+
+    def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
+        super().lazy_initialization(key_states, value_states)
+        self._batch_size = key_states.shape[0]
 
     @abstractmethod
     def _quantize(self, tensor): ...
@@ -943,7 +948,25 @@ class BaseQuantizedLayer(DynamicLayer):
         """Resets the cache values while preserving the objects."""
         super().reset()
         # The quantized states are dropped instead of zeroed, so that the next `update` quantizes from scratch
+        self._batch_size = 0
         self._quantized_keys = self._quantized_values = None
+
+    def batch_repeat_interleave(self, repeats: int) -> None:
+        """Repeat the cache `repeats` times in the batch dimension."""
+        if self.get_seq_length() == 0:
+            return
+        beam_idx = torch.arange(self._batch_size, device=self.device).repeat_interleave(repeats)
+        self.reorder_cache(beam_idx)
+
+    def batch_select_indices(self, indices: torch.Tensor) -> None:
+        """Only keep the `indices` in the batch dimension of the cache."""
+        if self.get_seq_length() == 0:
+            return
+        if isinstance(indices, torch.Tensor):
+            indices = indices.to(self.device)
+        # Index row numbers like DynamicLayer indexes its states, including masks and negative indices.
+        batch_indices = torch.arange(self._batch_size, device=self.device)
+        self.reorder_cache(batch_indices[indices, ...])
 
     def get_seq_length(self) -> int:
         """Returns the sequence length of the cached states."""
@@ -1042,6 +1065,7 @@ class QuantizedLayer(BaseQuantizedLayer):
         self._pending_beam_idx = (
             beam_idx.clone() if self._pending_beam_idx is None else self._pending_beam_idx.index_select(0, beam_idx)
         )
+        self._batch_size = beam_idx.shape[0]
 
         # Optional, as the residual cache is emptied whenever it is flushed into the quantized states
         if self.keys.numel() > 0:
@@ -1246,6 +1270,7 @@ class Fp8QuantizedLayer(BaseQuantizedLayer):
         beam_idx = beam_idx.to(quantized_keys.device)
         self._quantized_keys = (quantized_keys.index_select(0, beam_idx), key_scale)
         self._quantized_values = (quantized_values.index_select(0, beam_idx), value_scale)
+        self._batch_size = beam_idx.shape[0]
 
 
 class LinearAttentionCacheLayerMixin(ABC):

@@ -33,7 +33,7 @@ from ...integrations import use_kernel_forward_from_hub, use_kernel_func_from_hu
 from ...integrations.accelerate import force_accelerate_hooks
 from ...integrations.packed_linear_attention import supports_packed_inference_conv1d
 from ...masking_utils import create_recurrent_attention_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple
@@ -760,7 +760,7 @@ class Mamba2RMSNorm(nn.Module):
         return f"{self.weight.shape[0]}, eps={self.variance_epsilon}"
 
 
-class Mamba2Block(GradientCheckpointingLayer):
+class Mamba2Block(ActivationCheckpointingLayer):
     def __init__(self, config, layer_idx):
         super().__init__()
         self.config = config
@@ -792,7 +792,7 @@ class Mamba2PreTrainedModel(PreTrainedModel):
     config: Mamba2Config
     base_model_prefix = "backbone"
     _no_split_modules = ["Mamba2Block"]
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _can_compile_fullgraph = True
     _can_record_outputs = {"hidden_states": Mamba2Block}
 

@@ -38,7 +38,7 @@ from ...integrations.accelerate import force_accelerate_hooks
 from ...integrations.packed_linear_attention import supports_packed_inference_conv1d
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import ModelOutput, MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -241,7 +241,7 @@ class Zonos3MiniSpeakerEncoderFeedForward(nn.Module):
         return hidden_states
 
 
-class Zonos3MiniSpeakerEncoderLayer(GradientCheckpointingLayer):
+class Zonos3MiniSpeakerEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config):
         super().__init__()
         self.attention = Zonos3MiniSpeakerEncoderAttention(
@@ -1281,7 +1281,7 @@ class Zonos3MiniAttentionResidual(nn.Module):
         return (sources * weights.unsqueeze(-1)).sum(0)
 
 
-class Zonos3MiniDecoderLayer(GradientCheckpointingLayer):
+class Zonos3MiniDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Zonos3MiniConfig, layer_idx: int):
         super().__init__()
         self.layer_type = config.layer_types[layer_idx]
@@ -1355,7 +1355,7 @@ class Zonos3MiniEmbeddings(nn.Module):
 class Zonos3MiniPreTrainedModel(PreTrainedModel):
     config: Zonos3MiniConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["Zonos3MiniDecoderLayer", "Zonos3MiniSpeakerEncoderModel"]
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -1407,7 +1407,7 @@ class Zonos3MiniSpeakerEncoderPreTrainedModel(PreTrainedModel):
     base_model_prefix = "speaker_encoder"
     main_input_name = "input_features"
     input_modalities = ("audio",)
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True

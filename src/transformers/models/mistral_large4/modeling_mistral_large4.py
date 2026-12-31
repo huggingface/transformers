@@ -37,7 +37,7 @@ from ...integrations.packed_indexer import (
     supports_packed_inference_indexer_tokens,
 )
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeModelOutputWithPast,
@@ -733,7 +733,7 @@ class MistralLarge4TextMoE(nn.Module):
         return hidden_states
 
 
-class MistralLarge4TextDecoderLayer(GradientCheckpointingLayer):
+class MistralLarge4TextDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: MistralLarge4TextConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -787,7 +787,7 @@ class MistralLarge4TextDecoderLayer(GradientCheckpointingLayer):
 class MistralLarge4PreTrainedModel(PreTrainedModel):
     config: MistralLarge4Config
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["MistralLarge4TextDecoderLayer"]
     _supports_flash_attn = False  # flash-mla kernels need a bit more work in the way we enable them!
     _supports_sdpa = True

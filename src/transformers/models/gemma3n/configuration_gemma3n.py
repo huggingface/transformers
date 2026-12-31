@@ -111,7 +111,7 @@ class Gemma3nTextConfig(PreTrainedConfig):
     rope_parameters: dict | None = None
     attention_bias: bool = False
     attention_dropout: int | float | None = 0.0
-    sliding_window: int = 512
+    sliding_window: int | None = 512
     layer_types: list[str] | None = None
     final_logit_softcapping: float = 30.0
     default_theta = {"global": 1_000_000.0, "local": 10_000.0}

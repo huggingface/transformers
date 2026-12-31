@@ -22,11 +22,13 @@ import tempfile
 import unittest
 import warnings
 
+import datasets
 import numpy as np
 import torch
 from torch import nn
 
 from transformers import (
+    BatchFeature,
     GPT2Config,
     GPT2LMHeadModel,
     Trainer,
@@ -153,6 +155,24 @@ class TrainerDataloaderTest(TestCasePlus):
 
         trainer.train()
         trainer.evaluate()
+
+    def test_precomputed_lengths_survive_column_removal(self):
+        lengths = [9, 11, 70, 15]
+        dataset = datasets.Dataset.from_dict({"input_ids": [[1, 2]] * len(lengths), "effective_length": lengths})
+        args = TrainingArguments(
+            output_dir=self.get_auto_remove_tmp_dir(),
+            train_sampling_strategy="group_by_length",
+            length_column_name="effective_length",
+            report_to="none",
+        )
+        model = GPT2LMHeadModel(GPT2Config(n_embd=8, n_layer=1, n_head=1))
+        trainer = Trainer(model=model, args=args, train_dataset=dataset, eval_dataset=dataset)
+
+        train_dataloader = trainer.get_train_dataloader()
+        self.assertEqual(list(train_dataloader.batch_sampler.sampler.lengths), lengths)
+        self.assertEqual(list(trainer.get_eval_dataloader().batch_sampler.sampler.lengths), lengths)
+        # The length column is only for the sampler, the batches don't contain it.
+        self.assertEqual(set(next(iter(train_dataloader))), {"input_ids"})
 
     def test_get_eval_dataloader_without_persistent_workers(self):
         train_dataset = RegressionDataset()
@@ -896,6 +916,35 @@ class TrainerSamplerTest(unittest.TestCase):
         # formula used per_device directly and returned 8, dropping the n_gpu factor.
         sampler = Trainer._get_train_sampler(build(per_device_train_batch_size=4, n_gpu=4, world_size=1))
         self.assertEqual(sampler.effective_batch_size, 32)
+
+    def test_batch_rebalance_with_batch_feature(self):
+        lengths = [2, 5, 3, 4]
+        dataset = [BatchFeature({"input_ids": [1] * n}) for n in lengths]
+        args = TrainingArguments(train_sampling_strategy="batch_rebalance", report_to="none")
+        trainer = Trainer(model=RegressionModel(), args=args, train_dataset=dataset)
+
+        self.assertEqual(trainer._get_train_sampler().lengths, lengths)
+        with self.assertRaisesRegex(ValueError, "input_ids"):
+            trainer._get_train_sampler([BatchFeature({"other": [1]})])
+
+    def test_batch_rebalance_order_follows_seed(self):
+        dataset = [{"input_ids": [0] * (5 + i % 7)} for i in range(64)]
+
+        def order(**kwargs):
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                args = TrainingArguments(
+                    tmp_dir,
+                    train_sampling_strategy="batch_rebalance",
+                    per_device_train_batch_size=4,
+                    report_to="none",
+                    **kwargs,
+                )
+                trainer = Trainer(model=RegressionModel(), args=args, train_dataset=dataset)
+                return list(trainer._get_train_sampler())
+
+        self.assertEqual(order(seed=1), order(seed=1))
+        self.assertNotEqual(order(seed=1), order(seed=2))
+        self.assertNotEqual(order(data_seed=1), order(data_seed=2))
 
 
 # ---------------------------------------------------------------------------

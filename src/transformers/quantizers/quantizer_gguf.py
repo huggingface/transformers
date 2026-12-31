@@ -50,6 +50,7 @@ class GgufHfQuantizer(HfQuantizer):
         self.quantized = {}
         self.mapping = []
         self.header = None
+        self.headers = []
         self.kernel = None
         self.dtype = None
         self.attn_requested = True
@@ -93,12 +94,17 @@ class GgufHfQuantizer(HfQuantizer):
         self.attn_requested = config._is_attn_implementation_set()
         return config
 
-    def read_header(self, gguf_file: str):
-        """Parse the file's metadata, once `from_pretrained` knows where the file is."""
+    def read_header(self, gguf_file: str | list[str]):
+        """Parse checkpoint metadata once `from_pretrained` has resolved its files."""
         metadata, _ = read_gguf_metadata(gguf_file)
         self.supported = is_gguf_arch_supported(metadata["general.architecture"])
         if self.supported:
-            self.header = GgufHeader.from_file(gguf_file)
+            paths = gguf_file if isinstance(gguf_file, list) else [gguf_file]
+            self.headers = [GgufHeader.from_file(path, metadata["general.architecture"]) for path in paths]
+            # Planning and dtype inference need the tensor inventory of the whole checkpoint.
+            self.header = self.headers[0]._replace(
+                tensors=tuple(tensor for header in self.headers for tensor in header.tensors)
+            )
             self.validate_environment()
 
     def update_dtype(self, dtype):
@@ -122,10 +128,13 @@ class GgufHfQuantizer(HfQuantizer):
         # supperted architectures will cast themselves.
         return None if self.supported else super().get_new_dtype(converter, param, dtype, source_key)
 
-    def get_state_dict(self, checkpoint_file: str, model):
+    def get_state_dict(self, checkpoint_file: str | list[str], model):
         """The file's tensors, quantized ones kept as raw blocks."""
         if self.supported:
-            return load_gguf_state_dict(self.header)
+            state_dict = {}
+            for header in self.headers:
+                state_dict.update(load_gguf_state_dict(header))
+            return state_dict
 
         from ..modeling_gguf_pytorch_utils import load_gguf_checkpoint
 
