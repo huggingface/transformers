@@ -310,6 +310,30 @@ class Aimv2TextModelTest(Aimv2ModelTesterMixin, UnittestCompatMixin):
     def test_inputs_embeds(self):
         pass
 
+    def test_text_model_is_causal_in_every_attention_backend(self):
+        # The text tower is causal: changing a later token must not move the hidden states of earlier ones.
+        # With sdpa and a mask that has no padding, `create_causal_mask` returns no mask and the backend has to
+        # rely on the `is_causal` flag, which used to be False, so the text model silently attended to the future.
+        config, input_ids, _ = self.model_tester.prepare_config_and_inputs()
+        model = Aimv2TextModel(config).to(torch_device).eval()
+
+        input_ids = input_ids.to(torch_device)
+        changed_ids = input_ids.clone()
+        changed_ids[:, -1] = (changed_ids[:, -1] + 1) % self.model_tester.vocab_size
+        full_mask = torch.ones_like(input_ids)
+
+        for attn_implementation in ("eager", "sdpa"):
+            model.set_attn_implementation(attn_implementation)
+            for attention_mask in (full_mask, None):
+                with torch.no_grad():
+                    before = model(input_ids, attention_mask=attention_mask).last_hidden_state
+                    after = model(changed_ids, attention_mask=attention_mask).last_hidden_state
+                self.assertTrue(
+                    torch.allclose(before[:, :-1], after[:, :-1], atol=1e-5),
+                    f"{attn_implementation} let a change in the last token move earlier tokens "
+                    f"(attention_mask given: {attention_mask is not None})",
+                )
+
 
 class Aimv2ModelTester(ModelTesterConfigMixin):
     defaults = {}
@@ -495,7 +519,9 @@ class Aimv2ModelIntegrationTest(unittest.TestCase):
         )
 
         # handle device
-        expected_logits = torch.tensor([[33.3550, 26.4255]]).to(model.device)
+        # sdpa and eager now agree: the text tower is causal, so these are the causal values. The previous
+        # numbers came from the non-causal sdpa path, which ignored the text tower's causal mask.
+        expected_logits = torch.tensor([[34.2497, 24.6801]]).to(model.device)
         torch.testing.assert_close(outputs.logits_per_image, expected_logits, atol=1e-3, rtol=1e-3)
 
 
