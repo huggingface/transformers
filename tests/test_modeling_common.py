@@ -1521,6 +1521,8 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                 moe_heads.append(model_class)
             if (
                 model_class.__name__ in get_values(MODEL_FOR_CAUSAL_LM_MAPPING_NAMES)
+                or model_class.__name__ in get_values(MODEL_FOR_MASKED_LM_MAPPING_NAMES)
+                or model_class.__name__ in ("BridgeTowerForMaskedLM", "ViltForMaskedLM")
                 or (model_class.__name__ in seq2seq_names and model_class.config_class.is_encoder_decoder)
                 or model_class.__name__ == "MusicgenForConditionalGeneration"
             ):
@@ -1531,7 +1533,10 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
             self.skipTest(reason="No head to check computes a loss from `labels`")
 
         def prepare_inputs(model_class, ignored_label=None):
-            _, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+            if hasattr(self.model_tester, "prepare_config_and_inputs_for_model_class"):
+                _, inputs_dict = self.model_tester.prepare_config_and_inputs_for_model_class(model_class)
+            else:
+                _, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
             inputs = self._prepare_for_class(inputs_dict, model_class, return_labels=True)
             if model_class in moe_heads:
                 inputs["output_router_logits"] = True
@@ -1598,6 +1603,9 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                 # Gradient accumulation: the losses of two batches with different inputs and label counts, divided by
                 # their total count, add up to the loss of one batch made of both
                 other_inputs = prepare_inputs(model_class, ignored_label=1)
+                # LUKE's entity loss has its own denominator. Check the joint loss above and token loss alone here.
+                inputs.pop("entity_labels", None)
+                other_inputs.pop("entity_labels", None)
                 total = count(inputs) + count(other_inputs)
                 accumulated_loss = (
                     model(**inputs, num_items_in_batch=total).loss

@@ -299,6 +299,12 @@ class BridgeTowerModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompat
     def test_model_parallelism(self):
         pass
 
+    def _prepare_for_class(self, inputs_dict, model_class, return_labels=False):
+        inputs = super()._prepare_for_class(inputs_dict, model_class, return_labels=return_labels)
+        if return_labels and model_class == BridgeTowerForMaskedLM:
+            inputs["labels"] = torch.zeros_like(inputs["input_ids"])
+        return inputs
+
     # function to extract meaningful tensor from output per different model_class
     def extract_output(self, outputs, model_class):
         return outputs["pooler_output"] if model_class == "BridgeTowerModel" else outputs["logits"]

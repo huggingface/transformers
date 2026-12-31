@@ -784,10 +784,7 @@ class ViltForMaskedLM(ViltPreTrainedModel):
 
         masked_lm_loss = None
         if labels is not None:
-            loss_fct = CrossEntropyLoss()  # -100 index = padding token
-            # move labels to correct device to enable PP
-            labels = labels.to(mlm_logits.device)
-            masked_lm_loss = loss_fct(mlm_logits.view(-1, self.config.vocab_size), labels.view(-1))
+            masked_lm_loss = self.loss_function(mlm_logits, labels, vocab_size=self.config.vocab_size, **kwargs)
 
         if not return_dict:
             output = (mlm_logits,) + outputs[2:]

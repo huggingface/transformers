@@ -440,8 +440,6 @@ class DistilBertForMaskedLM(DistilBertPreTrainedModel):
         # Initialize weights and apply final processing
         self.post_init()
 
-        self.mlm_loss_fct = nn.CrossEntropyLoss()
-
     def get_position_embeddings(self) -> nn.Embedding:
         """
         Returns the position embeddings
@@ -508,7 +506,7 @@ class DistilBertForMaskedLM(DistilBertPreTrainedModel):
 
         mlm_loss = None
         if labels is not None:
-            mlm_loss = self.mlm_loss_fct(prediction_logits.view(-1, prediction_logits.size(-1)), labels.view(-1))
+            mlm_loss = self.loss_function(prediction_logits, labels, vocab_size=self.config.vocab_size, **kwargs)
 
         return MaskedLMOutput(
             loss=mlm_loss,

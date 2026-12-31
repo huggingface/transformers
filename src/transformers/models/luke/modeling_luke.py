@@ -22,6 +22,7 @@ from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, MSELoss
 
 from ... import initialization as init
 from ...activations import ACT2FN, gelu
+from ...loss.loss_utils import loss_share
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling
@@ -1107,11 +1108,8 @@ class LukeForMaskedLM(LukePreTrainedModel):
         mlm_loss = None
         logits = self.lm_head(outputs.last_hidden_state)
         if labels is not None:
-            # move labels to correct device
-            labels = labels.to(logits.device)
-            mlm_loss = self.loss_fn(logits.view(-1, self.config.vocab_size), labels.view(-1))
-            if loss is None:
-                loss = mlm_loss
+            mlm_loss = self.loss_function(logits, labels, vocab_size=self.config.vocab_size, **kwargs)
+            loss = mlm_loss
 
         mep_loss = None
         entity_logits = None
@@ -1122,7 +1120,8 @@ class LukeForMaskedLM(LukePreTrainedModel):
                 if loss is None:
                     loss = mep_loss
                 else:
-                    loss = loss + mep_loss
+                    # The Trainer counts masked tokens, so weight the entity mean by this batch's share of them.
+                    loss = loss + loss_share(mep_loss, labels, kwargs.get("num_items_in_batch"))
 
         if not return_dict:
             return tuple(

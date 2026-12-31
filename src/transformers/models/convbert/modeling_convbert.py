@@ -712,8 +712,7 @@ class ConvBertForMaskedLM(ConvBertPreTrainedModel):
         loss = None
         # Masked language modeling softmax layer
         if labels is not None:
-            loss_fct = nn.CrossEntropyLoss()  # -100 index = padding token
-            loss = loss_fct(prediction_scores.view(-1, self.config.vocab_size), labels.view(-1))
+            loss = self.loss_function(prediction_scores, labels, vocab_size=self.config.vocab_size, **kwargs)
 
         return MaskedLMOutput(
             loss=loss,
