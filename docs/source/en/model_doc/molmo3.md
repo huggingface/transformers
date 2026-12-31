@@ -165,6 +165,9 @@ generated text. Each dict has a `type`, a `label` (the text inside the tag, or `
 | `boxes_3d`, `video_boxes_3d` | `<box3d>`, or `<tracks>` of boxes on a video | see [3D boxes](#3d-boxes) |
 | `camera` | `<camera>` | `fovs` `(num_cameras, 2)`, the horizontal and vertical field of view in degrees, and `image_index` |
 
+When the model finds nothing (for example "Point to the dogs." on an image without dogs), the tag still gives a dict,
+with no rows: an empty `points` tensor, or an empty list of `masks`.
+
 `target_sizes` gives the `(height, width)` of each image and video of each prompt, in the order they appear in the
 prompt. Coordinates are then in pixels, and masks have that size. Without `target_sizes`, coordinates are fractions of
 the image size, in `[0, 1]`.
