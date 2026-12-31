@@ -35,7 +35,7 @@ from transformers.testing_utils import (
 )
 from transformers.tokenization_mistral_common import MistralCommonBackend
 from transformers.tokenization_utils_base import BatchEncoding, TruncationStrategy
-from transformers.utils import PaddingStrategy, is_mistral_common_available
+from transformers.utils import PaddingStrategy, get_json_schema, is_mistral_common_available
 
 
 if is_mistral_common_available():
@@ -1458,6 +1458,30 @@ class TestMistralCommonBackend(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "1 lists of tools for 2 conversations"):
             self.tokenizer.apply_chat_template(conversations, tools=[[weather_tool]], tokenize=False)
+
+    def test_apply_chat_template_callable_tools(self):
+        def get_current_weather(location: str):
+            """
+            Get the current weather in a given location.
+
+            Args:
+                location: The city, e.g. Paris
+            """
+
+        schema = get_json_schema(get_current_weather)
+        conversation = [{"role": "user", "content": "What is the temperature in Paris?"}]
+        batch = [conversation, [{"role": "user", "content": "Hi!"}]]
+
+        # A function is rendered as its JSON schema, for a single conversation, shared tools and tools per conversation
+        for conversations, tools, expected_tools in (
+            (conversation, [get_current_weather], [schema]),
+            (batch, [get_current_weather], [schema]),
+            (batch, [[get_current_weather], None], [[schema], None]),
+        ):
+            with self.subTest(tools=expected_tools):
+                output = self.tokenizer.apply_chat_template(conversations, tools=tools).input_ids
+                expected = self.tokenizer.apply_chat_template(conversations, tools=expected_tools).input_ids
+                self.assertEqual(output, expected)
 
     def test_batch_apply_chat_template_images(self):
         conversations = [

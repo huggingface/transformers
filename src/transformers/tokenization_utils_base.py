@@ -68,6 +68,7 @@ from .utils.chat_template_utils import (
     _get_control_token_patterns,
     _get_template_literal_text,
     _normalize_chat_messages,
+    _tools_per_conversation,
     mark_control_tokens,
     render_jinja_template,
 )
@@ -3151,8 +3152,6 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         if tokenizer_kwargs is None:
             tokenizer_kwargs = {}
 
-        chat_template = self.get_chat_template(chat_template, tools)
-
         if isinstance(conversation, (list, tuple)) and len(conversation) == 0:
             raise ValueError("Cannot apply chat template to an empty conversation. Provide at least one message.")
 
@@ -3179,22 +3178,39 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         if sanitize_control_tokens is None:
             # Text and assistant masks can't be sanitized, so the tokenizer's default doesn't apply to them
             sanitize_control_tokens = self.sanitize_control_tokens and tokenize and not return_assistant_tokens_mask
-        if sanitize_control_tokens:
-            conversations, tools, documents, kwargs = self._mark_chat_inputs(
-                chat_template, conversations, tools, documents, kwargs, tokenize, return_assistant_tokens_mask
-            )
 
-        template_kwargs = {**self.special_tokens_map, **kwargs}  # kwargs overwrite special tokens if both are present
-        rendered_chat, generation_indices = render_jinja_template(
-            conversations=conversations,
-            tools=tools,
-            documents=documents,
-            chat_template=chat_template,
-            return_assistant_tokens_mask=return_assistant_tokens_mask,
-            continue_final_message=continue_final_message,
-            add_generation_prompt=add_generation_prompt,
-            **template_kwargs,
-        )
+        # With several templates, the tools decide which one is used, so conversations with their own tools are rendered
+        # one by one
+        tools_per_conversation = None
+        if isinstance(self.chat_template, dict):
+            tools_per_conversation = _tools_per_conversation(tools, len(conversations))
+        if tools_per_conversation is not None:
+            batches = [([chat], chat_tools) for chat, chat_tools in zip(conversations, tools_per_conversation)]
+        else:
+            batches = [(conversations, tools)]
+
+        rendered_chat, generation_indices = [], []
+        for batch, batch_tools in batches:
+            batch_template = self.get_chat_template(chat_template, batch_tools)
+            batch_documents, batch_kwargs = documents, kwargs
+            if sanitize_control_tokens:
+                batch, batch_tools, batch_documents, batch_kwargs = self._mark_chat_inputs(
+                    batch_template, batch, batch_tools, documents, kwargs, tokenize, return_assistant_tokens_mask
+                )
+            # kwargs overwrite special tokens if both are present
+            template_kwargs = {**self.special_tokens_map, **batch_kwargs}
+            batch_rendered, batch_indices = render_jinja_template(
+                conversations=batch,
+                tools=batch_tools,
+                documents=batch_documents,
+                chat_template=batch_template,
+                return_assistant_tokens_mask=return_assistant_tokens_mask,
+                continue_final_message=continue_final_message,
+                add_generation_prompt=add_generation_prompt,
+                **template_kwargs,
+            )
+            rendered_chat.extend(batch_rendered)
+            generation_indices.extend(batch_indices)
 
         if not is_batched:
             rendered_chat = rendered_chat[0]

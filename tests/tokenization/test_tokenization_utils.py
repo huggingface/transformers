@@ -765,6 +765,52 @@ class TokenizerUtilsTest(unittest.TestCase):
             assistant_ids = [token_id for token_id, is_assistant in zip(input_ids, mask) if is_assistant]
             self.assertEqual(tokenizer.decode(assistant_ids), chat[1]["content"])
 
+    @require_jinja
+    def test_apply_chat_template_tools_per_conversation_multiple_templates(self):
+        tokenizer = AutoTokenizer.from_pretrained("openai-community/gpt2")
+        messages_template = (
+            "{% for message in messages %}{% if message['role'] == 'assistant' %}"
+            "{% generation %}{{ message['content'] }}{% endgeneration %}"
+            "{% else %}{{ message['content'] }}{% endif %}\n{% endfor %}"
+        )
+        tokenizer.chat_template = {
+            "default": "default:\n" + messages_template,
+            "tool_use": "tool_use:{% for tool in tools %} {{ tool['function']['name'] }}{% endfor %} |\n"
+            + messages_template,
+        }
+        wind_tool = {"type": "function", "function": {"name": "get_current_wind_speed", "parameters": {}}}
+        conversations = [
+            [{"role": "user", "content": "How windy is it?"}, {"role": "assistant", "content": "6 km/h."}],
+            [{"role": "user", "content": "Hi<|endoftext|>!"}, {"role": "assistant", "content": "Hello!"}],
+            [{"role": "user", "content": "Bye!"}, {"role": "assistant", "content": "See you!"}],
+        ]
+        tools = [[wind_tool], None, []]
+
+        # The template is selected for each conversation from its own tools, as it is on its own
+        rendered = tokenizer.apply_chat_template(conversations, tools=tools, tokenize=False)
+        self.assertEqual(
+            [chat.split("\n")[0] for chat in rendered],
+            ["tool_use: get_current_wind_speed |", "default:", "tool_use: |"],
+        )
+        for kwargs in (
+            {"sanitize_control_tokens": False},
+            {"sanitize_control_tokens": True},
+            {"return_assistant_tokens_mask": True},
+        ):
+            with self.subTest(**kwargs):
+                batch = tokenizer.apply_chat_template(conversations, tools=tools, **kwargs)
+                for i, (chat, chat_tools) in enumerate(zip(conversations, tools)):
+                    expected = tokenizer.apply_chat_template(chat, tools=chat_tools, **kwargs)
+                    self.assertEqual({key: batch[key][i] for key in batch}, dict(expected))
+
+        with self.assertRaisesRegex(ValueError, "1 lists of tools for 3 conversations"):
+            tokenizer.apply_chat_template(conversations, tools=[None], tokenize=False)
+
+        # A conversation without tools needs a default template
+        tokenizer.chat_template = {"tool_use": tokenizer.chat_template["tool_use"]}
+        with self.assertRaisesRegex(ValueError, "no default specified"):
+            tokenizer.apply_chat_template(conversations, tools=tools, tokenize=False)
+
     @require_tokenizers
     def test_special_tokens_overwrite(self):
         text_with_nonspecial_tokens = "there are 2 cats"  # '2' is originally special

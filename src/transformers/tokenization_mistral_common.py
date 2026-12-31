@@ -42,7 +42,7 @@ from transformers.utils import (
     resolve_revision,
     to_py_obj,
 )
-from transformers.utils.chat_template_utils import _tools_per_conversation
+from transformers.utils.chat_template_utils import _tool_schemas, _tools_per_conversation
 from transformers.utils.import_utils import is_mistral_common_available, is_torch_available, requires
 
 
@@ -1193,7 +1193,7 @@ class MistralCommonBackend(PreTrainedTokenizerBase):
 
             chat_request = ChatCompletionRequest.from_openai(
                 messages=messages,
-                tools=conversation_tools,
+                tools=_tool_schemas(conversation_tools),
                 continue_final_message=continue_final_message,
                 reasoning_effort=reasoning_effort,
                 **kwargs,
