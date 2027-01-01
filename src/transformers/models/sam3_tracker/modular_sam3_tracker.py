@@ -19,7 +19,9 @@ from huggingface_hub.dataclasses import strict
 from ... import initialization as init
 from ...configuration_utils import SubConfigSpec
 from ...modeling_utils import PreTrainedModel
-from ...utils import auto_docstring
+from ...processing_utils import Unpack
+from ...utils import TransformersKwargs, auto_docstring
+from ...utils.generic import can_return_tuple
 from ..auto import AutoConfig, AutoModel
 from ..convnext.modeling_convnext import ConvNextLayerNorm
 from ..sam2.configuration_sam2 import (
@@ -39,6 +41,7 @@ from ..sam2.modeling_sam2 import (
     Sam2PromptEncoder,
     Sam2TwoWayAttentionBlock,
     Sam2TwoWayTransformer,
+    Sam2VisionEncoderOutput,
 )
 from ..sam2.processing_sam2 import Sam2Processor
 
@@ -176,6 +179,10 @@ class Sam3TrackerMaskDecoder(Sam2MaskDecoder):
     pass
 
 
+class Sam3TrackerVisionEncoderOutput(Sam2VisionEncoderOutput):
+    pass
+
+
 class Sam3TrackerModel(Sam2Model):
     _base_model_prefix = "tracker_model"
     _keys_to_ignore_on_load_unexpected = [
@@ -209,6 +216,41 @@ class Sam3TrackerModel(Sam2Model):
         self.no_memory_embedding = torch.nn.Parameter(torch.zeros(1, 1, self.hidden_dim))
 
         self.post_init()
+
+    @can_return_tuple
+    @auto_docstring
+    def get_image_features(
+        self,
+        pixel_values: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple | Sam3TrackerVisionEncoderOutput:
+        r"""
+        pixel_values (`torch.Tensor`):
+            Input pixel values of shape `(batch_size, num_channels, height, width)`.
+        """
+        vision_outputs: Sam3TrackerVisionEncoderOutput = self.vision_encoder(pixel_values, return_dict=True, **kwargs)
+
+        # The SAM3 vision encoder also returns a lower-resolution level that the tracker does not use
+        num_feature_levels = len(self.backbone_feature_sizes)
+        feature_maps = vision_outputs.fpn_hidden_states[:num_feature_levels]
+        feature_maps_position_embeddings = vision_outputs.fpn_position_encoding[:num_feature_levels]
+
+        # precompute projected level 0 and level 1 features in SAM decoder
+        # to avoid running it again on every SAM click
+        feature_maps = list(feature_maps)
+        feature_maps[0] = self.mask_decoder.conv_s0(feature_maps[0])
+        feature_maps[1] = self.mask_decoder.conv_s1(feature_maps[1])
+
+        # flatten NxCxHxW to HWxNxC
+        feature_maps = [feature_map.flatten(2).permute(2, 0, 1) for feature_map in feature_maps]
+        feature_maps_position_embeddings = [
+            feature_maps_position_embeddings.flatten(2).permute(2, 0, 1)
+            for feature_maps_position_embeddings in feature_maps_position_embeddings
+        ]
+        vision_outputs.fpn_hidden_states = feature_maps
+        vision_outputs.fpn_position_encoding = feature_maps_position_embeddings
+
+        return vision_outputs
 
 
 __all__ = [
