@@ -254,10 +254,16 @@ def _patch_sdpa(original):
     op like ``pixel_values[bool_mask]`` (Idefics2/3 and most VLMs). The MATH decomposition has no
     batch-1 dispatch, so the guard never fires. CUDA exports are left alone — the GPU kernels
     don't have this guard, and we want the flash/efficient decompositions there.
+
+    Also cast a ``SymBool`` ``is_causal`` to the ``bool`` SDPA requires: ``sdpa_attention_forward`` passes its
+    ``q_length > 1`` check through when a dynamic length is traced at 1. Its ``and`` already guarded on that
+    check, so the cast adds no guard.
     """
     from torch.nn.attention import SDPBackend, sdpa_kernel
 
     def patch(query, *args, **kwargs):
+        if isinstance(kwargs.get("is_causal"), torch.SymBool):
+            kwargs["is_causal"] = bool(kwargs["is_causal"])
         if query.device.type == "cpu":
             with sdpa_kernel(SDPBackend.MATH):
                 return original(query, *args, **kwargs)
