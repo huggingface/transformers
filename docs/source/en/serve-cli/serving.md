@@ -1362,8 +1362,6 @@ response = client.responses.create(
     input=[
         {"type": "input_text", "text": "Transcribe this audio."},
         {"type": "input_audio", "input_audio": {"data": audio_b64, "format": "mp3"}},
-            ],
-        }
     ],
     max_output_tokens=256,
     stream=True,

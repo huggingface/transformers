@@ -104,10 +104,10 @@ multi_prompt_session = processor.init_video_session(
     processing_device="cpu",
     video_storage_device="cpu",
 )
->>>
+
 prompts = ["person", "bed", "lamp"]
 processor.add_text_prompt(multi_prompt_session, prompts)
->>>
+
 # Process video - detects objects from ALL prompts in a single pass
 multi_outputs_per_frame = {}
 # Pass show_progress_bar=True to display a tqdm progress bar.
@@ -116,7 +116,7 @@ for model_outputs in model.propagate_in_video_iterator(
 ):
     processed_outputs = processor.postprocess_outputs(multi_prompt_session, model_outputs)
     multi_outputs_per_frame[model_outputs.frame_idx] = processed_outputs
->>>
+
 # Check which objects were detected by each prompt
 frame_0_outputs = multi_outputs_per_frame[0]
 prompt_to_obj_ids = frame_0_outputs["prompt_to_obj_ids"]
@@ -155,14 +155,14 @@ streaming_outputs_per_frame = {}
 for frame_idx, frame in enumerate(video_frames[:50]):  # Process first 50 frames
     # First, process the frame using the processor
     inputs = processor(images=frame, device=device, return_tensors="pt").to(model.device)
-...
+
     # Process frame using streaming inference - pass the processed pixel_values
     model_outputs = model(
         inference_session=streaming_inference_session,
         frame=inputs.pixel_values[0],  # Provide processed frame - this enables streaming mode
         reverse=False,
     )
-...
+
     # Post-process outputs with original_sizes for proper resolution handling
     processed_outputs = processor.postprocess_outputs(
         streaming_inference_session,
@@ -170,7 +170,7 @@ for frame_idx, frame in enumerate(video_frames[:50]):  # Process first 50 frames
         original_sizes=inputs.original_sizes,  # Required for streaming inference
     )
     streaming_outputs_per_frame[frame_idx] = processed_outputs
-...
+
     if (frame_idx + 1) % 10 == 0:
         print(f"Processed {frame_idx + 1} frames...")
 

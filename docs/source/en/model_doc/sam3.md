@@ -286,7 +286,7 @@ for prompt in text_prompts:
     text_inputs = processor(text=prompt, return_tensors="pt").to(model.device)
     with torch.no_grad():
         outputs = model(vision_embeds=vision_embeds, **text_inputs)
-...
+
     results = processor.post_process_instance_segmentation(
         outputs,
         threshold=0.5,
@@ -338,7 +338,7 @@ for image in images:
             text_embeds=text_embeds,
             attention_mask=text_inputs.attention_mask,
         )
-...
+
     results = processor.post_process_instance_segmentation(
         outputs,
         threshold=0.5,

@@ -189,7 +189,7 @@ Another good use case for batch inference is for streaming data in [`Pipeline`].
 from transformers import pipeline
 from accelerate import Accelerator
 from transformers.pipelines.pt_utils import KeyDataset
-import datasets
+from datasets import load_dataset
 
 device = Accelerator().device
 

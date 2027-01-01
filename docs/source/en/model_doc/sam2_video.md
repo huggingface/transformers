@@ -194,7 +194,7 @@ inference_session = processor.init_video_session(
 # Process frames one by one
 for frame_idx, frame in enumerate(video_frames[:10]):  # Process first 10 frames
     inputs = processor(images=frame, device=device, return_tensors="pt").to(model.device)
-...
+
     if frame_idx == 0:
         # Add point input on first frame
         processor.add_inputs_to_inference_session(
@@ -205,10 +205,10 @@ for frame_idx, frame in enumerate(video_frames[:10]):  # Process first 10 frames
             input_labels=[[[1, 1]]],
             original_size=inputs.original_sizes[0], # need to be provided when using streaming video inference
         )
-...
+
     # Process current frame
     sam2_video_output = model(inference_session=inference_session, frame=inputs.pixel_values[0])
-...
+
     video_res_masks = processor.post_process_masks(
         [sam2_video_output.pred_masks], original_sizes=inputs.original_sizes, binarize=False
     )[0]

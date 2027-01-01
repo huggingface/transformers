@@ -41,7 +41,7 @@ import torch
 from transformers import pipeline
 
 pipeline = pipeline(task="text-generation", model="microsoft/phi-1.5", device=0)
-pipeline("pipeline('''def print_prime(n): """ Print all primes between 1 and n"""''')")
+pipeline('''def print_prime(n): """ Print all primes between 1 and n"""''')
 
 ```
 
