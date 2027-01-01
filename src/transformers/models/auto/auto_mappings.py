@@ -27,6 +27,7 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("aimv2", "Aimv2Config"),
         ("aimv2_text_model", "Aimv2TextConfig"),
         ("aimv2_vision_model", "Aimv2VisionConfig"),
+        ("aion_instruct", "AionInstructConfig"),
         ("albert", "AlbertConfig"),
         ("align", "AlignConfig"),
         ("align_text_model", "AlignTextConfig"),

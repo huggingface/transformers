@@ -65,6 +65,7 @@ TOKENIZER_MAPPING_NAMES = OrderedDict[str, str | None](
     [
         ("EvollaModel", "TokenizersBackend" if is_tokenizers_available() else None),
         ("aimv2", "CLIPTokenizer" if is_tokenizers_available() else None),
+        ("aion_instruct", "TokenizersBackend" if is_tokenizers_available() else None),
         ("albert", "AlbertTokenizer" if is_tokenizers_available() else None),
         ("align", "BertTokenizer" if is_tokenizers_available() else None),
         ("aria", "TokenizersBackend" if is_tokenizers_available() else None),
