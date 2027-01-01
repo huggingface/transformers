@@ -3355,6 +3355,9 @@ class Qwen2_5OmniToken2WavDiTModel(Qwen2_5OmniPreTrainedModel):
         block_j = block_indices.unsqueeze(0)  # [1, seq_length]
         block_diff = block_j - block_i  # (n, n)
 
+        if self.config._attn_implementation == "sdpa":
+            # All heads and batch rows share the same block boundaries.
+            return block_diff[None, None]
         return block_diff.expand(batch, self.num_attention_heads, seq_len, seq_len)
 
     def forward(
