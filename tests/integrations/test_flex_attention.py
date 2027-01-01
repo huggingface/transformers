@@ -56,3 +56,42 @@ class FlexAttentionForwardTest(unittest.TestCase):
 
         torch.testing.assert_close(output.float(), reference.transpose(1, 2), rtol=2e-2, atol=2e-2)
         torch.testing.assert_close(query.grad.float(), reference_query.grad, rtol=2e-2, atol=2e-2)
+
+    def test_s_aux_renormalization_keeps_lse_in_float32(self):
+        # Casting LSE to bfloat16/float16 before sink renormalization truncates LSE precision
+        # in bfloat16 and overflows LSE >= 65520 to inf -> NaN in float16.
+        batch_size, num_heads, seq_len, head_dim = 1, 8, 128, 64
+        module = torch.nn.Module()
+        module.eval()
+
+        # BF16 moderate logits (47.65 rounds to 47.75 in BF16 -> LSE ~ 291.352, sink = 290.0):
+        # BF16 LSE rounds 291.352 to 292.0, shifting the output mean from 0.792969 to 1.0.
+        q_bf16 = torch.zeros(batch_size, num_heads, seq_len, head_dim, device=torch_device, dtype=torch.bfloat16)
+        k_bf16 = torch.zeros_like(q_bf16)
+        v_bf16 = torch.ones_like(q_bf16)
+        q_bf16[..., 0] = 48.0
+        k_bf16[..., 0] = 47.65
+        s_bf16 = torch.full((num_heads,), 290.0, device=torch_device, dtype=torch.bfloat16)
+
+        out_bf16, lse_bf16 = flex_attention_forward(module, q_bf16, k_bf16, v_bf16, attention_mask=None, s_aux=s_bf16)
+        scores = torch.matmul(q_bf16.float(), k_bf16.float().transpose(-2, -1)) * (head_dim**-0.5)
+        ref_probs = torch.softmax(
+            torch.cat([scores, s_bf16.float().view(1, -1, 1, 1).expand(batch_size, num_heads, seq_len, 1)], dim=-1),
+            dim=-1,
+        )[..., :-1]
+        ref_bf16 = torch.matmul(ref_probs, v_bf16.float()).transpose(1, 2).to(torch.bfloat16)
+        self.assertEqual(lse_bf16.dtype, torch.bfloat16)
+        torch.testing.assert_close(out_bf16, ref_bf16, rtol=1e-2, atol=1e-2)
+
+        # FP16 large logits (LSE ~ 66005 >= 65520): previously overflowed LSE to inf and produced NaN.
+        q_fp16 = torch.zeros(batch_size, num_heads, seq_len, head_dim, device=torch_device, dtype=torch.float16)
+        k_fp16 = torch.zeros_like(q_fp16)
+        v_fp16 = torch.ones_like(q_fp16)
+        q_fp16[..., 0] = 800.0
+        k_fp16[..., 0] = 660.0
+        s_fp16 = torch.full((num_heads,), 10.0, device=torch_device, dtype=torch.float16)
+
+        out_fp16, lse_fp16 = flex_attention_forward(module, q_fp16, k_fp16, v_fp16, attention_mask=None, s_aux=s_fp16)
+        self.assertEqual(lse_fp16.dtype, torch.float16)
+        self.assertFalse(torch.isnan(out_fp16).any())
+        torch.testing.assert_close(out_fp16, torch.ones_like(out_fp16), rtol=1e-3, atol=1e-3)
