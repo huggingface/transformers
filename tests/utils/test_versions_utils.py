@@ -24,6 +24,17 @@ python_ver = ".".join([str(x) for x in sys.version_info[:3]])
 
 
 class DependencyVersionCheckTest(TestCasePlus):
+    def test_multiple_constraints_with_same_operator(self):
+        # All constraints are checked, even if they share an operator.
+        with self.assertRaises(ImportError):
+            require_version(f"python!={python_ver},!=9.9.9")
+        with self.assertRaises(ImportError):
+            require_version(f"numpy!={numpy_ver},!=1000.0.0")
+
+        # Spaces after commas are valid pip specifier syntax.
+        require_version("python>=3.0, <99.0")
+        require_version("numpy>=1.0, <1000")
+
     def test_core(self):
         # lt + different version strings
         require_version_core("numpy<1000.4.5")
