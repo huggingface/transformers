@@ -356,7 +356,9 @@ def _ceil_to_ue8m0(sf: torch.Tensor) -> torch.Tensor:
     return (int_view + ((1 << 23) - 1)).bitwise_and_(~((1 << 23) - 1)).view(torch.float)
 
 
-def _coerce_sf_for_kernel(sf: torch.Tensor, is_sm100: bool, expected_mn: int | None = None) -> torch.Tensor:
+def _coerce_sf_for_kernel(
+    sf: torch.Tensor, is_sm100: bool, expected_mn: int | None = None, gran_mn: int | None = None
+) -> torch.Tensor:
     """Lay out `sf` as DeepGEMM's dispatch expects, per arch.
 
     On SM100 the int-SF path only *checks* the SF (`tma_stride_check`) and never
@@ -378,17 +380,25 @@ def _coerce_sf_for_kernel(sf: torch.Tensor, is_sm100: bool, expected_mn: int | N
         on-disk weights — round to UE8M0 on SM100 (see `_ceil_to_ue8m0`).
       - `int32`: already-packed UE8M0 — pass through.
 
-    When `expected_mn` is set and the SF's M-dim is smaller (block-quantized
-    UE8M0, e.g. DSv4-Flash compressor weights with `(N/128, K/128)` SFs), we
-    repeat the SF on the M-axis to per-row before packing — the `(INT, 1, gran_k)`
-    DeepGEMM kernel branch is the only UE8M0 path on SM100; for `gran_mn > 1`
-    the kernel only handles FP32 SFs and would otherwise reject our INT SF here.
+    On SM100, when `expected_mn` is set and the SF's M-dim is smaller
+    (block-quantized UE8M0, e.g. weights with `(ceil(N/128), ceil(K/128))` SFs),
+    we repeat each block by `gran_mn` (defaulting to 128) and slice to
+    `expected_mn` before packing — the `(INT, 1, gran_k)` DeepGEMM kernel branch
+    is the only UE8M0 path on SM100; for `gran_mn > 1` the kernel only handles
+    FP32 SFs and would otherwise reject our INT SF here. On SM90, DeepGEMM
+    expects unexpanded blockwise FP32 SFs (`sm90_sfb_check`), so we cast
+    directly to float32 without repeating along dim -2.
     """
     if sf.dtype == torch.float8_e8m0fnu:
-        if expected_mn is not None and sf.size(-2) < expected_mn:
-            gran_mn = expected_mn // sf.size(-2)
-            sf = sf.repeat_interleave(gran_mn, dim=-2)
         if is_sm100:
+            if expected_mn is not None and sf.size(-2) < expected_mn:
+                step = gran_mn if gran_mn is not None else 128
+                if sf.size(-2) * step < expected_mn:
+                    raise ValueError(
+                        f"UE8M0 SF has {sf.size(-2)} blocks along dim -2 with gran_mn={step}, "
+                        f"which cannot cover expected_mn={expected_mn}."
+                    )
+                sf = sf.repeat_interleave(step, dim=-2)[..., :expected_mn, :]
             sf = sf.contiguous().view(torch.int32)
         else:
             sf = sf.float()
@@ -608,7 +618,15 @@ def deepgemm_fp8_fp4_linear(
     sf_recipe = (1, 1, cast_kwargs["gran_k"]) if cast_kwargs.get("use_packed_ue8m0") else None
     deepgemm.fp8_fp4_matmul(
         (qinput_2d, _coerce_sf_for_kernel(scale_2d, is_sm100(), expected_mn=qinput_2d.size(0))),
-        (weight, _coerce_sf_for_kernel(weight_scale_inv, is_sm100(), expected_mn=weight.size(0))),
+        (
+            weight,
+            _coerce_sf_for_kernel(
+                weight_scale_inv,
+                is_sm100(),
+                expected_mn=weight.size(0),
+                gran_mn=block_size[0] if block_size is not None else None,
+            ),
+        ),
         output,
         recipe=sf_recipe,
     )
@@ -760,7 +778,15 @@ def deepgemm_fp8_fp4_experts_forward(
     proj_out = torch.empty(total_padded_rows, weight_up.shape[1], device=device, dtype=torch.bfloat16)
     grouped_fp8_fp4_matmul(
         (act_fp8, _coerce_sf_for_kernel(act_scales, is_sm100(), expected_mn=total_padded_rows)),
-        (weight_up, _coerce_sf_for_kernel(weight_scale_up, is_sm100(), expected_mn=weight_up.size(-2))),
+        (
+            weight_up,
+            _coerce_sf_for_kernel(
+                weight_scale_up,
+                is_sm100(),
+                expected_mn=weight_up.size(-2),
+                gran_mn=self.block_size[0] if self.block_size is not None else None,
+            ),
+        ),
         proj_out,
         grouped_layout,
         recipe=sf_recipe,
@@ -773,7 +799,15 @@ def deepgemm_fp8_fp4_experts_forward(
     out = torch.empty(total_padded_rows, hidden_dim, device=device, dtype=torch.bfloat16)
     grouped_fp8_fp4_matmul(
         (proj_fp8, _coerce_sf_for_kernel(proj_scales, is_sm100(), expected_mn=total_padded_rows)),
-        (weight_down, _coerce_sf_for_kernel(weight_scale_down, is_sm100(), expected_mn=weight_down.size(-2))),
+        (
+            weight_down,
+            _coerce_sf_for_kernel(
+                weight_scale_down,
+                is_sm100(),
+                expected_mn=weight_down.size(-2),
+                gran_mn=self.block_size[0] if self.block_size is not None else None,
+            ),
+        ),
         out,
         grouped_layout,
         recipe=sf_recipe,
