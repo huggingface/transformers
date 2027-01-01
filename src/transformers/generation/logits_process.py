@@ -23,6 +23,7 @@ import torch
 from .._typing import WhisperGenerationConfigLike
 from ..utils import add_start_docstrings
 from ..utils.logging import get_logger
+from .configuration_utils import _resolve_synthid_key_and_depth
 
 
 # TODO (joao): We shouldn't need this, but there would be a circular import
@@ -2581,6 +2582,26 @@ class WatermarkLogitsProcessor(LogitsProcessor):
         return scores_processed
 
 
+def _threefry2x32(
+    key: tuple[torch.Tensor, torch.Tensor], counter: tuple[torch.Tensor, torch.Tensor]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Threefry-2x32 with 20 rounds, see https://doi.org/10.1145/2063384.2063405. The words are uint32 values stored in
+    int64 tensors, because torch has limited support for unsigned types.
+    """
+    mask = 0xFFFFFFFF
+    key_schedule = (key[0], key[1], key[0] ^ key[1] ^ 0x1BD11BDA)
+    x0 = (counter[0] + key_schedule[0]) & mask
+    x1 = (counter[1] + key_schedule[1]) & mask
+    for i in range(5):
+        for rotation in (13, 15, 26, 6) if i % 2 == 0 else (17, 29, 16, 24):
+            x0 = (x0 + x1) & mask
+            x1 = x0 ^ (((x1 << rotation) | (x1 >> (32 - rotation))) & mask)
+        x0 = (x0 + key_schedule[(i + 1) % 3]) & mask
+        x1 = (x1 + key_schedule[(i + 2) % 3] + i + 1) & mask
+    return x0, x1
+
+
 class SynthIDTextWatermarkState:
     """SynthID watermarking state."""
 
@@ -2626,8 +2647,8 @@ class SynthIDTextWatermarkLogitsProcessor(LogitsProcessor):
     * **Key Generation:** Computes hashes based on token sequences and watermarking parameters to create unique keys
     for each position.
 
-    * **G-Value Sampling:** Employs a pre-computed sampling table to sample watermarking values (g-values) based on
-    the generated keys.
+    * **G-Value Sampling:** Uses the bits of a counter-based random number generator (Threefry) as watermarking values
+    (g-values). They only depend on the key and the tokens, and match https://github.com/google-deepmind/synthid-text.
 
     * **Score Adjustment:** Applies calculated g-values to modify token probabilities during generation, embedding the
     watermark.
@@ -2646,21 +2667,25 @@ class SynthIDTextWatermarkLogitsProcessor(LogitsProcessor):
     Args:
         ngram_len (`int`):
             Ngram length.
-        keys (`list[int]`):
-            A sequence of watermarking keys, one for each depth.
-        sampling_table_size (`int`):
-            Size of the sampling table.
-        sampling_table_seed (`int`):
-            Random seed to generate the sampling table.
-        context_history_size (`int`):
+        keys (`list[int]`, *optional*):
+            Deprecated, use `key` and `depth` instead.
+        sampling_table_size (`int`, *optional*):
+            Deprecated and ignored.
+        sampling_table_seed (`int`, *optional*):
+            Deprecated and ignored.
+        context_history_size (`int`, *optional*, defaults to 1024):
             Size of the tensor to keep track of seen contexts.
-        device (`torch.device`):
+        device (`torch.device`, *optional*):
             Device to use.
         skip_first_ngram_calls (`bool`, *optional*, defaults to `False`):
             Whether to skip first ngram calls.
         debug_mode (`bool`, *optional*, defaults to `False`):
             Logits are modified to uniform one got before watermarking modification is applied. This is to test the
             implementation.
+        key (`int`):
+            Secret watermarking key, in the range `[0, 2**63)`. The same key is needed to detect the watermark.
+        depth (`int`, *optional*, defaults to 30):
+            Number of tournament layers, i.e. the number of g-values computed for each token.
 
     Examples:
     ```python
@@ -2671,7 +2696,7 @@ class SynthIDTextWatermarkLogitsProcessor(LogitsProcessor):
 
     >>> # SynthID Text configuration
     >>> watermarking_config = SynthIDTextWatermarkingConfig(
-    ...     keys=[654, 400, 836, 123, 340, 443, 597, 160, 57],
+    ...     key=654,
     ...     ngram_len=5,
     ... )
 
@@ -2687,30 +2712,22 @@ class SynthIDTextWatermarkLogitsProcessor(LogitsProcessor):
     def __init__(
         self,
         ngram_len: int,
-        keys: list[int],
-        sampling_table_size: int,
-        sampling_table_seed: int,
-        context_history_size: int,
-        device: torch.device,
+        keys: list[int] | None = None,
+        sampling_table_size: int | None = None,
+        sampling_table_seed: int | None = None,
+        context_history_size: int = 1024,
+        device: torch.device | None = None,
         skip_first_ngram_calls: bool = False,
         debug_mode: bool = False,
+        *,
+        key: int | None = None,
+        depth: int | None = None,
     ):
         self.ngram_len = ngram_len
-        self.keys = torch.tensor(keys, device=device)
-
-        generator = torch.Generator(device=device).manual_seed(sampling_table_seed)
-        # A random sampling table is pre-computed and modulo table size is applied to map from a hash of ngram keys to
-        # g values, this is similar to the hashtable implementation used in
-        # https://github.com/facebookresearch/three_bricks. We note that the hashing employed in this repository is
-        # different from that used to watermark the Gemini App, and hence the detectors trained based on the
-        # hashing in this repository will not transfer to text generated by the Gemini App.
-        self.sampling_table = torch.randint(
-            low=0,
-            high=2,
-            size=(sampling_table_size,),
-            generator=generator,
-            device=device,
+        self.key, self.depth = _resolve_synthid_key_and_depth(
+            key, depth, keys, sampling_table_size, sampling_table_seed
         )
+        self.base_key = torch.tensor([self.key >> 32, self.key & 0xFFFFFFFF], device=device)
         self.context_history_size = context_history_size
         self.device = device
         self.state = None
@@ -2783,12 +2800,12 @@ class SynthIDTextWatermarkLogitsProcessor(LogitsProcessor):
         if self.skip_first_ngram_calls and self.state.num_calls < self.ngram_len:
             return scores
 
-        # 2. Generate random keys for each ngram key combination.
-        ngram_keys, hash_result_with_just_context = self._compute_keys(self.state.context, all_indices)
-        # ngram_keys shape [batch_size, top_k, depth]
+        # 2. Compute the key of the current context.
+        context_keys = self.compute_context_keys(self.state.context)
+        # context_keys shape [batch_size, 2]
 
         # 3. Sample g values.
-        g_values = self.sample_g_values(ngram_keys)
+        g_values = self.sample_g_values(context_keys, all_indices)
         # g_values shape [batch_size, top_k, depth]
 
         # 4. Modify scores.
@@ -2796,13 +2813,13 @@ class SynthIDTextWatermarkLogitsProcessor(LogitsProcessor):
         # updated scores shape [batch_size, top_k]
 
         # 5. Check if the current watermarking context was previously used, if yes skip watermarking.
-        hash_result_with_just_context = hash_result_with_just_context[:, None]
-        is_repeated_context = (self.state.context_history == hash_result_with_just_context).any(
+        context_hash = self._hash_context_keys(context_keys)[:, None]
+        is_repeated_context = (self.state.context_history == context_hash).any(
             dim=1,
             keepdim=True,
         )
         self.state.context_history = torch.concat(
-            (hash_result_with_just_context, self.state.context_history),
+            (context_hash, self.state.context_history),
             dim=1,
         )[:, :-1]
 
@@ -2813,135 +2830,48 @@ class SynthIDTextWatermarkLogitsProcessor(LogitsProcessor):
         )
         return updated_watermarked_scores
 
-    def accumulate_hash(
-        self,
-        current_hash: torch.LongTensor,
-        data: torch.LongTensor,
-        multiplier: int = 6364136223846793005,
-        increment: int = 1,
-    ) -> torch.LongTensor:
+    def compute_context_keys(self, contexts: torch.LongTensor) -> torch.LongTensor:
         """
-        Accumulate hash of data on current hash.
-
-        Method uses adapted linear congruential generator with newlib/musl parameters.
-
-        This function has following property -
-        f(x, data[T]) = f(f(x, data[:T - 1]), data[T])
-
-        This function expects current_hash.shape and data.shape[:-1] to
-        match/broadcastable.
+        Computes a random key for each context, by folding its tokens into the watermarking key one by one.
 
         Args:
-            current_hash (`torch.LongTensor`):
-                (shape,)
-            data (`torch.LongTensor`):
-                (shape, tensor_len)
-            multiplier (`int`, optional, *optional*, defaults to 6364136223846793005):
-                multiplier of linear congruential generator
-            increment (`int`, optional, *optional*, defaults to 1):
-                increment of linear congruential generator
+            contexts (`torch.LongTensor`):
+                Contexts (..., ngram_len - 1).
 
         Returns:
-            updated hash (shape,)
+            Context keys (..., 2), as pairs of uint32 values.
         """
-        for i in range(data.shape[-1]):
-            current_hash = torch.add(current_hash, data[..., i])
-            current_hash = torch.mul(current_hash, multiplier)
-            current_hash = torch.add(current_hash, increment)
-        return current_hash
+        key = self.base_key.expand(*contexts.shape[:-1], 2).unbind(-1)
+        for i in range(contexts.shape[-1]):
+            tokens = contexts[..., i]
+            key = _threefry2x32(key, (tokens >> 32, tokens & 0xFFFFFFFF))
+        return torch.stack(key, dim=-1)
 
-    def compute_ngram_keys(self, ngrams: torch.LongTensor) -> torch.LongTensor:
-        """Computes random keys for each ngram and depth.
+    def _hash_context_keys(self, context_keys: torch.LongTensor) -> torch.LongTensor:
+        """Packs context keys (..., 2) into a single int64 (...)."""
+        return (context_keys[..., 0] << 32) | context_keys[..., 1]
 
-        Args:
-            ngrams (`torch.LongTensor`):
-                Ngrams (batch_size, num_ngrams, ngram_len).
-
-        Returns:
-            ngram keys (batch_size, num_ngrams, depth).
-        """
-        if len(ngrams.shape) != 3:
-            raise ValueError(f"Ngrams should be of shape (batch_size, num_ngrams, ngram_len), but is {ngrams.shape}")
-        if ngrams.shape[2] != self.ngram_len:
-            raise ValueError(
-                "Ngrams should be of shape (batch_size, num_ngrams, ngram_len),"
-                f" where ngram_len is {self.ngram_len}, but is {ngrams.shape}"
-            )
-        batch_size, _, _ = ngrams.shape
-
-        hash_result = torch.ones(batch_size, device=self.device, dtype=torch.long)
-        # hash_result shape [batch_size,]
-        # ngrams shape [batch_size, num_ngrams, ngram_len]
-        hash_result = torch.vmap(self.accumulate_hash, in_dims=(None, 1), out_dims=1)(hash_result, ngrams)
-        # hash_result shape [batch_size, num_ngrams]
-
-        keys = self.keys[None, None, :, None]
-        # hash_result shape [batch_size, num_ngrams]
-        # keys shape [1, 1, depth, 1]
-        hash_result = torch.vmap(self.accumulate_hash, in_dims=(None, 2), out_dims=2)(hash_result, keys)
-        # hash_result shape [batch_size, num_ngrams, depth]
-
-        return hash_result
-
-    def _compute_keys(
-        self, n_minus_1_grams: torch.LongTensor, indices: torch.LongTensor
-    ) -> tuple[torch.LongTensor, torch.LongTensor]:
-        """Computes random keys for each ngram and depth.
-
-        Args:
-            n_minus_1_grams (`torch.LongTensor`):
-                Ngrams (batch_size, ngram_len - 1).
-            indices (`torch.LongTensor`):
-                indices of the continuations (batch_size, num_indices)
-
-        Returns:
-            Ngram keys (batch_size, num_indices, depth).
-        """
-        batch_size, _ = n_minus_1_grams.shape
-
-        hash_result = torch.ones(batch_size, device=self.device, dtype=torch.long)
-        # First hash n_minus_1 gram, for each batch entry we have a single
-        # n_minus_1 gram context.
-        # hash_result shape [batch_size]
-        # n_minus_1_gram shape [batch_size, ngram_len - 1]
-        hash_result_with_just_context = self.accumulate_hash(hash_result, n_minus_1_grams)
-        # hash_result shape [batch_size,]
-        # Indices is of shape [batch_size, num_indices], so we make it
-        # [batch_size, num_indices, 1] so we can vmap over num_indices dim.
-        hash_result = torch.vmap(self.accumulate_hash, in_dims=(None, 1), out_dims=1)(
-            hash_result_with_just_context, indices[:, :, None]
-        )
-        # hash_result shape [batch_size, num_indices]
-        # Basically we have a hash for each batch entry and each indices
-        # Now we add watermarking keys to this hash.
-        # keys are of shape [depth,]
-        # We add batch, num_indices and data dimension to this making it
-        # [1, 1, depth, 1].
-        # So we can vmap over the depth dimension for compute_hash
-        keys = self.keys[None, None, :, None]
-        hash_result = torch.vmap(self.accumulate_hash, in_dims=(None, 2), out_dims=2)(hash_result, keys)
-        # hash_result shape should be [batch_size, num_indices, depth]
-        return hash_result, hash_result_with_just_context
-
-    def sample_g_values(self, ngram_keys: torch.LongTensor) -> torch.LongTensor:
+    def sample_g_values(self, context_keys: torch.LongTensor, token_ids: torch.LongTensor) -> torch.LongTensor:
         """
         Samples g values from Bernoulli distribution.
 
-        It is not possible to pass random keys in a vectorized way in torch. Instead
-        we pre-compute a random sampling table, and use apply modulo table size to
-        map from ngram keys (int64) to g values.
+        Each hash of a context key and a token has 64 random bits, and each depth uses one of them.
 
         Args:
-            ngram_keys (`torch.LongTensor`):
-                Random keys (batch_size, num_ngrams, depth).
+            context_keys (`torch.LongTensor`):
+                Context keys (..., 2).
+            token_ids (`torch.LongTensor`):
+                Tokens that follow each context (..., num_tokens).
 
         Returns:
-            G values (batch_size, num_ngrams, depth).
+            G values (..., num_tokens, depth).
         """
-        (sampling_table_size,) = self.sampling_table.shape
-        sampling_table = self.sampling_table.reshape((1, 1, sampling_table_size))
-        ngram_keys = ngram_keys % sampling_table_size
-        return torch.take_along_dim(sampling_table, indices=ngram_keys, dim=2)
+        depths = torch.arange(self.depth, device=token_ids.device)
+        blocks = torch.arange((self.depth + 63) // 64, device=token_ids.device)
+        high, low = _threefry2x32(context_keys[..., None, None, :].unbind(-1), (token_ids[..., None], blocks))
+        random_bits = (high << 32) | low
+        # random_bits shape [..., num_tokens, num_blocks]
+        return (random_bits[..., depths // 64] >> (depths % 64)) & 1
 
     def _check_input_ids_shape(self, input_ids: torch.LongTensor):
         """Checks the shape of input ids."""
@@ -2961,8 +2891,8 @@ class SynthIDTextWatermarkLogitsProcessor(LogitsProcessor):
         """
         self._check_input_ids_shape(input_ids)
         ngrams = input_ids.unfold(dimension=1, size=self.ngram_len, step=1)
-        ngram_keys = self.compute_ngram_keys(ngrams)
-        return self.sample_g_values(ngram_keys)
+        context_keys = self.compute_context_keys(ngrams[..., :-1])
+        return self.sample_g_values(context_keys, ngrams[..., -1:]).squeeze(-2)
 
     def compute_context_repetition_mask(self, input_ids: torch.LongTensor) -> torch.LongTensor:
         """
@@ -2991,12 +2921,11 @@ class SynthIDTextWatermarkLogitsProcessor(LogitsProcessor):
             step=1,
         )
         _, num_contexts, _ = contexts.shape
+        context_hashes = self._hash_context_keys(self.compute_context_keys(contexts))
 
         are_repeated_contexts = []
         for i in range(num_contexts):
-            context = contexts[:, i, :]
-            hash_result = torch.ones(batch_size, device=self.device, dtype=torch.long)
-            context_hash = self.accumulate_hash(hash_result, context)[:, None]
+            context_hash = context_hashes[:, i : i + 1]
             is_repeated_context = (state.context_history == context_hash).any(
                 dim=1,
                 keepdim=True,

@@ -1196,6 +1196,27 @@ class LogitsProcessorTest(unittest.TestCase):
         greenlist_id = 1
         self.assertTrue((out[:, greenlist_id] == scores_wo_bias + watermark.bias).all())
 
+    @parameterized.expand(
+        [
+            (654, 8, ["01000111", "00111010"]),
+            # Large key, and a depth that needs more than one 64-bit hash
+            (
+                2**63 - 1,
+                70,
+                [
+                    "0001101001101010000000011001101101101110111000111000100011111100110100",
+                    "1110011010010100001000000101001111001010101100100010010100111011001101",
+                ],
+            ),
+        ]
+    )
+    def test_synthidtext_g_values_match_reference(self, key, depth, expected_g_values):
+        """Test that g-values are the ones of https://github.com/google-deepmind/synthid-text, on every device."""
+        input_ids = torch.tensor([[11, 48, 7, 900, 31999]], device=torch_device)
+        logits_processor = SynthIDTextWatermarkLogitsProcessor(ngram_len=4, key=key, depth=depth, device=torch_device)
+        g_values = logits_processor.compute_g_values(input_ids)
+        self.assertListEqual(g_values[0].tolist(), [[int(g) for g in row] for row in expected_g_values])
+
     @parameterized.expand([(5, 3, 10000), (10, 5, 1000)])
     def test_synthidtext_watermarking_processor_bias_uniformity(self, ngram_len, num_layers, vocab_size):
         """Test SynthID watermarked distribution bias uniformity over iterations."""
@@ -1203,9 +1224,8 @@ class LogitsProcessorTest(unittest.TestCase):
         np.random.seed(0)
         watermarking_config = {
             "ngram_len": ngram_len,
-            "keys": np.random.randint(low=0, high=2**16, size=(num_layers,)),
-            "sampling_table_size": 2**16,
-            "sampling_table_seed": 0,
+            "key": np.random.randint(low=0, high=2**16),
+            "depth": num_layers,
             "context_history_size": 512,
             "device": torch_device,
         }
@@ -1231,9 +1251,8 @@ class LogitsProcessorTest(unittest.TestCase):
         np.random.seed(0)
         watermarking_config = {
             "ngram_len": ngram_len,
-            "keys": np.random.randint(low=0, high=2**16, size=(num_layers,)),
-            "sampling_table_size": 2**16,
-            "sampling_table_seed": 0,
+            "key": np.random.randint(low=0, high=2**16),
+            "depth": num_layers,
             "context_history_size": 512,
             "device": torch_device,
         }
@@ -1245,12 +1264,10 @@ class LogitsProcessorTest(unittest.TestCase):
         )
 
         logits_processor = SynthIDTextWatermarkLogitsProcessor(**watermarking_config)
-        ngram_keys, _ = logits_processor._compute_keys(
-            n_minus_1_grams,
+        g_values = logits_processor.sample_g_values(
+            logits_processor.compute_context_keys(n_minus_1_grams),
             torch.stack([torch.arange(vocab_size, device=torch_device) for _ in range(batch_size)]),
         )
-
-        g_values = logits_processor.sample_g_values(ngram_keys)
         # g_values shape should be [batch_size, vocab_size, num_layers]
         g_values_mean = torch.mean(torch.mean(g_values.float(), dim=1))
         self.assertAlmostEqual(g_values_mean, 0.5, delta=0.001)
@@ -1280,9 +1297,8 @@ class LogitsProcessorTest(unittest.TestCase):
         for _ in range(num_keys):
             watermarking_config = {
                 "ngram_len": 5,
-                "keys": np.random.randint(0, 10**9, size=(1,), dtype=np.int64),
-                "sampling_table_size": 2**16,
-                "sampling_table_seed": 0,
+                "key": np.random.randint(0, 10**9),
+                "depth": 1,
                 "context_history_size": 1024,
                 "device": torch_device,
             }
@@ -1321,7 +1337,6 @@ class LogitsProcessorTest(unittest.TestCase):
         generator = torch.Generator(device=torch_device).manual_seed(0)
         np.random.seed(0)
 
-        keys = [np.random.randint(0, 10**9) for _ in range(num_layers)]
         # Use 10**9 rather than vocab_size to ensure variety in (n-1)-grams.
         context = torch.randint(
             low=0,
@@ -1335,9 +1350,8 @@ class LogitsProcessorTest(unittest.TestCase):
         context_history_size = 1024
         logits_processor = SynthIDTextWatermarkLogitsProcessor(
             ngram_len=ngram_len,
-            keys=keys,
-            sampling_table_size=2**16,
-            sampling_table_seed=0,
+            key=np.random.randint(0, 10**9),
+            depth=num_layers,
             context_history_size=context_history_size,
             device=torch_device,
         )

@@ -4061,7 +4061,7 @@ class GenerationIntegrationTests(unittest.TestCase):
         batch_size = 200
 
         # generation should work with both input types: WatermarkingConfig or Dict, so let's check it here :)
-        watermark_config = SynthIDTextWatermarkingConfig(keys=[10, 20], ngram_len=5, debug_mode=True)
+        watermark_config = SynthIDTextWatermarkingConfig(key=10, depth=2, ngram_len=5, debug_mode=True)
         logits_processor = watermark_config.construct_processor(model.config.vocab_size, torch_device)
         mean_g_values_repeats = []
         for _ in range(40):

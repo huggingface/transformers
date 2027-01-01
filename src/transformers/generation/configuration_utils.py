@@ -1548,6 +1548,29 @@ class WatermarkingConfig(BaseWatermarkingConfig):
         )
 
 
+def _resolve_synthid_key_and_depth(
+    key: int | None,
+    depth: int | None,
+    keys: list[int] | None,
+    sampling_table_size: int | None,
+    sampling_table_seed: int | None,
+) -> tuple[int, int]:
+    """Handles the deprecated SynthID arguments, which are also stored in the config of trained detectors."""
+    if keys is not None or sampling_table_size is not None or sampling_table_seed is not None:
+        logger.warning_once(
+            "`keys`, `sampling_table_size` and `sampling_table_seed` are deprecated for SynthID watermarking and will be "
+            "removed in v5.32. Use `key` and `depth` instead. `keys` is converted to `key=keys[0]` and "
+            "`depth=len(keys)`, and the sampling table arguments are ignored. Text watermarked with previous versions "
+            "can't be detected with this version."
+        )
+    if keys is not None:
+        key = int(keys[0]) if key is None else key
+        depth = len(keys) if depth is None else depth
+    if key is None:
+        raise ValueError("SynthID watermarking requires a `key`.")
+    return key, 30 if depth is None else depth
+
+
 @dataclass
 class SynthIDTextWatermarkingConfig(BaseWatermarkingConfig):
     """
@@ -1557,19 +1580,23 @@ class SynthIDTextWatermarkingConfig(BaseWatermarkingConfig):
     Args:
         ngram_len (`int`):
             Ngram length.
-        keys (`list[int]`):
-            A sequence of watermarking keys, one for each depth.
+        keys (`list[int]`, *optional*):
+            Deprecated, use `key` and `depth` instead.
         context_history_size (`int`, *optional*, defaults to 1024):
             Size of the tensor to keep track of seen contexts.
-        sampling_table_seed (`int`, *optional*, defaults to 0):
-            Random seed to generate the sampling table.
-        sampling_table_size (`int`, *optional*, defaults to 65536):
-            Size of the sampling table.
+        sampling_table_seed (`int`, *optional*):
+            Deprecated and ignored.
+        sampling_table_size (`int`, *optional*):
+            Deprecated and ignored.
         skip_first_ngram_calls (`bool`, *optional*, defaults to `False`):
             Whether to skip first ngram calls.
         debug_mode (`bool`, *optional*, defaults to `False`):
             Logits are modified to uniform one got before watermarking modification is applied. This is to test the
             implementation.
+        key (`int`):
+            Secret watermarking key, in the range `[0, 2**63)`. The same key is needed to detect the watermark.
+        depth (`int`, *optional*, defaults to 30):
+            Number of tournament layers, i.e. the number of g-values computed for each token.
 
     Examples:
     ```python
@@ -1580,7 +1607,7 @@ class SynthIDTextWatermarkingConfig(BaseWatermarkingConfig):
 
     >>> # SynthID Text configuration
     >>> watermarking_config = SynthIDTextWatermarkingConfig(
-    ...     keys=[654, 400, 836, 123, 340, 443, 597, 160, 57],
+    ...     key=654,
     ...     ngram_len=5,
     ... )
 
@@ -1596,17 +1623,20 @@ class SynthIDTextWatermarkingConfig(BaseWatermarkingConfig):
     def __init__(
         self,
         ngram_len: int,
-        keys: list[int],
+        keys: list[int] | None = None,
         context_history_size: int = 1024,
-        sampling_table_seed: int = 0,
-        sampling_table_size: int = 2**16,
+        sampling_table_seed: int | None = None,
+        sampling_table_size: int | None = None,
         skip_first_ngram_calls: bool = False,
         debug_mode: bool = False,
+        *,
+        key: int | None = None,
+        depth: int | None = None,
     ):
         self.ngram_len = ngram_len
-        self.keys = keys
-        self.sampling_table_size = sampling_table_size
-        self.sampling_table_seed = sampling_table_seed
+        self.key, self.depth = _resolve_synthid_key_and_depth(
+            key, depth, keys, sampling_table_size, sampling_table_seed
+        )
         self.context_history_size = context_history_size
         self.skip_first_ngram_calls = skip_first_ngram_calls
         self.debug_mode = debug_mode
@@ -1616,12 +1646,20 @@ class SynthIDTextWatermarkingConfig(BaseWatermarkingConfig):
             "Some of the keys in `watermarking_config` are defined incorrectly. `{key}` should be {correct_value}` "
             "but found {found_value}"
         )
-        if self.sampling_table_size > 2**24:
+        if not 0 <= self.key < 2**63:
             raise ValueError(
                 watermark_missing_arg_msg.format(
-                    key="sampling_table_size",
-                    correct_value="< 2**24",
-                    found_value=self.sampling_table_size,
+                    key="key",
+                    correct_value="in range between 0 and 2**63 - 1",
+                    found_value=self.key,
+                ),
+            )
+        if not self.depth >= 1:
+            raise ValueError(
+                watermark_missing_arg_msg.format(
+                    key="depth",
+                    correct_value="a positive integer",
+                    found_value=self.depth,
                 ),
             )
 
@@ -1630,9 +1668,8 @@ class SynthIDTextWatermarkingConfig(BaseWatermarkingConfig):
 
         return SynthIDTextWatermarkLogitsProcessor(
             ngram_len=self.ngram_len,
-            keys=self.keys,
-            sampling_table_size=self.sampling_table_size,
-            sampling_table_seed=self.sampling_table_seed,
+            key=self.key,
+            depth=self.depth,
             context_history_size=self.context_history_size,
             device=device,
             skip_first_ngram_calls=self.skip_first_ngram_calls,

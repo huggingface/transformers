@@ -829,7 +829,7 @@ class GenerationConfigSerializationTest(unittest.TestCase):
 
     def test_serialize_generation_synthid_watermarking_config(self):
         """Tests that a SynthID watermarking config is restored as `SynthIDTextWatermarkingConfig` after a round trip"""
-        watermarking_config = SynthIDTextWatermarkingConfig(keys=[654, 400, 836], ngram_len=5, context_history_size=64)
+        watermarking_config = SynthIDTextWatermarkingConfig(key=654, depth=3, ngram_len=5, context_history_size=64)
         generation_config = GenerationConfig(do_sample=True, watermarking_config=watermarking_config)
 
         with tempfile.TemporaryDirectory("test-generation-config") as tmp_dir:
@@ -843,6 +843,18 @@ class GenerationConfigSerializationTest(unittest.TestCase):
         self.assertIsInstance(new_config.watermarking_config, SynthIDTextWatermarkingConfig)
         new_config.update(watermarking_config={"greenlist_ratio": 0.5})
         self.assertIsInstance(new_config.watermarking_config, WatermarkingConfig)
+
+    def test_synthid_watermarking_config_deprecated_args(self):
+        """Tests that configs saved with `keys` and a sampling table are converted to `key` and `depth`"""
+        logger = transformers_logging.get_logger("transformers.generation.configuration_utils")
+        transformers_logging.warning_once.cache_clear()
+        with CaptureLogger(logger) as captured_logs:
+            watermarking_config = SynthIDTextWatermarkingConfig(
+                ngram_len=5, keys=[654, 400, 836], sampling_table_size=2**16, sampling_table_seed=0
+            )
+        self.assertIn("deprecated", captured_logs.out)
+        expected_config = SynthIDTextWatermarkingConfig(ngram_len=5, key=654, depth=3)
+        self.assertEqual(watermarking_config.to_dict(), expected_config.to_dict())
 
 
 @is_staging_test
