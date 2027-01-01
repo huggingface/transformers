@@ -15,6 +15,7 @@ import collections
 import copy
 import inspect
 import os.path
+import pickle
 import re
 import tempfile
 from collections import defaultdict
@@ -53,6 +54,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 from transformers.utils import SAFE_WEIGHTS_NAME, is_torch_bf16_available_on_device
+from transformers.utils.import_utils import is_torch_greater_or_equal
 from transformers.utils.output_capturing import OutputRecorder
 
 from ._helpers import (
@@ -467,7 +469,12 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
                 torch.save(state_dict, pt_checkpoint_path, _use_new_zipfile_serialization=True)
                 check_equal(load_state_dict(pt_checkpoint_path))
                 torch.save(state_dict, pt_checkpoint_path, _use_new_zipfile_serialization=False)
-                check_equal(load_state_dict(pt_checkpoint_path))
+                if is_torch_greater_or_equal("2.16"):
+                    # PyTorch 2.16 rejects legacy non-ZIP checkpoints when loading weights only.
+                    with self.assertRaisesRegex(pickle.UnpicklingError, "weights_only=True"):
+                        load_state_dict(pt_checkpoint_path)
+                else:
+                    check_equal(load_state_dict(pt_checkpoint_path))
 
     def test_resize_embeddings_untied_no_reinit_on_post_init(self):
         if not self.test_resize_embeddings:
