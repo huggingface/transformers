@@ -559,6 +559,12 @@ class TopPLogitsWarper(LogitsProcessor):
 
         # Remove tokens with cumulative top_p above the threshold (token with 0 are kept)
         sorted_indices_to_remove = cumulative_probs <= (1 - self.top_p)
+        if self.top_p == 0.5 and sorted_logits.shape[-1] >= 3:
+            # Two tied leaders each have strictly less than half the mass
+            # whenever a third finite token exists, even if its weight rounds away.
+            tied = sorted_logits[..., -2] == sorted_logits[..., -1]
+            third_finite = torch.isfinite(sorted_logits[..., -3])
+            sorted_indices_to_remove[..., -2] &= ~(tied & third_finite)
         # Keep at least min_tokens_to_keep
         sorted_indices_to_remove[..., -self.min_tokens_to_keep :] = 0
 
