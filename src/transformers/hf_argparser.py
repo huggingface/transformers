@@ -322,7 +322,7 @@ class HfArgumentParser(ArgumentParser):
 
                 # Use only remaining args for further parsing (remove the args_file_flag)
                 cfg, args = args_file_parser.parse_known_args(args=args)
-                cmd_args_file_paths = vars(cfg).get(args_file_flag.lstrip("-"), None)
+                cmd_args_file_paths = vars(cfg).get(args_file_flag.lstrip("-").replace("-", "_"), None)
 
                 if cmd_args_file_paths:
                     args_files.extend([Path(p) for p in cmd_args_file_paths])
