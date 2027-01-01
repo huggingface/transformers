@@ -113,6 +113,15 @@ class OmniASRForCTCModelTest(ModelTesterMixin, UnittestCompatMixin):
     def test_model(self):
         self.model_tester.create_and_check_model(*self.model_tester.prepare_config_and_inputs())
 
+    def test_inputs_to_logits_ratio(self):
+        # The ASR pipeline converts chunk strides from samples to logit frames with this ratio, so adding that many
+        # input samples has to add exactly one output frame
+        config = self.model_tester.get_config()
+        model = OmniASRForCTC(config)
+        ratio = config.inputs_to_logits_ratio
+        lengths = model._get_subsampling_output_length(torch.tensor([600, 600 + ratio]))
+        self.assertEqual((lengths[1] - lengths[0]).item(), 1)
+
     @unittest.skip(reason="OmniASRForCTC is an encoder with a CTC head: it takes the waveform, not inputs_embeds.")
     def test_model_get_set_embeddings(self):
         pass

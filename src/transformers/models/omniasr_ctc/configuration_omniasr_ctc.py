@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
@@ -71,6 +73,10 @@ class OmniASRCTCConfig(PreTrainedConfig):
                 f"`initializer_range` ({self.initializer_range}) must match `audio_config.initializer_range` "
                 f"({self.audio_config.initializer_range})."
             )
+
+    @property
+    def inputs_to_logits_ratio(self):
+        return math.prod(self.audio_config.conv_stride)
 
 
 __all__ = ["OmniASRCTCConfig"]
