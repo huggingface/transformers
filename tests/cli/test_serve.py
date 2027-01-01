@@ -55,6 +55,7 @@ from transformers.cli.serving.utils import (
     ModelNotServedError,
     ModelUsage,
     ReasoningText,
+    StopSequenceFilter,
     ToolCall,
     answer_questions,
     build_response_parser,
@@ -614,11 +615,31 @@ class TestBuildGenerationConfig(unittest.TestCase):
                 self._make_handler()._build_generation_kwargs({"temperature": temperature}, GenerationConfig())
             self.assertEqual(raised.exception.status_code, 422)
 
+    @require_torch
     def test_frequency_penalty(self):
+        """Each time a token was generated lowers its score by `frequency_penalty` (here negative, so raises it): the
+        prompt doesn't count, and every value OpenAI takes (-2.0 to 2.0) generates."""
+        import torch
+
         from transformers import GenerationConfig
 
-        result = self._make_handler()._build_generation_kwargs({"frequency_penalty": 0.5}, GenerationConfig())
-        self.assertAlmostEqual(result["repetition_penalty"], 1.5)
+        generation_kwargs = self._make_handler()._build_generation_kwargs(
+            {"frequency_penalty": -2.0}, GenerationConfig()
+        )
+        model = MagicMock(device="cpu")
+        results = queue.Queue()
+        runner = GenerateRunner(model, None, lambda ids, tokens, finished: results.put(finished))
+        runner.generate(1, {"input_ids": torch.tensor([[1, 2]])}, generation_kwargs, stream=False)
+        results.get(timeout=10)
+        settings = model.generate.call_args.kwargs
+        self.assertNotIn("repetition_penalty", settings)
+        penalize_frequent_tokens = settings["logits_processor"][0]
+        scores = penalize_frequent_tokens(torch.tensor([[1, 2, 5, 5, 7]]), torch.zeros(1, 10))
+        self.assertEqual(scores[0].tolist(), [0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 2.0, 0.0, 0.0])
+
+        with self.assertRaises(HTTPException) as raised:
+            self._make_handler()._build_generation_kwargs({"frequency_penalty": 2.5}, GenerationConfig())
+        self.assertEqual(raised.exception.status_code, 422)
 
     def test_logit_bias_tuple_keys(self):
         from transformers import GenerationConfig
@@ -698,6 +719,17 @@ class TestBuildGenerationConfig(unittest.TestCase):
         settings = model.generate.call_args.kwargs
         self.assertEqual(settings["temperature"], 0.7)
         self.assertNotIn("top_k", settings)
+
+
+class TestStopSequenceFilter(unittest.TestCase):
+    def test_stop_sequence_is_not_returned(self):
+        """OpenAI returns the text before the stop sequence, without the stop sequence itself."""
+        # The last token can carry text past the stop sequence
+        self.assertEqual(StopSequenceFilter(["four", " 3"]).apply("1 2 3 four."), "1 2")
+        # Streaming: the stop sequence comes in several chunks, and "<ENDING>" is not one
+        stop_filter = StopSequenceFilter(["<END>"])
+        sent = [stop_filter.feed(chunk) for chunk in ["a <E", "ND", "ING> b <", "END> extra", " more"]]
+        self.assertEqual("".join(sent) + stop_filter.flush(), "a <ENDING> b ")
 
 
 @require_serve
@@ -1376,6 +1408,7 @@ class TestChatCompletion(ServeIntegrationTestCase):
         resp = self.client.chat.completions.create(
             model=self.MODEL, messages=[{"role": "user", "content": "Count to 10"}], stop=["5"]
         )
+        self.assertNotIn("5", resp.choices[0].message.content)
         self.assertNotIn("6", resp.choices[0].message.content)
 
     def test_multi_turn(self):
@@ -1595,6 +1628,7 @@ class TestCompletion(ServeIntegrationTestCase):
             max_tokens=20,
             stop=["six"],
         )
+        self.assertNotIn("six", result.choices[0].text)
         self.assertNotIn("seven", result.choices[0].text)
 
     def test_suffix(self):
@@ -2842,7 +2876,7 @@ class TestErrorResponses(unittest.TestCase):
         """A request continuous batching fails comes back as an error, alone: the others' tokens still go out."""
         with patch.object(CBGenerateRunner, "_start_continuous_batching"):
             runner = CBGenerateRunner(None, None, MagicMock(), cb_config=None)
-        runner.active_requests = {7: [True, 0], 8: [True, 0]}
+        runner.active_requests = {7: [True, 0, None], 8: [True, 0, None]}
         failed = SimpleNamespace(request_id="7", error="CUDA out of memory")
         running = SimpleNamespace(request_id="8", error=None, generated_tokens=[5, 6], is_finished=lambda: False)
         ids, tokens, finished = [], [], []
@@ -3588,6 +3622,15 @@ class TestContinuousBatchingChatCompletion(ServeIntegrationTestCase):
         )
         self.assertIsNotNone(resp.choices[0].message.content)
         self.assertTrue(len(resp.choices[0].message.content) > 0)
+
+    def test_stop_strings(self):
+        """Generation ends at the stop string, which is not returned."""
+        resp = self.client.chat.completions.create(
+            model=self.MODEL, messages=[{"role": "user", "content": "Count to 10"}], stop=["5"], max_tokens=100
+        )
+        self.assertNotIn("5", resp.choices[0].message.content)
+        self.assertEqual(resp.choices[0].finish_reason, "stop")
+        self.assertLess(resp.usage.completion_tokens, 100)
 
     def test_non_streaming_response_json_format(self):
         """Non-streaming CB responses return proper JSON objects, not double-encoded strings."""
