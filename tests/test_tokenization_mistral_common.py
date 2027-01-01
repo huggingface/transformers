@@ -49,6 +49,7 @@ if is_mistral_common_available():
     from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
     from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
     from mistral_common.tokens.tokenizers.utils import list_local_hf_repo_files
+    from PIL import Image
 
     # To avoid unnecessary `httpx.get` calls which give us `Error: Too Many Requests for url` on CircleCI
     mistral_common.tokens.tokenizers.image.download_image = load_image
@@ -1156,6 +1157,29 @@ class TestMistralCommonBackend(unittest.TestCase):
             self.tokenizer.apply_chat_template(conversation, tools=tools, tokenize=False),
             self.ref_tokenizer.decode(tokens=expected_tokenized.tokens, special_token_policy=SpecialTokenPolicy.KEEP),
         )
+
+    def test_apply_chat_template_mixed_image_sizes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            content = []
+            for i, size in enumerate([(336, 224), (224, 336)]):
+                path = Path(folder) / f"{i}.png"
+                Image.new("RGB", size, "red").save(path)
+                content.append({"type": "image", "path": str(path)})
+            content.append({"type": "text", "text": "Compare these images."})
+            messages = [{"role": "user", "content": content}]
+            reference = self.tokenizer.apply_chat_template(messages)
+
+            for fmt in ("pt", "np"):
+                with self.subTest(return_tensors=fmt):
+                    result = self.tokenizer.apply_chat_template(messages, return_tensors=fmt)
+                    self.assertEqual(result.input_ids.tolist()[0], reference.input_ids)
+                    self.assertEqual(result.image_sizes.tolist(), [[224, 336], [336, 224]])
+                    self.assertEqual(tuple(result.pixel_values.shape), (2, 3, 336, 336))
+                    for actual, image in zip(result.pixel_values, reference.pixel_values):
+                        height, width = image.shape[-2:]
+                        np.testing.assert_array_equal(actual[:, :height, :width], image)
+                        self.assertEqual(np.count_nonzero(actual[:, height:, :]), 0)
+                        self.assertEqual(np.count_nonzero(actual[:, :, width:]), 0)
 
     def test_apply_chat_template_with_image(self):
         ref_conversation = conversation = [
