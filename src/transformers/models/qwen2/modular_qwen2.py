@@ -26,7 +26,7 @@ from ..llama.modeling_llama import (
     LlamaPreTrainedModel,
     LlamaRotaryEmbedding,
     apply_rotary_pos_emb,
-    eager_attention_forward,
+    repeat_kv,
 )
 from ..mistral.modeling_mistral import MistralModel
 from .configuration_qwen2 import Qwen2Config
@@ -45,6 +45,32 @@ class Qwen2MLP(LlamaMLP):
 
 class Qwen2RotaryEmbedding(LlamaRotaryEmbedding):
     pass
+
+
+def eager_attention_forward(
+    module: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float,
+    dropout: float = 0.0,
+    **kwargs: Unpack[TransformersKwargs],
+):
+    key_states = repeat_kv(key, module.num_key_value_groups)
+    value_states = repeat_kv(value, module.num_key_value_groups)
+
+    attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
+    if attention_mask is not None:
+        # Upcast before adding the mask to prevent fp16 overflow to -inf on fully masked rows (e.g. left padding)
+        attn_weights = attn_weights.float() + attention_mask.float()
+
+    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
+    attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
+    attn_output = torch.matmul(attn_weights, value_states)
+    attn_output = attn_output.transpose(1, 2).contiguous()
+
+    return attn_output, attn_weights
 
 
 class Qwen2Attention(LlamaAttention):

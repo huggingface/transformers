@@ -69,6 +69,27 @@ class Qwen2ModelTest(CausalLMModelTest, UnittestCompatMixin):
     ):
         return True
 
+    def test_eager_attention_fp16_left_padding_no_nan(self):
+        from transformers.models.qwen2.modeling_qwen2 import eager_attention_forward
+
+        class _DummyAttn(torch.nn.Module):
+            num_key_value_groups = 1
+
+        module = _DummyAttn().eval()
+        # Raw scores for query 0 are -50.0 (< -16), so adding finfo(fp16).min in fp16 overflows to -inf
+        query = torch.tensor([[[[-5.0, -5.0], [1.0, 1.0]]]], dtype=torch.float16)
+        key = torch.tensor([[[[5.0, 5.0], [5.0, 5.0]]]], dtype=torch.float16)
+        value = torch.ones_like(key)
+        mask_val = torch.finfo(torch.float16).min
+        # Query 0 is fully masked (left-padding); query 1 attends to key 1
+        attention_mask = torch.tensor([[[[mask_val, mask_val], [mask_val, 0.0]]]], dtype=torch.float16)
+
+        attn_output, attn_weights = eager_attention_forward(
+            module, query, key, value, attention_mask=attention_mask, scaling=1.0
+        )
+        self.assertTrue(torch.isfinite(attn_output).all().item())
+        self.assertTrue(torch.isfinite(attn_weights).all().item())
+
 
 @require_torch
 class Qwen2IntegrationTest(unittest.TestCase):
