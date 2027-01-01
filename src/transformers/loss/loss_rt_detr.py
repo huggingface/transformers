@@ -42,6 +42,13 @@ def _set_aux_loss(outputs_class, outputs_coord):
     return [{"logits": a, "pred_boxes": b} for a, b in zip(outputs_class, outputs_coord)]
 
 
+def _predicted_box_corners(boxes: torch.Tensor) -> torch.Tensor:
+    # D-FINE can predict negative sizes. Only constrain them for overlap calculations.
+    centers, sizes = boxes.split(2, dim=-1)
+    half_sizes = sizes.clamp_min(0) * 0.5
+    return torch.cat((centers - half_sizes, centers + half_sizes), dim=-1)
+
+
 class RTDetrHungarianMatcher(nn.Module):
     """This class computes an assignment between the targets and the predictions of the network
 
@@ -117,7 +124,7 @@ class RTDetrHungarianMatcher(nn.Module):
         # Compute the L1 cost between boxes
         bbox_cost = torch.cdist(out_bbox, target_bbox, p=1)
         # Compute the giou cost between boxes
-        giou_cost = -generalized_box_iou(center_to_corners_format(out_bbox), center_to_corners_format(target_bbox))
+        giou_cost = -generalized_box_iou(_predicted_box_corners(out_bbox), center_to_corners_format(target_bbox))
         # Compute the final cost matrix
         cost_matrix = self.bbox_cost * bbox_cost + self.class_cost * class_cost + self.giou_cost * giou_cost
         # Replace NaN and inf values with max value to avoid linear_sum_assignment errors. Max value is used to match
@@ -170,7 +177,7 @@ class RTDetrLoss(nn.Module):
 
         src_boxes = outputs["pred_boxes"][idx]
         target_boxes = torch.cat([_target["boxes"][i] for _target, (_, i) in zip(targets, indices)], dim=0)
-        ious, _ = box_iou(center_to_corners_format(src_boxes.detach()), center_to_corners_format(target_boxes))
+        ious, _ = box_iou(_predicted_box_corners(src_boxes.detach()), center_to_corners_format(target_boxes))
         ious = torch.diag(ious)
 
         src_logits = outputs["logits"]
@@ -247,7 +254,7 @@ class RTDetrLoss(nn.Module):
         losses["loss_bbox"] = loss_bbox.sum() / num_boxes
 
         loss_giou = 1 - torch.diag(
-            generalized_box_iou(center_to_corners_format(src_boxes), center_to_corners_format(target_boxes))
+            generalized_box_iou(_predicted_box_corners(src_boxes), center_to_corners_format(target_boxes))
         )
         losses["loss_giou"] = loss_giou.sum() / num_boxes
         return losses
@@ -406,7 +413,8 @@ class RTDetrLoss(nn.Module):
                     losses.update(l_dict)
 
         # In case of cdn auxiliary losses. For rtdetr
-        if "dn_auxiliary_outputs" in outputs:
+        denoising_outputs = outputs.get("denoising_auxiliary_outputs", outputs.get("dn_auxiliary_outputs"))
+        if denoising_outputs is not None:
             if "denoising_meta_values" not in outputs:
                 raise ValueError(
                     "The output must have the 'denoising_meta_values` key. Please, ensure that 'outputs' includes a 'denoising_meta_values' entry."
@@ -414,7 +422,7 @@ class RTDetrLoss(nn.Module):
             indices = self.get_cdn_matched_indices(outputs["denoising_meta_values"], targets)
             num_boxes = num_boxes * outputs["denoising_meta_values"]["dn_num_group"]
 
-            for i, auxiliary_outputs in enumerate(outputs["dn_auxiliary_outputs"]):
+            for i, auxiliary_outputs in enumerate(denoising_outputs):
                 # indices = self.matcher(auxiliary_outputs, targets)
                 for loss in self.losses:
                     if loss == "masks":
