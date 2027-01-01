@@ -36,6 +36,10 @@ class Dinov2Config(BackboneConfigMixin, PreTrainedConfig):
         seq_len, hidden_size)`.
     use_mask_token (`bool`, *optional*, defaults to `True`):
         Whether to use mask_token in embeddings.
+    interpolate_offset (`float`, *optional*, defaults to `0.0`):
+        Offset in patch units, in the range [0, 1), for resizing positional embeddings. Use 0.1 to match the
+        original non-register DINOv2 checkpoints. The default resizes directly to the target patch grid. With a
+        nonzero offset, TorchScript traces are specialized to the traced image resolution.
 
     Example:
 
@@ -75,6 +79,7 @@ class Dinov2Config(BackboneConfigMixin, PreTrainedConfig):
     apply_layernorm: bool = True
     reshape_hidden_states: bool = True
     use_mask_token: bool = True
+    interpolate_offset: float = 0.0
 
     def __post_init__(self, **kwargs):
         self.stage_names = ["stem"] + [f"stage{idx}" for idx in range(1, self.num_hidden_layers + 1)]
