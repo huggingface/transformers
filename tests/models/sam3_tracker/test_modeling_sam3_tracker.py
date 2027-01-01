@@ -281,6 +281,21 @@ class Sam3TrackerModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompat
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_model(*config_and_inputs)
 
+    def test_no_memory_embedding_with_extra_fpn_level(self):
+        # The default vision config (`facebook/sam3`) has one more FPN level than `backbone_feature_sizes`
+        config, pixel_values = Sam3TrackerModelTester(
+            self,
+            scale_factors=[4.0, 2.0, 1.0, 0.5],
+            backbone_feature_sizes=[[64, 64], [32, 32], [16, 16]],
+        ).prepare_config_and_inputs()
+        model = Sam3TrackerModel(config).to(torch_device).eval()
+
+        without_embedding = model.get_image_embeddings(pixel_values)
+        torch.nn.init.ones_(model.no_memory_embedding)
+        with_embedding = model.get_image_embeddings(pixel_values)
+
+        torch.testing.assert_close(with_embedding[-1], without_embedding[-1] + 1)
+
     # Overriding as Sam3TrackerModel returns vision_attentions
     def test_attention_outputs(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
@@ -549,7 +564,7 @@ class Sam3TrackerModelIntegrationTest(unittest.TestCase):
         masks_logits = outputs.pred_masks.squeeze()[sorted_indices][0, :3, :3]
         torch.testing.assert_close(
             scores,
-            torch.tensor([0.9106, 0.5326, 0.0379]).to(torch_device),
+            torch.tensor([0.9002, 0.5310, 0.0386]).to(torch_device),
             atol=1e-4,
             rtol=1e-4,
         )
@@ -557,9 +572,9 @@ class Sam3TrackerModelIntegrationTest(unittest.TestCase):
             masks_logits,
             torch.tensor(
                 [
-                    [-18.9093, -31.1757, -23.6851],
-                    [-20.3388, -31.0213, -29.8815],
-                    [-20.7554, -29.4530, -30.1776],
+                    [-18.9696, -31.4926, -23.8514],
+                    [-20.4154, -31.4746, -30.1467],
+                    [-20.8563, -29.8413, -30.5693],
                 ]
             ).to(torch_device),
             atol=1e-4,
@@ -581,14 +596,14 @@ class Sam3TrackerModelIntegrationTest(unittest.TestCase):
         self.assertEqual(outputs.pred_masks.shape, (1, 1, 1, 288, 288))
         scores = outputs.iou_scores.squeeze((0, 1))
         masks_logits = outputs.pred_masks.squeeze((0, 1))[0, :3, :3]
-        torch.testing.assert_close(scores, torch.tensor([0.9474]).to(torch_device), atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(scores, torch.tensor([0.9436]).to(torch_device), atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(
             masks_logits,
             torch.tensor(
                 [
-                    [-8.1500, -12.3282, -9.6828],
-                    [-9.0512, -11.6470, -11.6363],
-                    [-9.2391, -11.9863, -12.4858],
+                    [-8.0603, -12.2294, -9.5794],
+                    [-8.9529, -11.6157, -11.5523],
+                    [-9.1271, -11.9650, -12.4210],
                 ]
             ).to(torch_device),
             atol=1e-4,
@@ -618,7 +633,7 @@ class Sam3TrackerModelIntegrationTest(unittest.TestCase):
         masks_logits2 = outputs.pred_masks[1].squeeze()[sorted_indices][0, :3, :3]
         torch.testing.assert_close(
             scores1,
-            torch.tensor([0.8837, 0.5837, 0.0372]).to(torch_device),
+            torch.tensor([0.8721, 0.5861, 0.0379]).to(torch_device),
             atol=1e-4,
             rtol=1e-4,
         )
@@ -626,9 +641,9 @@ class Sam3TrackerModelIntegrationTest(unittest.TestCase):
             masks_logits1,
             torch.tensor(
                 [
-                    [-19.4976, -32.4384, -24.2687],
-                    [-20.9939, -32.2782, -31.2067],
-                    [-21.2991, -30.3071, -31.1489],
+                    [-19.5153, -32.7302, -24.3841],
+                    [-21.0395, -32.6866, -31.4550],
+                    [-21.3584, -30.6392, -31.5251],
                 ]
             ).to(torch_device),
             atol=1e-4,
@@ -637,13 +652,13 @@ class Sam3TrackerModelIntegrationTest(unittest.TestCase):
 
         torch.testing.assert_close(
             scores2,
-            torch.tensor([0.9252, 0.6841, 0.0445]).to(torch_device),
+            torch.tensor([0.9197, 0.7047, 0.0461]).to(torch_device),
             atol=1e-4,
             rtol=1e-4,
         )
         torch.testing.assert_close(
             masks_logits2,
-            torch.tensor([[-3.5653, -3.431, -3.9831], [-1.5004, -1.3701, -2.0716], [-1.9597, -0.6249, -0.8506]]).to(
+            torch.tensor([[-3.4695, -3.3578, -3.8854], [-1.3841, -1.2877, -2.0224], [-1.8983, -0.4832, -0.6991]]).to(
                 torch_device
             ),
             atol=1e-4,
@@ -664,7 +679,7 @@ class Sam3TrackerModelIntegrationTest(unittest.TestCase):
         self.assertEqual(outputs.pred_masks.shape, (2, 2, 1, 288, 288))
         torch.testing.assert_close(
             outputs.iou_scores,
-            torch.tensor([[[0.9370], [0.9425]], [[0.9734], [0.9262]]]).to(torch_device),
+            torch.tensor([[[0.9323], [0.9504]], [[0.9720], [0.9293]]]).to(torch_device),
             atol=1e-4,
             rtol=1e-4,
         )
@@ -673,12 +688,12 @@ class Sam3TrackerModelIntegrationTest(unittest.TestCase):
             torch.tensor(
                 [
                     [
-                        [[[-7.6936, -11.7077], [-8.6289, -11.0604]]],
-                        [[[-6.2675, -9.9616], [-6.5427, -9.0548]]],
+                        [[[-7.5823, -11.5358], [-8.4914, -10.9640]]],
+                        [[[-6.2256, -9.8777], [-6.5072, -8.9996]]],
                     ],
                     [
-                        [[[-10.3143, -13.0117], [-10.2967, -12.3099]]],
-                        [[[-9.1198, -10.1437], [-8.2902, -10.6460]]],
+                        [[[-10.0595, -12.7214], [-10.0565, -12.0383]]],
+                        [[[-9.1821, -10.2467], [-8.3714, -10.7277]]],
                     ],
                 ]
             ).to(torch_device),
@@ -704,8 +719,8 @@ class Sam3TrackerModelIntegrationTest(unittest.TestCase):
             outputs.iou_scores,
             torch.tensor(
                 [
-                    [[0.9862], [0.9666], [0.9588], [0.9331]],
-                    [[0.9757], [0.9838], [0.9785], [0.9755]],
+                    [[0.9868], [0.9667], [0.9593], [0.9302]],
+                    [[0.9752], [0.9830], [0.9782], [0.9755]],
                 ]
             ).to(torch_device),
             atol=1e-4,
@@ -716,16 +731,16 @@ class Sam3TrackerModelIntegrationTest(unittest.TestCase):
             torch.tensor(
                 [
                     [
-                        [[[-12.5972, -19.5327], [-12.4126, -18.3935]]],
-                        [[[-20.2715, -31.6163], [-22.3341, -27.6888]]],
-                        [[[-20.9112, -31.4296], [-22.9174, -26.5892]]],
-                        [[[-23.6995, -37.8614], [-26.3752, -31.1497]]],
+                        [[[-12.5495, -19.8197], [-12.4386, -18.6433]]],
+                        [[[-20.4222, -32.1037], [-22.5452, -28.1478]]],
+                        [[[-21.1621, -32.0861], [-23.2525, -27.0972]]],
+                        [[[-23.5231, -37.4393], [-26.1425, -30.9009]]],
                     ],
                     [
-                        [[[-21.7436, -29.5702], [-24.3507, -25.5635]]],
-                        [[[-28.0691, -38.6044], [-31.3014, -33.8172]]],
-                        [[[-25.3085, -33.9384], [-27.7918, -30.1258]]],
-                        [[[-26.7339, -36.4405], [-28.8027, -31.8549]]],
+                        [[[-22.2444, -30.1986], [-24.8917, -26.2017]]],
+                        [[[-28.2436, -39.0704], [-31.6449, -34.1738]]],
+                        [[[-25.6062, -34.5196], [-28.2068, -30.6009]]],
+                        [[[-27.0666, -37.0834], [-29.2697, -32.3568]]],
                     ],
                 ]
             ).to(torch_device),
@@ -765,7 +780,7 @@ class Sam3TrackerModelIntegrationTest(unittest.TestCase):
         self.assertEqual(outputs.iou_scores.shape, (1, 1, 1))
         self.assertEqual(outputs.pred_masks.shape, (1, 1, 1, 288, 288))
         torch.testing.assert_close(
-            outputs.iou_scores, torch.tensor([[[0.9809]]]).to(torch_device), atol=1e-4, rtol=1e-4
+            outputs.iou_scores, torch.tensor([[[0.9825]]]).to(torch_device), atol=1e-4, rtol=1e-4
         )
         torch.testing.assert_close(
             outputs.pred_masks[:, :, 0, :3, :3],
@@ -773,9 +788,9 @@ class Sam3TrackerModelIntegrationTest(unittest.TestCase):
                 [
                     [
                         [
-                            [-5.3111, -7.4920, -5.5444],
-                            [-4.7685, -6.3513, -6.2969],
-                            [-4.8471, -5.1722, -6.5492],
+                            [-5.2855, -7.5058, -5.5282],
+                            [-4.7678, -6.3768, -6.3569],
+                            [-4.8589, -5.2370, -6.5929],
                         ]
                     ]
                 ]
@@ -803,7 +818,7 @@ class Sam3TrackerModelIntegrationTest(unittest.TestCase):
         self.assertEqual(outputs.iou_scores.shape, (1, 1, 1))
         self.assertEqual(outputs.pred_masks.shape, (1, 1, 1, 288, 288))
         torch.testing.assert_close(
-            outputs.iou_scores, torch.tensor([[[0.9625]]]).to(torch_device), atol=1e-4, rtol=1e-4
+            outputs.iou_scores, torch.tensor([[[0.9635]]]).to(torch_device), atol=1e-4, rtol=1e-4
         )
         torch.testing.assert_close(
             outputs.pred_masks[:, :, 0, :3, :3],
@@ -811,9 +826,9 @@ class Sam3TrackerModelIntegrationTest(unittest.TestCase):
                 [
                     [
                         [
-                            [-13.4726, -19.9250, -16.3620],
-                            [-13.5886, -18.7266, -17.6766],
-                            [-14.6962, -19.3814, -19.9888],
+                            [-13.4273, -19.9956, -16.3770],
+                            [-13.5685, -18.8230, -17.6540],
+                            [-14.7055, -19.5873, -20.1083],
                         ]
                     ]
                 ]

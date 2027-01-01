@@ -1072,8 +1072,10 @@ class Sam3TrackerModel(Sam3TrackerPreTrainedModel):
         """
         vision_outputs: Sam3TrackerVisionEncoderOutput = self.vision_encoder(pixel_values, return_dict=True, **kwargs)
 
-        feature_maps = vision_outputs.fpn_hidden_states
-        feature_maps_position_embeddings = vision_outputs.fpn_position_encoding
+        # The SAM3 vision encoder also returns a lower-resolution level that the tracker does not use
+        num_feature_levels = len(self.backbone_feature_sizes)
+        feature_maps = vision_outputs.fpn_hidden_states[:num_feature_levels]
+        feature_maps_position_embeddings = vision_outputs.fpn_position_encoding[:num_feature_levels]
 
         # precompute projected level 0 and level 1 features in SAM decoder
         # to avoid running it again on every SAM click
