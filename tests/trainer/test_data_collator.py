@@ -24,6 +24,7 @@ import os
 import shutil
 import tempfile
 import unittest
+import warnings
 
 import numpy as np
 
@@ -921,6 +922,31 @@ class TestDataCollatorForLanguageModeling(DataCollatorTestMixin, unittest.TestCa
 
         self.assertEqual(batch["input_ids"].shape, (2, 10))
         self.assertEqual(batch["labels"].shape, (2, 10))
+
+    def test_clm_warns_when_pad_token_is_eos_token(self):
+        """With mlm=False, a pad token equal to the EOS token masks every EOS label: warn about it."""
+        tokenizer = BertTokenizer(self.vocab_file)
+        tokenizer.eos_token = "[SEP]"
+        tokenizer.pad_token = "[SEP]"
+
+        with self.assertWarnsRegex(UserWarning, "pad token is the same as its EOS token"):
+            collator = DataCollatorForLanguageModeling(tokenizer, mlm=False, return_tensors="np")
+
+        # The warning describes what actually happens: the EOS label is ignored.
+        batch = collator([{"input_ids": [1, 0, tokenizer.eos_token_id]}])
+        self.assertEqual(batch["labels"][0, -1], -100)
+
+    def test_clm_no_warning_with_distinct_pad_token(self):
+        """No warning when the pad token differs from the EOS token, or in MLM mode."""
+        tokenizer = BertTokenizer(self.vocab_file)
+        tokenizer.eos_token = "[SEP]"
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            DataCollatorForLanguageModeling(tokenizer, mlm=False)
+            tokenizer.pad_token = "[SEP]"
+            DataCollatorForLanguageModeling(tokenizer, mlm=True)
+        self.assertFalse(any("EOS token" in str(w.message) for w in caught))
 
     def test_numpy_mlm(self):
         """Test MLM mode with NumPy output."""
