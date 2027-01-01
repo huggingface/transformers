@@ -493,8 +493,8 @@ class TextGenerationPipeline(Pipeline):
                                 assistant_message = {"role": "assistant", "content": all_text}
                             all_text = list(prompt_text.messages) + [assistant_message]
                 record = {"generated_text": all_text}
-                for key, values in split_keys.items():
-                    record[key] = values[idx]
+            for key, values in split_keys.items():
+                record[key] = values[idx]
             records.append(record)
 
         return records
