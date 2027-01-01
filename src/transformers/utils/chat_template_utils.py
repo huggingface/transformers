@@ -769,6 +769,7 @@ def render_jinja_template(
     return_assistant_tokens_mask: bool = False,
     continue_final_message: bool | str = False,
     add_generation_prompt: bool = False,
+    static_datetime: datetime | None = None,
     **kwargs,
 ) -> str:
     if return_assistant_tokens_mask and not re.search(r"\{\%-?\s*generation\s*-?\%\}", chat_template):
@@ -800,10 +801,16 @@ def render_jinja_template(
             if not isinstance(document, dict):
                 raise TypeError("Documents should be a list of dicts with 'title' and 'text' keys!")
 
-    # Everything the template can see goes through `_plain_template_data`. The conversations are converted below.
+    # Convert caller-provided data before adding internal helpers. Conversations are converted below.
     tool_schemas = _plain_template_data(tool_schemas)
     documents = _plain_template_data(documents)
     kwargs = _plain_template_data(kwargs)
+
+    if static_datetime is not None:
+        if not isinstance(static_datetime, datetime):
+            raise TypeError("static_datetime must be a datetime.datetime instance.")
+        # Override the helper for this render only, leaving the cached template's globals untouched.
+        kwargs["strftime_now"] = lambda format: static_datetime.strftime(format)
 
     rendered = []
     all_generation_indices = []
