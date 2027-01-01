@@ -608,9 +608,17 @@ def _test_eager_matches_batched_and_grouped_inference(self, name, dtype):
             getattr(module, "has_post_expert_norm", False) for module in model.modules()
         )
 
+        # sonicmoe also only implements gated experts, and raises on `has_gate=False`
+        has_ungated_experts = any(getattr(module, "has_gate", True) is False for module in model.modules())
+
         # `is_sonicmoe_loadable` checks for `kernels`, a Hopper+ GPU and the `nvidia-cutlass-dsl` / `apache-tvm-ffi`
         # build dependencies, so the kernel is only exercised where it can actually be loaded
-        if dtype != torch.float32 and is_sonicmoe_loadable() and not has_post_expert_norm_attribute:
+        if (
+            dtype != torch.float32
+            and is_sonicmoe_loadable()
+            and not has_post_expert_norm_attribute
+            and not has_ungated_experts
+        ):
             # we also need nvidia-cutlass-dsl and apache-tvm-ffi
             mocks["sonicmoe"] = Mock(wraps=sonicmoe_experts_forward)
             implementations.append("sonicmoe")

@@ -1766,6 +1766,8 @@ LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING = {
         "sliding_attention": create_sliding_window_causal_mask,
         "compression": create_compression_mask,
     },
+    # Granite Switch's first layer, a full-attention layer whose cache also keeps the switch state
+    "granite_switch_attention": create_causal_mask,
     "indexed_attention": create_compression_mask,
     "linear_attention": create_recurrent_attention_mask,
     "conv": create_recurrent_attention_mask,
