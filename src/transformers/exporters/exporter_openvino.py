@@ -820,7 +820,8 @@ def _run_openvino_decompositions(exported_program: ExportedProgram) -> ExportedP
     decompositions it can't convert or that would bloat the graph: SDPA (into device-specific
     `_scaled_dot_product_*_attention` kernels), `rms_norm` (into `_fused_rms_norm` on CUDA),
     `col2im` (into `index_put` with `None` indices), `repeat_interleave` (into its `Tensor`
-    overload) and `linear` (a reshape on each side of its matmul).
+    overload), `linear` (a reshape on each side of its matmul) and `fft_rfft` (into `_fft_r2c`,
+    which it has no translation for).
     """
     decomp_table = CustomDecompTable()
     if is_openvino_greater_or_equal("2026.5", accept_dev=True):
@@ -831,6 +832,7 @@ def _run_openvino_decompositions(exported_program: ExportedProgram) -> ExportedP
             torch.ops.aten.repeat_interleave.self_int,
             torch.ops.aten.repeat_interleave.self_Tensor,
             torch.ops.aten.linear.default,
+            torch.ops.aten.fft_rfft.default,
         ):
             decomp_table.pop(op, None)
     else:
@@ -2029,6 +2031,10 @@ def _patch_rfft(original):
     """Replace ``rfft`` with ``fft`` + slice to the one-sided half. OV's ``DFT(is_onesided=1)``
     has no inverse-pair (see ``_patch_irfft``); using two-sided + slice gives the same result
     for the forward direction. Affects audio models (wav2vec*, seamless_m4t, pop2piano)."""
+    # OpenVINO 2026.5 converts `aten.fft_rfft` natively (openvinotoolkit/openvino#38078), kept whole in
+    # `_run_openvino_decompositions`
+    if is_openvino_greater_or_equal("2026.5", accept_dev=True):
+        return original
 
     def patch(input, n=None, dim=-1, norm=None):
         full = torch.fft.fft(input, n=n, dim=dim, norm=norm)
@@ -2206,7 +2212,12 @@ def _convert_index_add(context):
 def _convert_view_as_real(context):
     """``view_as_real(complex)`` reinterprets a complex tensor as ``[..., 2]`` real. Our
     ``_convert_complex`` already represents complex tensors that way, so this is identity."""
-    return [context.get_input(0)]
+    input = context.get_input(0)
+    node = input.get_node()
+    # OV's own translators (`fft_rfft` from 2026.5) wrap that `[..., 2]` tensor in a `ComplexTypeMark`
+    if node.get_type_name() == "ComplexTypeMark":
+        return [node.input_value(0)]
+    return [input]
 
 
 def _convert_fft_c2c(context):
