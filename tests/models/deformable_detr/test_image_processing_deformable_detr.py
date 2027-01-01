@@ -194,10 +194,11 @@ class DeformableDetrImageProcessingTest(AnnotationFormatTestMixin, ImageProcessi
 
             # Check the pixel values have been padded
             postprocessed_height, postprocessed_width = 800, 1066
+            unpadded_width_1 = 800
             expected_shape = torch.Size([2, 3, postprocessed_height, postprocessed_width])
             self.assertEqual(encoding["pixel_values"].shape, expected_shape)
 
-            # Check the bounding boxes have been adjusted for padded images
+            # Check the bounding boxes are relative to the unpadded images
             self.assertEqual(encoding["labels"][0]["boxes"].shape, torch.Size([6, 4]))
             self.assertEqual(encoding["labels"][1]["boxes"].shape, torch.Size([6, 4]))
             expected_boxes_0 = torch.tensor(
@@ -212,12 +213,12 @@ class DeformableDetrImageProcessingTest(AnnotationFormatTestMixin, ImageProcessi
             )
             expected_boxes_1 = torch.tensor(
                 [
-                    [0.4130, 0.2765, 0.0453, 0.2215],
-                    [0.1272, 0.2016, 0.1561, 0.0940],
-                    [0.3757, 0.4933, 0.7488, 0.9865],
-                    [0.3759, 0.5002, 0.7492, 0.9955],
-                    [0.1971, 0.5456, 0.3532, 0.8646],
-                    [0.5790, 0.4115, 0.3430, 0.7161],
+                    [0.5503, 0.2765, 0.0604, 0.2215],
+                    [0.1695, 0.2016, 0.2080, 0.0940],
+                    [0.5006, 0.4933, 0.9978, 0.9865],
+                    [0.5008, 0.5002, 0.9983, 0.9955],
+                    [0.2627, 0.5456, 0.4707, 0.8646],
+                    [0.7715, 0.4115, 0.4570, 0.7161],
                 ]
             )
             torch.testing.assert_close(encoding["labels"][0]["boxes"], expected_boxes_0, atol=1e-3, rtol=1e-3)
@@ -249,9 +250,9 @@ class DeformableDetrImageProcessingTest(AnnotationFormatTestMixin, ImageProcessi
             ).T
             unnormalized_boxes_1 = torch.vstack(
                 [
-                    expected_boxes_1[:, 0] * postprocessed_width,
+                    expected_boxes_1[:, 0] * unpadded_width_1,
                     expected_boxes_1[:, 1] * postprocessed_height,
-                    expected_boxes_1[:, 2] * postprocessed_width,
+                    expected_boxes_1[:, 2] * unpadded_width_1,
                     expected_boxes_1[:, 3] * postprocessed_height,
                 ]
             ).T
@@ -317,10 +318,11 @@ class DeformableDetrImageProcessingTest(AnnotationFormatTestMixin, ImageProcessi
 
             # Check the pixel values have been padded
             postprocessed_height, postprocessed_width = 800, 1066
+            unpadded_width_1 = 800
             expected_shape = torch.Size([2, 3, postprocessed_height, postprocessed_width])
             self.assertEqual(encoding["pixel_values"].shape, expected_shape)
 
-            # Check the bounding boxes have been adjusted for padded images
+            # Check the bounding boxes are relative to the unpadded images
             self.assertEqual(encoding["labels"][0]["boxes"].shape, torch.Size([6, 4]))
             self.assertEqual(encoding["labels"][1]["boxes"].shape, torch.Size([6, 4]))
             expected_boxes_0 = torch.tensor(
@@ -335,12 +337,12 @@ class DeformableDetrImageProcessingTest(AnnotationFormatTestMixin, ImageProcessi
             )
             expected_boxes_1 = torch.tensor(
                 [
-                    [0.1576, 0.3262, 0.2814, 0.5175],
-                    [0.4634, 0.2463, 0.2720, 0.4275],
-                    [0.3002, 0.2956, 0.5985, 0.5913],
-                    [0.1013, 0.1200, 0.1238, 0.0550],
-                    [0.3297, 0.1656, 0.0347, 0.1312],
-                    [0.2997, 0.2994, 0.5994, 0.5987],
+                    [0.2100, 0.3262, 0.3750, 0.5175],
+                    [0.6175, 0.2463, 0.3625, 0.4275],
+                    [0.4000, 0.2956, 0.7975, 0.5913],
+                    [0.1350, 0.1200, 0.1650, 0.0550],
+                    [0.4394, 0.1656, 0.0463, 0.1312],
+                    [0.3994, 0.2994, 0.7987, 0.5987],
                 ]
             )
             torch.testing.assert_close(encoding["labels"][0]["boxes"], expected_boxes_0, atol=1e-3, rtol=1e-3)
@@ -373,9 +375,9 @@ class DeformableDetrImageProcessingTest(AnnotationFormatTestMixin, ImageProcessi
             ).T
             unnormalized_boxes_1 = torch.vstack(
                 [
-                    expected_boxes_1[:, 0] * postprocessed_width,
+                    expected_boxes_1[:, 0] * unpadded_width_1,
                     expected_boxes_1[:, 1] * postprocessed_height,
-                    expected_boxes_1[:, 2] * postprocessed_width,
+                    expected_boxes_1[:, 2] * unpadded_width_1,
                     expected_boxes_1[:, 3] * postprocessed_height,
                 ]
             ).T

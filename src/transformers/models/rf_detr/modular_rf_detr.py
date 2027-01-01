@@ -193,7 +193,7 @@ class RfDetrImageProcessor(ConditionalDetrImageProcessor):
                     stacked_images,
                     padded_size,
                     annotation=grouped_annotations[key],
-                    update_bboxes=do_convert_annotations,
+                    update_bboxes=False,
                 )
 
             processed_images = reorder_images(grouped_images, grouped_images_index)

@@ -64,8 +64,8 @@ class ConditionalDetrImageProcessorKwargs(ImagesKwargs, total=False):
         Data format of the annotations. One of "coco_detection" or "coco_panoptic".
     do_convert_annotations (`bool`, *optional*, defaults to `True`):
         Controls whether to convert the annotations to the format expected by the CONDITIONAL_DETR model. Converts the
-        bounding boxes to the format `(center_x, center_y, width, height)` and in the range `[0, 1]`.
-        Can be overridden by the `do_convert_annotations` parameter in the `preprocess` method.
+        bounding boxes to the format `(center_x, center_y, width, height)` and in the range `[0, 1]`, relative to
+        the unpadded image size. Can be overridden by the `do_convert_annotations` parameter in the `preprocess` method.
     """
 
     format: str | AnnotationFormat
@@ -805,7 +805,8 @@ class ConditionalDetrImageProcessor(TorchvisionBackend):
                     stacked_images,
                     padded_size,
                     annotation=grouped_annotations[key],
-                    update_bboxes=do_convert_annotations,
+                    # The model ignores padded pixels and outputs boxes normalized by the unpadded image size
+                    update_bboxes=False,
                 )
 
             processed_images = reorder_images(grouped_images, grouped_images_index)

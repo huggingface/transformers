@@ -70,8 +70,8 @@ class ConditionalDetrImageProcessorKwargs(ImagesKwargs, total=False):
         Data format of the annotations. One of "coco_detection" or "coco_panoptic".
     do_convert_annotations (`bool`, *optional*, defaults to `True`):
         Controls whether to convert the annotations to the format expected by the CONDITIONAL_DETR model. Converts the
-        bounding boxes to the format `(center_x, center_y, width, height)` and in the range `[0, 1]`.
-        Can be overridden by the `do_convert_annotations` parameter in the `preprocess` method.
+        bounding boxes to the format `(center_x, center_y, width, height)` and in the range `[0, 1]`, relative to
+        the unpadded image size. Can be overridden by the `do_convert_annotations` parameter in the `preprocess` method.
     """
 
     format: str | AnnotationFormat
@@ -821,7 +821,11 @@ class ConditionalDetrImageProcessorPil(PilBackend):
                     padded_annotations.append(annotation)
                     continue
                 image, pixel_mask, annotation = self.pad(
-                    image, padded_size, annotation=annotation, update_bboxes=do_convert_annotations
+                    image,
+                    padded_size,
+                    annotation=annotation,
+                    # The model ignores padded pixels and outputs boxes normalized by the unpadded image size
+                    update_bboxes=False,
                 )
                 padded_images.append(image)
                 padded_annotations.append(annotation)
