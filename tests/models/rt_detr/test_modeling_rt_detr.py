@@ -577,6 +577,21 @@ class RTDetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin
         for key in ("loss_vfl", "loss_bbox", "loss_giou"):
             torch.testing.assert_close(outputs.loss_dict[key], reference[key])
 
+    def test_decoder_look_forward_twice(self):
+        """In training, the boxes of a decoder layer must also refine the undetached boxes of the previous layer."""
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config.decoder_layers = 3
+        model = RTDetrForObjectDetection(config).to(torch_device).train()
+
+        outputs = model(**inputs_dict)
+        outputs.pred_boxes.sum().backward()  # backprop through boxes from the last layer
+
+        heads = model.model.decoder.bbox_embed
+        # bbox_embed of second to last layer must have a gradient
+        self.assertGreater(heads[-2].layers[-1].bias.grad.abs().sum().item(), 0)
+        # gradient must stop there, earlier layers only receive detached boxes
+        self.assertEqual(heads[-3].layers[-1].bias.grad.count_nonzero().item(), 0)
+
     def _prepare_matcher_and_targets(self, num_queries, num_targets):
         config = RTDetrConfig(num_labels=4)
         matcher = RTDetrHungarianMatcher(config)

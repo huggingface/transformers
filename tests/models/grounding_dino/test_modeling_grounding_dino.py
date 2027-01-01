@@ -590,6 +590,22 @@ class GroundingDinoModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestComp
         loss = model(**inputs).loss
         loss.backward()
 
+    def test_decoder_look_forward_twice(self):
+        """In training, the boxes of a decoder layer must also refine the undetached boxes of the previous layer."""
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config.decoder_layers = 3
+        config.decoder_bbox_embed_share = False
+        model = GroundingDinoForObjectDetection(config).to(torch_device).train()
+
+        outputs = model(**inputs_dict)
+        outputs.pred_boxes.sum().backward()  # backprop through boxes from the last layer
+
+        heads = model.bbox_embed
+        # bbox_embed of second to last layer must have a gradient
+        self.assertGreater(heads[-2].layers[-1].bias.grad.abs().sum().item(), 0)
+        # gradient must stop there, earlier layers only receive detached boxes
+        self.assertEqual(heads[-3].layers[-1].bias.grad.count_nonzero().item(), 0)
+
     def test_text_masks_and_position_ids(self):
         # "[CLS] a cat . a remote . [SEP]": each phrase attends to itself and restarts its position ids,
         # the closing delimiter belongs to the phrase it closes
