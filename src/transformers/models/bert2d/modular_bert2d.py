@@ -312,14 +312,14 @@ class Bert2DForPreTraining(BertForPreTraining):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor] | Bert2DForPreTrainingOutput:
         r"""
-        labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
-            Target token IDs for masked language modeling. Tokens labeled -100 are ignored.
-        next_sentence_label (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
-            Whether the second sentence follows the first (0) or is unrelated (1).
         word_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
             Whole-word positions shared by all pieces of a word. Defaults to sequential positions.
         subword_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
             Within-word positions returned by [`Bert2DTokenizer`]. Defaults to zeros.
+        labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
+            Target token IDs for masked language modeling. Tokens labeled -100 are ignored.
+        next_sentence_label (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
+            Whether the second sentence follows the first (0) or is unrelated (1).
         """
         outputs = self.bert2d(
             input_ids,
