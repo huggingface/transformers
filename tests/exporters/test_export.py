@@ -18,6 +18,7 @@ import importlib.util
 import inspect
 import itertools
 import re
+from collections.abc import Mapping
 
 import pytest
 import torch
@@ -37,6 +38,7 @@ from transformers.exporters.utils import (
     module_device,
     module_dtype,
     openvino_feed,
+    tensorize_sliding_window_lengths,
 )
 from transformers.testing_utils import (
     require_executorch,
@@ -952,6 +954,8 @@ class ExportTesterMixin:
             with torch.no_grad():
                 set_seed(1234)
                 outputs = model(**copy.deepcopy(inputs))
+            if isinstance(outputs, Mapping):
+                tensorize_sliding_window_lengths(outputs)
             eager_outputs[name] = get_leaf_tensors(outputs)
             eager_types[name] = type(outputs)
             assert eager_outputs[name], f"Eager outputs are empty for {name}."
@@ -965,12 +969,6 @@ class ExportTesterMixin:
         attend to -- so each runtime fills it differently and no caller reads it; comparing those
         positions measures nothing.
         """
-        # exports keep a full cache on sliding-window layers, eager only the window: skip them
-        sliding = tuple(
-            key.removesuffix("_sliding_window_tensor") for key in expected if key.endswith("._sliding_window_tensor")
-        )
-        actual = {key: value for key, value in actual.items() if not key.startswith(sliding)}
-        expected = {key: value for key, value in expected.items() if not key.startswith(sliding)}
         # a model with per-layer masks passes a `dict` here, and a flex-attention one a `BlockMask`;
         # only a plain 2D `(batch, seq)` tensor maps onto output positions. NaViT-style vision models
         # (siglip2) mark their valid patches with `pixel_attention_mask` instead.
