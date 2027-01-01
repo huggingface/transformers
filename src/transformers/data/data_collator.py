@@ -633,6 +633,8 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
             Whether or not to use masked language modeling. If set to `False`, the labels are the same as the inputs
             with the padding tokens ignored (by setting them to -100). Otherwise, the labels are -100 for non-masked
             tokens and the value to predict for the masked token.
+            Note that with `mlm=False` padding is ignored by token value: if the tokenizer's pad token is the same
+            as its EOS token (a common setting for causal LMs), every EOS token in the labels is ignored as well.
         whole_word_mask (`bool`, *optional*, defaults to `False`):
             Whether or not to mask whole words instead of individual tokens.
         mlm_probability (`float`, *optional*, defaults to 0.15):
@@ -708,6 +710,18 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
             raise ValueError(
                 "Whole word masking can only be used with mlm=True."
                 "If you want to use whole word masking, please set mlm=True."
+            )
+        if (
+            not self.mlm
+            and self.tokenizer.pad_token_id is not None
+            and self.tokenizer.pad_token_id == self.tokenizer.eos_token_id
+        ):
+            warnings.warn(
+                "The tokenizer's pad token is the same as its EOS token. With `mlm=False`, labels equal to "
+                "`pad_token_id` are set to -100, so every EOS token in your data will also be ignored by the loss "
+                "and the model will not learn when to stop. Set `tokenizer.pad_token` to a token that does not "
+                "appear in your data, or build the labels yourself from the attention mask.",
+                UserWarning,
             )
         if self.mask_replace_prob + self.random_replace_prob > 1:
             raise ValueError("The sum of mask_replace_prob and random_replace_prob should not exceed 1")
