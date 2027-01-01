@@ -78,6 +78,7 @@ TOKENIZER_MAPPING_NAMES = OrderedDict[str, str | None](
         ("bert", "BertTokenizer" if is_tokenizers_available() else None),
         ("bert-generation", "BertGenerationTokenizer" if is_sentencepiece_available() else None),
         ("bert-japanese", "BertJapaneseTokenizer"),
+        ("bert2d", "Bert2DTokenizer" if is_tokenizers_available() else None),
         ("bertweet", "BertweetTokenizer"),
         ("big_bird", "BigBirdTokenizer" if is_tokenizers_available() else None),
         ("bigbird_pegasus", "TokenizersBackend" if is_tokenizers_available() else None),
