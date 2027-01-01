@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from .beam import *
     from .beit import *
     from .bert import *
+    from .bert2d import *
     from .bert_generation import *
     from .bert_japanese import *
     from .bertweet import *

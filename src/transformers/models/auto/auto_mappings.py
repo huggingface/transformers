@@ -57,6 +57,7 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("beit", "BeitConfig"),
         ("bert", "BertConfig"),
         ("bert-generation", "BertGenerationConfig"),
+        ("bert2d", "Bert2DConfig"),
         ("bienenelfe1", "Bienenelfe1Config"),
         ("bienenelfe1_1", "Bienenelfe1_1Config"),
         ("big_bird", "BigBirdConfig"),
