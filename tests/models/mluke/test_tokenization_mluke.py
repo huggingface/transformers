@@ -55,15 +55,6 @@ class MLukeTokenizerTest(TokenizerTesterMixin, unittest.TestCase):
         output_text = "lower newer"
         return input_text, output_text
 
-    def mluke_dict_integration_testing(self):
-        tokenizer = self.get_tokenizer()
-
-        self.assertListEqual(tokenizer.encode("Hello world!", add_special_tokens=False), [35378, 8999, 38])
-        self.assertListEqual(
-            tokenizer.encode("Hello world! cécé herlolip 418", add_special_tokens=False),
-            [35378, 8999, 38, 33273, 11676, 604, 365, 21392, 201, 1819],
-        )
-
     def test_sequence_builders(self):
         tokenizer = self.tokenizer_class.from_pretrained("hf-internal-testing/tiny-random-mluke")
 
@@ -191,6 +182,40 @@ class MLukeTokenizerIntegrationTests(unittest.TestCase):
         cls.entity_span_tokenizer = MLukeTokenizer.from_pretrained(
             "studio-ousia/mluke-base", return_token_type_ids=True, task="entity_span_classification"
         )
+
+    def test_ids_match_v4(self):
+        # Regression test for huggingface/transformers#51018: the ids must be the ones the model was trained with
+        # (fairseq vocab layout, SentencePiece normalization), as produced by transformers v4.57.
+        tokenizer = self.tokenizer
+
+        special_tokens = ["<s>", "<pad>", "</s>", "<unk>", "<mask>", "<ent>", "<ent2>"]
+        self.assertEqual(
+            {token: tokenizer.convert_tokens_to_ids(token) for token in special_tokens},
+            {"<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3, "<mask>": 250001, "<ent>": 250002, "<ent2>": 250003},
+        )
+        self.assertEqual(len(tokenizer), 250004)
+
+        # fmt: off
+        expected = {
+            "Hello world": [35378, 8999],
+            "Ｈｅｌｌｏ ｗｏｒｌｄ": [35378, 8999],
+            "ﬁle ﬂow": [11435, 86608],
+            "  hello   world  ": [33600, 31, 8999],
+            "line one\tcol\nline two\r\nend": [13315, 1632, 3365, 13315, 6626, 3564],
+            "``quoted''": [111767, 68726, 71, 4765],
+            "Tokyo [MASK] Japan": [71667, 378, 40639, 605, 268, 15758],
+        }
+        # fmt: on
+        for text, ids in expected.items():
+            self.assertEqual(tokenizer.encode(text, add_special_tokens=False), ids, text)
+
+        encoding = tokenizer(["Hello world", "a"], padding=True)
+        self.assertEqual(encoding["input_ids"], [[0, 35378, 8999, 2], [0, 10, 2, 1]])
+
+        encoding = self.entity_pair_tokenizer("Tokyo is the capital of Japan.", entity_spans=[(0, 5), (24, 29)])
+        # fmt: off
+        self.assertEqual(encoding["input_ids"], [0, 250002, 71667, 250002, 83, 70, 10323, 111, 250003, 15758, 250003, 6, 5, 2])
+        # fmt: on
 
     def test_single_text_no_padding_or_truncation(self):
         tokenizer = self.tokenizer

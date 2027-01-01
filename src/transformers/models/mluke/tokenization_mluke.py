@@ -234,23 +234,33 @@ class MLukeTokenizer(TokenizersBackend):
         entity_mask2_token="[MASK2]",
         vocab: str | dict | list | None = None,
         entity_vocab: str | dict | list | None = None,
+        _spm_precompiled_charsmap: bytes | None = None,
         **kwargs,
     ) -> None:
         entity_1_token = kwargs.pop("entity_token_1", entity_1_token)
         entity_2_token = kwargs.pop("entity_token_2", entity_2_token)
 
+        # `from_pretrained` moves `*_token` keys of the saved config here; the entity special tokens are not word
+        # tokens (see below), so take them back out.
+        model_specific_special_tokens = dict(kwargs.pop("model_specific_special_tokens", None) or {})
+        entity_unk_token = model_specific_special_tokens.pop("entity_unk_token", entity_unk_token)
+        entity_pad_token = model_specific_special_tokens.pop("entity_pad_token", entity_pad_token)
+        entity_mask_token = model_specific_special_tokens.pop("entity_mask_token", entity_mask_token)
+        entity_mask2_token = model_specific_special_tokens.pop("entity_mask2_token", entity_mask2_token)
+        if model_specific_special_tokens:
+            kwargs["model_specific_special_tokens"] = model_specific_special_tokens
+
         # Mask token behave like a normal word, i.e. include the space before it
         mask_token = AddedToken(mask_token, lstrip=True, rstrip=False) if isinstance(mask_token, str) else mask_token
 
         # we add 2 special tokens for downstream tasks.
-        # v5: add SPIECE_UNDERLINE prefix to add a leading space in decoded output
         entity_1_token = (
-            AddedToken(SPIECE_UNDERLINE + entity_1_token, lstrip=False, rstrip=False)
+            AddedToken(entity_1_token, lstrip=False, rstrip=False)
             if isinstance(entity_1_token, str)
             else entity_1_token
         )
         entity_2_token = (
-            AddedToken(SPIECE_UNDERLINE + entity_2_token, lstrip=False, rstrip=False)
+            AddedToken(entity_2_token, lstrip=False, rstrip=False)
             if isinstance(entity_2_token, str)
             else entity_2_token
         )
@@ -268,42 +278,35 @@ class MLukeTokenizer(TokenizersBackend):
         if isinstance(vocab, list):
             # vocab is list of (token, score) tuples from SentencePieceExtractor
             self._vocab = [(token, float(score)) for token, score in vocab]
-            self._vocab_size = len(self._vocab)
         elif vocab is not None:
             self._vocab = vocab
-            self._vocab_size = 0
         else:
             # Create minimal vocab with <unk> to satisfy Unigram requirements
             self._vocab = [("<unk>", 0.0)]
-            self._vocab_size = 0  # Will be updated when real vocab is loaded
 
         # Build Unigram tokenizer
-        self._tokenizer = Tokenizer(Unigram(self._vocab, unk_id=0))
+        unk_id = 0
+        if isinstance(self._vocab, list):
+            unk_id = next((i for i, (token, _) in enumerate(self._vocab) if token == str(unk_token)), 0)
+        self._tokenizer = Tokenizer(Unigram(self._vocab, unk_id=unk_id))
 
-        # Add SentencePiece-style normalization and pre-tokenization
-        self._tokenizer.normalizer = normalizers.Sequence(
+        # Same normalization and pre-tokenization as XLMRobertaTokenizer (same SentencePiece model)
+        if _spm_precompiled_charsmap is not None:
+            self._tokenizer.normalizer = normalizers.Precompiled(_spm_precompiled_charsmap)
+        self._tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
             [
-                normalizers.Replace("``", '"'),
-                normalizers.Replace("''", '"'),
+                pre_tokenizers.WhitespaceSplit(),
+                pre_tokenizers.Metaspace(replacement="▁", prepend_scheme="always"),
             ]
         )
-        self._tokenizer.pre_tokenizer = pre_tokenizers.Metaspace(replacement="▁", prepend_scheme="always")
-        self._tokenizer.decoder = decoders.Metaspace(replacement="▁", prepend_scheme="always")
-
-        # Original fairseq vocab and spm vocab must be "aligned":
-        # Vocab    |    0    |    1    |   2    |    3    |  4  |  5  |  6  |   7   |   8   |  9
-        # -------- | ------- | ------- | ------ | ------- | --- | --- | --- | ----- | ----- | ----
-        # fairseq  | '<s>'   | '<pad>' | '</s>' | '<unk>' | ',' | '.' | '▁' | 's'   | '▁de' | '-'
-        # spm      | '<unk>' | '<s>'   | '</s>' | ','     | '.' | '▁' | 's' | '▁de' | '-'   | '▁a'
-
-        # Mimic fairseq token-to-id alignment for the first 4 tokens
-        self.fairseq_tokens_to_ids = {"<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3}
-
-        # The first "real" token "," has position 4 in the original fairseq vocab and position 3 in the spm vocab
-        self.fairseq_offset = 1
-
-        self.fairseq_tokens_to_ids["<mask>"] = self._vocab_size + self.fairseq_offset
-        self.fairseq_ids_to_tokens = {v: k for k, v in self.fairseq_tokens_to_ids.items()}
+        # Decode the entity markers with a leading space, like the v4 tokenizer did (`spaces_between_special_tokens`)
+        self._tokenizer.decoder = decoders.Sequence(
+            [
+                decoders.Replace(str(entity_1_token), SPIECE_UNDERLINE + str(entity_1_token)),
+                decoders.Replace(str(entity_2_token), SPIECE_UNDERLINE + str(entity_2_token)),
+                decoders.Metaspace(replacement="▁", prepend_scheme="always"),
+            ]
+        )
 
         # Load entity vocab
         if entity_vocab is not None:
@@ -362,12 +365,6 @@ class MLukeTokenizer(TokenizersBackend):
                 extra_tokens.append(token)
                 seen.add(token_str)
 
-        # Also register entity masking/padding tokens so they survive save/load cycles.
-        for token in (entity_unk_token, entity_pad_token, entity_mask_token, entity_mask2_token):
-            if token not in seen:
-                extra_tokens.append(AddedToken(token, lstrip=False, rstrip=False, normalized=False, special=True))
-                seen.add(token)
-
         kwargs["extra_special_tokens"] = extra_tokens
 
         kwargs.setdefault("clean_up_tokenization_spaces_for_bpe_even_though_it_will_corrupt_output", True)
@@ -385,12 +382,16 @@ class MLukeTokenizer(TokenizersBackend):
             max_mention_length=max_mention_length,
             entity_1_token=str(entity_1_token),
             entity_2_token=str(entity_2_token),
+            entity_vocab=entity_vocab if entity_vocab_file is None else None,  # Only store if passed as data
+            **kwargs,
+        )
+        # The entity special tokens belong to the entity vocab, not the word vocab. Passing `*_token` kwargs to
+        # `super().__init__` would add them to the word vocab, so only keep them in the saved config.
+        self.init_kwargs.update(
             entity_unk_token=entity_unk_token,
             entity_pad_token=entity_pad_token,
             entity_mask_token=entity_mask_token,
             entity_mask2_token=entity_mask2_token,
-            entity_vocab=entity_vocab if entity_vocab_file is None else None,  # Only store if passed as data
-            **kwargs,
         )
 
         # Call _post_init for tokenizers created directly (not from_pretrained)
@@ -401,10 +402,6 @@ class MLukeTokenizer(TokenizersBackend):
         Post-initialization to configure the post-processor for MLuke's special token format.
         """
         super()._post_init()
-        # Ensure the Python-side vocab metadata matches the fast tokenizer backend after loading
-        self._vocab_size = self._tokenizer.get_vocab_size(with_added_tokens=False)
-        self.fairseq_tokens_to_ids["<mask>"] = self._vocab_size + self.fairseq_offset
-        self.fairseq_ids_to_tokens = {v: k for k, v in self.fairseq_tokens_to_ids.items()}
 
         # Configure post processor for XLM-R/MLuke format:
         # single: <s> X </s>
@@ -420,32 +417,23 @@ class MLukeTokenizer(TokenizersBackend):
             ],
         )
 
-    @property
-    def vocab_size(self):
-        return self._vocab_size + self.fairseq_offset + 1  # Add the <mask> token
-
-    def get_vocab(self):
-        vocab = {self.convert_ids_to_tokens(i): i for i in range(self.vocab_size)}
-        vocab.update(self.added_tokens_encoder)
-        return vocab
-
-    def _convert_token_to_id(self, token):
-        """Converts a token (str) in an id using the vocab."""
-        if token in self.fairseq_tokens_to_ids:
-            return self.fairseq_tokens_to_ids[token]
-
-        # Look up token in vocab
-        token_id = self._tokenizer.token_to_id(token)
-
-        # Need to return unknown token if not found (token_to_id returns None)
-        return token_id + self.fairseq_offset if token_id is not None else self.unk_token_id
-
-    def _convert_id_to_token(self, index):
-        """Converts an index (integer) in a token (str) using the vocab."""
-        if index in self.fairseq_ids_to_tokens:
-            return self.fairseq_ids_to_tokens[index]
-        token = self._tokenizer.id_to_token(index - self.fairseq_offset)
-        return token if token is not None else self.unk_token
+    @classmethod
+    def convert_from_spm_model(cls, vocab, **kwargs):
+        """
+        Lays out the SentencePiece vocab like the original fairseq dictionary the model was trained with (same as
+        `XLMRobertaTokenizer`): `<s>`, `<pad>`, `</s>`, `<unk>`, then the SentencePiece pieces after its own 3
+        control/unknown pieces (so every piece is shifted by one), then `<mask>`.
+        """
+        vocab_list = [
+            (str(kwargs.get("bos_token", "<s>")), 0.0),
+            (str(kwargs.get("pad_token", "<pad>")), 0.0),
+            (str(kwargs.get("eos_token", "</s>")), 0.0),
+            (str(kwargs.get("unk_token", "<unk>")), 0.0),
+        ]
+        vocab_list.extend(list(vocab)[3:])
+        vocab_list.append((str(kwargs.get("mask_token", "<mask>")), 0.0))
+        kwargs["vocab"] = vocab_list
+        return kwargs
 
     def convert_tokens_to_string(self, tokens):
         """Converts a sequence of tokens (strings for sub-words) in a single string."""
@@ -941,7 +929,7 @@ class MLukeTokenizer(TokenizersBackend):
     ) -> tuple[list, list, list, list, list, list]:
         def get_input_ids(text):
             # Use the underlying tokenizer directly to avoid infinite recursion
-            # Then convert to fairseq-aligned IDs
+            # Then convert to IDs
             tokens = self._tokenizer.encode(text, add_special_tokens=False).tokens
             return self.convert_tokens_to_ids(tokens)
 
