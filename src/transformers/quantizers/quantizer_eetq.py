@@ -39,6 +39,10 @@ class EetqHfQuantizer(HfQuantizer):
     requires_calibration = False
     quantization_config: "EetqConfig"
 
+    @property
+    def quantized_element_size(self) -> float:
+        return 1.0
+
     def validate_environment(self, *args, **kwargs):
         if not is_kernels_available():
             raise ImportError("Loading an EETQ quantized model requires kernels (`pip install kernels`)")

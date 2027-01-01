@@ -41,6 +41,10 @@ class BitNetHfQuantizer(HfQuantizer):
     requires_calibration = True
     quantization_config: "BitNetQuantConfig"
 
+    @property
+    def quantized_element_size(self) -> float:
+        return 0.25
+
     def validate_environment(self, *args, **kwargs):
         if not is_accelerate_available():
             raise ImportError("Loading a BitNet quantized model requires accelerate (`pip install accelerate`)")

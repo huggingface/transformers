@@ -48,6 +48,14 @@ class Mxfp4HfQuantizer(HfQuantizer):
     requires_calibration = False
     quantization_config: "Mxfp4Config"
 
+    @property
+    def quantized_element_size(self) -> float:
+        return 0.5
+
+    def param_element_size(self, model: "PreTrainedModel", param_name: str, param: "torch.Tensor") -> float:
+        # `Mxfp4GptOssExperts` already allocates `gate_up_proj` / `down_proj` with packed `uint8` shapes
+        return param.element_size()
+
     def validate_environment(self, *args, **kwargs):
         if not is_torch_available():
             raise ImportError(
