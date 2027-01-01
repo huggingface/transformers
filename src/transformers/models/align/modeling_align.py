@@ -178,7 +178,9 @@ class AlignVisionEmbeddings(nn.Module):
         self.convolution = nn.Conv2d(
             config.num_channels, self.out_dim, kernel_size=3, stride=2, padding="valid", bias=False
         )
-        self.batchnorm = nn.BatchNorm2d(self.out_dim, eps=config.batch_norm_eps, momentum=config.batch_norm_momentum)
+        self.batchnorm = nn.BatchNorm2d(
+            self.out_dim, eps=config.batch_norm_eps, momentum=1 - config.batch_norm_momentum
+        )
         self.activation = ACT2FN[config.hidden_act]
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
@@ -232,7 +234,9 @@ class AlignVisionExpansionLayer(nn.Module):
             padding="same",
             bias=False,
         )
-        self.expand_bn = nn.BatchNorm2d(num_features=out_dim, eps=config.batch_norm_eps)
+        self.expand_bn = nn.BatchNorm2d(
+            num_features=out_dim, eps=config.batch_norm_eps, momentum=1 - config.batch_norm_momentum
+        )
         self.expand_act = ACT2FN[config.hidden_act]
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -268,7 +272,7 @@ class AlignVisionDepthwiseLayer(nn.Module):
             in_dim, kernel_size=kernel_size, stride=stride, padding=conv_pad, bias=False
         )
         self.depthwise_norm = nn.BatchNorm2d(
-            num_features=in_dim, eps=config.batch_norm_eps, momentum=config.batch_norm_momentum
+            num_features=in_dim, eps=config.batch_norm_eps, momentum=1 - config.batch_norm_momentum
         )
         self.depthwise_act = ACT2FN[config.hidden_act]
 
@@ -342,7 +346,7 @@ class AlignVisionFinalBlockLayer(nn.Module):
             bias=False,
         )
         self.project_bn = nn.BatchNorm2d(
-            num_features=out_dim, eps=config.batch_norm_eps, momentum=config.batch_norm_momentum
+            num_features=out_dim, eps=config.batch_norm_eps, momentum=1 - config.batch_norm_momentum
         )
         self.dropout = nn.Dropout(p=drop_rate)
 

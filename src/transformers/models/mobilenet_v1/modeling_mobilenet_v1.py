@@ -92,7 +92,7 @@ class MobileNetV1ConvLayer(nn.Module):
             self.normalization = nn.BatchNorm2d(
                 num_features=out_channels,
                 eps=config.layer_norm_eps,
-                momentum=0.9997,
+                momentum=0.0003,  # PyTorch uses 1 - TF momentum (1 - 0.9997)
                 affine=True,
                 track_running_stats=True,
             )

@@ -205,6 +205,46 @@ class MobileNetV1ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompat
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_for_image_classification(*config_and_inputs)
 
+    def test_batch_norm_momentum(self):
+        config = self.model_tester.get_config()
+        expected_momentum = 0.0003
+        for model_class in self.all_model_classes:
+            model = model_class(config)
+            bn_modules = [m for m in model.modules() if isinstance(m, torch.nn.BatchNorm2d)]
+            self.assertGreater(len(bn_modules), 0)
+            for bn in bn_modules:
+                self.assertAlmostEqual(bn.momentum, expected_momentum)
+                self.assertLess(bn.momentum, 0.5)
+
+        model = MobileNetV1Model(config).to(torch_device)
+        bn = next(m for m in model.modules() if isinstance(m, torch.nn.BatchNorm2d))
+        seen = []
+        handle = bn.register_forward_hook(lambda m, inp, out: seen.append(inp[0].detach().mean(dim=(0, 2, 3))))
+        try:
+            model.train()
+            generator = torch.Generator().manual_seed(0)
+            num_channels = self.model_tester.num_channels
+            image_size = self.model_tester.image_size
+            shape = (self.model_tester.batch_size, num_channels, image_size, image_size)
+            shifted_shape = (3, num_channels, image_size, image_size)
+            with torch.no_grad():
+                for _ in range(5):
+                    pixel_values = torch.randn(shape, generator=generator).to(torch_device)
+                    model(pixel_values)
+                prev_mean = bn.running_mean.detach().clone()
+                shifted_values = (torch.randn(shifted_shape, generator=generator) + 5.0).to(torch_device)
+                model(shifted_values)
+        finally:
+            handle.remove()
+
+        last_batch_mean = seen[-1]
+        expected_mean = (1 - expected_momentum) * prev_mean + expected_momentum * last_batch_mean
+        torch.testing.assert_close(bn.running_mean, expected_mean, rtol=1e-4, atol=1e-5)
+        self.assertLess(
+            (bn.running_mean - prev_mean).abs().max().item(),
+            (bn.running_mean - last_batch_mean).abs().max().item(),
+        )
+
     @slow
     def test_model_from_pretrained(self):
         model_name = "google/mobilenet_v1_1.0_224"
