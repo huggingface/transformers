@@ -5989,6 +5989,29 @@ class GenerationIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(value, "callable_success")
 
+    def test_custom_generate_callable_with_attention_mask(self):
+        """Tests that a callable can name a model input that `generate` prepares, next to its own custom arguments"""
+        model = AutoModelForCausalLM.from_pretrained(
+            "hf-internal-testing/tiny-random-MistralForCausalLM", device_map="auto"
+        )
+        input_ids = torch.tensor([[1, 5, 6], [1, 7, 8]], device=model.device)
+        attention_mask = torch.tensor([[0, 1, 1], [1, 1, 1]], device=model.device)
+
+        def custom_loop(model, input_ids, attention_mask, custom_arg, **kwargs):
+            return attention_mask, custom_arg
+
+        output_mask, custom_arg = model.generate(
+            input_ids,
+            attention_mask=attention_mask,
+            custom_arg="custom",
+            num_return_sequences=2,
+            do_sample=True,
+            max_new_tokens=3,
+            custom_generate=custom_loop,
+        )
+        self.assertEqual(output_mask.tolist(), attention_mask.repeat_interleave(2, dim=0).tolist())
+        self.assertEqual(custom_arg, "custom")
+
     @pytest.mark.generate
     def test_generate_can_restart_from_cache_and_new_tokens_only(self):
         """

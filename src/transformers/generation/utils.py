@@ -2609,7 +2609,9 @@ class GenerationMixin(ContinuousMixin):
         if isinstance(custom_generate, Callable):
             usual_mode_kwargs = inspect.signature(GenerationMixin._sample).parameters.keys()
             custom_generate_kwargs = inspect.signature(custom_generate).parameters.keys()
-            new_custom_keys = custom_generate_kwargs - usual_mode_kwargs
+            # Model inputs, such as `attention_mask`, stay in `kwargs`: `generate` prepares them and passes them on
+            model_input_kwargs = inspect.signature(self.forward).parameters.keys()
+            new_custom_keys = custom_generate_kwargs - usual_mode_kwargs - model_input_kwargs
             generation_mode_kwargs = {k: kwargs.pop(k) for k in new_custom_keys if k in kwargs}
         return generation_mode_kwargs
 
