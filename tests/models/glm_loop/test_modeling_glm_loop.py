@@ -134,6 +134,21 @@ class GlmLoopTextModelTest(GlmLoopOutputTesterMixin, CausalLMModelTest, unittest
     model_tester_class = GlmLoopTextModelTester
     test_all_params_have_gradient = False
 
+    def test_loop_prefix_gradients_with_activation_checkpointing(self):
+        tester = self.model_tester_class(self, num_hidden_layers=3, loop_layers=2, loop_cycles=3)
+        config, inputs = tester.prepare_config_and_inputs_for_common()
+        model = GlmLoopForCausalLM(config).to(torch_device).train()
+        loop_layers = model.model.layers[config.loop_prelude_layers : config.loop_prelude_layers + config.loop_layers]
+        kv_weights = [layer.self_attn.kv_a_proj_with_mqa.weight for layer in loop_layers]
+
+        def prefix_gradients():
+            loss = model(**inputs, labels=inputs["input_ids"], use_cache=False).loss
+            return torch.autograd.grad(loss, kv_weights)
+
+        expected = prefix_gradients()
+        model.activation_checkpointing_enable()
+        torch.testing.assert_close(prefix_gradients(), expected)
+
     @torch.no_grad()
     def test_packed_attention_receives_indices_without_mask(self):
         from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS

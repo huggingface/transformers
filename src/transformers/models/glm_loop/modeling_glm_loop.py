@@ -30,7 +30,7 @@ import torch.nn.functional as F
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...cache_utils import Cache, DynamicCache
+from ...cache_utils import Cache, DynamicCache, KVSharingDict
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...integrations.latent_attention import conditional_kv_expansion
@@ -518,10 +518,10 @@ class GlmLoopAttention(nn.Module):
         cache: Cache | None = None,
         prev_topk_indices: torch.Tensor | None = None,
         cache_offset: int = 0,
-        loop_prefix_key_values: tuple[torch.Tensor, torch.Tensor] | None = None,
+        shared_kv_states: KVSharingDict | None = None,
         loop_window_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
         batch_size, seq_length = hidden_states.shape[:-1]
         query_shape = (batch_size, seq_length, -1, self.qk_head_dim)
 
@@ -538,11 +538,19 @@ class GlmLoopAttention(nn.Module):
         if cache is not None:
             k_pass, k_rot = cache.update(k_pass, k_rot, self.layer_idx + cache_offset, kwargs=kwargs)
 
+        # Keep the first pass's compressed prefix even when training without a generation cache.
+        prefix_kv = None
+        if shared_kv_states is not None:
+            if cache_offset == 0:
+                shared_kv_states[str(self.layer_idx)] = (k_pass, k_rot)
+            else:
+                prefix_kv = shared_kv_states[str(self.layer_idx)]
+
         query_states = torch.cat((q_pass, q_rot), dim=-1)
         key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         # Later passes reuse the first pass's selection, including on full indexer layers.
-        if self.indexer is not None and loop_prefix_key_values is None:
+        if self.indexer is not None and prefix_kv is None:
             topk_indices = self.indexer(
                 hidden_states=hidden_states,
                 q_resid=q_resid,
@@ -562,9 +570,9 @@ class GlmLoopAttention(nn.Module):
             query_states=query_states,
             kv_length=key_states.shape[2],
         )
-        if loop_prefix_key_values is not None:
+        if prefix_kv is not None:
             # Use one softmax over the first pass's indexed keys and this pass's sliding window.
-            prefix_keys, prefix_values = self.expand_kv(*loop_prefix_key_values)
+            prefix_keys, prefix_values = self.expand_kv(*prefix_kv)
             key_states = torch.cat((prefix_keys, key_states), dim=-2)
             value_states = torch.cat((prefix_values, value_states), dim=-2)
             # Maskless backends use the indices for the prefix and apply the sliding window themselves.
@@ -586,7 +594,7 @@ class GlmLoopAttention(nn.Module):
             **kwargs,
         )
         attn_output = self.o_proj(attn_output.reshape(batch_size, seq_length, -1).contiguous())
-        return attn_output, attn_weights, topk_indices, (k_pass, k_rot)
+        return attn_output, attn_weights, topk_indices
 
 
 class GlmLoopMLP(nn.Module):
@@ -730,22 +738,29 @@ class GlmLoopDecoderLayer(ActivationCheckpointingLayer):
         cache: Cache | None = None,
         use_cache: bool | None = False,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        prev_topk_indices: torch.Tensor | None = None,
+        prev_topk_indices: torch.Tensor | None = None,  # MAIN DIFF with DSV3.2
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         residual = hidden_states
-        hidden_states, _, topk_indices, key_values = self.self_attn(
-            self.input_layernorm(hidden_states),
+        hidden_states = self.input_layernorm(hidden_states)
+        # Self Attention
+        hidden_states, _, topk_indices = self.self_attn(
+            hidden_states=hidden_states,
             attention_mask=attention_mask,
             position_ids=position_ids,
             cache=cache,
+            use_cache=use_cache,
             position_embeddings=position_embeddings,
-            prev_topk_indices=prev_topk_indices,
+            prev_topk_indices=prev_topk_indices,  # MAIN DIFF with DSV3.2
             **kwargs,
         )
         hidden_states = residual + hidden_states
-        hidden_states = hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
-        return hidden_states, topk_indices, key_values
+
+        residual = hidden_states
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        hidden_states = residual + hidden_states
+        return hidden_states, topk_indices
 
 
 class GlmLoopDampGate(nn.Linear):
@@ -777,6 +792,8 @@ class GlmLoopPreTrainedModel(PreTrainedModel):
         "indexer.selector.weights_proj",
     ]
     _keys_to_ignore_on_load_unexpected = [r"layers\.78\."]
+    # Each prefix is read by the same physical layer, so it can stay on that layer's device.
+    _skip_keys_device_placement = ["cache", "shared_kv_states"]
 
     def _init_weights(self, module):
         super()._init_weights(module)
@@ -893,7 +910,7 @@ class GlmLoopTextModel(GlmLoopPreTrainedModel):
 
         topk_indices = None
         for decoder_layer in self.layers[:loop_start]:
-            hidden_states, topk_indices, _ = decoder_layer(
+            hidden_states, topk_indices = decoder_layer(
                 hidden_states,
                 attention_mask=causal_mask_mapping["indexed_attention"],
                 position_embeddings=position_embeddings,
@@ -903,9 +920,9 @@ class GlmLoopTextModel(GlmLoopPreTrainedModel):
                 **kwargs,
             )
 
-        # Keep the first pass's indices and compressed KV even when training without a cache.
+        # Share the first pass's selection and compressed KV across loop cycles.
         first_loop_topk = []
-        first_loop_kv = []
+        shared_kv_states = KVSharingDict()
         for loop_idx in range(self.config.loop_cycles):
             previous_hidden_states = hidden_states
             gate_input = F.rms_norm(previous_hidden_states, (previous_hidden_states.shape[-1],))
@@ -916,7 +933,7 @@ class GlmLoopTextModel(GlmLoopPreTrainedModel):
                 cache_offset = self.config.num_hidden_layers + (loop_idx - 1) * num_loop_layers - loop_start
 
             for loop_layer_idx, decoder_layer in enumerate(self.layers[loop_start:loop_end]):
-                hidden_states, current_topk, key_values = decoder_layer(
+                hidden_states, current_topk = decoder_layer(
                     hidden_states,
                     attention_mask=causal_mask_mapping["indexed_attention"],
                     position_embeddings=position_embeddings,
@@ -924,14 +941,13 @@ class GlmLoopTextModel(GlmLoopPreTrainedModel):
                     cache=cache,
                     prev_topk_indices=topk_indices if loop_idx == 0 else first_loop_topk[loop_layer_idx],
                     cache_offset=cache_offset,
-                    loop_prefix_key_values=None if loop_idx == 0 else first_loop_kv[loop_layer_idx],
+                    shared_kv_states=shared_kv_states,
                     loop_window_mask=causal_mask_mapping["sliding_attention"],
                     **kwargs,
                 )
                 if loop_idx == 0:
                     topk_indices = current_topk
                     first_loop_topk.append(current_topk)
-                    first_loop_kv.append(key_values)
 
             previous_hidden_states = previous_hidden_states.to(hidden_states.device)
             hidden_states = previous_hidden_states + beta.to(hidden_states.device) * (
@@ -940,7 +956,7 @@ class GlmLoopTextModel(GlmLoopPreTrainedModel):
 
         # The coda resumes the first pass's index-sharing chain.
         for decoder_layer in self.layers[loop_end:]:
-            hidden_states, topk_indices, _ = decoder_layer(
+            hidden_states, topk_indices = decoder_layer(
                 hidden_states,
                 attention_mask=causal_mask_mapping["indexed_attention"],
                 position_embeddings=position_embeddings,
