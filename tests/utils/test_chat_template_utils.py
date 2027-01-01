@@ -699,6 +699,23 @@ class JsonSchemaGeneratorTest(unittest.TestCase):
         self.assertEqual(get_json_schema(fn)["function"], expected_schema)
         self.assertEqual(get_json_schema(nested_fn)["function"], {**expected_schema, "name": "nested_fn"})
 
+    def test_unresolved_return_annotation_is_omitted(self):
+        @dataclasses.dataclass
+        class Address:
+            city: str
+
+        def lookup(city: "str") -> "Address":
+            """Look up an address.
+
+            Args:
+                city: The city to look up.
+            """
+            return Address(city)
+
+        schema = get_json_schema(lookup)["function"]
+        self.assertNotIn("return", schema)
+        self.assertEqual(schema["parameters"]["properties"]["city"]["type"], "string")
+
     def test_multiline_docstring_with_types(self):
         def fn(x: int, y: int):
             """
