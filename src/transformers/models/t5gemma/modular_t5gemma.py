@@ -1066,6 +1066,11 @@ class T5GemmaForSequenceClassification(T5GemmaPreTrainedModel):
             if self.config.is_encoder_decoder:
                 last_non_pad_token += 1  # due to the right shift.
                 last_non_pad_token = torch.clamp(last_non_pad_token, max=decoder_input_ids.shape[-1] - 1)
+        elif isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2:
+            # The mask also covers cached tokens
+            non_pad_mask = attention_mask[:, -logits.shape[1] :].to(logits.device, torch.int32)
+            token_indices = torch.arange(logits.shape[1], device=logits.device, dtype=torch.int32)
+            last_non_pad_token = (token_indices * non_pad_mask).argmax(-1)
         else:
             last_non_pad_token = -1
             logger.warning_once(
