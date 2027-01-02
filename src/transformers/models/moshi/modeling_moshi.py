@@ -1352,7 +1352,9 @@ class MoshiForConditionalGeneration(MoshiPreTrainedModel, GenerationMixin):
             dtype=self.dtype,
             device=self.device,
         )
-        blank_user_audio_codes = self.audio_encoder.encode(blank_input_values, num_quantizers=self.num_codebooks)[0]
+        self.blank_user_audio_codes = self.audio_encoder.encode(blank_input_values, num_quantizers=self.num_codebooks)[
+            0
+        ]
 
         # set delay pattern mask for the rest of the generation
         kwargs["user_delay_pattern_mask"] = (
@@ -1374,7 +1376,6 @@ class MoshiForConditionalGeneration(MoshiPreTrainedModel, GenerationMixin):
             inputs_embeds=inputs_embeds,
             input_ids=input_ids,
             generation_config=generation_config,
-            blank_user_audio_codes=blank_user_audio_codes,
             kwargs_depth_decoder=kwargs_depth_decoder,
             return_dict_in_generate=return_dict_in_generate,
             output_scores=output_scores,
@@ -1491,7 +1492,6 @@ class MoshiForConditionalGeneration(MoshiPreTrainedModel, GenerationMixin):
             moshi_delay_pattern_mask=moshi_delay_pattern_mask,
             kwargs_depth_decoder=kwargs_depth_decoder,
             is_first_iteration=is_first_iteration,
-            blank_user_audio_codes=blank_user_audio_codes,
             **kwargs,
         )
 
@@ -1513,6 +1513,9 @@ class MoshiForConditionalGeneration(MoshiPreTrainedModel, GenerationMixin):
 
             # the first tokens are text tokens
             generated_audio_codes = generated_audio_codes[:, 1:].unsqueeze(2)
+
+            if blank_user_audio_codes is None:
+                blank_user_audio_codes = self.blank_user_audio_codes
 
             user_audio_codes = self.apply_delay_pattern_mask(
                 torch.cat(

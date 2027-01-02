@@ -897,16 +897,47 @@ def _merge_decode_calls(decode_calls: list[dict], model: PreTrainedModel, attent
     if all(mask is not None for mask in masks):
         if getattr(merged.get("cache"), "is_compileable", False):
             if attention_mask is not None:
-                attention_mask = torch.nn.functional.pad(attention_mask, (0, len(decode_calls)), value=1)
-            prepared = model.prepare_inputs_for_generation(
-                **{
-                    **merged,
-                    "attention_mask": attention_mask,
-                    "next_sequence_length": len(decode_calls),
-                    "is_first_iteration": False,
-                }
-            )
-            merged["attention_mask"] = prepared.get("attention_mask")
+                cache_max_len = merged["cache"].get_max_length()
+                target_len = max(
+                    attention_mask.shape[1] + len(decode_calls),
+                    cache_max_len if cache_max_len is not None else 0,
+                )
+                attention_mask = torch.nn.functional.pad(
+                    attention_mask, (0, target_len - attention_mask.shape[1]), value=1
+                )
+            if merged.get("input_ids") is None and merged.get("inputs_embeds") is not None:
+                # Some models (e.g. Moshi) replace `input_ids` with `inputs_embeds` after the first decode step.
+                # Re-entering `prepare_inputs_for_generation` with `is_first_iteration=False` would try to slice
+                # `input_ids` (`None`), so rebuild the causal mask directly from `inputs_embeds`.
+                mask_fn = getattr(model, "create_masks_for_generate", masking_utils.create_masks_for_generate)
+                rebuilt_mask = mask_fn(
+                    config=model.config,
+                    inputs_embeds=merged["inputs_embeds"],
+                    attention_mask=attention_mask,
+                    cache=merged.get("cache"),
+                    position_ids=merged.get("position_ids"),
+                    block_sequence_ids=merged.get("block_sequence_ids"),
+                    token_type_ids=merged.get("token_type_ids"),
+                    mm_token_type_ids=merged.get("mm_token_type_ids"),
+                    is_first_iteration=False,
+                )
+                if isinstance(rebuilt_mask, dict):
+                    rebuilt_mask = {
+                        k: v.contiguous() if isinstance(v, torch.Tensor) else v for k, v in rebuilt_mask.items()
+                    }
+                elif isinstance(rebuilt_mask, torch.Tensor):
+                    rebuilt_mask = rebuilt_mask.contiguous()
+                merged["attention_mask"] = rebuilt_mask
+            else:
+                prepared = model.prepare_inputs_for_generation(
+                    **{
+                        **merged,
+                        "attention_mask": attention_mask,
+                        "next_sequence_length": len(decode_calls),
+                        "is_first_iteration": False,
+                    }
+                )
+                merged["attention_mask"] = prepared.get("attention_mask")
         else:
             merged["attention_mask"] = masks[-1]
 

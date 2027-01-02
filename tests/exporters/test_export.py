@@ -138,11 +138,6 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
             "`torch.export` can't carry that state between calls. "
             "TODO: refactor to a cache-based SSM pattern (like Mamba/Mamba2)."
         ),
-        "MoshiForConditionalGeneration": (
-            "`generate()` creates `blank_user_audio_codes` outside the traced forward and "
-            "passes it as a kwarg; the resulting ONNX input has mismatched rank (scalar vs 3D). "
-            "TODO: make `blank_user_audio_codes` part of the model state."
-        ),
         "UdopForConditionalGeneration": (
             "Exported decoder output is missing `attention_mask` vs eager — encoder-decoder "
             "cross-attention mask doesn't flow through the generate decomposition correctly."
