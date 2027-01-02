@@ -4062,6 +4062,8 @@ class GenerationMixin(ContinuousMixin):
 
         this_peer_finished = False
         is_first_iteration = True  # to preserve the same API in the output as other generation methods
+        # If a non-empty cache was passed, the first forward must only process the tokens that are not in it yet
+        prefill_length = self._get_uncached_sequence_length(input_ids, generation_config, model_kwargs)
         outputs = None
         n_matches = 0
 
@@ -4103,7 +4105,13 @@ class GenerationMixin(ContinuousMixin):
                 new_length = candidate_length + position_ids.shape[-1]
                 candidate_kwargs = _prepare_position_ids(candidate_kwargs, new_length, self.config.is_encoder_decoder)
 
-            next_sequence_length = candidate_length + 1 if not is_first_iteration else None
+            if not is_first_iteration:
+                next_sequence_length = candidate_length + 1
+            # The candidates are appended to `input_ids`, but not to `inputs_embeds`
+            elif prefill_length and model_kwargs.get("inputs_embeds") is None:
+                next_sequence_length = prefill_length + candidate_length
+            else:
+                next_sequence_length = prefill_length
             model_inputs = self.prepare_inputs_for_generation(
                 candidate_input_ids,
                 next_sequence_length=next_sequence_length,
@@ -4239,10 +4247,16 @@ class GenerationMixin(ContinuousMixin):
                     raw_logits += tuple(next_token_logits[:, i, :] for i in range(newly_added_length))
 
                 newly_added_length = new_cur_len if is_first_iteration else newly_added_length
+                # With a non-empty cache, the first forward only returns outputs for the part of the prompt that was not cached
+                prompt_length = prefill_length or cur_len
                 if output_attentions:
                     if self.config.is_encoder_decoder:
                         cross_attentions = _split_model_outputs(
-                            cross_attentions, outputs.cross_attentions, cur_len, newly_added_length
+                            cross_attentions,
+                            outputs.cross_attentions,
+                            cur_len,
+                            newly_added_length,
+                            prompt_len=prompt_length,
                         )
                         decoder_attentions = _split_model_outputs(
                             decoder_attentions,
@@ -4250,6 +4264,7 @@ class GenerationMixin(ContinuousMixin):
                             cur_len,
                             newly_added_length,
                             is_decoder_attention=True,
+                            prompt_len=prompt_length,
                         )
                     # some (V)LLMs have hard requirement on SDPA and thus never return attn
                     elif outputs.attentions and outputs.attentions[0] is not None:
@@ -4259,16 +4274,21 @@ class GenerationMixin(ContinuousMixin):
                             cur_len,
                             newly_added_length,
                             is_decoder_attention=True,
+                            prompt_len=prompt_length,
                         )
                 if output_hidden_states:
                     if self.config.is_encoder_decoder:
                         decoder_hidden_states = _split_model_outputs(
-                            decoder_hidden_states, outputs.decoder_hidden_states, cur_len, newly_added_length
+                            decoder_hidden_states,
+                            outputs.decoder_hidden_states,
+                            cur_len,
+                            newly_added_length,
+                            prompt_len=prompt_length,
                         )
                     else:
                         input_shape = (
                             candidate_input_ids.shape[0],
-                            candidate_input_ids.shape[1] if is_first_iteration else candidate_length + 1,
+                            prompt_length + candidate_length if is_first_iteration else candidate_length + 1,
                         )
                         decoder_hidden_states = _split_model_outputs(
                             decoder_hidden_states,
@@ -4276,6 +4296,7 @@ class GenerationMixin(ContinuousMixin):
                             cur_len,
                             newly_added_length,
                             input_shape=input_shape,
+                            prompt_len=prompt_length,
                         )
 
             unfinished_sequences = unfinished_sequences & ~stopping_criteria(input_ids, scores)
@@ -4324,20 +4345,16 @@ class GenerationMixin(ContinuousMixin):
 
         return (final_output, num_accepted_tokens) if num_accepted_tokens is not None else final_output
 
-    # TODO: v5.1: make public once API stabilized
-    def _prefill(
+    def _get_uncached_sequence_length(
         self: "GenerativePreTrainedModel",
         input_ids: torch.LongTensor,
         generation_config: GenerationConfig,
         model_kwargs: dict,
         is_first_iteration: bool = True,
-    ):
+    ) -> int | None:
         """
-        Perform the prefill stage of generation.
-
-        Note that usually, the prefill stage is always the first iteration of a new input batch, and thus multimodal inputs etc
-        should be treated as if it's the first iteration. However, for assisted decoding, assistants call `generate`
-        several time in a row for a same batch of inputs, so we need to pass `is_first_iteration` here for such cases.
+        Return how many of the last input tokens are not in the cache yet, i.e. the `next_sequence_length` to use for the prefill,
+        or `None` if the inputs should not be sliced.
         """
         # When restarting from previous cache, the `input_ids` are either the FULL sequence, including previous inputs,
         # or only the new tokens but in this case the attention_mask still contains the FULL sequence (because otherwise we may
@@ -4366,6 +4383,28 @@ class GenerationMixin(ContinuousMixin):
                 if mask_length == input_ids.shape[1]:
                     # inputs will be sliced as `input_ids[:, -next_sequence_length :]` in `prepare_inputs_for_generation`
                     next_sequence_length = input_ids.shape[1] - past_length
+
+        return next_sequence_length
+
+    # TODO: v5.1: make public once API stabilized
+    def _prefill(
+        self: "GenerativePreTrainedModel",
+        input_ids: torch.LongTensor,
+        generation_config: GenerationConfig,
+        model_kwargs: dict,
+        is_first_iteration: bool = True,
+    ):
+        """
+        Perform the prefill stage of generation.
+
+        Note that usually, the prefill stage is always the first iteration of a new input batch, and thus multimodal inputs etc
+        should be treated as if it's the first iteration. However, for assisted decoding, assistants call `generate`
+        several time in a row for a same batch of inputs, so we need to pass `is_first_iteration` here for such cases.
+        """
+        next_sequence_length = self._get_uncached_sequence_length(
+            input_ids, generation_config, model_kwargs, is_first_iteration=is_first_iteration
+        )
+        cache = model_kwargs.get("cache")
 
         # Usual prefill
         if generation_config.prefill_chunk_size is None:
@@ -4567,21 +4606,25 @@ def _get_seq_len_dim(hidden_states: torch.Tensor, input_shape: tuple[int, int]) 
     )
 
 
-def _split_model_outputs(outputs, new_outputs, cur_len, added_len, is_decoder_attention=False, input_shape=None):
+def _split_model_outputs(
+    outputs, new_outputs, cur_len, added_len, is_decoder_attention=False, input_shape=None, prompt_len=None
+):
     """
     Given the (decoder/cross attentions)/(decoder hidden states) for multiple generated tokens, splits it into a tuple
-    where each member corresponds to a single generated token.
+    where each member corresponds to a single generated token. `prompt_len` is the number of prompt tokens in the first
+    forward, which is smaller than `cur_len` if some of them were already in the cache.
     """
     # Retrocompatibility: in our generation functions, the first iteration includes the attention/hidden states for the
     # prompt.
     if len(outputs) == 0:
+        prompt_len = cur_len if prompt_len is None else prompt_len
         new_tuple = ()
         for layer in new_outputs:
             if is_decoder_attention:
-                new_tuple += (layer[..., :cur_len, :cur_len],)
+                new_tuple += (layer[..., :prompt_len, :cur_len],)
             else:
                 dim = 1 if input_shape is None else _get_seq_len_dim(layer, input_shape)
-                new_tuple += (layer.narrow(dim, 0, cur_len),)
+                new_tuple += (layer.narrow(dim, 0, prompt_len),)
         outputs += (new_tuple,)
         # The first iteration contains the prompt + 1 generated token, let's update the length variables accordingly
         cur_len += 1
