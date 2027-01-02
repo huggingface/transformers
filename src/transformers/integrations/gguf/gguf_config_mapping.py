@@ -173,12 +173,59 @@ def _qwen3_config(metadata: dict, tensor_names: tuple[str, ...]) -> dict:
     }
 
 
+def _gemma2_config(metadata: dict, tensor_names: tuple[str, ...]) -> dict:
+    """Gemma 2: alternating sliding/full attention, logit softcapping, and per-size query scaling."""
+    key = lambda name: metadata[f"gemma2.{name}"]  # noqa: E731
+    hidden_size = key("embedding_length")
+    num_hidden_layers = key("block_count")
+    num_attention_heads = key("attention.head_count")
+    head_dim = key("attention.key_length")
+    config = {
+        "model_type": "gemma2",
+        "architectures": ["Gemma2ForCausalLM"],
+        "max_position_embeddings": key("context_length"),
+        "hidden_size": hidden_size,
+        "intermediate_size": key("feed_forward_length"),
+        "num_hidden_layers": num_hidden_layers,
+        "num_attention_heads": num_attention_heads,
+        "num_key_value_heads": metadata.get("gemma2.attention.head_count_kv", num_attention_heads),
+        "head_dim": head_dim,
+        "rms_norm_eps": key("attention.layer_norm_rms_epsilon"),
+        # Gemma 2 27B (46 layers) scales queries by `hidden_size // num_attention_heads` (144) instead of `head_dim` (128).
+        # llama.cpp omits `query_pre_attn_scalar` from GGUF metadata and applies the same 46-layer check in `gemma2.cpp`.
+        "query_pre_attn_scalar": hidden_size // num_attention_heads if num_hidden_layers == 46 else head_dim,
+        "sliding_window": metadata.get("gemma2.attention.sliding_window", 4096),
+        "rope_parameters": {
+            "rope_type": "default",
+            "rope_theta": metadata.get("gemma2.rope.freq_base", 10000.0),
+        },
+        # `read_gguf_metadata` leaves the vocabulary as its length
+        "vocab_size": metadata["tokenizer.ggml.tokens"],
+        # llama.cpp writes the output projection only when it is not the embedding matrix
+        "tie_word_embeddings": "output.weight" not in tensor_names,
+    }
+    # Preserve Gemma2Config's non-None token id defaults (bos=2, eos=1, pad=0) when omitted by the file.
+    for config_key, meta_key in (
+        ("eos_token_id", "tokenizer.ggml.eos_token_id"),
+        ("bos_token_id", "tokenizer.ggml.bos_token_id"),
+        ("pad_token_id", "tokenizer.ggml.padding_token_id"),
+    ):
+        if (token_id := metadata.get(meta_key)) is not None:
+            config[config_key] = token_id
+    if (attn_softcap := metadata.get("gemma2.attn_logit_softcapping")) is not None:
+        config["attn_logit_softcapping"] = attn_softcap or None
+    if (final_softcap := metadata.get("gemma2.final_logit_softcapping")) is not None:
+        config["final_logit_softcapping"] = final_softcap or None
+    return config
+
+
 GGUF_CONFIG_ARCHS = {
     "qwen2": _qwen2_config,
     "qwen3": _qwen3_config,
     "qwen35": _qwen35_config,
     "qwen35moe": _qwen35moe_config,
     "lfm2": _lfm2_config,
+    "gemma2": _gemma2_config,
 }
 
 

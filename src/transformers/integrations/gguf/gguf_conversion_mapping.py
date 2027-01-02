@@ -260,6 +260,25 @@ def _qwen3(config) -> list[WeightTransform]:
     ]
 
 
+def _gemma2(config) -> list[WeightTransform]:
+    """Gemma 2: dense decoder skeleton plus four per-layer RMSNorms and the final norm.
+
+    llama.cpp shifts every Gemma 2 norm weight by `+1`; `SubtractOne` reverses that on the unquantized
+    norms so every quantized projection stays packed.
+    """
+    offset_norms = {
+        r"^output_norm\.weight": "model.norm.weight",
+        r"\.attn_norm\.weight": ".input_layernorm.weight",
+        r"\.post_attention_norm\.weight": ".post_attention_layernorm.weight",
+        r"\.ffn_norm\.weight": ".pre_feedforward_layernorm.weight",
+        r"\.post_ffw_norm\.weight": ".post_feedforward_layernorm.weight",
+    }
+    return DENSE_DECODER_RENAMINGS + [
+        WeightConverter(source_patterns=source, target_patterns=target, operations=[SubtractOne()])
+        for source, target in offset_norms.items()
+    ]
+
+
 # gguf `general.architecture` -> builder taking the model config
 GGUF_ARCHS = {
     "qwen2": _qwen2,
@@ -267,6 +286,7 @@ GGUF_ARCHS = {
     "qwen35": _qwen35,
     "qwen35moe": _qwen35moe,
     "lfm2": _lfm2,
+    "gemma2": _gemma2,
 }
 
 

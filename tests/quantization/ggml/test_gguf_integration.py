@@ -22,6 +22,8 @@ from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
     AutoTokenizer,
+    Gemma2Config,
+    Gemma2ForCausalLM,
     GenerationConfig,
     GgufConfig,
     Lfm2ForCausalLM,
@@ -645,6 +647,208 @@ class Qwen3GgufModelTest(GgufModelIntegrationTesterMixin, unittest.TestCase):
 
     prompt = "The capital of France is Paris. The capital of Germany is"
     expected_completion = " Berlin"
+
+
+@require_torch_accelerator
+@slow
+class Gemma2GgufModelTest(GgufModelIntegrationTesterMixin, unittest.TestCase):
+    gguf_repo = "bartowski/gemma-2-2b-it-GGUF"
+    gguf_file = "gemma-2-2b-it-f32.gguf"
+    quantized_gguf_file = "gemma-2-2b-it-Q8_0.gguf"
+    reference_repo = "google/gemma-2-2b-it"
+    model_class = Gemma2ForCausalLM
+
+    prompt = "The capital of France is Paris. The capital of Germany is"
+    expected_completion = " Berlin"
+
+
+@require_torch
+class Gemma2GgufTest(unittest.TestCase):
+    """Fast CPU tests for Gemma 2 GGUF config reconstruction, norm un-offsetting, and packed tied embeddings."""
+
+    base_metadata = {
+        "general.architecture": "gemma2",
+        "gemma2.context_length": 8192,
+        "gemma2.embedding_length": 2304,
+        "gemma2.block_count": 26,
+        "gemma2.feed_forward_length": 9216,
+        "gemma2.attention.head_count": 8,
+        "gemma2.attention.head_count_kv": 4,
+        "gemma2.attention.key_length": 256,
+        "gemma2.attention.layer_norm_rms_epsilon": 1e-6,
+        "gemma2.attention.sliding_window": 4096,
+        "gemma2.attn_logit_softcapping": 50.0,
+        "gemma2.final_logit_softcapping": 30.0,
+        "gemma2.rope.freq_base": 10000.0,
+        "tokenizer.ggml.tokens": 256000,
+    }
+
+    def test_config_2b_and_27b(self):
+        from transformers.integrations.gguf import get_gguf_config
+
+        cfg_2b = Gemma2Config(**get_gguf_config(self.base_metadata, ("token_embd.weight",)))
+        self.assertEqual(cfg_2b.query_pre_attn_scalar, 256)
+        self.assertEqual(cfg_2b.head_dim, 256)
+        self.assertEqual(cfg_2b.sliding_window, 4096)
+        self.assertEqual(cfg_2b.attn_logit_softcapping, 50.0)
+        self.assertEqual(cfg_2b.final_logit_softcapping, 30.0)
+        self.assertTrue(cfg_2b.tie_word_embeddings)
+        self.assertEqual((cfg_2b.bos_token_id, cfg_2b.eos_token_id, cfg_2b.pad_token_id), (2, 1, 0))
+
+        meta_27b = self.base_metadata | {
+            "gemma2.embedding_length": 4608,
+            "gemma2.block_count": 46,
+            "gemma2.feed_forward_length": 36864,
+            "gemma2.attention.head_count": 32,
+            "gemma2.attention.head_count_kv": 16,
+            "gemma2.attention.key_length": 128,
+        }
+        cfg_27b = Gemma2Config(**get_gguf_config(meta_27b, ("token_embd.weight",)))
+        self.assertEqual(cfg_27b.head_dim, 128)
+        self.assertEqual(cfg_27b.query_pre_attn_scalar, 144)
+
+    @require_gguf
+    def test_f32_and_packed_q8_0_round_trip(self):
+        import gguf
+        import numpy as np
+        from torch import nn
+
+        from transformers.integrations.gguf.dequant import GGML_Q8_0, dequantize
+        from transformers.integrations.gguf.utils import GgufLinear
+
+        torch.manual_seed(0)
+        config = Gemma2Config(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            query_pre_attn_scalar=8,
+            sliding_window=16,
+            rms_norm_eps=1e-6,
+            attn_logit_softcapping=50.0,
+            final_logit_softcapping=30.0,
+            max_position_embeddings=128,
+        )
+        ref_model = Gemma2ForCausalLM(config).eval()
+        with torch.no_grad():
+            for name, param in ref_model.named_parameters():
+                if "norm.weight" in name:
+                    param.normal_(0.0, 0.2)
+
+        def write_gguf(filepath: str, quantize_q8: bool) -> None:
+            writer = gguf.GGUFWriter(filepath, "gemma2")
+            writer.add_context_length(config.max_position_embeddings)
+            writer.add_embedding_length(config.hidden_size)
+            writer.add_block_count(config.num_hidden_layers)
+            writer.add_feed_forward_length(config.intermediate_size)
+            writer.add_head_count(config.num_attention_heads)
+            writer.add_head_count_kv(config.num_key_value_heads)
+            writer.add_key_length(config.head_dim)
+            writer.add_value_length(config.head_dim)
+            writer.add_layer_norm_rms_eps(config.rms_norm_eps)
+            writer.add_rope_freq_base(config.rope_parameters["rope_theta"])
+            writer.add_sliding_window(config.sliding_window)
+            writer.add_attn_logit_softcapping(config.attn_logit_softcapping)
+            writer.add_final_logit_softcapping(config.final_logit_softcapping)
+            writer.add_token_list([f"t{i}" for i in range(config.vocab_size)])
+            writer.add_bos_token_id(config.bos_token_id)
+            writer.add_eos_token_id(config.eos_token_id)
+            writer.add_pad_token_id(config.pad_token_id)
+
+            hf_to_gguf = {
+                "model.embed_tokens.weight": "token_embd.weight",
+                "model.norm.weight": "output_norm.weight",
+            }
+            for i in range(config.num_hidden_layers):
+                hf_to_gguf.update(
+                    {
+                        f"model.layers.{i}.input_layernorm.weight": f"blk.{i}.attn_norm.weight",
+                        f"model.layers.{i}.post_attention_layernorm.weight": f"blk.{i}.post_attention_norm.weight",
+                        f"model.layers.{i}.pre_feedforward_layernorm.weight": f"blk.{i}.ffn_norm.weight",
+                        f"model.layers.{i}.post_feedforward_layernorm.weight": f"blk.{i}.post_ffw_norm.weight",
+                        f"model.layers.{i}.self_attn.q_proj.weight": f"blk.{i}.attn_q.weight",
+                        f"model.layers.{i}.self_attn.k_proj.weight": f"blk.{i}.attn_k.weight",
+                        f"model.layers.{i}.self_attn.v_proj.weight": f"blk.{i}.attn_v.weight",
+                        f"model.layers.{i}.self_attn.o_proj.weight": f"blk.{i}.attn_output.weight",
+                        f"model.layers.{i}.mlp.gate_proj.weight": f"blk.{i}.ffn_gate.weight",
+                        f"model.layers.{i}.mlp.up_proj.weight": f"blk.{i}.ffn_up.weight",
+                        f"model.layers.{i}.mlp.down_proj.weight": f"blk.{i}.ffn_down.weight",
+                    }
+                )
+
+            for hf_name, tensor in ref_model.state_dict().items():
+                if hf_name == "lm_head.weight":
+                    continue
+                arr = tensor.detach().cpu().float().numpy()
+                if hf_name.endswith("norm.weight"):
+                    arr = arr + 1.0
+                gguf_name = hf_to_gguf[hf_name]
+                if quantize_q8 and arr.ndim == 2:
+                    q = gguf.quants.quantize(arr, gguf.GGMLQuantizationType.Q8_0)
+                    writer.add_tensor(gguf_name, q, raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+                else:
+                    writer.add_tensor(gguf_name, arr.astype(np.float32))
+
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+
+        class CpuStandInKernel:
+            def supports(self, ggml_type):
+                return ggml_type == GGML_Q8_0
+
+            def mul_mat_vec(self, weight, x, ggml_type, out_features):
+                w = dequantize(weight, ggml_type, torch.float32).reshape(out_features, -1)
+                return x.float() @ w.t()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            write_gguf(f"{tmpdir}/tiny-f32.gguf", quantize_q8=False)
+            write_gguf(f"{tmpdir}/tiny-q8_0.gguf", quantize_q8=True)
+
+            loaded_f32, info = Gemma2ForCausalLM.from_pretrained(
+                tmpdir, gguf_file="tiny-f32.gguf", output_loading_info=True
+            )
+            self.assertEqual(info["missing_keys"], set())
+            self.assertEqual(info["unexpected_keys"], set())
+            self.assertEqual(info["mismatched_keys"], set())
+            for name, expected in ref_model.state_dict().items():
+                tol = 1e-6 if name.endswith("norm.weight") else 0.0
+                torch.testing.assert_close(loaded_f32.state_dict()[name], expected, atol=tol, rtol=tol)
+
+            input_ids = torch.tensor([[1, 5, 12, 3, 27, 8]])
+            with torch.inference_mode():
+                torch.testing.assert_close(
+                    loaded_f32(input_ids).logits, ref_model(input_ids).logits, atol=1e-5, rtol=1e-5
+                )
+
+            with unittest.mock.patch("transformers.integrations.gguf.kernels.get_gguf_kernel", return_value=False):
+                dequant_q8 = Gemma2ForCausalLM.from_pretrained(
+                    tmpdir,
+                    gguf_file="tiny-q8_0.gguf",
+                    quantization_config=GgufConfig(dequantize=True),
+                    attn_implementation="eager",
+                ).eval()
+
+            standin = CpuStandInKernel()
+            with (
+                unittest.mock.patch("transformers.quantizers.quantizer_gguf.get_gguf_kernel", return_value=standin),
+                unittest.mock.patch("transformers.integrations.gguf.kernels.get_gguf_kernel", return_value=standin),
+                unittest.mock.patch("transformers.integrations.gguf.kernels._gguf_kernel", standin),
+            ):
+                packed_q8 = Gemma2ForCausalLM.from_pretrained(
+                    tmpdir, gguf_file="tiny-q8_0.gguf", attn_implementation="eager"
+                ).eval()
+                packed_linears = [m for m in packed_q8.modules() if isinstance(m, GgufLinear)]
+                self.assertEqual(len(packed_linears), 7 * config.num_hidden_layers)
+                self.assertIs(type(packed_q8.lm_head), nn.Linear)
+                self.assertIs(packed_q8.lm_head.weight, packed_q8.model.embed_tokens.weight)
+                with torch.inference_mode():
+                    for ids in (input_ids, input_ids[:, :1]):
+                        torch.testing.assert_close(packed_q8(ids).logits, dequant_q8(ids).logits, atol=1e-5, rtol=1e-5)
 
 
 @slow

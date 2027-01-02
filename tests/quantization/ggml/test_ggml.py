@@ -300,8 +300,6 @@ class GgufModelTests(unittest.TestCase):
     mamba_model_id = "jpodivin/mamba-2.8b-hf-GGUF"
     nemotron_original_model_id = "nvidia/Nemotron-Mini-4B-Instruct"
     nemotron_model_id = "bartowski/Nemotron-Mini-4B-Instruct-GGUF"
-    original_gemma2_model_id = "google/gemma-2-2b-it"
-    gemma2_model_id = "bartowski/gemma-2-2b-it-GGUF"
     original_gemma3_text_model_id = "google/gemma-3-1b-it"
     original_gemma3_vision_model_id = "google/gemma-3-4b-it"
     gemma3_qat_model_id = "google/gemma-3-1b-it-qat-q4_0-gguf"
@@ -334,9 +332,6 @@ class GgufModelTests(unittest.TestCase):
     fp16_mamba_model_id = "ggml-model-f16.gguf"
     q6_k_nemotron_model_id = "Nemotron-Mini-4B-Instruct-Q6_K.gguf"
     fp16_nemotron_model_id = "Nemotron-Mini-4B-Instruct-f16.gguf"
-    q3_k_gemma2_model_id = "gemma-2-2b-it-Q3_K_L.gguf"
-    q8_0_gemma2_model_id = "gemma-2-2b-it-Q8_0.gguf"
-    fp32_gemma2_model_id = "gemma-2-2b-it-f32.gguf"
     q4_0_gemma3_qat_model_id = "gemma-3-1b-it-q4_0.gguf"
     bf16_gemma3_text_model_id = "gemma-3-1b-it-BF16.gguf"
     bf16_gemma3_vision_model_id = "gemma-3-4b-it-BF16.gguf"
@@ -840,70 +835,6 @@ class GgufModelTests(unittest.TestCase):
 
         EXPECTED_TEXT = "Hello.▁hotmail.com</s>"
         self.assertEqual(tokenizer.decode(out[0], skip_special_tokens=True), EXPECTED_TEXT)
-
-    def test_gemma2_q3_k(self):
-        model = AutoModelForCausalLM.from_pretrained(
-            self.gemma2_model_id,
-            gguf_file=self.q3_k_gemma2_model_id,
-            dtype=torch.float16,
-        )
-
-        tokenizer = AutoTokenizer.from_pretrained(self.gemma2_model_id, gguf_file=self.q3_k_gemma2_model_id)
-        text = tokenizer(self.example_text, return_tensors="pt")["input_ids"]
-        out = model.generate(text, max_new_tokens=10)
-
-        EXPECTED_TEXT = "Hello! 👋\n\nI'm trying to create a"
-        self.assertEqual(tokenizer.decode(out[0], skip_special_tokens=True), EXPECTED_TEXT)
-
-    def test_gemma2_q8_0(self):
-        model = AutoModelForCausalLM.from_pretrained(
-            self.gemma2_model_id,
-            gguf_file=self.q8_0_gemma2_model_id,
-            dtype=torch.float16,
-        )
-
-        tokenizer = AutoTokenizer.from_pretrained(self.gemma2_model_id, gguf_file=self.q8_0_gemma2_model_id)
-        text = tokenizer(self.example_text, return_tensors="pt")["input_ids"]
-        out = model.generate(text, max_new_tokens=10)
-
-        EXPECTED_TEXT = "Hello! 👋\n\nI'm a large language model"
-        self.assertEqual(tokenizer.decode(out[0], skip_special_tokens=True), EXPECTED_TEXT)
-
-    def test_gemma2_fp32(self):
-        model = AutoModelForCausalLM.from_pretrained(
-            self.gemma2_model_id,
-            gguf_file=self.fp32_gemma2_model_id,
-            dtype=torch.float16,
-        )
-
-        tokenizer = AutoTokenizer.from_pretrained(self.gemma2_model_id, gguf_file=self.fp32_gemma2_model_id)
-        text = tokenizer(self.example_text, return_tensors="pt")["input_ids"]
-        out = model.generate(text, max_new_tokens=10)
-
-        EXPECTED_TEXT = "Hello! 👋\n\nI'm a large language model"
-        self.assertEqual(tokenizer.decode(out[0], skip_special_tokens=True), EXPECTED_TEXT)
-
-    def test_gemma2_weights_conversion_fp32(self):
-        original_model = AutoModelForCausalLM.from_pretrained(
-            self.original_gemma2_model_id,
-            dtype=torch.float16,
-        )
-
-        converted_model = AutoModelForCausalLM.from_pretrained(
-            self.gemma2_model_id,
-            gguf_file=self.fp32_gemma2_model_id,
-            dtype=torch.float16,
-        )
-
-        converted_state_dict = converted_model.state_dict()
-        original_state_dict = original_model.state_dict()
-
-        for layer_name, original_params in original_state_dict.items():
-            if layer_name in converted_state_dict:
-                self.assertTrue(original_params.shape == converted_state_dict[layer_name].shape)
-                torch.testing.assert_close(original_params, converted_state_dict[layer_name])
-            else:
-                raise ValueError(f"Layer {layer_name} is not presented in GGUF model")
 
     @unittest.skipUnless(is_gguf_available("0.16.0"), "test requires gguf version >= 0.16.0")
     def test_gemma3_qat_q4_0(self):
