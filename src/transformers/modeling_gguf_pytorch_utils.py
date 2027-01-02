@@ -453,7 +453,6 @@ TENSOR_PROCESSORS = {
     "gpt2": GPT2TensorProcessor,
     "mamba": MambaTensorProcessor,
     "nemotron": NemotronTensorProcessor,
-    "gemma2": Gemma2TensorProcessor,
     "gemma3": Gemma2TensorProcessor,
     "minimax-m2": MiniMaxM2TensorProcessor,
 }
