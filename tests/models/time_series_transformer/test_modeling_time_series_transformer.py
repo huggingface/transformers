@@ -542,3 +542,19 @@ class TimeSeriesTransformerModelIntegrationTests(unittest.TestCase):
         expected_slice = torch.tensor([2825.2749, 3584.9207, 6763.9951], device=torch_device)
         mean_prediction = outputs.sequences.mean(dim=1)
         torch.testing.assert_close(mean_prediction[0, -3:], expected_slice, rtol=1e-1, atol=1e-1)
+
+
+@require_torch
+class NegativeBinomialOutputTest(unittest.TestCase):
+    def test_distribution_does_not_mutate_logits(self):
+        from transformers.time_series_utils import NegativeBinomialOutput
+
+        output = NegativeBinomialOutput()
+        total_count = torch.tensor([2.0, 3.0])
+        logits = torch.tensor([0.5, -0.5], requires_grad=True)
+        original_logits = logits.detach().clone()
+        scale = torch.tensor([2.0, 4.0])
+
+        distr = output.distribution((total_count, logits), scale=scale)
+        torch.testing.assert_close(logits.detach(), original_logits)
+        torch.testing.assert_close(distr.logits, original_logits + scale.log())
