@@ -398,8 +398,9 @@ def to_py_obj(obj):
     elif isinstance(obj, (dict, UserDict)):
         return {k: to_py_obj(v) for k, v in obj.items()}
     elif isinstance(obj, (list, tuple)):
-        # Only convert directly if all elements are numeric scalars
-        if all(isinstance(x, (int, float, np.number)) for x in obj):
+        # Only convert directly if all elements are numeric scalars.
+        # The set of exact types is checked first, it is much faster than `isinstance` on every element of long id lists.
+        if {int, float}.issuperset(map(type, obj)) or all(isinstance(x, (int, float, np.number)) for x in obj):
             return list(obj)
 
         # Otherwise recurse element-wise
