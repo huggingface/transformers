@@ -22,6 +22,7 @@ import os
 import threading
 import time
 import unittest
+from collections import deque
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -67,6 +68,7 @@ from transformers.generation.continuous_batching.requests import (
     RequestState,
     RequestStatus,
 )
+from transformers.generation.continuous_batching.scheduler import FIFOScheduler, PrefillFirstScheduler
 from transformers.generation.continuous_batching.utils import (
     DEVICE_TYPE_TO_GRAPH_NAME,
     _get_allowed_numa_nodes,
@@ -308,6 +310,39 @@ def _make_allocator(
 
 # Class for all continuous batching tests that do not require any accelerator. Usually those tests are faster to run.
 class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
+    @parameterized.expand([(FIFOScheduler,), (PrefillFirstScheduler,)])
+    def test_full_decode_batch_skips_waiting_queue(self, scheduler_cls):
+        class CountingQueue(deque):
+            scans = 0
+
+            def __iter__(self):
+                self.scans += 1
+                return super().__iter__()
+
+        config = AutoConfig.for_model(
+            "llama", num_hidden_layers=1, num_attention_heads=1, num_key_value_heads=1, hidden_size=8
+        )
+        cb_config = ContinuousBatchingConfig(num_blocks=8, page_size=16, max_batch_tokens=32)
+        device = torch.device("cpu")
+        meta = (torch.Size([1, 1, 1, 8]), torch.float16, device)
+        cache = PagedAttentionCache(config, cb_config, device, {0: [meta, meta]})
+        scheduler = scheduler_cls(cache, safety_margin=None, max_requests_per_batch=1)
+        for name in ("active", "fresh", "offloaded"):
+            scheduler.add_waiting_request(RequestState(request_id=name, initial_tokens=[1]))
+        scheduler.schedule_batch(32, cache.max_tokens_read)
+        scheduler.waiting_requests["offloaded"].is_cpu_offloaded = True
+        queue = CountingQueue(scheduler.waiting_requests_order)
+        scheduler.waiting_requests_order = queue
+
+        batch = scheduler.schedule_batch(32, cache.max_tokens_read)
+        self.assertEqual([r.state.request_id for r in batch.requests], ["active"])
+        self.assertEqual(queue.scans, 0)
+
+        scheduler.finish_request("active")
+        batch = scheduler.schedule_batch(32, cache.max_tokens_read)
+        self.assertEqual([r.state.request_id for r in batch.requests], ["offloaded"])
+        self.assertEqual(list(scheduler.waiting_requests_order), ["fresh"])
+
     def test_generation_outputs_are_snapshots(self):
         state = RequestState(
             request_id="r", initial_tokens=[10, 11], max_new_tokens=3, streaming=True, record_timestamps=True
