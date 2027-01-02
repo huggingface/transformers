@@ -1452,8 +1452,8 @@ class Zonos3MiniSpeakerEncoderModel(Zonos3MiniSpeakerEncoderPreTrainedModel):
 
         self.post_init()
 
-    def _embed(self, input_features: torch.Tensor) -> torch.Tensor:
-        """`(batch_size, num_frames, num_mel_bins)` -> `(batch_size, embedding_size)`"""
+    def _pool(self, input_features: torch.Tensor) -> torch.Tensor:
+        """`(batch_size, num_frames, num_mel_bins)` -> `(batch_size, 2 * feature_size)`"""
         hidden_states = self.stem_norm(self.stem_conv(input_features.transpose(1, 2)[:, None]))
 
         stage_outputs = []
@@ -1466,8 +1466,7 @@ class Zonos3MiniSpeakerEncoderModel(Zonos3MiniSpeakerEncoderPreTrainedModel):
         stage_weights = self.stage_weights.softmax(dim=1)
         hidden_states = (stage_weights * torch.stack(stage_outputs, dim=1)).sum(dim=1)
 
-        pooled_output = self.norm(self.pooling(hidden_states))
-        return self.proj(pooled_output)
+        return self.pooling(hidden_states)
 
     @can_return_tuple
     @auto_docstring
@@ -1484,19 +1483,22 @@ class Zonos3MiniSpeakerEncoderModel(Zonos3MiniSpeakerEncoderPreTrainedModel):
             Mask of the valid frames of `input_features`.
         """
         if input_features_mask is None:
-            return Zonos3MiniSpeakerEncoderOutput(speaker_embeddings=self._embed(input_features))
+            pooled_output = self._pool(input_features)
+            return Zonos3MiniSpeakerEncoderOutput(speaker_embeddings=self.proj(self.norm(pooled_output)))
 
         # The backbone has no padding mask and its time-strided blocks repeat frames back to the input length, so a
         # padded batch would not be exact: each clip runs alone on its valid frames.
-        speaker_embeddings = []
+        pooled_outputs = []
         # host-side lengths: each clip is sliced to its own number of frames
         for features, length in zip(input_features, input_features_mask.sum(-1).tolist()):  # trf-ignore: TRF056
             # bounds for `torch.export`, which sees `length` as an unknown integer
             torch._check(length > 2)
             torch._check(length <= features.shape[0])
-            speaker_embeddings.append(self._embed(features[None, :length]))
+            pooled_outputs.append(self._pool(features[None, :length]))
 
-        return Zonos3MiniSpeakerEncoderOutput(speaker_embeddings=torch.cat(speaker_embeddings))
+        # the batch norm runs once on the whole batch, it rejects a single row in training mode
+        pooled_output = torch.cat(pooled_outputs)
+        return Zonos3MiniSpeakerEncoderOutput(speaker_embeddings=self.proj(self.norm(pooled_output)))
 
 
 @auto_docstring
