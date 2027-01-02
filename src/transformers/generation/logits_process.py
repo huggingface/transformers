@@ -52,6 +52,9 @@ class LogitsProcessor:
     # Whether the logit processor is supported by continuous batching.
     # True if it is, False if it is not, None if it is not yet known.
     supports_continuous_batching: bool | None = None
+    # Whether the processor is position-independent (does not depend on `input_ids` or mutable step state)
+    # and supports 3D `scores` of shape `(batch_size, num_positions, vocab_size)`.
+    supports_batched_scores: bool = False
 
     @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
@@ -66,6 +69,11 @@ class LogitsProcessorList(list):
     This class inherits from list and adds a specific *__call__* method to apply each [`LogitsProcessor`] to the
     inputs.
     """
+
+    @property
+    def supports_batched_scores(self) -> bool:
+        """Whether all processors in the list support batched 3D `scores` of shape `(batch_size, num_positions, vocab_size)`."""
+        return all(getattr(processor, "supports_batched_scores", False) for processor in self)
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor, **kwargs) -> torch.Tensor:
         r"""
@@ -284,6 +292,7 @@ class TemperatureLogitsWarper(LogitsProcessor):
     """
 
     supports_continuous_batching = True
+    supports_batched_scores = True
 
     def __init__(self, temperature: float):
         if not isinstance(temperature, float) or not (temperature > 0):
@@ -475,6 +484,7 @@ class EncoderRepetitionPenaltyLogitsProcessor(LogitsProcessor):
     """
 
     supports_continuous_batching: bool = False
+    supports_batched_scores = True
 
     def __init__(self, penalty: float, encoder_input_ids: torch.LongTensor):
         if not isinstance(penalty, float) or not (penalty > 0):
@@ -490,12 +500,14 @@ class EncoderRepetitionPenaltyLogitsProcessor(LogitsProcessor):
             if scores.shape[0] > self.encoder_input_ids.shape[0]
             else self.encoder_input_ids
         )
-        score = torch.gather(scores, 1, encoder_input_ids)
+        if scores.dim() == 3:
+            encoder_input_ids = encoder_input_ids.unsqueeze(1).expand(-1, scores.shape[1], -1)
+        score = torch.gather(scores, -1, encoder_input_ids)
 
         # if score < 0 then hallucination penalty has to be multiplied to increase the token probabilities
         score = torch.where(score < 0, score * self.penalty, score / self.penalty)
 
-        scores_processed = scores.scatter(1, encoder_input_ids, score)
+        scores_processed = scores.scatter(-1, encoder_input_ids, score)
         return scores_processed
 
 
@@ -540,6 +552,7 @@ class TopPLogitsWarper(LogitsProcessor):
     """
 
     supports_continuous_batching = True
+    supports_batched_scores = True
 
     def __init__(self, top_p: float, filter_value: float = -float("Inf"), min_tokens_to_keep: int = 1):
         top_p = float(top_p)
@@ -563,7 +576,7 @@ class TopPLogitsWarper(LogitsProcessor):
         sorted_indices_to_remove[..., -self.min_tokens_to_keep :] = 0
 
         # scatter sorted tensors to original indexing
-        indices_to_remove = sorted_indices_to_remove.scatter(1, sorted_indices, sorted_indices_to_remove)
+        indices_to_remove = sorted_indices_to_remove.scatter(-1, sorted_indices, sorted_indices_to_remove)
         scores_processed = scores.masked_fill(indices_to_remove, self.filter_value)
         return scores_processed
 
@@ -606,6 +619,7 @@ class TopKLogitsWarper(LogitsProcessor):
     """
 
     supports_continuous_batching = True
+    supports_batched_scores = True
 
     def __init__(self, top_k: int, filter_value: float = -float("Inf"), min_tokens_to_keep: int = 1):
         if not isinstance(top_k, int) or top_k <= 0:
@@ -660,6 +674,8 @@ class TopHLogitsWarper(LogitsProcessor):
     ```
     """
 
+    supports_batched_scores = True
+
     def __init__(self, top_h: float, filter_value: float = -float("Inf")):
         super().__init__()
 
@@ -689,9 +705,8 @@ class TopHLogitsWarper(LogitsProcessor):
             `torch.Tensor` of shape `(batch_size, vocab_size)`:
                 Processed logits where invalid tokens are masked with `-inf`.
         """
-        batch_size, vocab_size = scores.shape
-        device = scores.device
-        keep_mask = torch.zeros((batch_size, vocab_size), dtype=torch.bool, device=device)
+        vocab_size = scores.shape[-1]
+        keep_mask = torch.zeros_like(scores, dtype=torch.bool)
         top_n = min(self.top_n, vocab_size)
 
         # 1. Get top-k logits and indices for the whole batch
@@ -717,12 +732,12 @@ class TopHLogitsWarper(LogitsProcessor):
         # exceeds the threshold τ = H(p) * top_h. This ensures diversity (via entropy) while
         # guaranteeing at least the most probable token is always included.
         selection_mask = cumulative_entropy <= tau
-        selection_mask[:, 0] = True
+        selection_mask[..., 0] = True
 
         # 6. Update the final keep_mask for the entire batch in one operation
         # The scatter_ operation efficiently updates the keep_mask at the indices
         # specified by top_idx with the boolean values from selection_mask.
-        keep_mask.scatter_(dim=1, index=top_idx, src=selection_mask)
+        keep_mask.scatter_(dim=-1, index=top_idx, src=selection_mask)
 
         # apply filtering
         scores_processed = scores.clone()
@@ -776,6 +791,8 @@ class MinPLogitsWarper(LogitsProcessor):
     A sequence: 1, 2, 3, 4, 5, 6, 7, 8, 9
     ```
     """
+
+    supports_batched_scores = True
 
     def __init__(self, min_p: float, filter_value: float = -float("Inf"), min_tokens_to_keep: int = 1):
         if not (0 <= min_p <= 1.0):
@@ -859,6 +876,8 @@ class TypicalLogitsWarper(LogitsProcessor):
     ```
     """
 
+    supports_batched_scores = True
+
     def __init__(self, mass: float = 0.9, filter_value: float = -float("Inf"), min_tokens_to_keep: int = 1):
         mass = float(mass)
         if not (mass > 0 and mass < 1):
@@ -884,11 +903,11 @@ class TypicalLogitsWarper(LogitsProcessor):
         cumulative_probs = sorted_logits.softmax(dim=-1).cumsum(dim=-1)
 
         # Remove tokens with cumulative mass above the threshold
-        last_ind = (cumulative_probs < self.mass).sum(dim=1)
+        last_ind = (cumulative_probs < self.mass).sum(dim=-1, keepdim=True)
         last_ind.clamp_(max=sorted_scores.shape[-1] - 1)
-        sorted_indices_to_remove = sorted_scores > sorted_scores.gather(1, last_ind.view(-1, 1))
+        sorted_indices_to_remove = sorted_scores > sorted_scores.gather(-1, last_ind)
         sorted_indices_to_remove[..., : self.min_tokens_to_keep] = 0
-        indices_to_remove = sorted_indices_to_remove.scatter(1, sorted_indices, sorted_indices_to_remove)
+        indices_to_remove = sorted_indices_to_remove.scatter(-1, sorted_indices, sorted_indices_to_remove)
 
         scores_processed = scores.masked_fill(indices_to_remove, self.filter_value)
         return scores_processed
@@ -933,6 +952,8 @@ class EpsilonLogitsWarper(LogitsProcessor):
     A sequence: 1, 2, 3, 4, 5, 6, 7, 8, 9
     ```
     """
+
+    supports_batched_scores = True
 
     def __init__(self, epsilon: float, filter_value: float = -float("Inf"), min_tokens_to_keep: int = 1):
         epsilon = float(epsilon)
@@ -1014,6 +1035,8 @@ class EtaLogitsWarper(LogitsProcessor):
     A sequence: 1, 2, 3, 4, 5, 6, 7, 8, 9
     ```
     """
+
+    supports_batched_scores = True
 
     def __init__(
         self, epsilon: float, filter_value: float = -float("Inf"), min_tokens_to_keep: int = 1, device: str = "cpu"
@@ -1706,6 +1729,8 @@ class InfNanRemoveLogitsProcessor(LogitsProcessor):
     its use.
     """
 
+    supports_batched_scores = True
+
     @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         # set all nan values to 0.0
@@ -1851,6 +1876,8 @@ class LogitNormalization(LogitsProcessor):
     ```
     """
 
+    supports_batched_scores = True
+
     @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         scores_processed = scores.log_softmax(dim=-1)
@@ -1938,6 +1965,8 @@ class SuppressTokensLogitsProcessor(LogitsProcessor):
     tensor(6.0678)
     ```
     """
+
+    supports_batched_scores = True
 
     def __init__(self, suppress_tokens, device: str = "cpu"):
         self.suppress_tokens = torch.tensor(list(suppress_tokens), device=device)

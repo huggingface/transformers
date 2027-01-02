@@ -4143,8 +4143,13 @@ class GenerationMixin(ContinuousMixin):
             )  # excludes the input prompt if present
             next_token_logits = new_logits.clone()
             if len(logits_processor) > 0:
-                for i in range(candidate_length + 1):
-                    new_logits[:, i, :] = logits_processor(candidate_input_ids[:, : cur_len + i], new_logits[:, i, :])
+                if getattr(logits_processor, "supports_batched_scores", False):
+                    new_logits = logits_processor(candidate_input_ids, new_logits)
+                else:
+                    for i in range(candidate_length + 1):
+                        new_logits[:, i, :] = logits_processor(
+                            candidate_input_ids[:, : cur_len + i], new_logits[:, i, :]
+                        )
 
             # 3. Select the accepted tokens. There are two possible cases:
             # Case 1: `do_sample=True` and we have logits for the candidates (originally from speculative decoding)

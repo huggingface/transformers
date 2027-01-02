@@ -1,6 +1,7 @@
 import gc
 import unittest
 import weakref
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -18,12 +19,16 @@ from transformers import (
 from transformers.generation.candidate_generator import (
     AssistantToTargetTranslator,
     AssistantVocabTranslatorCache,
+    DFlashTokenCandidateGenerator,
     PromptLookupCandidateGenerator,
     UniversalSpeculativeDecodingGenerator,
 )
 from transformers.generation.logits_process import (
     LogitNormalization,
+    LogitsProcessor,
     LogitsProcessorList,
+    NoRepeatNGramLogitsProcessor,
+    SuppressTokensLogitsProcessor,
     TemperatureLogitsWarper,
     TopKLogitsWarper,
     TopPLogitsWarper,
@@ -564,3 +569,239 @@ class TestAssistedCandidateGeneratorLogitsProcessors(unittest.TestCase):
         # They must have called only once for each `generate` call of the assistant
         for processor_cls in (TemperatureLogitsWarper, TopKLogitsWarper, TopPLogitsWarper, LogitNormalization):
             self.assertTrue(all(called_processors.count(processor_cls) == 1 for called_processors in counter))
+
+
+@require_torch
+class TestBatchedLogitsProcessorsAssistedDecoding(unittest.TestCase):
+    @staticmethod
+    def _build_tiny_llama() -> LlamaForCausalLM:
+        return TestCandidateGeneratorStaticCacheMaxLength._build_tiny_llama()
+
+    @staticmethod
+    def _build_tiny_dflash_assistant(block_size: int = 4) -> MuseGlimmerAssistantModel:
+        assistant_config = MuseGlimmerAssistantConfig(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            head_dim=8,
+            block_size=block_size,
+            mask_token_id=0,
+            target_layer_ids=[0, 1],
+        )
+        return MuseGlimmerAssistantModel(assistant_config).to(torch_device).eval()
+
+    @staticmethod
+    @contextmanager
+    def _record_logits_processor_ndims():
+        recorded_ndims = []
+        original_call = LogitsProcessorList.__call__
+
+        def spy_call(self_list, ids, scores, **kwargs):
+            recorded_ndims.append(scores.ndim)
+            return original_call(self_list, ids, scores, **kwargs)
+
+        with patch.object(LogitsProcessorList, "__call__", spy_call):
+            yield recorded_ndims
+
+    def test_dflash_batched_logits_processor_equivalence(self):
+        torch.manual_seed(0)
+        model = self._build_tiny_llama()
+        assistant = self._build_tiny_dflash_assistant(block_size=4)
+        input_ids = torch.tensor([[1, 2, 3, 4]], device=torch_device)
+        model_kwargs = {
+            "attention_mask": torch.ones_like(input_ids),
+            "position_ids": torch.arange(input_ids.shape[1], device=torch_device).unsqueeze(0),
+        }
+        with torch.no_grad():
+            outputs = model.model(input_ids=input_ids, output_hidden_states=True)
+
+        processors = LogitsProcessorList([TemperatureLogitsWarper(0.7), TopKLogitsWarper(10), TopPLogitsWarper(0.9)])
+        gen_config = GenerationConfig(max_length=12, do_sample=False)
+
+        # Batched fast path
+        batched_gen = DFlashTokenCandidateGenerator(
+            assistant_model=assistant,
+            main_model_input_embeddings=model.get_input_embeddings(),
+            main_model_output_embeddings=model.get_output_embeddings(),
+            generation_config=gen_config,
+            logits_processor=processors,
+        )
+        with torch.no_grad(), self._record_logits_processor_ndims() as recorded_ndims:
+            batched_ids, batched_logits = batched_gen.get_candidates(
+                input_ids,
+                model_kwargs=model_kwargs,
+                model_outputs=outputs,
+                is_first_iteration=False,
+                n_last_matches=0,
+            )
+
+        self.assertEqual(recorded_ndims, [3])
+
+        # Force sequential fallback via a non-batched wrapper for reference comparison
+        seq_gen = DFlashTokenCandidateGenerator(
+            assistant_model=assistant,
+            main_model_input_embeddings=model.get_input_embeddings(),
+            main_model_output_embeddings=model.get_output_embeddings(),
+            generation_config=gen_config,
+            logits_processor=processors,
+        )
+        with (
+            torch.no_grad(),
+            patch.object(LogitsProcessorList, "supports_batched_scores", property(lambda _self: False)),
+        ):
+            seq_ids, seq_logits = seq_gen.get_candidates(
+                input_ids,
+                model_kwargs=model_kwargs,
+                model_outputs=outputs,
+                is_first_iteration=False,
+                n_last_matches=0,
+            )
+
+        self.assertTrue(torch.equal(batched_ids, seq_ids))
+        torch.testing.assert_close(batched_logits, seq_logits, equal_nan=True)
+
+        # Also verify end-to-end sampling path runs cleanly
+        sampled_out = model.generate(
+            input_ids,
+            assistant_model=assistant,
+            speculation_type="dflash",
+            do_sample=True,
+            temperature=0.7,
+            top_k=10,
+            top_p=0.9,
+            max_new_tokens=6,
+        )
+        self.assertEqual(sampled_out.shape, (1, input_ids.shape[1] + 6))
+
+    def test_dflash_fallback_for_prefix_dependent_and_custom(self):
+        class CustomProcessor(LogitsProcessor):
+            def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
+                return scores
+
+        torch.manual_seed(0)
+        model = self._build_tiny_llama()
+        assistant = self._build_tiny_dflash_assistant(block_size=4)
+        input_ids = torch.tensor([[1, 2, 3, 4]], device=torch_device)
+
+        for processor in (NoRepeatNGramLogitsProcessor(2), CustomProcessor()):
+            with self.subTest(processor=type(processor).__name__):
+                with self._record_logits_processor_ndims() as recorded_ndims:
+                    out_dflash = model.generate(
+                        input_ids,
+                        assistant_model=assistant,
+                        speculation_type="dflash",
+                        do_sample=False,
+                        logits_processor=LogitsProcessorList([processor]),
+                        max_new_tokens=6,
+                    )
+                out_ref = model.generate(
+                    input_ids,
+                    do_sample=False,
+                    logits_processor=LogitsProcessorList([processor]),
+                    max_new_tokens=6,
+                )
+                self.assertTrue(len(recorded_ndims) > 0)
+                self.assertTrue(all(ndim == 2 for ndim in recorded_ndims))
+                self.assertTrue(torch.equal(out_dflash, out_ref))
+
+    def test_prompt_lookup_batched_fast_path_and_fallback(self):
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 1, 2]], device=torch_device)
+
+        # Fast path: SuppressTokensLogitsProcessor crops at token 4 with a single call
+        pld_batched = PromptLookupCandidateGenerator(
+            num_output_tokens=3,
+            max_length=20,
+            logits_processor=LogitsProcessorList([SuppressTokensLogitsProcessor([4], device=torch_device)]),
+            vocab_size=64,
+        )
+        with self._record_logits_processor_ndims() as suppress_calls:
+            cand_batched, _ = pld_batched.get_candidates(input_ids)
+        self.assertEqual(suppress_calls, [2])
+        self.assertTrue(torch.equal(cand_batched, torch.tensor([[1, 2, 3, 4, 5, 1, 2, 3]], device=torch_device)))
+
+        # Fast path hoisting: skip forbidden match 1 (token 4) and accept match 2 (tokens 3, 5, 1) with 1 total call
+        multi_match_ids = torch.tensor([[1, 2, 4, 1, 2, 3, 5, 1, 2]], device=torch_device)
+        with self._record_logits_processor_ndims() as hoisted_calls:
+            cand_hoisted, _ = pld_batched.get_candidates(multi_match_ids)
+        self.assertEqual(hoisted_calls, [2])
+        self.assertTrue(
+            torch.equal(cand_hoisted, torch.tensor([[1, 2, 4, 1, 2, 3, 5, 1, 2, 3, 5, 1]], device=torch_device))
+        )
+
+        # Fallback: NoRepeatNGramLogitsProcessor evaluates per match/candidate token
+        pld_seq = PromptLookupCandidateGenerator(
+            num_output_tokens=3,
+            max_length=20,
+            logits_processor=LogitsProcessorList([NoRepeatNGramLogitsProcessor(2)]),
+            vocab_size=64,
+        )
+        with self._record_logits_processor_ndims() as ngram_calls:
+            cand_seq, _ = pld_seq.get_candidates(input_ids)
+        # Token 3 repeats bigram (2, 3), so both ngram_size=2 and ngram_size=1 reject it on the first step
+        self.assertEqual(ngram_calls, [2, 2])
+        self.assertTrue(torch.equal(cand_seq, input_ids))
+
+        # Fallback: custom non-batched processor accepting all tokens is called once per candidate token
+        class CustomProcessor(LogitsProcessor):
+            def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
+                return scores
+
+        pld_custom = PromptLookupCandidateGenerator(
+            num_output_tokens=3,
+            max_length=20,
+            logits_processor=LogitsProcessorList([CustomProcessor()]),
+            vocab_size=64,
+        )
+        with self._record_logits_processor_ndims() as custom_calls:
+            cand_custom, _ = pld_custom.get_candidates(input_ids)
+        self.assertEqual(custom_calls, [2, 2, 2])
+        self.assertTrue(torch.equal(cand_custom, torch.tensor([[1, 2, 3, 4, 5, 1, 2, 3, 4, 5]], device=torch_device)))
+
+    def test_assisted_decoding_verification_batched_and_fallback(self):
+        torch.manual_seed(0)
+        model = self._build_tiny_llama()
+        assistant = self._build_tiny_llama()
+        input_ids = torch.tensor([[1, 2, 3, 4]], device=torch_device)
+
+        # Batched greedy verification with suppress_tokens
+        with self._record_logits_processor_ndims() as batched_ndims:
+            out_assisted = model.generate(
+                input_ids,
+                assistant_model=assistant,
+                do_sample=False,
+                suppress_tokens=[5, 6],
+                max_new_tokens=6,
+            )
+        out_ref = model.generate(input_ids, do_sample=False, suppress_tokens=[5, 6], max_new_tokens=6)
+        self.assertIn(3, batched_ndims)
+        self.assertTrue(torch.equal(out_assisted, out_ref))
+
+        # Batched sampled verification with temperature + top_k + top_p
+        with self._record_logits_processor_ndims() as sample_ndims:
+            out_sampled = model.generate(
+                input_ids,
+                assistant_model=assistant,
+                do_sample=True,
+                temperature=0.7,
+                top_k=10,
+                top_p=0.9,
+                max_new_tokens=6,
+            )
+        self.assertIn(3, sample_ndims)
+        self.assertEqual(out_sampled.shape, (1, input_ids.shape[1] + 6))
+
+        # Fallback when a prefix-dependent processor (no_repeat_ngram_size) is present
+        with self._record_logits_processor_ndims() as fallback_ndims:
+            out_assisted_fb = model.generate(
+                input_ids,
+                assistant_model=assistant,
+                do_sample=False,
+                no_repeat_ngram_size=2,
+                max_new_tokens=6,
+            )
+        out_ref_fb = model.generate(input_ids, do_sample=False, no_repeat_ngram_size=2, max_new_tokens=6)
+        self.assertTrue(len(fallback_ndims) > 0)
+        self.assertTrue(all(ndim == 2 for ndim in fallback_ndims))
+        self.assertTrue(torch.equal(out_assisted_fb, out_ref_fb))

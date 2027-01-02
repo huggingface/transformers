@@ -37,6 +37,7 @@ if is_torch_available():
         ForcedEOSTokenLogitsProcessor,
         InfNanRemoveLogitsProcessor,
         LogitNormalization,
+        LogitsProcessor,
         LogitsProcessorList,
         MinLengthLogitsProcessor,
         MinNewTokensLengthLogitsProcessor,
@@ -46,6 +47,7 @@ if is_torch_available():
         PrefixConstrainedLogitsProcessor,
         RepetitionPenaltyLogitsProcessor,
         SequenceBiasLogitsProcessor,
+        SuppressTokensLogitsProcessor,
         SynthIDTextWatermarkLogitsProcessor,
         TemperatureLogitsWarper,
         TopHLogitsWarper,
@@ -1521,3 +1523,109 @@ class LogitsProcessorTest(unittest.TestCase):
         check_eos_logits(out=out, logits=logits, batch=1, channel=0, eos=eos)
         self.assertTrue(delay_pattern_processor.active_batches.all())
         self.assertTrue((delay_pattern_processor.delay_pattern == torch.tensor(delay_pattern) - 1).all())
+
+    def test_batched_scores_equivalence_3d(self):
+        """Processors marked `supports_batched_scores=True` match per-position 2D execution on 3D scores."""
+        torch.manual_seed(0)
+        batch_size, num_positions, vocab_size = 2, 5, 32
+        input_ids = torch.randint(0, vocab_size, (batch_size, 6), device=torch_device)
+        encoder_input_ids = torch.tensor([[1, 3, 3, 7]], device=torch_device)
+        base_scores = torch.randn(batch_size, num_positions, vocab_size, device=torch_device)
+        scores_with_invalid = base_scores.clone()
+        scores_with_invalid[0, 1, 2] = float("nan")
+        scores_with_invalid[1, 3, 4] = float("inf")
+        scores_with_invalid[0, 4, 5] = -float("inf")
+
+        cases = [
+            ("temperature", TemperatureLogitsWarper(0.7), base_scores),
+            (
+                "encoder_repetition_penalty",
+                EncoderRepetitionPenaltyLogitsProcessor(penalty=1.5, encoder_input_ids=encoder_input_ids),
+                base_scores,
+            ),
+            ("top_p", TopPLogitsWarper(0.85, min_tokens_to_keep=2), base_scores),
+            ("top_k", TopKLogitsWarper(10, min_tokens_to_keep=2), base_scores),
+            ("top_h", TopHLogitsWarper(0.6), base_scores),
+            ("min_p", MinPLogitsWarper(0.05, min_tokens_to_keep=2), base_scores),
+            ("typical_p", TypicalLogitsWarper(0.8, min_tokens_to_keep=2), base_scores),
+            ("epsilon_cutoff", EpsilonLogitsWarper(0.05, min_tokens_to_keep=2), base_scores),
+            ("eta_cutoff", EtaLogitsWarper(0.05, min_tokens_to_keep=2, device=torch_device), base_scores),
+            ("inf_nan_remove", InfNanRemoveLogitsProcessor(), scores_with_invalid),
+            ("logit_normalization", LogitNormalization(), base_scores),
+            ("suppress_tokens", SuppressTokensLogitsProcessor([0, 3, 7], device=torch_device), base_scores),
+            (
+                "combined_warper_pipeline",
+                LogitsProcessorList(
+                    [
+                        TemperatureLogitsWarper(0.7),
+                        TopKLogitsWarper(10),
+                        TopPLogitsWarper(0.9),
+                        MinPLogitsWarper(0.05),
+                        LogitNormalization(),
+                    ]
+                ),
+                base_scores,
+            ),
+        ]
+
+        for name, processor, scores in cases:
+            with self.subTest(processor=name):
+                self.assertTrue(processor.supports_batched_scores)
+                scores_snapshot = scores.clone()
+                batched_out = processor(input_ids, scores)
+                seq_out = torch.stack(
+                    [processor(input_ids, scores[:, i, :]) for i in range(num_positions)],
+                    dim=1,
+                )
+                self.assertEqual(batched_out.shape, scores.shape)
+                torch.testing.assert_close(batched_out, seq_out, equal_nan=True)
+                torch.testing.assert_close(scores, scores_snapshot, equal_nan=True)
+
+    def test_supports_batched_scores_false_for_prefix_dependent_and_custom(self):
+        class CustomProcessor(LogitsProcessor):
+            def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
+                return scores
+
+        prefix_processors = [
+            RepetitionPenaltyLogitsProcessor(1.2),
+            MinLengthLogitsProcessor(10, eos_token_id=0),
+            MinNewTokensLengthLogitsProcessor(2, 5, eos_token_id=0),
+            NoRepeatNGramLogitsProcessor(2),
+            ForcedEOSTokenLogitsProcessor(10, eos_token_id=0),
+            SequenceBiasLogitsProcessor([[[1, 2], -1.0]]),
+            NoBadWordsLogitsProcessor([[1, 2]]),
+            CustomProcessor(),
+        ]
+
+        for processor in prefix_processors:
+            with self.subTest(processor=type(processor).__name__):
+                self.assertFalse(processor.supports_batched_scores)
+                combined = LogitsProcessorList([TemperatureLogitsWarper(0.8), processor])
+                self.assertFalse(combined.supports_batched_scores)
+
+    def test_batched_scores_torch_compile_fullgraph(self):
+        if not hasattr(torch, "compile"):
+            self.skipTest("torch.compile is not available")
+
+        torch.compiler.reset()
+        input_ids = torch.randint(0, 32, (1, 5), device=torch_device)
+        scores = torch.randn(1, 4, 32, device=torch_device)
+        encoder_input_ids = torch.tensor([[1, 3, 3, 7]], device=torch_device)
+        processors = [
+            TemperatureLogitsWarper(0.7),
+            EncoderRepetitionPenaltyLogitsProcessor(penalty=1.5, encoder_input_ids=encoder_input_ids),
+            TopKLogitsWarper(10),
+            TopPLogitsWarper(0.9),
+            MinPLogitsWarper(0.05),
+            TypicalLogitsWarper(0.8, min_tokens_to_keep=2),
+            SuppressTokensLogitsProcessor([0, 3], device=torch_device),
+            LogitNormalization(),
+        ]
+
+        def apply_processors(ids, s):
+            for processor in processors:
+                s = processor(ids, s)
+            return s
+
+        compiled_fn = torch.compile(apply_processors, backend="eager", fullgraph=True)
+        torch.testing.assert_close(compiled_fn(input_ids, scores), apply_processors(input_ids, scores), equal_nan=True)
