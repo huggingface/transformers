@@ -297,13 +297,16 @@ class WhisperFeatureExtractor(SequenceFeatureExtractor):
 
         # convert into correct format for padding
 
+        if return_attention_mask is None:
+            return_attention_mask = self.return_attention_mask
+
         padded_inputs = self.pad(
             batched_speech,
             padding=padding,
             max_length=max_length if max_length else self.n_samples,
             truncation=truncation,
             pad_to_multiple_of=pad_to_multiple_of,
-            return_attention_mask=return_attention_mask or do_normalize,
+            return_attention_mask=return_attention_mask or bool(do_normalize),
         )
 
         # zero-mean and unit-variance normalization
@@ -339,6 +342,9 @@ class WhisperFeatureExtractor(SequenceFeatureExtractor):
             if padded_inputs["attention_mask"].shape[1] % self.hop_length != 0:
                 rescaled_attention_mask = rescaled_attention_mask[:, :-1]
             padded_inputs["attention_mask"] = rescaled_attention_mask
+        elif do_normalize:
+            # The sample-level mask was only needed for normalization.
+            del padded_inputs["attention_mask"]
 
         if return_tensors is not None:
             padded_inputs = padded_inputs.convert_to_tensors(return_tensors)
