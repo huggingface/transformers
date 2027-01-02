@@ -14,6 +14,8 @@
 import threading
 from abc import ABC, abstractmethod
 from collections import deque
+from collections.abc import Iterable, Iterator
+from itertools import chain
 
 from .cache import PagedAttentionCache
 from .requests import FutureRequestState, RequestState, RequestStatus, ScheduledBatch
@@ -195,7 +197,7 @@ class Scheduler(ABC):
 
     def _process_candidates(
         self,
-        candidates: list[RequestState],
+        candidates: Iterable[RequestState],
         initial_token_budget: int,
         initial_cache_budget: int,
         request_ids_to_remove_from_waiting: set[str],
@@ -217,6 +219,11 @@ class Scheduler(ABC):
 
         # Check safety margin
         in_safety_margin = self._try_to_meet_safety_margin()
+
+        # Active requests can fill the batch on their own. Only scan the waiting queue
+        # if the scheduler gets past them with budget left.
+        if not self.block_new_requests and self.waiting_requests:
+            candidates = chain(candidates, self._get_waiting_candidates())
 
         for state in candidates:
             # If we are outside the safety margin, we only accept decoding requests or the first prefill request
@@ -285,8 +292,8 @@ class Scheduler(ABC):
         )
         return scheduled_batch, one_allocation_failed
 
-    def _get_waiting_candidates(self) -> list[RequestState]:
-        """Returns waiting requests in priority order. Since CPU-offloaded requests are cheaper to restore than fresh
+    def _get_waiting_candidates(self) -> Iterator[RequestState]:
+        """Yields waiting requests in priority order. Since CPU-offloaded requests are cheaper to restore than fresh
         requests, they get priority, but we interleave them with fresh request to not saturate new batches with only
         offloaded requests."""
         offloaded: deque[RequestState] = deque()
@@ -294,16 +301,16 @@ class Scheduler(ABC):
         for req_id in self.waiting_requests_order:
             state = self.waiting_requests[req_id]
             (offloaded if state.is_cpu_offloaded else fresh).append(state)
-        ordered: list[RequestState] = []
         while offloaded or fresh:
             if offloaded:
-                ordered.append(offloaded.popleft())
+                yield offloaded.popleft()
             if fresh:
-                ordered.append(fresh.popleft())
-        return ordered
+                yield fresh.popleft()
 
     def _cleanup_waiting_queue(self, request_ids_to_remove_from_waiting: set[str]) -> None:
         """Removes processed requests from the waiting queue order."""
+        if not request_ids_to_remove_from_waiting:
+            return
         self.waiting_requests_order = deque(
             [req_id for req_id in self.waiting_requests_order if req_id not in request_ids_to_remove_from_waiting]
         )
@@ -329,10 +336,6 @@ class FIFOScheduler(Scheduler):
                 priority_states.append(state)
             elif state.status == RequestStatus.PREFILLING:
                 second_priority_states.append(state)
-
-        # Add waiting requests to second priority, with CPU-offloaded requests first
-        if not self.block_new_requests:
-            second_priority_states.extend(self._get_waiting_candidates())
 
         candidates = priority_states + second_priority_states
         request_ids_to_remove_from_waiting = set()
@@ -375,10 +378,6 @@ class PrefillFirstScheduler(Scheduler):
                 priority_states.append(state)
             elif state.status == RequestStatus.DECODING:
                 second_priority_states.append(state)
-
-        # Add waiting requests to second priority, with CPU-offloaded requests first
-        if not self.block_new_requests:
-            second_priority_states.extend(self._get_waiting_candidates())
 
         candidates = priority_states + second_priority_states
         request_ids_to_remove_from_waiting = set()
