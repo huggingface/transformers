@@ -64,6 +64,10 @@ def require_version(requirement: str, hint: str | None = None) -> None:
 
     hint = f"\n{hint}" if hint is not None else ""
 
+    # Keep all constraints: multiple constraints may use the same operator, and
+    # a dict keyed by operator would silently overwrite earlier ones.
+    wanted: list[tuple[str, str]] = []
+
     # non-versioned check
     if re.match(r"^[\w_\-\d]+$", requirement):
         pkg, op, want_ver = requirement, None, None
@@ -76,8 +80,11 @@ def require_version(requirement: str, hint: str | None = None) -> None:
             )
         pkg, want_full = match[0]
         want_range = want_full.split(",")  # there could be multiple requirements
-        wanted = {}
         for w in want_range:
+            # A space after a comma is valid pip syntax, but a space before the
+            # operator in a single requirement is not.
+            if len(want_range) > 1:
+                w = w.strip()
             match = re.findall(r"^([\s!=<>]{1,2})(.+)", w)
             if not match:
                 raise ValueError(
@@ -85,14 +92,14 @@ def require_version(requirement: str, hint: str | None = None) -> None:
                     f" but got {requirement}"
                 )
             op, want_ver = match[0]
-            wanted[op] = want_ver
+            wanted.append((op, want_ver))
             if op not in ops:
                 raise ValueError(f"{requirement}: need one of {list(ops.keys())}, but got {op}")
 
     # special case
     if pkg == "python":
         got_ver = ".".join([str(x) for x in sys.version_info[:3]])
-        for op, want_ver in wanted.items():
+        for op, want_ver in wanted:
             _compare_versions(op, got_ver, want_ver, requirement, pkg, hint)
         return
 
@@ -105,8 +112,8 @@ def require_version(requirement: str, hint: str | None = None) -> None:
         )
 
     # check that the right version is installed if version number or a range was provided
-    if want_ver is not None:
-        for op, want_ver in wanted.items():
+    if wanted:
+        for op, want_ver in wanted:
             _compare_versions(op, got_ver, want_ver, requirement, pkg, hint)
 
 
