@@ -261,6 +261,12 @@ SPECIAL_CASES_TO_ALLOW = {
     "DeepseekV32Config": ["head_dim", "layer_types", "mlp_bias", "first_k_dense_replace", "n_routed_experts"],
     "GlmMoeDsaConfig": ["head_dim", "layer_types", "mlp_bias", "first_k_dense_replace", "n_routed_experts"],
     "MistralLarge4TextConfig": ["layer_types", "first_k_dense_replace", "kv_source_layers"],
+    "GlmLoopTextConfig": [
+        "first_k_dense_replace",  # consumed by the parent config to derive mlp_layer_types
+        "loop_coda_layers",  # consumed by the config to count effective decoder executions
+        "layer_types",  # consumed by cache_utils to allocate indexed cache layers
+        "loop_swa_window",  # accessed through the sliding_window alias by masking_utils
+    ],
     "EsmFoldConfig": ["esm_ablate_pairwise", "esm_ablate_sequence", "esm_input_dropout", "esm_type"],
     "TrunkConfig": ["cpu_grad_checkpoint", "layer_drop"],
     "Zamba2Config": ["use_mamba_kernels", "use_mem_eff_path"],
