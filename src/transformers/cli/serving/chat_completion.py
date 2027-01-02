@@ -47,6 +47,7 @@ from .utils import (
     BaseHandler,
     EventStream,
     ReasoningText,
+    StopSequenceFilter,
     ToolCall,
     _StreamError,
     build_response_parser,
@@ -240,6 +241,8 @@ class ChatCompletionHandler(BaseHandler):
             cleaned_content=content,
             tools=tools,
         )
+        if content:
+            content = StopSequenceFilter(generation_kwargs.get("stop_strings")).apply(content)
         tool_calls = None
         if parsed_tool_calls:
             tool_calls = [
@@ -271,6 +274,8 @@ class ChatCompletionHandler(BaseHandler):
     def _build_generation_kwargs(self, body: dict, model_generation_config: "GenerationConfig") -> dict:
         """Adds the Chat Completions params (``max_completion_tokens``, ``max_tokens``, ``frequency_penalty``,
         ``logit_bias``, ``stop``) to the shared ones."""
+        from fastapi import HTTPException
+
         generation_kwargs = super()._build_generation_kwargs(body, model_generation_config)
 
         if body.get("max_completion_tokens") is not None:
@@ -278,9 +283,13 @@ class ChatCompletionHandler(BaseHandler):
         elif body.get("max_tokens") is not None:
             generation_kwargs["max_new_tokens"] = int(body["max_tokens"])
         if body.get("frequency_penalty") is not None:
-            generation_kwargs["repetition_penalty"] = 1.0 + float(body["frequency_penalty"])
+            frequency_penalty = float(body["frequency_penalty"])
+            if not -2.0 <= frequency_penalty <= 2.0:
+                raise HTTPException(status_code=422, detail="`frequency_penalty` must be between -2.0 and 2.0.")
+            generation_kwargs["frequency_penalty"] = frequency_penalty
         if body.get("logit_bias") is not None:
-            generation_kwargs["sequence_bias"] = {(int(k),): v for k, v in body["logit_bias"].items()}
+            # OpenAI clients send integer biases (e.g. -100), but `sequence_bias` only accepts floats.
+            generation_kwargs["sequence_bias"] = {(int(k),): float(v) for k, v in body["logit_bias"].items()}
         if body.get("stop") is not None:
             generation_kwargs["stop_strings"] = body["stop"]
 

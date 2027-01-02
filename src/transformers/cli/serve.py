@@ -194,6 +194,7 @@ class Serve:
         self.allowed_media_domains = allowed_media_domains
         self.host, self.port, self.enable_cors = host, port, enable_cors
         self.api_key = api_key
+        self.api_server_count = api_server_count
 
         if api_server_count > 1:
             self.run_api_servers(api_server_count)
@@ -275,6 +276,7 @@ class Serve:
             host=self.host,
             port=self.port,
             log_level="info",
+            workers=self.api_server_count,  # more than one: uvicorn then shares the listening socket on Windows
             callback_notify=stop_if_an_engine_died,
             timeout_notify=5,
         )

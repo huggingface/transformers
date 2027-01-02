@@ -25,7 +25,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...integrations import use_experts_implementation
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import ModelOutput, MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import RopeParameters
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -611,7 +611,7 @@ class Zonos3MiniAttentionResidual(nn.Module):
         return (sources * weights.unsqueeze(-1)).sum(0)
 
 
-class Zonos3MiniDecoderLayer(GradientCheckpointingLayer):
+class Zonos3MiniDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Zonos3MiniConfig, layer_idx: int):
         super().__init__()
         self.layer_type = config.layer_types[layer_idx]
@@ -728,7 +728,7 @@ class Zonos3MiniSpeakerEncoderPreTrainedModel(PreTrainedModel):
     base_model_prefix = "speaker_encoder"
     main_input_name = "input_features"
     input_modalities = ("audio",)
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True

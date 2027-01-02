@@ -27,6 +27,7 @@ from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any
 
 from huggingface_hub import CacheNotFound
+from huggingface_hub.errors import RepositoryNotFoundError, RevisionNotFoundError
 
 import transformers
 from transformers import BitsAndBytesConfig
@@ -171,7 +172,10 @@ class EngineClient:
         self, inputs: dict, generation_kwargs: dict, response_parser: "ResponseParser | None" = None
     ) -> tuple[asyncio.Queue, Detokenizer]:
         """Generates for `inputs`, streaming the answer. Returns its output queue and its streamer."""
-        return self._send_streaming_request("generate", (dict(inputs), generation_kwargs), response_parser)
+        stop_strings = generation_kwargs.get("stop_strings")
+        return self._send_streaming_request(
+            "generate", (dict(inputs), generation_kwargs), response_parser, stop_strings
+        )
 
     async def submit(self, function: Callable, *args) -> Any:
         """Runs `function(model, processor, *args)` in the model's process, and returns its result."""
@@ -239,13 +243,17 @@ class EngineClient:
         return result
 
     def _send_streaming_request(
-        self, method: str, args: tuple, response_parser: "ResponseParser | None" = None
+        self,
+        method: str,
+        args: tuple,
+        response_parser: "ResponseParser | None" = None,
+        stop_strings: str | list[str] | None = None,
     ) -> tuple[asyncio.Queue, Detokenizer]:
         """Sends a request that streams: creates its streamer, which receives its tokens (see `_start_reading_results`),
         and the task that waits for its end. Returns the streamer's output queue and the streamer."""
         output_queue = asyncio.Queue()
         tokenizer = getattr(self.processor, "tokenizer", self.processor)._tokenizer  # type: ignore[union-attr]
-        streamer = Detokenizer(tokenizer, output_queue, response_parser=response_parser)
+        streamer = Detokenizer(tokenizer, output_queue, response_parser=response_parser, stop_strings=stop_strings)
 
         async def wait_for_the_end() -> None:
             try:
@@ -528,7 +536,14 @@ class ModelManager:
             raise ModelNotServedError("The request names no model, and the server wasn't started with one.")
         model_id = canonical_model_id(model)
         if model_id not in self.engines:
-            engine = EngineClient(model_id, self.loader, self.generation_state, timeout=self.model_timeout)
+            try:
+                engine = EngineClient(model_id, self.loader, self.generation_state, timeout=self.model_timeout)
+            except OSError as error:
+                if isinstance(error.__cause__, (RepositoryNotFoundError, RevisionNotFoundError)):
+                    from fastapi import HTTPException
+
+                    raise HTTPException(status_code=404, detail=str(error)) from error
+                raise
             # `/load_model` runs this in a thread: another request may have added the model meanwhile, keep that one
             self.engines.setdefault(model_id, engine)
         return self.engines[model_id]
