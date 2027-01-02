@@ -263,6 +263,13 @@ class Gemma4TextModelTest(CausalLMModelTest, UnittestCompatMixin):
         torch.testing.assert_close(out_skipped.logits, out_unskipped.logits)
         torch.testing.assert_close(out_skipped.shared_kv_states, out_unskipped.shared_kv_states)
 
+    def test_unique_layer_types_deterministic_order(self):
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config.num_hidden_layers = 2
+        config.layer_types = ["sliding_attention", "full_attention"]
+        model = Gemma4TextModel(config)
+        self.assertEqual(model.unique_layer_types, ["full_attention", "sliding_attention"])
+
     def test_model_training(self):
         pass
 

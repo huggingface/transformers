@@ -1265,7 +1265,7 @@ class Gemma4TextModel(Gemma3TextModel):
             [Gemma4TextDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
         self.rotary_emb = Gemma4TextRotaryEmbedding(config)
-        self.unique_layer_types = set(self.config.layer_types)
+        self.unique_layer_types = sorted(set(self.config.layer_types))
         self.first_kv_shared_layer_idx = config.num_hidden_layers - config.num_kv_shared_layers
 
         # Per-Layer Embeddings (PLE): auxiliary embedding that feeds a residual signal
