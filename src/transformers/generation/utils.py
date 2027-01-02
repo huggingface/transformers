@@ -4097,8 +4097,13 @@ class GenerationMixin(ContinuousMixin):
 
             # 2.1. Prepare the model inputs
             candidate_kwargs = copy.copy(model_kwargs)
+            # If only the tokens that are not in the cache were passed, the mask is longer than `input_ids`: never crop it
+            mask = candidate_kwargs.get(
+                "decoder_attention_mask" if self.config.is_encoder_decoder else "attention_mask"
+            )
+            mask_length = mask.shape[1] if mask is not None else cur_len
             candidate_kwargs = _prepare_attention_mask(
-                candidate_kwargs, candidate_input_ids.shape[1], self.config.is_encoder_decoder
+                candidate_kwargs, mask_length + candidate_length, self.config.is_encoder_decoder
             )
             candidate_kwargs = _prepare_token_type_ids(candidate_kwargs, candidate_input_ids.shape[1])
             if (position_ids := candidate_kwargs.get("position_ids")) is not None and candidate_length > 0:

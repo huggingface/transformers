@@ -1713,6 +1713,9 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
                 1, self.block_size, device=attention_mask.device, dtype=attention_mask.dtype
             )
             attention_mask = torch.cat([attention_mask, noise_attention_mask], dim=-1)
+            # If the main model started from a non-empty cache, the assistant never saw the first tokens, so drop them from the mask
+            assistant_length = self.cache.get_seq_length() + num_last_main_model_tokens + self.block_size
+            attention_mask = attention_mask[:, -assistant_length:]
 
         # Get assistant model outputs
         outputs = self.assistant_model(

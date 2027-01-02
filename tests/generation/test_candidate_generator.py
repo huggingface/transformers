@@ -594,9 +594,6 @@ class TestAssistedDecodingContinueFromCache(unittest.TestCase):
         for name, assisted_kwargs in self.assisted_kwargs.items():
             for num_padding in (0, 2):
                 for only_new_tokens in (False, True):
-                    # With padding, only passing the new tokens is not supported by assisted decoding
-                    if num_padding > 0 and only_new_tokens:
-                        continue
                     with self.subTest(name=name, num_padding=num_padding, only_new_tokens=only_new_tokens):
                         mask = torch.ones_like(first_turn)
                         mask[:, :num_padding] = 0
@@ -613,6 +610,22 @@ class TestAssistedDecodingContinueFromCache(unittest.TestCase):
                         self.assertListEqual(output.sequences[:, -8:].tolist(), expected.tolist())
                         # Everything but the last generated token, without duplicates
                         self.assertEqual(output.cache.get_seq_length(), mask.shape[1] + 7)
+
+    def test_dflash_mask_matches_assistant_cache(self):
+        # The assistant only sees the tokens that were not cached, so the padding of the first turn must not hide them
+        first_turn = torch.tensor([[0, 0, 5, 6, 7, 8]], device=torch_device)
+        mask = torch.tensor([[0, 0, 1, 1, 1, 1]], device=torch_device)
+        first_output = self._generate(first_turn, mask)
+        input_ids = torch.cat([first_output.sequences, torch.tensor([[10, 11]], device=torch_device)], dim=-1)
+        mask = torch.nn.functional.pad(mask, (0, input_ids.shape[1] - mask.shape[1]), value=1)
+
+        kwargs = self.assisted_kwargs["dflash"]
+        assistant = kwargs["assistant_model"]
+        with patch.object(assistant, "forward", wraps=assistant.forward) as mock_forward:
+            self._generate(input_ids, mask, cache=first_output.cache, **kwargs)
+        # The last token of the first turn was not cached, so the first draft follows 3 tokens
+        first_mask = mock_forward.call_args_list[0].kwargs["attention_mask"]
+        self.assertListEqual(first_mask.tolist(), [[1] * (3 + assistant.config.block_size)])
 
     def test_output_shapes_match_greedy_search(self):
         first_turn = torch.tensor([[5, 6, 7, 8, 9, 5, 6, 7]], device=torch_device)
