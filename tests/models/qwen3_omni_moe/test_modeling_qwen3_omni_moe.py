@@ -636,6 +636,83 @@ class Qwen3OmniMoeThinkerForConditionalGenerationModelTest(
 
             self.assertTrue(torch.equal(position_ids, expected_position_ids))
 
+    def test_get_rope_index_audio_in_video_float32_consistency(self):
+        from types import SimpleNamespace
+
+        from transformers.feature_extraction_utils import BatchFeature
+        from transformers.models.qwen3_omni_moe.processing_qwen3_omni_moe import Qwen3OmniMoeProcessor
+
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Qwen3OmniMoeThinkerForConditionalGeneration(config)
+
+        # fps = 26 / 23 triggers float64 vs float32 tie flip at frame t=1 (t * (2 / fps) * 13 = 23)
+        fps = 26 / 23
+        spg = 2.0 / fps
+        grid_t, grid_h, grid_w = 4, 4, 4  # 4 video tokens per frame, 16 total
+        video_grid_thw = torch.tensor([[grid_t, grid_h, grid_w]])
+        audio_len = 78
+        audio_seqlens = torch.tensor([600])
+
+        proc_stub = SimpleNamespace(
+            video_processor=SimpleNamespace(merge_size=config.vision_config.spatial_merge_size),
+            audio_bos_token="<|audio_bos|>",
+            audio_eos_token="<|audio_eos|>",
+            video_token="<|video|>",
+            audio_token="<|audio|>",
+        )
+        placeholder = Qwen3OmniMoeProcessor.replace_video_with_audio_token(
+            proc_stub,
+            video_inputs={"video_grid_thw": video_grid_thw.numpy(), "video_second_per_grid": [spg]},
+            video_idx=0,
+            audio_inputs={"num_audio_tokens": [audio_len]},
+            audio_idx=0,
+            position_id_per_seconds=config.position_id_per_seconds,
+        )
+
+        tokens = []
+        i = 0
+        inner = placeholder[len("<|audio_bos|>") : -len("<|audio_eos|>")]
+        while i < len(inner):
+            if inner.startswith("<|video|>", i):
+                tokens.append(config.video_token_id)
+                i += len("<|video|>")
+            elif inner.startswith("<|audio|>", i):
+                tokens.append(config.audio_token_id)
+                i += len("<|audio|>")
+            else:
+                raise AssertionError(f"Unexpected token at {i}: {inner[i:]}")
+
+        input_ids = torch.tensor(
+            [[config.vision_start_token_id, config.audio_start_token_id] + tokens + [config.audio_end_token_id, config.vision_end_token_id]]
+        )
+        bf = BatchFeature(
+            {"input_ids": input_ids, "video_second_per_grid": torch.tensor([spg])},
+            skip_dtype_cast={"video_second_per_grid"},
+        ).to(torch.bfloat16)
+        self.assertEqual(bf["video_second_per_grid"].dtype, torch.float32)
+
+        pos, _ = model.get_rope_index(
+            bf["input_ids"],
+            None,
+            video_grid_thw,
+            torch.ones_like(bf["input_ids"]),
+            True,
+            audio_seqlens,
+            bf["video_second_per_grid"],
+        )
+        vid_mask = bf["input_ids"][0] == config.video_token_id
+        m = config.vision_config.spatial_merge_size
+        tokens_per_frame = (grid_h // m) * (grid_w // m)
+        expected_vid_t = (
+            torch.arange(grid_t).repeat_interleave(tokens_per_frame)
+            * torch.tensor(spg, dtype=torch.float32)
+            * config.position_id_per_seconds
+        ).float() + 2
+        self.assertTrue(
+            torch.equal(pos[0, 0, vid_mask], expected_vid_t),
+            f"pos={pos[0, 0, vid_mask][:12]} expected={expected_vid_t[:12]}",
+        )
+
     def _image_features_get_expected_num_attentions(self, model_tester=None):
         if model_tester is None:
             model_tester = self.model_tester

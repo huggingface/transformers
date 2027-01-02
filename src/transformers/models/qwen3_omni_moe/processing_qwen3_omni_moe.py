@@ -194,7 +194,7 @@ class Qwen3OmniMoeProcessor(OmniModalProcessorMixin):
                 "`use_audio_in_video` is depreacted and will be removed in v5.25, use `load_audio_from_video` instead"
             )
             kwargs["load_audio_from_video"] = True
-        return super().__call__(
+        outputs = super().__call__(
             images=images,
             text=text,
             videos=videos,
@@ -203,6 +203,8 @@ class Qwen3OmniMoeProcessor(OmniModalProcessorMixin):
             videos_kwargs=videos_kwargs,
             **kwargs,
         )
+        outputs.skip_dtype_cast = {"video_second_per_grid"}
+        return outputs
 
     def validate_inputs(
         self,
@@ -309,7 +311,9 @@ class Qwen3OmniMoeProcessor(OmniModalProcessorMixin):
             video_token_indices, (video_token_indices.shape[0], height, width)
         ).reshape(-1)
         video_token_indices = (
-            video_token_indices * video_inputs["video_second_per_grid"][video_idx] * kwargs["position_id_per_seconds"]
+            video_token_indices.astype(np.float32)
+            * np.float32(video_inputs["video_second_per_grid"][video_idx])
+            * np.float32(kwargs["position_id_per_seconds"])
         )
         video_data_index, audio_data_index = 0, 0
         placeholder_string = self.audio_bos_token
