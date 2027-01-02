@@ -857,9 +857,13 @@ def response_events_to_chunks(events: list[dict]) -> list:
                 out.append(text)
             # Unknown fields are ignored — handlers can extend this if needed.
         elif kind == "region_close" and field == "tool_calls":
-            tc = _normalize_tool_call(ev.get("value"))
-            if tc is not None:
-                out.append(tc)
+            value = ev.get("value")
+            # Templates with `transform_each` or list-returning parsers (e.g. Mistral, Cohere, LFM2) emit a list.
+            entries = value if isinstance(value, list) else ([] if value is None else [value])
+            for entry in entries:
+                tc = _normalize_tool_call(entry)
+                if tc is not None:
+                    out.append(tc)
     return out
 
 
