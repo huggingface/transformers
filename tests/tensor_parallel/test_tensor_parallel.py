@@ -229,6 +229,12 @@ class TestTensorParallelProperties(TestCasePlus):
         self.assertEqual(get_kv_heads_per_rank(sharded, [4, 8], tp_size=2), [2, 4])
         self.assertIsNone(get_kv_heads_per_rank(sharded, 3, tp_size=2))
 
+        unit_sharded = {"layers.*.self_attn.k_proj": "unit_colwise"}
+        self.assertEqual(get_kv_heads_per_rank(unit_sharded, 4, tp_size=8), 1)
+        self.assertEqual(get_kv_heads_per_rank(unit_sharded, 6, tp_size=4), 3)
+        self.assertEqual(get_kv_heads_per_rank(unit_sharded, 3, tp_size=2), 3)
+        self.assertEqual(get_kv_heads_per_rank(unit_sharded, [4, 8], tp_size=8), [1, 1])
+
 
 @is_tensor_parallel_test
 class TestTensorParallelLayer(TestCasePlus):

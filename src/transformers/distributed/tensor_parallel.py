@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import re
 import warnings
 from typing import TYPE_CHECKING
@@ -83,7 +84,12 @@ def get_kv_heads_per_rank(tp_plan: dict[str, str], num_heads: int | list[int], t
     """Returns the KV heads each rank holds under `tp_plan`, or `None` if they cannot be evenly sharded."""
     # Projections whose output holds the attention keys, fused or not
     key_projections = ("k_proj", "qkv_proj", "query_key_value")
-    if not any(key.rsplit(".", 1)[-1] in key_projections and style == "colwise" for key, style in tp_plan.items()):
+    key_styles = {style for key, style in tp_plan.items() if key.rsplit(".", 1)[-1] in key_projections}
+    if "unit_colwise" in key_styles:
+        if isinstance(num_heads, int):
+            return num_heads // math.gcd(num_heads, tp_size)
+        return [h // math.gcd(h, tp_size) for h in num_heads]
+    if "colwise" not in key_styles:
         # Unsharded heads: no plan, a gathered output, or experts only
         return num_heads
     layer_heads = [num_heads] if isinstance(num_heads, int) else num_heads
