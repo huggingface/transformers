@@ -562,6 +562,18 @@ class Zonos3MiniSpeakerEncoderModelTest(ModelTesterMixin, UnittestCompatMixin):
 
         torch.testing.assert_close(batched[-1:], alone)
 
+    def test_masked_batch_training(self):
+        """A masked batch trains: the batch norm sees the whole batch, not one clip at a time."""
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        encoder = Zonos3MiniSpeakerEncoderModel(config).to(torch_device).train()
+        mask = torch.ones(inputs_dict["input_features"].shape[:2], dtype=torch.long, device=torch_device)
+        mask[1, self.model_tester.num_frames // 2 :] = 0
+
+        speaker_embeddings = encoder(inputs_dict["input_features"], input_features_mask=mask).speaker_embeddings
+
+        self.assertEqual(speaker_embeddings.shape[0], self.model_tester.batch_size)
+        speaker_embeddings.sum().backward()
+
     @unittest.skip(reason="each clip runs alone: BatchNorm1d can't train on batch 1")
     def test_retain_grad_hidden_states_attentions(self):
         pass
