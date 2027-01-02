@@ -141,6 +141,58 @@ class Qwen3VLModelTest(VLMModelTest, UnittestCompatMixin):
     def test_training_gradient_checkpointing_use_reentrant_true(self):
         super().test_training_gradient_checkpointing_use_reentrant_true()
 
+    def test_generate_with_cache_and_new_image(self):
+        """
+        Tests that `generate` with a cache from an earlier call gives the same logits as generating from scratch,
+        when the new turn adds an image, after a text-only or an image first turn. The `rope_deltas` stored by the
+        earlier call must not be reused for the positions of the new image tokens.
+        """
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        patch_size = config.vision_config.patch_size
+        temporal_patch_size = config.vision_config.temporal_patch_size
+        num_special_tokens = 7
+        num_image_tokens = 16 // config.vision_config.spatial_merge_size**2
+        generation_kwargs = {
+            "max_new_tokens": 3,
+            "do_sample": False,
+            "eos_token_id": None,
+            "suppress_tokens": list(range(num_special_tokens)),  # random weights must not emit them
+            "return_dict_in_generate": True,
+            "output_logits": True,
+        }
+        for model_class in self.all_generative_model_classes:
+            model = model_class(config).to(torch_device).eval()
+
+            # One image of 4x4 patches, so its tokens get different height and width positions
+            new_ids = torch.tensor(
+                [[config.vision_start_token_id] + [config.image_token_id] * num_image_tokens + [10, 11, 12]],
+                device=torch_device,
+            )
+            pixel_values = floats_tensor([16, self.model_tester.num_channels * patch_size**2 * temporal_patch_size])
+            image_grid_thw = torch.tensor([[1, 4, 4]], device=torch_device)
+
+            def model_inputs(input_ids, num_images):
+                inputs = {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids)}
+                if num_images:
+                    inputs["mm_token_type_ids"] = (input_ids == config.image_token_id).long()
+                    inputs["pixel_values"] = torch.cat([pixel_values] * num_images)
+                    inputs["image_grid_thw"] = torch.cat([image_grid_thw] * num_images)
+                return inputs
+
+            for first_turn_has_image in (False, True):
+                input_ids = ids_tensor([1, 8], config.text_config.vocab_size - num_special_tokens) + num_special_tokens
+                if first_turn_has_image:
+                    input_ids = torch.cat([input_ids, new_ids], dim=1)
+                first_turn = model.generate(**model_inputs(input_ids, int(first_turn_has_image)), **generation_kwargs)
+
+                # Second turn adds an image. With a cache only the new image is passed.
+                input_ids = torch.cat([first_turn.sequences, new_ids], dim=1)
+                with_cache = model.generate(**model_inputs(input_ids, 1), cache=first_turn.cache, **generation_kwargs)
+                from_scratch = model.generate(**model_inputs(input_ids, 1 + first_turn_has_image), **generation_kwargs)
+                torch.testing.assert_close(
+                    torch.stack(with_cache.logits), torch.stack(from_scratch.logits), rtol=1e-4, atol=1e-4
+                )
+
     def test_vision_position_ids(self):
         """
         Tests that vision position ids are built correctly for images and for videos.

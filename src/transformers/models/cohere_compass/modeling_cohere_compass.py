@@ -1518,8 +1518,25 @@ class CohereCompassForConditionalGeneration(CohereCompassPreTrainedModel, Genera
             past_length = cache.get_seq_length()
         mm_token_type_ids = model_kwargs.get("mm_token_type_ids")
         has_new_vision_tokens = mm_token_type_ids is not None and bool(mm_token_type_ids[:, past_length:].any())
-        if past_length != 0 and self.model.rope_deltas is not None and not has_new_vision_tokens:
-            position_ids = text_positions[None, ...] + self.model.rope_deltas
+        if past_length != 0 and self.model.rope_deltas is not None:
+            if not has_new_vision_tokens:
+                position_ids = text_positions[None, ...] + self.model.rope_deltas
+                return position_ids
+
+            # Grids (and pixels) are only passed for the new images/videos, so lay out the uncached tokens by
+            # themselves and shift them behind the cached ones.
+            past_deltas = self.model.rope_deltas
+            attention_mask = model_kwargs["attention_mask"]
+            new_kwargs = dict(model_kwargs, cache=None)
+            new_kwargs["input_ids"] = model_kwargs.get("input_ids", inputs_tensor)[:, past_length:]
+            new_kwargs["attention_mask"] = attention_mask[:, past_length:]
+            new_kwargs["mm_token_type_ids"] = mm_token_type_ids[:, past_length:]
+            new_positions = self._prepare_position_ids_for_generation(new_kwargs["input_ids"], new_kwargs)
+            new_positions = new_positions + attention_mask[:, :past_length].sum(-1, keepdim=True) + past_deltas
+            cached_positions = text_positions[:, :past_length] + past_deltas
+            position_ids = torch.cat([cached_positions.expand(new_positions.shape[0], -1, -1), new_positions], dim=-1)
+            position_ids[0] = text_positions
+            self.model.rope_deltas = self.model.rope_deltas + past_deltas
             return position_ids
 
         # Otherwise compute 3d position ids for vision tokens and concat with text position ids
