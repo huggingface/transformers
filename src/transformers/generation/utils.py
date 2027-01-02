@@ -1699,6 +1699,7 @@ class GenerationMixin(ContinuousMixin):
         generation_config: GenerationConfig,
         stopping_criteria: StoppingCriteriaList | None,
         tokenizer: Optional["PreTrainedTokenizerBase"] = None,
+        prompt_length: int = 0,
     ) -> StoppingCriteriaList:
         criteria = StoppingCriteriaList()
         if generation_config.max_length is not None:
@@ -1718,7 +1719,11 @@ class GenerationMixin(ContinuousMixin):
                     "model's generation config, but we could not locate a tokenizer. When generating with "
                     "stop strings, you must pass the model's tokenizer to the `tokenizer` argument of `generate`."
                 )
-            criteria.append(StopStringCriteria(stop_strings=generation_config.stop_strings, tokenizer=tokenizer))
+            criteria.append(
+                StopStringCriteria(
+                    stop_strings=generation_config.stop_strings, tokenizer=tokenizer, prompt_length=prompt_length
+                )
+            )
         if generation_config._eos_token_tensor is not None:
             criteria.append(EosTokenCriteria(eos_token_id=generation_config._eos_token_tensor))
         if (
@@ -3034,6 +3039,7 @@ class GenerationMixin(ContinuousMixin):
             generation_config=generation_config,
             stopping_criteria=stopping_criteria,
             tokenizer=generation_mode_kwargs.get("tokenizer"),
+            prompt_length=input_ids_length,
         )
 
         # Set model_kwargs `use_cache` so we can use it later in forward runs

@@ -3623,6 +3623,29 @@ def floats_tensor(shape, scale=1.0, rng=None, name=None):
 @pytest.mark.generate
 @require_torch
 class GenerationIntegrationTests(unittest.TestCase):
+    def test_stop_string_excludes_prompt(self):
+        tokenizer = GPT2Tokenizer(vocab={"a": 0, "b": 1}, merges=[])
+        config = AutoConfig.for_model(
+            "gpt2",
+            vocab_size=len(tokenizer),
+            n_embd=16,
+            n_layer=1,
+            n_head=1,
+            bos_token_id=2,
+            eos_token_id=2,
+            pad_token_id=2,
+        )
+        model = GPT2LMHeadModel(config).to(torch_device).eval()
+        # Prompt "a" followed by "bab": only the second "ab" is entirely generated.
+        output = model.generate(
+            torch.tensor([[0]], device=torch_device),
+            tokenizer=tokenizer,
+            stop_strings="ab",
+            prefix_allowed_tokens_fn=lambda batch_id, ids: [len(ids) % 2],
+            max_new_tokens=5,
+        )
+        self.assertEqual(output.tolist(), [[0, 1, 0, 1]])
+
     def test_prefix_constraints_with_multiple_sampled_returns(self):
         config = AutoConfig.for_model(
             "gpt2",

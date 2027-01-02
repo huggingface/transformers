@@ -213,6 +213,8 @@ class StopStringCriteria(StoppingCriteria):
         stop_strings (`Union[str, list[str]]`):
             A list of strings that should end generation. If a string is passed, it will be treated like a
             list with a single element.
+        prompt_length (`int`, *optional*, defaults to 0):
+            Number of initial tokens to exclude from stop string matching.
 
     Examples:
 
@@ -240,7 +242,8 @@ class StopStringCriteria(StoppingCriteria):
     ```
     """
 
-    def __init__(self, tokenizer: PreTrainedTokenizerBase, stop_strings: str | list[str]):
+    def __init__(self, tokenizer: PreTrainedTokenizerBase, stop_strings: str | list[str], prompt_length: int = 0):
+        self.prompt_length = prompt_length
         if isinstance(stop_strings, str):
             stop_strings = [stop_strings]
         self.stop_strings: tuple[str, ...] = tuple(stop_strings)
@@ -489,7 +492,7 @@ class StopStringCriteria(StoppingCriteria):
         self.target_lens = self.target_lens.to(input_ids.device)
         # The maximum length we need to consider is 1 token per character. Note that input_ids can also be
         # *shorter* than the global max, and the code below should be ready for that
-        input_ids = input_ids[:, -self.maximum_token_len :]
+        input_ids = input_ids[:, self.prompt_length :][:, -self.maximum_token_len :]
 
         # Flip input_ids because we're only matching strings at the end of the generated sequence
         flipped_ids = torch.flip(input_ids, (1,))
