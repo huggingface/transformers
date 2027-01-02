@@ -1491,7 +1491,12 @@ class MTPCandidateGenerator(CandidateGenerator):
         # We want to slice to get data for positions [3, 4] for the 1st mtp layer, i.e. same as main model, shifted by 1 to the right.
         # On the other hand, the `full_seq_last_hidden_states` contains data for only already processed positions by the main_model, i.e.
         # one less than `input_ids`/`positions_ids`/`attention_mask`
-        num_last_main_model_tokens = n_last_matches + 1 if not self.is_main_model_prefill else input_ids.shape[1] - 1
+        num_last_main_model_tokens = (
+            n_last_matches + 1
+            if not self.is_main_model_prefill
+            # Not `input_ids.shape[1] - 1`, as a part of the prompt may have been in the cache already
+            else last_hidden_states.shape[1]
+        )
 
         # The hidden states have seq_len equal to the last main model's forward pass on all the candidates. We need the
         # last hidden states of only the last validated tokens
@@ -1666,7 +1671,12 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
         if model_outputs is None or not hasattr(model_outputs, "hidden_states"):
             raise ValueError("`model_outputs` cannot be None and they need to contain `hidden_states`!")
 
-        num_last_main_model_tokens = n_last_matches + 1 if not self.is_main_model_prefill else input_ids.shape[1] - 1
+        num_last_main_model_tokens = (
+            n_last_matches + 1
+            if not self.is_main_model_prefill
+            # Not `input_ids.shape[1] - 1`, as a part of the prompt may have been in the cache already
+            else model_outputs.hidden_states[self.target_layer_ids[0] + 1].shape[1]
+        )
         # The hidden states hold all tokens from the last main model's forward on all the candidates. We need the
         # hidden states of only accepted tokens thus crop out the rest
         context_hidden_states: torch.Tensor = torch.cat(
@@ -1705,6 +1715,9 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
                 1, self.block_size, device=attention_mask.device, dtype=attention_mask.dtype
             )
             attention_mask = torch.cat([attention_mask, noise_attention_mask], dim=-1)
+            # If the main model started from a non-empty cache, the assistant never saw the first tokens, so drop them from the mask
+            assistant_length = self.cache.get_seq_length() + num_last_main_model_tokens + self.block_size
+            attention_mask = attention_mask[:, -assistant_length:]
 
         # Get assistant model outputs
         outputs = self.assistant_model(

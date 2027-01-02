@@ -14,6 +14,7 @@ from transformers import (
     LlamaConfig,
     LlamaForCausalLM,
     pipeline,
+    set_seed,
 )
 from transformers.generation.candidate_generator import (
     AssistantToTargetTranslator,
@@ -530,6 +531,133 @@ class TestCandidateGeneratorStaticCacheMaxLength(unittest.TestCase):
                 generator = PromptLookupCandidateGenerator(num_output_tokens=5, max_length=max_length)
                 candidate_ids, _ = generator.get_candidates(input_ids)
                 self.assertEqual(candidate_ids.shape[1] - input_ids.shape[1], expected_drafted)
+
+
+@require_torch
+class TestAssistedDecodingContinueFromCache(unittest.TestCase):
+    """Regression tests: with a non-empty cache, only the tokens that are not cached yet must be processed."""
+
+    @classmethod
+    def setUpClass(cls):
+        set_seed(0)
+        config = LlamaConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            eos_token_id=None,
+            pad_token_id=0,
+            num_mtp_layers=2,
+            # Use eager to be able to return the attentions
+            attn_implementation="eager",
+        )
+        cls.model = LlamaForCausalLM(config).to(torch_device).eval()
+        cls.mtp_model = MtpModel(cls.model, num_mtp_layers=2).to(torch_device).eval()
+        assistant = LlamaForCausalLM(config).to(torch_device).eval()
+        dflash_config = MuseGlimmerAssistantConfig(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            head_dim=8,
+            block_size=4,
+            mask_token_id=0,
+            target_layer_ids=[0, 1],
+        )
+        dflash_assistant = MuseGlimmerAssistantModel(dflash_config).to(torch_device).eval()
+        cls.assisted_kwargs = {
+            "prompt_lookup": {"prompt_lookup_num_tokens": 3},
+            "assistant_model": {"assistant_model": assistant},
+            "mtp": {"use_mtp": True},
+            "dflash": {"assistant_model": dflash_assistant, "speculation_type": "dflash"},
+        }
+
+    def _generate(self, input_ids, attention_mask, **kwargs):
+        with patch.object(MtpModel, "from_pretrained", return_value=self.mtp_model):
+            return self.model.generate(
+                input_ids,
+                attention_mask=attention_mask,
+                do_sample=False,
+                max_new_tokens=8,
+                return_dict_in_generate=True,
+                **kwargs,
+            )
+
+    def test_matches_greedy_search(self):
+        # The repeated tokens make prompt lookup draft candidates in the first forward as well
+        first_turn = torch.tensor([[5, 6, 7, 8, 9, 5, 6, 7]], device=torch_device)
+        second_turn = torch.tensor([[10, 11, 5, 6]], device=torch_device)
+
+        for name, assisted_kwargs in self.assisted_kwargs.items():
+            for num_padding in (0, 2):
+                for only_new_tokens in (False, True):
+                    with self.subTest(name=name, num_padding=num_padding, only_new_tokens=only_new_tokens):
+                        mask = torch.ones_like(first_turn)
+                        mask[:, :num_padding] = 0
+                        first_output = self._generate(first_turn, mask)
+                        input_ids = torch.cat([first_output.sequences, second_turn], dim=-1)
+                        mask = torch.nn.functional.pad(mask, (0, input_ids.shape[1] - mask.shape[1]), value=1)
+                        expected = self._generate(input_ids, mask, use_cache=False).sequences[:, -8:]
+
+                        cache = first_output.cache
+                        if only_new_tokens:
+                            input_ids = input_ids[:, cache.get_seq_length() :]
+                        output = self._generate(input_ids, mask, cache=cache, **assisted_kwargs)
+
+                        self.assertListEqual(output.sequences[:, -8:].tolist(), expected.tolist())
+                        # Everything but the last generated token, without duplicates
+                        self.assertEqual(output.cache.get_seq_length(), mask.shape[1] + 7)
+
+    def test_dflash_mask_matches_assistant_cache(self):
+        # The assistant only sees the tokens that were not cached, so the padding of the first turn must not hide them
+        first_turn = torch.tensor([[0, 0, 5, 6, 7, 8]], device=torch_device)
+        mask = torch.tensor([[0, 0, 1, 1, 1, 1]], device=torch_device)
+        first_output = self._generate(first_turn, mask)
+        input_ids = torch.cat([first_output.sequences, torch.tensor([[10, 11]], device=torch_device)], dim=-1)
+        mask = torch.nn.functional.pad(mask, (0, input_ids.shape[1] - mask.shape[1]), value=1)
+
+        kwargs = self.assisted_kwargs["dflash"]
+        assistant = kwargs["assistant_model"]
+        original_forward = assistant.forward
+        mask_lengths, expected_lengths = [], []
+
+        def forward(**forward_kwargs):
+            # `position_ids` covers the new context and the drafted block
+            expected_lengths.append(forward_kwargs["cache"].get_seq_length() + forward_kwargs["position_ids"].shape[1])
+            mask_lengths.append(forward_kwargs["attention_mask"].shape[1])
+            self.assertTrue(forward_kwargs["attention_mask"].all())
+            return original_forward(**forward_kwargs)
+
+        with patch.object(assistant, "forward", forward):
+            self._generate(input_ids, mask, cache=first_output.cache, **kwargs)
+        self.assertGreater(len(mask_lengths), 1)
+        self.assertListEqual(mask_lengths, expected_lengths)
+
+    def test_output_shapes_match_greedy_search(self):
+        first_turn = torch.tensor([[5, 6, 7, 8, 9, 5, 6, 7]], device=torch_device)
+        second_turn = torch.tensor([[10, 11, 5, 6]], device=torch_device)
+        outputs = {}
+        for name in ("greedy", "prompt_lookup", "assistant_model"):
+            first_output = self._generate(first_turn, torch.ones_like(first_turn))
+            input_ids = torch.cat([first_output.sequences, second_turn], dim=-1)
+            outputs[name] = self._generate(
+                input_ids,
+                torch.ones_like(input_ids),
+                cache=first_output.cache,
+                output_attentions=True,
+                output_hidden_states=True,
+                **self.assisted_kwargs.get(name, {}),
+            )
+
+        for name in ("prompt_lookup", "assistant_model"):
+            for key in ("attentions", "hidden_states"):
+                with self.subTest(name=name, key=key):
+                    shapes = [[x.shape for x in step] for step in outputs[name][key]]
+                    expected_shapes = [[x.shape for x in step] for step in outputs["greedy"][key]]
+                    self.assertListEqual(shapes, expected_shapes)
 
 
 @require_torch
