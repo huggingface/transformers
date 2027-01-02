@@ -2750,6 +2750,77 @@ class TestToolCallUnit(unittest.TestCase):
         self.assertEqual(len(second_calls), 1, "second tool call was not emitted on close")
         self.assertEqual(json.loads(second_calls[0].arguments), {"city": "London"})
 
+    def test_tool_calls_streamed_from_list_region(self):
+        """Templates that parse a batch of tool calls in one region (`transform_each: True`, as in Mistral Small
+        and `python-call-list` templates) emit a list on `region_close`; every call must surface as a `ToolCall`."""
+        mistral_template = {
+            "defaults": {"role": "assistant"},
+            "start_anchor": ["[/SYSTEM_PROMPT]", "[/INST]", "[/TOOL_RESULTS]"],
+            "fields": {
+                "tool_calls": {
+                    "open": "[TOOL_CALLS]",
+                    "close": "</s>",
+                    "content": "json",
+                    "transform_each": True,
+                    "transform": {
+                        "id": "{id}",
+                        "type": "function",
+                        "function": {"name": "{name}", "arguments": "{arguments}"},
+                    },
+                },
+                "content": {"close": ["[TOOL_CALLS]", "</s>"], "content": "text", "repeats": True, "join": ""},
+            },
+        }
+        parser = ResponseParser(mistral_template, prefix="")
+        chunks = response_events_to_chunks(
+            parser.feed(
+                '[TOOL_CALLS][{"name": "get_weather", "arguments": {"city": "Paris"}, "id": "a1b2c3d4e"}, '
+                '{"name": "get_weather", "arguments": {"city": "London"}, "id": "f5g6h7i8j"}]</s>'
+            )
+        )
+        calls = [it for it in chunks if isinstance(it, ToolCall)]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            [(c.name, json.loads(c.arguments)) for c in calls],
+            [
+                ("get_weather", {"city": "Paris"}),
+                ("get_weather", {"city": "London"}),
+            ],
+        )
+
+        lfm2_template = {
+            "defaults": {"role": "assistant"},
+            "start_anchor": "<|im_start|>assistant\n",
+            "fields": {
+                "tool_calls": {
+                    "open": "<|tool_call_start|>",
+                    "close": "<|tool_call_end|>",
+                    "content": "python-call-list",
+                    "transform_each": True,
+                    "transform": {"type": "function", "function": {"name": "{name}", "arguments": "{arguments}"}},
+                },
+                "content": {"close": "<|im_end|>", "content": "text"},
+            },
+        }
+        parser = ResponseParser(lfm2_template, prefix="")
+        chunks = response_events_to_chunks(
+            parser.feed('<|tool_call_start|>[get_weather(city="Paris", days=2)]<|tool_call_end|>Done.<|im_end|>')
+        )
+        self.assertEqual(chunks, [ToolCall("get_weather", '{"city": "Paris", "days": 2}'), "Done."])
+
+        # Single-dict tool_calls events keep working alongside list-valued regions.
+        single = {"type": "function", "function": {"name": "get_weather", "arguments": {"city": "Berlin"}}}
+        self.assertEqual(
+            response_events_to_chunks([{"type": "region_close", "field": "tool_calls", "value": single}]),
+            [ToolCall("get_weather", '{"city": "Berlin"}')],
+        )
+
+        # Empty list and missing value produce no tool calls rather than failing.
+        self.assertEqual(response_events_to_chunks([{"type": "region_close", "field": "tool_calls", "value": []}]), [])
+        self.assertEqual(
+            response_events_to_chunks([{"type": "region_close", "field": "tool_calls", "value": None}]), []
+        )
+
     def test_content_survives_multiple_tool_calls(self):
         """Content preceding several tool calls must not be clobbered by the separator
         newline between calls (which used to open and close an empty `content` region)."""
