@@ -621,11 +621,20 @@ class TestAssistedDecodingContinueFromCache(unittest.TestCase):
 
         kwargs = self.assisted_kwargs["dflash"]
         assistant = kwargs["assistant_model"]
-        with patch.object(assistant, "forward", wraps=assistant.forward) as mock_forward:
+        original_forward = assistant.forward
+        mask_lengths, expected_lengths = [], []
+
+        def forward(**forward_kwargs):
+            # `position_ids` covers the new context and the drafted block
+            expected_lengths.append(forward_kwargs["cache"].get_seq_length() + forward_kwargs["position_ids"].shape[1])
+            mask_lengths.append(forward_kwargs["attention_mask"].shape[1])
+            self.assertTrue(forward_kwargs["attention_mask"].all())
+            return original_forward(**forward_kwargs)
+
+        with patch.object(assistant, "forward", forward):
             self._generate(input_ids, mask, cache=first_output.cache, **kwargs)
-        # The last token of the first turn was not cached, so the first draft follows 3 tokens
-        first_mask = mock_forward.call_args_list[0].kwargs["attention_mask"]
-        self.assertListEqual(first_mask.tolist(), [[1] * (3 + assistant.config.block_size)])
+        self.assertGreater(len(mask_lengths), 1)
+        self.assertListEqual(mask_lengths, expected_lengths)
 
     def test_output_shapes_match_greedy_search(self):
         first_turn = torch.tensor([[5, 6, 7, 8, 9, 5, 6, 7]], device=torch_device)
