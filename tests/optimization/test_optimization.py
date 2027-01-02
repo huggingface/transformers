@@ -216,6 +216,18 @@ class ScheduleInitTest(unittest.TestCase):
         for param in test_params:
             self.assertTrue(get_scheduler(**param), msg=f"failed for {param['name']} in get_scheduler")
 
+    def test_polynomial_decay_warmup_equals_training_steps(self):
+        scheduler = get_polynomial_decay_schedule_with_warmup(
+            self.optimizer, num_warmup_steps=0, num_training_steps=0, lr_end=1.0
+        )
+        self.assertAlmostEqual(scheduler.get_last_lr()[0], 1.0)
+
+        scheduler = get_polynomial_decay_schedule_with_warmup(
+            self.optimizer, num_warmup_steps=3, num_training_steps=3, lr_end=1.0
+        )
+        lrs = unwrap_schedule(scheduler, 4)
+        self.assertListAlmostEqual(lrs, [0.0, 3.333, 6.667, 1.0], tol=1e-2)
+
 
 class LambdaScheduleWrapper:
     """See https://github.com/huggingface/transformers/issues/21689"""

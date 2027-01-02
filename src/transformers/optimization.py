@@ -229,7 +229,7 @@ def _get_polynomial_decay_schedule_with_warmup_lr_lambda(
 ):
     if current_step < num_warmup_steps:
         return float(current_step) / float(max(1, num_warmup_steps))
-    elif current_step > num_training_steps:
+    elif current_step >= num_training_steps:
         return lr_end / lr_init  # as LambdaLR multiplies by lr_init
     else:
         lr_range = lr_init - lr_end
