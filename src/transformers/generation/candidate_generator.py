@@ -1112,6 +1112,7 @@ class PromptLookupCandidateGenerator(CandidateGenerator):
 
         chosen_ids = None
         match_found = False
+        batched_fake_output_logits = None
         for ngram_size in range(min(self.max_matching_ngram_size, input_length - 1), 0, -1):
             # Create sliding windows of size ngram_size
             windows = input_ids.unfold(dimension=1, size=ngram_size, step=1)
@@ -1145,21 +1146,38 @@ class PromptLookupCandidateGenerator(CandidateGenerator):
                     # 3. compare the output logits with the next candidate token. If they are -inf, then the next
                     #    candidate token is forbidden and we don't want to generate it.
                     if self.logits_processor:
-                        sequence_with_candidate = input_ids
-                        fake_input_logits = torch.ones(
-                            (bsz, self.vocab_size), device=input_ids.device, dtype=torch.float32
-                        )
-                        for candidate_idx, new_candidate_token in enumerate(chosen_ids):
-                            fake_output_logits = self.logits_processor(sequence_with_candidate, fake_input_logits)
-                            fake_candidate_logits = fake_output_logits[0, new_candidate_token]
-                            # next candidate token is forbidden -> crop chosen_ids accordingly
-                            if fake_candidate_logits in (-float("Inf"), torch.finfo(fake_candidate_logits.dtype).min):
-                                chosen_ids = chosen_ids[:candidate_idx]
-                                break
-                            else:
-                                sequence_with_candidate = torch.cat(
-                                    (input_ids, chosen_ids[: candidate_idx + 1].unsqueeze(0)), dim=1
+                        if getattr(self.logits_processor, "supports_batched_scores", False):
+                            if batched_fake_output_logits is None:
+                                fake_input_logits = torch.ones(
+                                    (bsz, self.vocab_size), device=input_ids.device, dtype=torch.float32
                                 )
+                                batched_fake_output_logits = self.logits_processor(input_ids, fake_input_logits)
+                            fake_candidate_logits = batched_fake_output_logits[0, chosen_ids]
+                            is_forbidden = (fake_candidate_logits == -float("Inf")) | (
+                                fake_candidate_logits == torch.finfo(fake_candidate_logits.dtype).min
+                            )
+                            forbidden_indices = is_forbidden.nonzero(as_tuple=True)[0]
+                            if forbidden_indices.numel() > 0:
+                                chosen_ids = chosen_ids[: forbidden_indices[0].item()]
+                        else:
+                            fake_input_logits = torch.ones(
+                                (bsz, self.vocab_size), device=input_ids.device, dtype=torch.float32
+                            )
+                            sequence_with_candidate = input_ids
+                            for candidate_idx, new_candidate_token in enumerate(chosen_ids):
+                                fake_output_logits = self.logits_processor(sequence_with_candidate, fake_input_logits)
+                                fake_candidate_logits = fake_output_logits[0, new_candidate_token]
+                                # next candidate token is forbidden -> crop chosen_ids accordingly
+                                if fake_candidate_logits in (
+                                    -float("Inf"),
+                                    torch.finfo(fake_candidate_logits.dtype).min,
+                                ):
+                                    chosen_ids = chosen_ids[:candidate_idx]
+                                    break
+                                else:
+                                    sequence_with_candidate = torch.cat(
+                                        (input_ids, chosen_ids[: candidate_idx + 1].unsqueeze(0)), dim=1
+                                    )
                         # no valid candidate tokens -> look for a different match
                         if chosen_ids.shape[0] == 0:
                             continue
@@ -1723,12 +1741,12 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
             outputs.last_hidden_state[:, 1 : max_new_tokens + 1].to(self.main_model_output_embeddings.weight.device)
         ).to(input_ids.device)
 
-        # Potentially allow some logits manipulation and sampling - in this case we need to loop over new tokens to correctly apply processors
-        if self.logits_processor:
+        # Potentially allow some logits manipulation and sampling
+        if self.logits_processor and not getattr(self.logits_processor, "supports_batched_scores", False):
             candidate_ids = input_ids
             # Upcast for logit manipulations
             candidate_logits = candidate_logits.to(dtype=torch.float32)
-            # We need to sample 1 by 1 for the processors
+            # We need to sample 1 by 1 for prefix-dependent processors
             for i in range(candidate_logits.shape[1]):
                 # Re-assign so we later return the correct logits
                 candidate_logits[:, i, :] = self.logits_processor(candidate_ids, candidate_logits[:, i, :])
@@ -1739,8 +1757,10 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
                     next_token = torch.argmax(candidate_logits[:, i, :], dim=-1, keepdim=True)
                 # Append it to the full sequence to be used by the next round of `self.logits_processor`
                 candidate_ids = torch.cat([candidate_ids, next_token], dim=-1)
-        # Here we can vectorize as we don't have any processors
+        # Vectorize when there are no processors or all processors are position-independent
         else:
+            if self.logits_processor:
+                candidate_logits = self.logits_processor(input_ids, candidate_logits.to(dtype=torch.float32))
             if self.do_sample:
                 probs = nn.functional.softmax(candidate_logits, dim=-1, dtype=torch.float32)
                 # Multinomial only works on 2d matrices, and assisted decoding restrict to batch size == 1 anyway
