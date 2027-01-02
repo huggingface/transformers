@@ -177,9 +177,11 @@ class Qwen2_5OmniProcessor(OmniModalProcessorMixin):
                 "`use_audio_in_video` is depreacted and will be removed in v5.25, use `load_audio_from_video` instead"
             )
             kwargs["load_audio_from_video"] = True
-        return super().__call__(
+        outputs = super().__call__(
             images=images, text=text, videos=videos, audio=audio, videos_kwargs=videos_kwargs, **kwargs
         )
+        outputs.skip_dtype_cast = {"video_second_per_grid"}
+        return outputs
 
     def validate_inputs(
         self,
@@ -285,7 +287,9 @@ class Qwen2_5OmniProcessor(OmniModalProcessorMixin):
             video_token_indices, (video_token_indices.shape[0], height, width)
         ).reshape(-1)
         video_token_indices = (
-            video_token_indices * video_inputs["video_second_per_grid"][video_idx] * position_id_per_seconds
+            video_token_indices.astype(np.float32)
+            * np.float32(video_inputs["video_second_per_grid"][video_idx])
+            * np.float32(position_id_per_seconds)
         )
 
         tokens_per_chunk = int(position_id_per_seconds * kwargs["seconds_per_chunk"])

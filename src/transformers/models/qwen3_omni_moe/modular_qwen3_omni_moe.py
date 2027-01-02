@@ -896,12 +896,15 @@ class Qwen3OmniMoePreTrainedModelForConditionalGeneration(Qwen2_5OmniPreTrainedM
                         video_llm_pos_ids = self.get_llm_pos_ids_for_vision(
                             st_idx, video_idx, spatial_merge_size, t_index, grid_hs, grid_ws
                         )
+                        h_grid = grid_hs[video_idx] // spatial_merge_size
+                        w_grid = grid_ws[video_idx] // spatial_merge_size
+                        video_t_rel = t_index.repeat_interleave(h_grid * w_grid)
                         video_data_index, audio_data_index = 0, 0
                         while (
                             video_data_index < video_llm_pos_ids.shape[-1]
                             and audio_data_index < audio_llm_pos_ids.shape[-1]
                         ):
-                            if video_llm_pos_ids[0][video_data_index] <= audio_llm_pos_ids[0][audio_data_index]:
+                            if video_t_rel[video_data_index] <= audio_data_index:
                                 llm_pos_ids_list.append(video_llm_pos_ids[:, video_data_index : video_data_index + 1])
                                 video_data_index += 1
                             else:
@@ -2846,7 +2849,7 @@ class Qwen3OmniMoeProcessor(Qwen2_5OmniProcessor):
                 "`use_audio_in_video` is depreacted and will be removed in v5.25, use `load_audio_from_video` instead"
             )
             kwargs["load_audio_from_video"] = True
-        return OmniModalProcessorMixin.__call__(
+        outputs = OmniModalProcessorMixin.__call__(
             self,
             images=images,
             text=text,
@@ -2856,6 +2859,8 @@ class Qwen3OmniMoeProcessor(Qwen2_5OmniProcessor):
             videos_kwargs=videos_kwargs,
             **kwargs,
         )
+        outputs.skip_dtype_cast = {"video_second_per_grid"}
+        return outputs
 
     def _get_num_multimodal_tokens(self, image_sizes=None, video_sizes=None, audio_lengths=None, **kwargs):
         if "n_window" in kwargs:
@@ -2938,7 +2943,9 @@ class Qwen3OmniMoeProcessor(Qwen2_5OmniProcessor):
             video_token_indices, (video_token_indices.shape[0], height, width)
         ).reshape(-1)
         video_token_indices = (
-            video_token_indices * video_inputs["video_second_per_grid"][video_idx] * kwargs["position_id_per_seconds"]
+            video_token_indices.astype(np.float32)
+            * np.float32(video_inputs["video_second_per_grid"][video_idx])
+            * np.float32(kwargs["position_id_per_seconds"])
         )
         video_data_index, audio_data_index = 0, 0
         placeholder_string = self.audio_bos_token

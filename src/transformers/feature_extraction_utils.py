@@ -70,6 +70,8 @@ class BatchFeature(UserDict):
             initialization.
         skip_tensor_conversion (`list[str]` or `set[str]`, *optional*):
             List or set of keys that should NOT be converted to tensors, even when `tensor_type` is specified.
+        skip_dtype_cast (`list[str]` or `set[str]`, *optional*):
+            List or set of keys whose floating-point dtype should NOT be cast when `.to()` is called with a dtype.
     """
 
     def __init__(
@@ -77,9 +79,11 @@ class BatchFeature(UserDict):
         data: dict[str, Any] | None = None,
         tensor_type: None | str | TensorType = None,
         skip_tensor_conversion: list[str] | set[str] | None = None,
+        skip_dtype_cast: list[str] | set[str] | None = None,
     ):
         super().__init__(data)
         self.skip_tensor_conversion = skip_tensor_conversion
+        self.skip_dtype_cast = skip_dtype_cast
         self.convert_to_tensors(tensor_type=tensor_type)
 
     def __getitem__(self, item: str) -> Any:
@@ -245,21 +249,25 @@ class BatchFeature(UserDict):
                 # it's something else
                 raise ValueError(f"Attempting to cast a BatchFeature to type {str(arg)}. This is not supported.")
 
+        skip_dtype_cast = getattr(self, "skip_dtype_cast", None)
+
         # We cast only floating point tensors to avoid issues with tokenizers casting `LongTensor` to `FloatTensor`
-        def maybe_to(v):
+        def maybe_to(v, key=None):
             # check if v is a floating point tensor
             if isinstance(v, torch.Tensor) and torch.is_floating_point(v):
+                if skip_dtype_cast is not None and key in skip_dtype_cast:
+                    return v.to(device=device, non_blocking=non_blocking) if device is not None else v
                 # cast and send to device
                 return v.to(*args, **kwargs)
             elif isinstance(v, torch.Tensor) and device is not None:
                 return v.to(device=device, non_blocking=non_blocking)
             # recursively handle lists and tuples
             elif isinstance(v, (list, tuple)):
-                return type(v)(maybe_to(item) for item in v)
+                return type(v)(maybe_to(item, key=key) for item in v)
             else:
                 return v
 
-        self.data = {k: maybe_to(v) for k, v in self.items()}
+        self.data = {k: maybe_to(v, key=k) for k, v in self.items()}
         return self
 
 

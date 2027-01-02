@@ -173,6 +173,31 @@ class BatchFeatureTester(unittest.TestCase):
         self.assertIsInstance(batch["sizes"], list)
 
     @require_torch
+    def test_batch_feature_skip_dtype_cast(self):
+        """Test skip_dtype_cast parameter preserves float32 dtype across .to() calls."""
+        import torch
+
+        for call in (
+            lambda b: b.to(torch.bfloat16),
+            lambda b: b.to("cpu", torch.bfloat16),
+            lambda b: b.to(device="cpu", dtype=torch.float16),
+        ):
+            batch = BatchFeature(
+                {
+                    "input_ids": torch.tensor([[1, 2, 3]]),
+                    "pixel_values": torch.tensor([1.0, 2.0], dtype=torch.float32),
+                    "video_second_per_grid": torch.tensor([23 / 26], dtype=torch.float32),
+                    "nested_skip": [torch.tensor([0.123456], dtype=torch.float32)],
+                },
+                skip_dtype_cast={"video_second_per_grid", "nested_skip"},
+            )
+            out = call(batch)
+            self.assertEqual(out["input_ids"].dtype, torch.int64)
+            self.assertIn(out["pixel_values"].dtype, (torch.bfloat16, torch.float16))
+            self.assertEqual(out["video_second_per_grid"].dtype, torch.float32)
+            self.assertEqual(out["nested_skip"][0].dtype, torch.float32)
+
+    @require_torch
     def test_batch_feature_convert_to_tensors_method(self):
         """Test convert_to_tensors method can be called after initialization."""
         import torch

@@ -412,12 +412,15 @@ class Qwen3OmniMoePreTrainedModelForConditionalGeneration(Qwen3OmniMoePreTrained
                         video_llm_pos_ids = self.get_llm_pos_ids_for_vision(
                             st_idx, video_idx, spatial_merge_size, t_index, grid_hs, grid_ws
                         )
+                        h_grid = grid_hs[video_idx] // spatial_merge_size
+                        w_grid = grid_ws[video_idx] // spatial_merge_size
+                        video_t_rel = t_index.repeat_interleave(h_grid * w_grid)
                         video_data_index, audio_data_index = 0, 0
                         while (
                             video_data_index < video_llm_pos_ids.shape[-1]
                             and audio_data_index < audio_llm_pos_ids.shape[-1]
                         ):
-                            if video_llm_pos_ids[0][video_data_index] <= audio_llm_pos_ids[0][audio_data_index]:
+                            if video_t_rel[video_data_index] <= audio_data_index:
                                 llm_pos_ids_list.append(video_llm_pos_ids[:, video_data_index : video_data_index + 1])
                                 video_data_index += 1
                             else:
