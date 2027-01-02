@@ -40,9 +40,6 @@ from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
-_GLM_5_4_CHECKPOINT = "zai-org/GLM-5.4"
-
-
 class GlmLoopTextModelTester(CausalLMModelTester):
     base_model_class = GlmLoopTextModel
     causal_lm_class = GlmLoopForCausalLM
@@ -387,20 +384,28 @@ class GlmLoopModelTest(GlmLoopOutputTesterMixin, VLMModelTest, unittest.TestCase
 @require_torch_accelerator_memory(memory=800)  # ~727 GiB of MXFP8 weights plus room for generation.
 @require_vision
 class GlmLoopIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
+    model_id = "zai-org/GLM-5.4"
+
     @classmethod
     def setUpClass(cls):
         cls.model, cls.loading_info = GlmLoopForConditionalGeneration.from_pretrained(
-            _GLM_5_4_CHECKPOINT,
+            cls.model_id,
             device_map="auto",
             dtype=torch.bfloat16,
             attn_implementation="eager",
             output_loading_info=True,
         )
-        cls.processor = AutoProcessor.from_pretrained(_GLM_5_4_CHECKPOINT)
+        cls.processor = AutoProcessor.from_pretrained(cls.model_id)
 
-    def check_logits_and_generation(self, inputs):
+    def test_full_checkpoint_loading(self):
         for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs"):
             self.assertFalse(self.loading_info.get(key), msg=str(self.loading_info))
+        self.assertEqual(self.model.get_input_embeddings().weight.shape, (154880, 6144))
+        self.assertEqual(len(self.model.model.language_model.layers), 78)
+        self.assertEqual(self.model.model.language_model.effective_num_hidden_layers, 106)
+        self.assertEqual(len(self.model.model.visual.blocks), 24)
+
+    def check_logits_and_generation(self, inputs):
         with torch.inference_mode():
             logits = self.model(**inputs, logits_to_keep=1).logits[0, -1].float().cpu()
             self.assertTrue(torch.isfinite(logits).all())
